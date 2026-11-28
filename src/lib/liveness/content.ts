@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import { type PopularDomains } from "../abuse/origin/popular_domains";
 import { kitFingerprints, type KitFingerprint } from "../abuse/origin/siblings";
 import { AbuseRepository } from "../abuse/repository";
 import type { AbuseEvent } from "../abuse/schema";
@@ -8,6 +9,7 @@ import { ArtifactsEntity } from "../db/entities/artifacts";
 import { SubmissionsEntity } from "../db/entities/submissions";
 import type { WebsiteSubmissionData } from "../db/schema";
 import { readResponseBody } from "../network/bounded_fetch";
+import { classifyBareErrorPage } from "../network/error_page";
 import { fetchThroughPublicRedirects } from "../network/public_redirects";
 import { asRecord } from "../util/values";
 import { createExfiltrationCanaries } from "../exfiltration/canaries";
@@ -23,7 +25,7 @@ import { websiteRoutes } from "../website/routes";
 import { chainHopBodyFileName, isPageHop, latestArtifactNamed, routePage, websiteCaptureFileNames } from "../website/visit/capture_files";
 import { classifyCapturedPage } from "../website/visit/visit";
 import { checkSite, type SiteCheckDependencies, type SiteCheckResult } from "./check";
-import { distinctiveKitFiles, proofFilesOn, servedKitFiles, type IsSharedKitFile } from "./kit_files";
+import { distinctiveKitFiles, isDistinctiveKitCandidate, isPublicKitHost, proofFilesOn, safeLoadPopularDomains, servedKitFiles, type IsSharedKitFile } from "./kit_files";
 import { TAKEN_DOWN_STATES, type SiteCheckState } from "./schema";
 
 /** The event that records one verification of what a reported site serves now. */
@@ -99,6 +101,7 @@ export type ContentVerificationDependencies = {
 	/** The page classifier; production's is the case's own. */
 	classify?: (params: { submissionId: bigint; archive: WebsiteArchiveResult }) => Promise<Judgment>;
 	isShared?: IsSharedKitFile;
+	loadPopularDomains?: () => Promise<PopularDomains>;
 };
 
 /** The target whose primary reported URL is verified. */
@@ -179,12 +182,18 @@ async function reportedPayloads(reportId: bigint): Promise<ContentReference["pay
 const hasFingerprint = (fingerprints: PageFingerprints) => Boolean(fingerprints.body || fingerprints.structure);
 
 /** What the case recorded of the target's site, with the pages earlier verifications confirmed. */
-async function loadContentReference(target: ContentTarget, website: WebsiteSubmissionData | undefined, submissionId: bigint | null, events: readonly AbuseEvent[], isShared?: IsSharedKitFile): Promise<ContentReference> {
+async function loadContentReference(
+	target: ContentTarget,
+	website: WebsiteSubmissionData | undefined,
+	submissionId: bigint | null,
+	events: readonly AbuseEvent[],
+	dependencies: { isShared?: IsSharedKitFile; loadPopularDomains?: () => Promise<PopularDomains> },
+): Promise<ContentReference> {
 	const pages = website && submissionId !== null ? await capturedPages(submissionId, website, target.url) : { served: [], rendered: [] };
 	return {
 		served: [...pages.served, ...learnedPages(events, target.targetId)].filter(hasFingerprint),
 		rendered: pages.rendered.filter(hasFingerprint),
-		kitFiles: website ? await distinctiveKitFiles(website, target.reportId, isShared) : [],
+		kitFiles: website ? await distinctiveKitFiles(website, target.reportId, dependencies) : [],
 		payloads: await reportedPayloads(target.reportId),
 	};
 }
@@ -256,13 +265,26 @@ function capturedDocument(archive: WebsiteArchiveResult): PageFingerprints | und
 	return fingerprints && hasFingerprint(fingerprints) ? fingerprints : undefined;
 }
 
-/** What a browser like the case's finds: the raw and the rendered page, and the kit's scripts and hidden frames from any host. */
-function browserMatches(archive: WebsiteArchiveResult, reference: ContentReference, observed: PageFingerprints | undefined): ContentMatch[] {
+/**
+ * What a browser like the case's finds: the raw and the rendered page, and the
+ * kit's distinctive scripts and hidden frames from non-public hosts. An off-site
+ * redirect to a public/popular site (a Google or brand decoy) never proves the
+ * reported site still serves the kit, and a bare 404/server-error page never
+ * counts by `kit_file` alone.
+ */
+function browserMatches(archive: WebsiteArchiveResult, targetUrl: string, reference: ContentReference, observed: PageFingerprints | undefined, popular?: PopularDomains): ContentMatch[] {
+	if (!isSameWebsite(archive.url, targetUrl) && isPublicKitHost(archive.hostname, popular)) return [];
 	const kitHashes = new Set(reference.kitFiles.map((file) => file.sha256));
+	const bareError = classifyBareErrorPage({ html: archive.html.toString("utf8"), text: archive.text.toString("utf8") });
+	const kitMatches = bareError === "not_found" || bareError === "server_error"
+		? []
+		: kitFingerprints(archive)
+			.filter((file) => kitHashes.has(file.sha256) && isDistinctiveKitCandidate(file, popular))
+			.map((file) => ({ kind: "kit_file" as const, sha256: file.sha256, url: file.url }));
 	return [
 		...pageMatches(observed, reference.served, archive.url),
 		...pageMatches(pageFingerprints(archive.mhtml, archive.url), reference.rendered, archive.url),
-		...kitFingerprints(archive).filter((file) => kitHashes.has(file.sha256)).map((file) => ({ kind: "kit_file" as const, sha256: file.sha256, url: file.url })),
+		...kitMatches,
 	];
 }
 
@@ -320,7 +342,10 @@ export async function verifyReportedContent(
 	};
 	if (TAKEN_DOWN_STATES.includes(check.state)) return record({ verdict: "gone", tier: "check" });
 
-	const reference = await loadContentReference(target, website, report?.submissionId ?? null, events, dependencies.isShared);
+	let popularPromise: Promise<PopularDomains | undefined> | undefined;
+	const getPopular = () => (popularPromise ??= safeLoadPopularDomains(dependencies.loadPopularDomains));
+	const loadPopularForKitFiles = async () => (await getPopular()) ?? new Set<string>();
+	const reference = await loadContentReference(target, website, report?.submissionId ?? null, events, { isShared: dependencies.isShared, loadPopularDomains: loadPopularForKitFiles });
 	const fetched = await fetchMatches(target, check, reference, report?.reportedUserAgent ?? undefined, site);
 	if (fetched.length) return record({ verdict: "served", tier: "fetch", matches: fetched });
 	if (maxTier === "fetch") return record({ verdict: "unverified", tier: "fetch", reason: "Plain requests got nothing the case recorded." });
@@ -329,9 +354,11 @@ export async function verifyReportedContent(
 
 	const classify = dependencies.classify ?? defaultClassify;
 	/** A page the browser showed that the case recorded (its page, its kit's files): the site serves it still. */
-	const matchPage = (archive: WebsiteArchiveResult): Decided | undefined => {
+	const matchPage = async (archive: WebsiteArchiveResult): Promise<Decided | undefined> => {
 		const observed = capturedDocument(archive);
-		const matches = browserMatches(archive, reference, observed);
+		const needsPopular = (!isSameWebsite(archive.url, target.url) && !isPublicKitHost(archive.hostname)) || reference.kitFiles.length > 0;
+		const popular = needsPopular ? await getPopular() : undefined;
+		const matches = browserMatches(archive, target.url, reference, observed, popular);
 		return matches.length ? { verdict: { verdict: "served", tier: "browser", matches }, observed } : undefined;
 	};
 	/** The classifier's verdict on a page the browser showed: reportable decides, anything else is its judgment. */
@@ -356,7 +383,7 @@ export async function verifyReportedContent(
 					decided = { verdict: { verdict: "unverified", tier: "browser", reason: "The site showed every network a decoy." } };
 					return undefined;
 				}
-				decided = matchPage(initial);
+				decided = await matchPage(initial);
 				if (decided) return undefined;
 				if (maxTier === "browser") {
 					decided = { verdict: { verdict: "unverified", tier: "browser", reason: "The browser got nothing the case recorded." } };
@@ -387,7 +414,7 @@ export async function verifyReportedContent(
 	const judged = firstJudged!;
 	const steps = visit.recording?.steps ?? [];
 	for (const { step } of steps) {
-		const page = matchPage(step) ?? await classifyPage(step, report!.submissionId!);
+		const page = await matchPage(step) ?? await classifyPage(step, report!.submissionId!);
 		if ("verdict" in page) return record(page.verdict, page.observed);
 	}
 	const agent = visit.recording?.agent;
