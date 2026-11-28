@@ -46,26 +46,45 @@ export type DownloadAction =
  * operator does not have, so the type makes it impossible to permit it here.
  */
 export function decideDownloadAction(input: DownloadPolicyInput): DownloadAction {
-	// A known verdict short-circuits everything: never upload what is already classified.
-	for (const lookup of input.lookups) {
-		if (lookup.state === "known") {
-			return { action: "record_known_verdict", verdict: lookup.verdict, provider: lookup.provider };
-		}
+	// A malicious or suspicious verdict short-circuits everything: never upload what is already flagged.
+	const malicious = input.lookups.find((lookup) => lookup.state === "known" && lookup.verdict === "malicious");
+	if (malicious && malicious.state === "known") {
+		return { action: "record_known_verdict", verdict: malicious.verdict, provider: malicious.provider };
 	}
+	const suspicious = input.lookups.find((lookup) => lookup.state === "known" && lookup.verdict === "suspicious");
+	if (suspicious && suspicious.state === "known") {
+		return { action: "record_known_verdict", verdict: suspicious.verdict, provider: suspicious.provider };
+	}
+	const benign = input.lookups.find((lookup) => lookup.state === "known" && lookup.verdict === "benign");
+	const fallbackBenign = (): DownloadAction | undefined =>
+		benign && benign.state === "known" ? { action: "record_known_verdict", verdict: benign.verdict, provider: benign.provider } : undefined;
+
 	// Any provider that could not answer means "unknown", and unknown never triggers an upload.
-	if (input.lookups.some((lookup) => lookup.state === "unavailable")) return { action: "skip", reason: "lookup_unavailable" };
+	if (input.lookups.some((lookup) => lookup.state === "unavailable")) {
+		return fallbackBenign() ?? { action: "skip", reason: "lookup_unavailable" };
+	}
 	const configured = input.lookups.filter((lookup) => lookup.state !== "not_configured");
 	if (configured.length === 0) return { action: "skip", reason: "no_provider_configured" };
-	// Every configured provider must have explicitly reported "not found" before an upload.
-	if (configured.some((lookup) => lookup.state !== "not_found")) return { action: "skip", reason: "lookup_unavailable" };
+	// Every configured provider must have answered either "not_found" or a known "benign" verdict.
+	if (configured.some((lookup) => lookup.state !== "not_found" && lookup.state !== "known")) {
+		return fallbackBenign() ?? { action: "skip", reason: "lookup_unavailable" };
+	}
 	// Every provider permitted to receive an upload must itself have been asked for a verdict.
-	const queried = new Set(configured.map((lookup) => lookup.provider));
-	const providers = [...input.uploadPermitted].sort();
-	if (providers.length === 0) return { action: "skip", reason: "no_upload_permitted" };
-	if (providers.some((provider) => !queried.has(provider))) return { action: "skip", reason: "lookup_unavailable" };
+	// Providers that already returned `benign` are not uploaded to again, but they do not block
+	// uploading an unsigned 0-day/obfuscated file to another permitted provider (such as a sandbox).
+	const byProvider = new Map(configured.map((lookup) => [lookup.provider, lookup]));
+	const permitted = [...input.uploadPermitted].sort();
+	if (permitted.length === 0) return fallbackBenign() ?? { action: "skip", reason: "no_upload_permitted" };
+	const uploadTargets: VerdictProvider[] = [];
+	for (const provider of permitted) {
+		const lookup = byProvider.get(provider);
+		if (!lookup) return fallbackBenign() ?? { action: "skip", reason: "lookup_unavailable" };
+		if (lookup.state === "not_found") uploadTargets.push(provider);
+	}
+	if (uploadTargets.length === 0) return fallbackBenign() ?? { action: "skip", reason: "no_upload_permitted" };
 	// A signed installer is a legitimate binary; it is never sent to a public service on
 	// a structural signal alone. An undecided state fails closed.
-	if (input.signature === "signed_binary") return { action: "skip", reason: "signed_binary" };
-	if (input.signature !== "not_signed") return { action: "skip", reason: "signature_unverified" };
-	return { action: "upload", providers };
+	if (input.signature === "signed_binary") return fallbackBenign() ?? { action: "skip", reason: "signed_binary" };
+	if (input.signature !== "not_signed") return fallbackBenign() ?? { action: "skip", reason: "signature_unverified" };
+	return { action: "upload", providers: uploadTargets };
 }

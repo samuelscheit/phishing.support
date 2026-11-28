@@ -87,7 +87,11 @@ import {
 import { getPublicStatus } from "./persistence/public_status";
 import {
 	createReport,
+	dismissMalwareProofReport,
+	holdInvestigatedReportForMalwareProof,
+	listReportsAwaitingMalwareProof,
 	releaseInvestigatedReport,
+	releaseMalwareProofReport,
 	getReport,
 	getReportForSubmission,
 	listReportsForSubmission,
@@ -117,6 +121,10 @@ export { aggregateReportStatus } from "./persistence/state";
 
 export const AbuseRepository = {
 	createReport,
+	holdInvestigatedReportForMalwareProof,
+	releaseMalwareProofReport,
+	dismissMalwareProofReport,
+	listReportsAwaitingMalwareProof,
 	releaseInvestigatedReport,
 	getReport,
 	getReportByTrackingToken,

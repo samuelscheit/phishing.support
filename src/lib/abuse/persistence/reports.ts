@@ -195,6 +195,11 @@ export async function createReport(params: {
 	 */
 	investigation?: { payload: Record<string, unknown> };
 	/**
+	 * Hold a download-based malware report in `awaiting_malware_proof` until a
+	 * third-party scanner marks the payload malicious or an operator bypasses it.
+	 */
+	malwareProofHold?: { payload: Record<string, unknown>; nextAttemptAt: Date };
+	/**
 	 * A criminal referral of a campaign: its routes are drafted for the
 	 * operator's approval instead of resolved, so no first job is queued.
 	 */
@@ -249,7 +254,7 @@ export async function createReport(params: {
 					reportedUserAgent: request.reportedUserAgent,
 					reporterName: request.reporter?.name,
 					reporterContactEmail: request.reporter?.email,
-					status: params.investigation ? "investigating" : "accepted",
+					status: params.investigation ? "investigating" : params.malwareProofHold ? "awaiting_malware_proof" : "accepted",
 					requesterIp: reporter.reporterIp,
 					requesterCountry: reporter.reporterCountry,
 					requesterHeaders: reporter.reporterHeaders,
@@ -304,6 +309,23 @@ export async function createReport(params: {
 				data: { targetCount: targetIds.size, evidenceCount: request.evidence.length },
 			});
 			if (params.campaignId !== undefined) return { reportId, trackingToken, created: true };
+
+			if (params.malwareProofHold) {
+				const { id: jobId } = insertQueuedJob(tx, {
+					jobType: "check_malware_proof",
+					reportId,
+					payload: params.malwareProofHold.payload,
+					dedupeKey: `malware-proof:${reportId.toString()}`,
+					nextAttemptAt: params.malwareProofHold.nextAttemptAt,
+				});
+				recordEvent(tx, {
+					reportId,
+					jobId,
+					eventType: "report.malware_proof_held",
+					data: params.malwareProofHold.payload,
+				});
+				return { reportId, trackingToken, created: true };
+			}
 
 			insertQueuedJob(tx, params.investigation
 				? { jobType: "investigate_report", reportId, payload: params.investigation.payload, dedupeKey: `investigate:${reportId.toString()}` }
@@ -418,6 +440,148 @@ export async function releaseInvestigatedReport(params: {
 		},
 		{ behavior: "immediate" },
 	);
+}
+
+/**
+ * End a report's investigation into `awaiting_malware_proof`: keep the
+ * collected evidence and schedule periodic third-party scanner checks instead
+ * of dispatching to providers yet.
+ */
+export async function holdInvestigatedReportForMalwareProof(params: {
+	reportId: bigint;
+	findings: string[];
+	evidence: Array<{ filename: string; mimeType: string; buffer: Buffer; metadata?: Record<string, unknown> }>;
+	hold: Record<string, unknown>;
+	nextAttemptAt: Date;
+}): Promise<boolean> {
+	const db = await getDb();
+	return db.transaction(
+		(tx) => {
+			const report = tx.select().from(abuseReports).where(eq(abuseReports.id, params.reportId)).get();
+			if (!report || report.status !== "investigating") return false;
+			const timestamp = now();
+			const description = [report.description, ...params.findings].join("\n").slice(0, 30_000);
+			tx.update(abuseReports).set({ status: "awaiting_malware_proof", description, updatedAt: timestamp }).where(eq(abuseReports.id, params.reportId)).run();
+			for (const evidence of params.evidence) {
+				insertArtifact(tx, {
+					reportId: params.reportId,
+					name: evidence.filename,
+					kind: "user_evidence_original",
+					mimeType: evidence.mimeType,
+					buffer: evidence.buffer,
+					metadata: { source: "investigation", decodedMimeType: evidence.mimeType, ...evidence.metadata },
+				});
+			}
+			const { id: jobId } = insertQueuedJob(tx, {
+				jobType: "check_malware_proof",
+				reportId: params.reportId,
+				payload: params.hold,
+				dedupeKey: `malware-proof:${params.reportId.toString()}`,
+				nextAttemptAt: params.nextAttemptAt,
+			});
+			recordEvent(tx, {
+				reportId: params.reportId,
+				jobId,
+				eventType: "report.investigated",
+				data: { findingCount: params.findings.length, evidenceCount: params.evidence.length, heldForMalwareProof: true },
+			});
+			recordEvent(tx, {
+				reportId: params.reportId,
+				jobId,
+				eventType: "report.malware_proof_held",
+				data: params.hold,
+			});
+			return true;
+		},
+		{ behavior: "immediate" },
+	);
+}
+
+/**
+ * Release a report held in `awaiting_malware_proof` into `accepted` and queue
+ * `resolve_report` — either because a third-party scanner marked the payload
+ * malicious (`verified`) or because an operator explicitly bypassed the gate (`bypassed`).
+ */
+export async function releaseMalwareProofReport(params: {
+	reportId: bigint;
+	mode: "verified" | "bypassed";
+	findings?: string[];
+	evidence?: Array<{ filename: string; mimeType: string; buffer: Buffer; metadata?: Record<string, unknown> }>;
+	eventData?: Record<string, unknown>;
+}): Promise<boolean> {
+	const db = await getDb();
+	return db.transaction(
+		(tx) => {
+			const report = tx.select().from(abuseReports).where(eq(abuseReports.id, params.reportId)).get();
+			if (!report || report.status !== "awaiting_malware_proof") return false;
+			const timestamp = now();
+			const findings = params.findings ?? [];
+			const description = findings.length ? [report.description, ...findings].join("\n").slice(0, 30_000) : report.description;
+			const updated = tx
+				.update(abuseReports)
+				.set({ status: "accepted", description, updatedAt: timestamp })
+				.where(and(eq(abuseReports.id, params.reportId), eq(abuseReports.status, "awaiting_malware_proof")))
+				.returning({ id: abuseReports.id })
+				.get();
+			if (!updated) return false;
+			for (const evidence of params.evidence ?? []) {
+				insertArtifact(tx, {
+					reportId: params.reportId,
+					name: evidence.filename,
+					kind: "user_evidence_original",
+					mimeType: evidence.mimeType,
+					buffer: evidence.buffer,
+					metadata: { source: "malware_proof", decodedMimeType: evidence.mimeType, ...evidence.metadata },
+				});
+			}
+			tx.delete(jobs).where(and(eq(jobs.dedupeKey, `malware-proof:${params.reportId.toString()}`), eq(jobs.status, "queued"))).run();
+			const { id: jobId } = insertQueuedJob(tx, {
+				jobType: "resolve_report",
+				reportId: params.reportId,
+				dedupeKey: `resolve:${params.reportId.toString()}`,
+			});
+			recordEvent(tx, {
+				reportId: params.reportId,
+				jobId,
+				eventType: params.mode === "verified" ? "report.malware_proof_released" : "report.malware_proof_bypassed",
+				data: { from: "awaiting_malware_proof", to: "accepted", ...(params.eventData ?? {}) },
+			});
+			return true;
+		},
+		{ behavior: "immediate" },
+	);
+}
+
+/** Cancel a held malware report when an operator decides it should not be sent. */
+export async function dismissMalwareProofReport(reportId: bigint): Promise<boolean> {
+	const db = await getDb();
+	return db.transaction(
+		(tx) => {
+			const report = tx.select().from(abuseReports).where(eq(abuseReports.id, reportId)).get();
+			if (!report || report.status !== "awaiting_malware_proof") return false;
+			const updated = tx
+				.update(abuseReports)
+				.set({ status: "canceled", updatedAt: now() })
+				.where(and(eq(abuseReports.id, reportId), eq(abuseReports.status, "awaiting_malware_proof")))
+				.returning({ id: abuseReports.id })
+				.get();
+			if (!updated) return false;
+			tx.delete(jobs).where(and(eq(jobs.dedupeKey, `malware-proof:${reportId.toString()}`), eq(jobs.status, "queued"))).run();
+			recordEvent(tx, {
+				reportId,
+				eventType: "report.status_changed",
+				data: { from: "awaiting_malware_proof", to: "canceled", reason: "operator_dismissed" },
+			});
+			return true;
+		},
+		{ behavior: "immediate" },
+	);
+}
+
+/** Every report currently waiting for third-party malware proof, oldest first. */
+export async function listReportsAwaitingMalwareProof(): Promise<AbuseReport[]> {
+	const db = await getDb();
+	return db.select().from(abuseReports).where(eq(abuseReports.status, "awaiting_malware_proof")).orderBy(asc(abuseReports.createdAt)).all();
 }
 
 export async function getReport(reportId: bigint): Promise<AbuseReport | undefined> {

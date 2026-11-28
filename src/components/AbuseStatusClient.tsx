@@ -29,6 +29,7 @@ type ReportStatus = {
 
 const statusText: Record<string, string> = {
 	investigating: "Collecting evidence before reporting",
+	awaiting_malware_proof: "Waiting for third-party malware proof",
 	accepted: "Accepted and queued",
 	resolving: "Resolving provider contacts",
 	verifying: "Verifying evidence",

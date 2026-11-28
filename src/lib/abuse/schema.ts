@@ -7,6 +7,8 @@ import { campaigns } from "../campaign/schema";
 export const abuseReportStatuses = [
 	/** Accepted, and evidence about the reported site is still being collected; no provider has been contacted. */
 	"investigating",
+	/** A download-based malware report held until a third-party scanner confirms it malicious or an operator bypasses the gate. */
+	"awaiting_malware_proof",
 	"accepted",
 	"resolving",
 	"verifying",
@@ -110,6 +112,8 @@ export const jobTypes = [
 	"visit_website",
 	/** One plain fetch of a host collected into its site group's report: does it serve what the report's host served? */
 	"probe_collected_host",
+	/** Periodically re-check held malware payload hashes/analyses against third-party scanners until malicious. */
+	"check_malware_proof",
 ] as const;
 export type JobType = (typeof jobTypes)[number];
 

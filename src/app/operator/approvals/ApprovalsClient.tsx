@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { Check, Copy, ExternalLink, Flag, Mail, X } from "lucide-react";
+import { Check, Copy, ExternalLink, Flag, Mail, Send, ShieldAlert, X } from "lucide-react";
 
 import { useCopy } from "@/components/useCopy";
 import { Badge } from "@/components/ui/badge";
@@ -9,7 +9,9 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import type { DraftedMailView } from "@/lib/abuse/approval/drafted_mail";
+import type { MalwareProofHoldView } from "@/lib/abuse/approval/malware_proof";
 import type { OpenEscalationStep, UpcomingEscalationStep } from "@/lib/abuse/escalation/manual";
+import { payloadLookupUrl } from "@/lib/malware/payload_evidence";
 import { formatUtcDateTime } from "@/lib/util/date_time";
 import { DraftEditor, ErrorLine, useOperatorAction } from "../DraftedMail";
 import { UpcomingSteps } from "./UpcomingSteps";
@@ -125,9 +127,64 @@ function DecisionCard({ step }: { step: OpenEscalationStep }) {
 	);
 }
 
-export function ApprovalsClient({ mails, steps, upcoming, now }: { mails: DraftedMailView[]; steps: OpenEscalationStep[]; upcoming: UpcomingEscalationStep[]; now: string }) {
+function MalwareProofCard({ hold }: { hold: MalwareProofHoldView }) {
+	const { busy, error, run } = useOperatorAction();
+	const url = `/api/operator/malware-proof/${hold.reportId}`;
+	return (
+		<Card>
+			<CardHeader className="gap-1.5 pb-3">
+				<CardTitle className="flex flex-wrap items-center gap-2 text-base">
+					<ShieldAlert className="h-4 w-4" />
+					Malware report held for proof
+					{hold.target && <Badge variant="secondary" className="font-mono">{hold.target}</Badge>}
+				</CardTitle>
+				<p className="break-words text-sm">{hold.reason}</p>
+				<CardDescription>
+					Held {formatUtcDateTime(hold.heldAt)}
+					{hold.lastCheckedAt && <> · Last checked {formatUtcDateTime(hold.lastCheckedAt)} ({hold.checkCount})</>}
+					{hold.nextCheckAt && <> · Next check {formatUtcDateTime(hold.nextCheckAt)}</>}
+					{hold.context && <> · <ContextLink href={hold.context.href} label="Open case" /></>}
+				</CardDescription>
+			</CardHeader>
+			<CardContent className="space-y-3">
+				{hold.payloads.length > 0 && (
+					<ul className="space-y-1 text-xs text-muted-foreground">
+						{hold.payloads.map((payload) => (
+							<li key={payload.sha256} className="break-all">
+								{payload.fileName ? <span className="font-medium text-foreground">{payload.fileName}</span> : null}
+								{payload.fileName ? " · " : null}
+								<a href={payloadLookupUrl(payload.sha256)} target="_blank" rel="noreferrer" className="font-mono text-primary underline-offset-4 hover:underline">
+									{payload.sha256}
+								</a>
+							</li>
+						))}
+					</ul>
+				)}
+				<div className="space-y-2">
+					<div className="flex flex-wrap items-center gap-2">
+						<Button size="sm" disabled={busy} onClick={() => run(url, { action: "bypass" })}>
+							<Send />Send anyway (bypass malware proof)
+						</Button>
+						<Button size="sm" variant="ghost" disabled={busy} onClick={() => run(url, { action: "dismiss" })}>
+							<X />Dismiss
+						</Button>
+					</div>
+					<ErrorLine error={error} />
+				</div>
+			</CardContent>
+		</Card>
+	);
+}
+
+export function ApprovalsClient({ malwareHolds, mails, steps, upcoming, now }: { malwareHolds: MalwareProofHoldView[]; mails: DraftedMailView[]; steps: OpenEscalationStep[]; upcoming: UpcomingEscalationStep[]; now: string }) {
 	return (
 		<div className="space-y-8">
+			{malwareHolds.length > 0 && (
+				<section className="space-y-3">
+					<h2 className="text-lg font-semibold">Malware reports waiting for third-party proof <span className="text-muted-foreground">({malwareHolds.length})</span></h2>
+					{malwareHolds.map((hold) => <MalwareProofCard key={hold.reportId} hold={hold} />)}
+				</section>
+			)}
 			{mails.length > 0 && (
 				<section className="space-y-3">
 					<h2 className="text-lg font-semibold">Mails waiting for your approval <span className="text-muted-foreground">({mails.length})</span></h2>

@@ -2,9 +2,11 @@ import * as toon from "@toon-format/toon";
 
 import { lookupMalwareBazaar } from "../../exfiltration/downloads/malwarebazaar";
 import type { LookupResult } from "../../exfiltration/downloads/policy";
+import { lookupTriage, triageApiKey } from "../../exfiltration/downloads/triage";
 import { lookupVirusTotal } from "../../exfiltration/downloads/virustotal";
 import { virusTotalApiKey } from "../../network/virustotal";
 import { downloadExcerptText, inspectDownload } from "../../malware/download_inspection";
+import { providerDisplayName } from "../../malware/payload_evidence";
 import type { DownloadedFile } from "./download";
 import type { DownloadCodeSignal, DownloadFormat, WebsiteOfferedDownload } from "../types";
 import { squash } from "../../util/text";
@@ -22,6 +24,7 @@ async function defaultDownloadLookups(sha256: string, environment: Readonly<Reco
 	return Promise.all([
 		lookupMalwareBazaar({ sha256, authKey: environment.MALWAREBAZAAR_AUTH_KEY }),
 		lookupVirusTotal({ sha256, apiKey: virusTotalApiKey(environment) }),
+		lookupTriage({ sha256, apiKey: triageApiKey(environment) }),
 	]);
 }
 
@@ -118,7 +121,9 @@ export function offeredDownloadStatements(download: WebsiteOfferedDownload): str
 			: []),
 		...(signals.length ? [`Its code ${signals.map(([signal, files]) => `${SIGNAL_PHRASE[signal]} (${files.slice(0, 4).join(", ")})`).join("; ")}.`] : []),
 		...(inspection.endpoints.length ? [`Addresses named in its code: ${inspection.endpoints.slice(0, REPORT_ENDPOINTS).join(", ")}.`] : []),
-		...(inspection.scannerVerdicts ?? []).map((verdict) => `${verdict.provider === "virustotal" ? "VirusTotal" : verdict.provider === "malwarebazaar" ? "MalwareBazaar" : verdict.provider} classifies the file as ${verdict.verdict}.`),
+		...(inspection.scannerVerdicts ?? [])
+			.filter((verdict) => verdict.verdict === "malicious" || verdict.verdict === "suspicious")
+			.map((verdict) => `${providerDisplayName(verdict.provider)} classifies the file as ${verdict.verdict}.`),
 	];
 }
 

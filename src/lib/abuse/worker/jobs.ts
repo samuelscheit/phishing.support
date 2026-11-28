@@ -26,6 +26,7 @@ import { reportHostMove } from "../host_move/report";
 import { runEscalation } from "../escalation/run";
 import { runWebsiteVisit } from "../../website/visit_queue/run";
 import { probeCollectedHost } from "../../website/visit_queue/collect";
+import { checkMalwareProof } from "../approval/malware_proof";
 
 /**
  * Jobs are claimed by lane, so one kind of slow work never starves another:
@@ -95,6 +96,8 @@ export const JOB_POLICY: Readonly<Record<JobType, JobPolicy>> = {
 	visit_website: { lane: "visit", supplementary: true, minTimeoutMs: 3 * 60 * MINUTE },
 	// Two plain fetches at most, like a site check.
 	probe_collected_host: { lane: "liveness", supplementary: true },
+	// Read-only scanner hash/analysis polls for held download-based malware reports.
+	check_malware_proof: { lane: "control", supplementary: true },
 };
 
 /**
@@ -218,4 +221,5 @@ export const JOB_HANDLERS: Readonly<Record<JobType, JobHandler>> = {
 	escalate_target: (job, { signal }) => runEscalation({ targetId: parseJobBigInt(job.payload?.targetId, "payload.targetId"), jobId: job.id, ...(signal ? { signal } : {}) }),
 	visit_website: (job, { signal }) => runWebsiteVisit(job, signal ? { signal } : {}),
 	probe_collected_host: (job, { signal }) => probeCollectedHost(parseJobBigInt(job.payload?.submissionId, "payload.submissionId"), {}, signal),
+	check_malware_proof: (job, { signal }) => checkMalwareProof({ reportId: idFrom(job.reportId, "reportId"), jobId: job.id, payload: job.payload, ...(signal ? { signal } : {}) }),
 };

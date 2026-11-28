@@ -1,4 +1,5 @@
 import { lookupMalwareBazaar } from "./malwarebazaar";
+import { lookupTriage, triageApiKey, uploadToTriage } from "./triage";
 import { lookupVirusTotal } from "./virustotal";
 import { uploadToVirusTotal } from "./virustotal_upload";
 import { signatureStateOf } from "./pe_signature";
@@ -17,6 +18,7 @@ export type DownloadPipelineConfig = {
 	storeRoot: string | undefined;
 	malwareBazaarAuthKey: string | undefined;
 	virusTotalApiKey: string | undefined;
+	triageApiKey?: string | undefined;
 	/** Providers the operator explicitly permits to receive a public upload. */
 	uploadPermitted: ReadonlySet<VerdictProvider>;
 	retentionMs: number;
@@ -37,6 +39,7 @@ export function downloadPipelineConfigFromEnvironment(environment: Readonly<Reco
 		storeRoot,
 		malwareBazaarAuthKey: environment.MALWAREBAZAAR_AUTH_KEY?.trim() || undefined,
 		virusTotalApiKey: virusTotalApiKey(environment),
+		triageApiKey: triageApiKey(environment),
 		uploadPermitted,
 		retentionMs: sampleRetentionMs(environment.SAMPLE_RETENTION_DAYS),
 	};
@@ -62,10 +65,12 @@ export async function investigateSample(
 	const lookups = dependencies.lookups ?? (async (sha256: string): Promise<LookupResult[]> => [
 		await lookupMalwareBazaar({ sha256, authKey: config.malwareBazaarAuthKey }),
 		await lookupVirusTotal({ sha256, apiKey: config.virusTotalApiKey }),
+		await lookupTriage({ sha256, apiKey: config.triageApiKey }),
 	]);
 	const submit = dependencies.submit ?? (async (provider: VerdictProvider, upload: { bytes: Buffer; fileName: string }) => {
-		if (provider !== "virustotal") return { state: "not_attempted" as const, reason: "no upload transport for this provider" };
-		return uploadToVirusTotal({ bytes: upload.bytes, apiKey: config.virusTotalApiKey, fileName: upload.fileName });
+		if (provider === "virustotal") return uploadToVirusTotal({ bytes: upload.bytes, apiKey: config.virusTotalApiKey, fileName: upload.fileName });
+		if (provider === "triage") return uploadToTriage({ bytes: upload.bytes, apiKey: config.triageApiKey, fileName: upload.fileName });
+		return { state: "not_attempted" as const, reason: "no upload transport for this provider" };
 	});
 	return investigateDownload(
 		{ bytes: sample.bytes, remoteName: sample.remoteName, signature: signatureStateOf(sample.bytes) },

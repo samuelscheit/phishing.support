@@ -27,6 +27,40 @@ describe("download policy: known verdicts short-circuit", () => {
 		});
 		expect(action).toMatchObject({ action: "record_known_verdict", verdict: "suspicious" });
 	});
+
+	test("a benign 0-detection verdict on VirusTotal does not block uploading an unsigned file to another permitted provider like triage", () => {
+		const action = decideDownloadAction({
+			lookups: [
+				{ provider: "virustotal", state: "known", verdict: "benign" },
+				{ provider: "triage", state: "not_found" },
+			],
+			uploadPermitted: new Set(["virustotal" as const, "triage" as const]),
+			signature: "not_signed",
+		});
+		expect(action).toEqual({ action: "upload", providers: ["triage"] });
+	});
+
+	test("a benign verdict falls back to record_known_verdict when no other permitted provider can receive an upload", () => {
+		const signed = decideDownloadAction({
+			lookups: [
+				{ provider: "virustotal", state: "known", verdict: "benign" },
+				{ provider: "triage", state: "not_found" },
+			],
+			uploadPermitted: new Set(["triage" as const]),
+			signature: "signed_binary",
+		});
+		expect(signed).toEqual({ action: "record_known_verdict", verdict: "benign", provider: "virustotal" });
+
+		const otherUnavailable = decideDownloadAction({
+			lookups: [
+				{ provider: "virustotal", state: "known", verdict: "benign" },
+				{ provider: "triage", state: "unavailable", reason: "HTTP 503" },
+			],
+			uploadPermitted: new Set(["triage" as const]),
+			signature: "not_signed",
+		});
+		expect(otherUnavailable).toEqual({ action: "record_known_verdict", verdict: "benign", provider: "virustotal" });
+	});
 });
 
 describe("download policy: uploads are gated", () => {
