@@ -1,11 +1,16 @@
 import { errorText as describeError } from "../../util/error_text";
 import { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
+import { verifiedDomainsForEmailRoute } from "../providers/email";
 import { ProviderSubmissionRejectedError, type DecisionAnswerChannel } from "../providers/submission_contracts";
 import { AbuseRepository } from "../repository";
-import type { AbuseProviderRoute } from "../schema";
+import type { AbuseMailMessage, AbuseProviderRoute } from "../schema";
+import { registrableDomain } from "../security/security";
 import { UnknownExternalStateError } from "../worker/shared";
 import type { AttachableFile } from "./tools";
+
+const MAILBOX = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const NO_REPLY_MAILBOX = /^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster)@/i;
 
 /** A message on a route after its report: an answer to the provider's decision, or news about the reported site. */
 export type RouteMessage = {
@@ -20,9 +25,14 @@ export type RouteMessage = {
 };
 
 /** Mail the message; its outbound record, under its correlation key, keeps it from being sent twice. */
-export async function messageByMail(message: RouteMessage & { recipient: string; replyAddress?: string }, send: typeof sendAbuseEmailRoute = sendAbuseEmailRoute): Promise<string | null> {
+export async function messageByMail(
+	message: RouteMessage & { recipient: string; replyAddress?: string; inReplyTo?: string; references?: string[] },
+	send: typeof sendAbuseEmailRoute = sendAbuseEmailRoute,
+): Promise<string | null> {
 	const result = await send({
 		...(message.replyAddress ? { replyAddress: message.replyAddress } : {}),
+		...(message.inReplyTo ? { inReplyTo: message.inReplyTo } : {}),
+		...(message.references?.length ? { references: message.references } : {}),
 		routeId: message.route.id,
 		runId: message.runId,
 		reportId: message.route.reportId,
@@ -80,8 +90,69 @@ export async function messageThroughForm(message: RouteMessage & { channel: Extr
  * or a report not delivered yet.
  */
 type NoticeChannel =
-	| { kind: "email"; recipient: string; subject: string; runId: bigint; confirmationId: string; replyAddress?: string }
+	| { kind: "email"; recipient: string; subject: string; runId: bigint; confirmationId: string; replyAddress?: string; inReplyTo?: string; references?: string[] }
 	| { kind: "form"; channel: Extract<DecisionAnswerChannel, { kind: "form" }>; subject: string; runId: bigint; confirmationId: string };
+
+/** Accept an inbound reply address only when it belongs to the same registrable domain as the route's verified mailbox and is not a no-reply address. */
+function verifiedSameDomainReplyAddress(verifiedEmail: string, candidate: string | null | undefined): string | undefined {
+	if (!candidate) return undefined;
+	const address = candidate.split(",")[0]?.trim().replace(/^<|>$/g, "").toLowerCase();
+	if (!address || !MAILBOX.test(address) || NO_REPLY_MAILBOX.test(address)) return undefined;
+	const allowed = verifiedDomainsForEmailRoute(verifiedEmail);
+	const domain = address.slice(address.lastIndexOf("@") + 1);
+	const root = registrableDomain(domain);
+	return root && allowed.includes(root) ? address : undefined;
+}
+
+export type EmailReplyThread = {
+	recipient: string;
+	subject: string;
+	confirmationId?: string;
+	replyAddress?: string;
+	inReplyTo?: string;
+	references: string[];
+};
+
+/**
+ * Resolve the in-thread email reply target for an email route: `Re: <subject>`,
+ * `In-Reply-To`, `References`, our own correlation `replyAddress`, and a
+ * verified same-domain recipient (falling back to `route.verifiedEmail`).
+ */
+export function emailReplyThread(
+	route: Pick<AbuseProviderRoute, "id" | "verifiedEmail">,
+	messages: readonly AbuseMailMessage[],
+	options: { triggerMessageId?: bigint; fallbackSubject?: string } = {},
+): EmailReplyThread | undefined {
+	if (!route.verifiedEmail) return undefined;
+	const routeMessages = messages.filter((message) => message.routeId === route.id);
+	const report = routeMessages.find((message) => message.direction === "outbound" && message.status === "sent" && message.correlationKey === `email-run:${route.id.toString()}`)
+		?? routeMessages.find((message) => message.direction === "outbound" && message.status === "sent");
+	const answer = (options.triggerMessageId !== undefined
+		? routeMessages.find((message) => message.id === options.triggerMessageId && message.direction === "inbound")
+		: undefined)
+		?? routeMessages.findLast((message) => message.direction === "inbound" && message.kind !== "bounce" && message.classification !== "bounce" && message.classification !== "relay_refused");
+	const threadSubject = answer?.subject?.trim() || report?.subject?.trim() || options.fallbackSubject?.trim();
+	if (!threadSubject) return undefined;
+	const subject = /^re:/i.test(threadSubject) ? threadSubject : `Re: ${threadSubject}`;
+	const recipient = verifiedSameDomainReplyAddress(route.verifiedEmail, answer?.replyAddress)
+		?? verifiedSameDomainReplyAddress(route.verifiedEmail, answer?.fromAddress)
+		?? route.verifiedEmail;
+	const inReplyTo = answer?.messageId?.trim() || report?.messageId?.trim() || undefined;
+	const references = [...new Set([
+		report?.messageId,
+		...(answer?.references ?? []),
+		answer?.inReplyTo,
+		answer?.messageId,
+	].map((ref) => ref?.trim()).filter((ref): ref is string => Boolean(ref)))];
+	return {
+		recipient,
+		subject,
+		...(report?.messageId ? { confirmationId: report.messageId } : {}),
+		...(report?.replyAddress ? { replyAddress: report.replyAddress } : {}),
+		...(inReplyTo ? { inReplyTo } : {}),
+		references,
+	};
+}
 
 /** The provider's own channel for more evidence on a report filed through it, when it defines one. */
 export function providerNoticeChannel(route: Pick<AbuseProviderRoute, "routeType" | "providerRegistryKey">, providerFor: typeof getProviderSubmissionProvider = getProviderSubmissionProvider): DecisionAnswerChannel | undefined {
@@ -102,12 +173,19 @@ async function noticeChannelOf(route: AbuseProviderRoute, providerFor: typeof ge
 		const messages = (await AbuseRepository.listMailForReport(route.reportId)).filter((message) => message.routeId === route.id);
 		const report = messages.find((message) => message.direction === "outbound" && message.status === "sent" && message.correlationKey === `email-run:${route.id.toString()}`);
 		if (!report?.subject) return undefined;
-		// The provider's own ticket subject ("[## 599572 ##] …") when it answered, so the mail joins its ticket; else our report's.
-		const answer = messages.findLast((message) => message.direction === "inbound" && message.subject && message.kind !== "bounce" && message.classification !== "bounce" && message.classification !== "relay_refused");
-		const thread = answer?.subject ?? report.subject;
-		const subject = /^re:/i.test(thread) ? thread : `Re: ${thread}`;
+		const thread = emailReplyThread(route, messages);
+		if (!thread) return undefined;
 		// Replies come back on the route's own reply address, like the provider's answer to the report did.
-		return { kind: "email", recipient: route.verifiedEmail, subject, runId: run.id, confirmationId: report.messageId ?? run.correlationKey, ...(report.replyAddress ? { replyAddress: report.replyAddress } : {}) };
+		return {
+			kind: "email",
+			recipient: thread.recipient,
+			subject: thread.subject,
+			runId: run.id,
+			confirmationId: thread.confirmationId ?? run.correlationKey,
+			...(thread.replyAddress ? { replyAddress: thread.replyAddress } : {}),
+			...(thread.inReplyTo ? { inReplyTo: thread.inReplyTo } : {}),
+			...(thread.references.length ? { references: thread.references } : {}),
+		};
 	}
 	const channel = providerNoticeChannel(route, providerFor);
 	if (!channel || !run.confirmationId) return undefined;
@@ -133,6 +211,18 @@ export async function sendRouteNotice(
 	const channel = await noticeChannelOf(route, dependencies.providerFor);
 	if (!channel) return { status: "no_channel" };
 	const message = { route, runId: channel.runId, confirmationId: channel.confirmationId, subject: channel.subject, ...notice };
-	if (channel.kind === "email") return { status: "sent", to: channel.recipient, messageId: await messageByMail({ ...message, recipient: channel.recipient, ...(channel.replyAddress ? { replyAddress: channel.replyAddress } : {}) }, dependencies.send) };
+	if (channel.kind === "email") {
+		return {
+			status: "sent",
+			to: channel.recipient,
+			messageId: await messageByMail({
+				...message,
+				recipient: channel.recipient,
+				...(channel.replyAddress ? { replyAddress: channel.replyAddress } : {}),
+				...(channel.inReplyTo ? { inReplyTo: channel.inReplyTo } : {}),
+				...(channel.references?.length ? { references: channel.references } : {}),
+			}, dependencies.send),
+		};
+	}
 	return { status: "sent", to: channel.channel.name, messageId: await messageThroughForm({ ...message, channel: channel.channel }) };
 }

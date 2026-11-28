@@ -59,6 +59,12 @@ export type EscalationRoute = {
 	 * still counts for when the site's steps fall due.
 	 */
 	left: boolean;
+	/**
+	 * The provider asked for more information, or we already answered a
+	 * provider decision on this route: skip the generic 48h `follow_up`
+	 * repeat step while still allowing later ladder steps.
+	 */
+	decisionHandled?: boolean;
 };
 
 export type EscalationStep = {
@@ -99,7 +105,7 @@ function climbs(route: EscalationRoute): route is EscalationRoute & { sentAt: Da
 /** Whether the route takes this step at all. */
 function routeTakes(route: EscalationRoute, step: EscalationStepName): boolean {
 	if (route.left) return false;
-	if (step === "follow_up") return route.decision !== "declined" && route.decision !== "no_threat";
+	if (step === "follow_up") return route.decision !== "declined" && route.decision !== "no_threat" && !route.decisionHandled;
 	if (route.escalated) return false;
 	return step === "next_contact" || route.role === "host";
 }

@@ -59,6 +59,10 @@ async function buildCanonicalAbuseMail(params: {
 	correlationKey?: string;
 	/** Reuse the route-owned reply address when retrying a known delivery failure. */
 	replyAddress?: string;
+	/** RFC 5322 Message-ID being replied to, for in-thread provider replies. */
+	inReplyTo?: string;
+	/** RFC 5322 References chain for in-thread provider replies. */
+	references?: string[];
 	/** Send as an XARF-only report: the text, its feedback report and xarf.json, instead of the attachments. */
 	xarf?: Record<string, unknown>;
 }): Promise<CanonicalAbuseMail> {
@@ -73,11 +77,15 @@ async function buildCanonicalAbuseMail(params: {
 		: createReplyIdentity();
 	const messageId = createMessageId();
 	const correlationKey = safeHeader("Correlation key", params.correlationKey ?? identity.token);
+	const inReplyTo = params.inReplyTo ? safeHeader("In-Reply-To", params.inReplyTo) : undefined;
+	const references = [...new Set((params.references ?? []).filter(Boolean).map((ref) => safeHeader("References", ref)))];
 	const composer = new MailComposer({
 		from,
 		to,
 		replyTo: identity.address,
 		messageId,
+		...(inReplyTo ? { inReplyTo } : {}),
+		...(references.length ? { references } : {}),
 		subject,
 		text: `${textBody}\n`,
 		headers: {
@@ -129,12 +137,16 @@ export async function sendAbuseEmailRoute(params: {
 	transport?: AbuseMailTransport;
 	correlationKey: string;
 	replyAddress?: string;
+	inReplyTo?: string;
+	references?: string[];
 	/** The XARF-only report this mail is, instead of its attachments, which ride inside it. */
 	xarf?: Record<string, unknown>;
 }): Promise<AbuseMailSendResult> {
 	let mail: CanonicalAbuseMail;
 	let storedMessageId: bigint;
 	const sentAttachments = params.xarf ? [xarfAttachment(params.xarf)] : params.attachments ?? [];
+	const inReplyTo = params.inReplyTo?.trim() || undefined;
+	const references = [...new Set((params.references ?? []).map((ref) => ref.trim()).filter(Boolean))];
 	try {
 		mail = await buildCanonicalAbuseMail({
 			to: [params.recipient],
@@ -143,6 +155,8 @@ export async function sendAbuseEmailRoute(params: {
 			attachments: params.attachments,
 			correlationKey: params.correlationKey,
 			replyAddress: params.replyAddress,
+			...(inReplyTo ? { inReplyTo } : {}),
+			...(references.length ? { references } : {}),
 			...(params.xarf ? { xarf: params.xarf } : {}),
 		});
 		const rawArtifactId = await AbuseRepository.saveArtifact({
@@ -177,6 +191,8 @@ export async function sendAbuseEmailRoute(params: {
 			subject: mail.subject,
 			textBody: mail.textBody,
 			messageId: mail.messageId,
+			...(inReplyTo ? { inReplyTo } : {}),
+			...(references.length ? { references } : {}),
 			replyAddress: mail.replyAddress,
 			correlationKey: mail.correlationKey,
 			rawArtifactId,

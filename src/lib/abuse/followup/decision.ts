@@ -5,7 +5,7 @@ import type { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
 import { AbuseRepository } from "../repository";
 import { runDecisionAgent, type DecisionAgentModel, type DecisionAgentOutcome, type DecisionAgentStep } from "./agent";
-import { messageByMail, messageThroughForm } from "./route_notice";
+import { emailReplyThread, messageByMail, messageThroughForm } from "./route_notice";
 import { checkReportedSites, takedownConfirmed } from "./liveness";
 import { verifyReportedContent, type ContentVerification } from "../../liveness/content";
 import type { SiteCheckResult } from "../../liveness/check";
@@ -17,6 +17,7 @@ import { isSameWebsite, websiteSite } from "../../website/info/site";
 import { reportedSiteRoute, websiteRoutes } from "../../website/routes";
 
 const MAX_MESSAGE_TEXT = 6_000;
+const EMAIL_CONTESTED_STATES = new Set(["needs_more_information", "rejected"]);
 
 export type DecisionFollowUpDependencies = {
 	/** The agent's model; tests script it. */
@@ -46,15 +47,21 @@ export type DecisionFollowUpDependencies = {
  * case. One answer at most per route and decision.
  */
 export async function followUpProviderDecision(
-	params: { routeId: bigint; state: string; detail?: string },
+	params: { routeId: bigint; state: string; detail?: string; messageId?: bigint },
 	dependencies: DecisionFollowUpDependencies = {},
 ): Promise<"sent" | "skipped"> {
 	const route = await AbuseRepository.getRoute(params.routeId);
-	const provider = route && (dependencies.providerFor ?? getProviderSubmissionProvider)(route.providerRegistryKey);
-	const followUp = provider?.decisionFollowUp;
-	if (!route || !followUp || !followUp.contestedStates.includes(params.state)) return "skipped";
+	if (!route) return "skipped";
+	const provider = (dependencies.providerFor ?? getProviderSubmissionProvider)(route.providerRegistryKey);
+	const followUp = route.routeType === "provider_submission" ? provider?.decisionFollowUp : undefined;
+	const genericEmailRoute = !followUp && route.routeType === "email" && Boolean(route.verifiedEmail);
+	if (followUp) {
+		if (!followUp.contestedStates.includes(params.state)) return "skipped";
+	} else if (!genericEmailRoute || !EMAIL_CONTESTED_STATES.has(params.state)) {
+		return "skipped";
+	}
 	const run = await AbuseRepository.getLatestProviderRunForRoute(route.id);
-	if (!run?.confirmationId) return "skipped";
+	if (!run || (followUp && !run.confirmationId)) return "skipped";
 	const input = await AbuseRepository.getReportInput(route.reportId);
 	const target = input?.targets.find((item) => item.id === route.targetId);
 	if (!input || !target) return "skipped";
@@ -64,13 +71,29 @@ export async function followUpProviderDecision(
 	if (mail.some((message) => message.direction === "outbound" && message.correlationKey === correlationKey)) return "skipped";
 	if ((await AbuseRepository.listEvents(route.reportId)).some((event) => event.routeId === route.id && event.eventType === "provider_decision.not_answered" && asRecord(event.data)?.state === params.state)) return "skipped";
 
+	const emailThread = genericEmailRoute
+		? emailReplyThread(route, mail, {
+			...(params.messageId !== undefined ? { triggerMessageId: params.messageId } : {}),
+			fallbackSubject: `Abuse report for ${target.normalizedTarget}`,
+		})
+		: undefined;
+	if (genericEmailRoute && !emailThread) return "skipped";
+
+	const addressee = followUp?.addressee ?? route.providerDisplayName;
+	const channel = followUp?.channel;
+	const recipient = channel ? (channel.kind === "email" ? channel.replyAddress : channel.name) : emailThread!.recipient;
+	const confirmationId = run.confirmationId ?? emailThread?.confirmationId ?? run.correlationKey;
+	const subject = channel
+		? (channel.kind === "email" ? channel.subject(run.confirmationId!) : `Additional evidence for ${addressee} report ${run.confirmationId!}`)
+		: emailThread!.subject;
+
 	// Our own look at the site, before anyone is contradicted: a site the registry or host took down needs no answer.
 	const tools = { ...dependencies.tools, ...(dependencies.signal ? { signal: dependencies.signal } : {}) };
 	const liveness = await checkReportedSites(target, tools);
 	if (takedownConfirmed(liveness)) {
 		const reason = `The provider's decision is confirmed by our own check: ${liveness.map((check) => `${check.url} is ${check.state} (${check.detail})`).join("; ")}.`;
 		if (dependencies.dryRun) {
-			dependencies.dryRun({ outcome: { kind: "do_not_answer", reason }, steps: [], recipient: followUp.channel.kind === "email" ? followUp.channel.replyAddress : followUp.channel.name });
+			dependencies.dryRun({ outcome: { kind: "do_not_answer", reason }, steps: [], recipient });
 			return "skipped";
 		}
 		await AbuseRepository.appendEvent({ reportId: route.reportId, routeId: route.id, eventType: "provider_decision.not_answered", data: { state: params.state, detail: params.detail ?? null, reason, confirmedByLiveness: true, liveness } });
@@ -78,9 +101,6 @@ export async function followUpProviderDecision(
 	}
 	const verification = await verifyContent(route, target, liveness, tools, dependencies.signal);
 
-	const { channel } = followUp;
-	const recipient = channel.kind === "email" ? channel.replyAddress : channel.name;
-	const subject = channel.kind === "email" ? channel.subject(run.confirmationId) : `Additional evidence for ${followUp.addressee} report ${run.confirmationId}`;
 	const submissionId = input.report.submissionId ?? undefined;
 	const submission = submissionId === undefined ? undefined : await SubmissionsEntity.get(submissionId);
 	const website = submission?.data.kind === "website" ? submission.data.website : undefined;
@@ -97,17 +117,19 @@ export async function followUpProviderDecision(
 	const context = {
 		now: (dependencies.now ?? (() => new Date()))().toISOString(),
 		we: "phishing.support (support@phishing.support, https://phishing.support)",
-		provider: followUp.addressee,
-		channel: channel.kind === "email"
-			? { kind: "email", to: channel.replyAddress, subject }
-			: { kind: "form", name: channel.name, ...(channel.requirements ? { requirements: channel.requirements } : {}) },
+		provider: addressee,
+		channel: channel
+			? (channel.kind === "email"
+				? { kind: "email", to: channel.replyAddress, subject }
+				: { kind: "form", name: channel.name, ...(channel.requirements ? { requirements: channel.requirements } : {}) })
+			: { kind: "email", to: recipient, subject },
 		decision: { state: params.state, reason: params.detail ?? null },
 		// Our own check of the reported URLs just now. A suspended or undelegated domain is down whatever a stale resolver still says.
 		liveness: liveness.map(({ url, state, detail, domainStatuses, resolvedAddresses }) => ({ url, state, detail, registryStatuses: domainStatuses, resolvedAddresses })),
 		// Whether the reported URL serves now what the case recorded, compared by hash.
 		contentVerification: verificationContext(verification),
 		report: {
-			receipt: run.confirmationId,
+			receipt: run.confirmationId ?? null,
 			filedAt: run.createdAt.toISOString(),
 			allegation: input.report.allegationCategory,
 			target: target.normalizedTarget,
@@ -150,7 +172,7 @@ export async function followUpProviderDecision(
 			...(caseUrl ? { caseUrl } : {}),
 			...(visitor ? { visitor } : {}),
 			...(website?.device ? { device: website.device } : {}),
-			...(followUp.accountIdentifiers ? { accountIdentifiers: followUp.accountIdentifiers } : {}),
+			...(followUp?.accountIdentifiers ? { accountIdentifiers: followUp.accountIdentifiers } : {}),
 			attachable,
 		},
 		...(dependencies.model ? { model: dependencies.model } : {}),
@@ -167,7 +189,7 @@ export async function followUpProviderDecision(
 		name: `decision-follow-up-${params.state.replace(/[^a-z0-9]+/gi, "-")}.json`,
 		kind: "decision_follow_up_transcript",
 		mimeType: "application/json",
-		buffer: Buffer.from(JSON.stringify({ decision: params, outcome, steps }, null, 2), "utf8"),
+		buffer: Buffer.from(JSON.stringify({ decision: { ...params, ...(params.messageId !== undefined ? { messageId: params.messageId.toString() } : {}) }, outcome, steps }, null, 2), "utf8"),
 	});
 	if (outcome.kind === "do_not_answer") {
 		await AbuseRepository.appendEvent({ reportId: route.reportId, routeId: route.id, eventType: "provider_decision.not_answered", data: { state: params.state, detail: params.detail ?? null, reason: outcome.reason } });
@@ -175,15 +197,21 @@ export async function followUpProviderDecision(
 	}
 
 	const attachments = outcome.attachments.map((name) => attachable.get(name)).filter((file): file is AttachableFile => file !== undefined);
-	const answer = { route, runId: run.id, confirmationId: run.confirmationId, subject, body: outcome.text, attachments, correlationKey };
-	const messageId = channel.kind === "email"
-		? await messageByMail({ ...answer, recipient }, dependencies.send)
-		: await messageThroughForm({ ...answer, channel });
+	const answer = { route, runId: run.id, confirmationId, subject, body: outcome.text, attachments, correlationKey };
+	const messageId = channel?.kind === "form"
+		? await messageThroughForm({ ...answer, channel })
+		: await messageByMail({
+			...answer,
+			recipient,
+			...(emailThread?.replyAddress ? { replyAddress: emailThread.replyAddress } : {}),
+			...(emailThread?.inReplyTo ? { inReplyTo: emailThread.inReplyTo } : {}),
+			...(emailThread?.references.length ? { references: emailThread.references } : {}),
+		}, dependencies.send);
 	await AbuseRepository.appendEvent({
 		reportId: route.reportId,
 		routeId: route.id,
 		eventType: "provider_decision.followed_up",
-		data: { state: params.state, detail: params.detail ?? null, confirmationId: run.confirmationId, to: recipient, summary: outcome.summary, messageId },
+		data: { state: params.state, detail: params.detail ?? null, confirmationId: run.confirmationId ?? null, to: recipient, summary: outcome.summary, messageId },
 	});
 	return "sent";
 }
@@ -222,8 +250,13 @@ function verificationContext(verification: ContentVerification) {
 }
 
 /** Read a queued follow-up's payload. */
-export function readDecisionFollowUpPayload(payload: unknown): { state: string; detail?: string } {
+export function readDecisionFollowUpPayload(payload: unknown): { state: string; detail?: string; messageId?: bigint } {
 	const record = asRecord(payload) ?? {};
 	if (typeof record.state !== "string" || !record.state) throw new Error("Decision follow-up job is missing payload.state.");
-	return { state: record.state, ...(typeof record.detail === "string" && record.detail ? { detail: record.detail } : {}) };
+	const messageId = typeof record.messageId === "string" && /^\d+$/.test(record.messageId) ? BigInt(record.messageId) : undefined;
+	return {
+		state: record.state,
+		...(typeof record.detail === "string" && record.detail ? { detail: record.detail } : {}),
+		...(messageId !== undefined ? { messageId } : {}),
+	};
 }

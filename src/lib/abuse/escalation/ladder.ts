@@ -84,6 +84,10 @@ export function targetLadder<R extends LadderRouteRecord, V extends LadderView>(
 	const states = routes.filter((route) => route.targetId === targetId && viewsById.has(route.id)).map((route) => {
 		const view = viewsById.get(route.id)!;
 		const decision = decisionOf(view.messages)?.decision.outcome;
+		const decisionHandled = view.messages.some(
+			(message) => (message.direction === "inbound" && message.classification === "needs_more_information")
+				|| (message.direction === "outbound" && message.decisionReply && message.status !== "failed"),
+		) || events.some((event) => event.routeId === route.id && event.eventType === "provider_decision.followed_up");
 		return {
 			route,
 			view,
@@ -92,6 +96,7 @@ export function targetLadder<R extends LadderRouteRecord, V extends LadderView>(
 				role: view.role,
 				...(view.outcome.sentAt && !UNDELIVERED.has(view.outcome.verdict) ? { sentAt: new Date(view.outcome.sentAt) } : {}),
 				...(decision ? { decision } : {}),
+				...(decisionHandled ? { decisionHandled: true } : {}),
 				escalated: asRecord(routeContact(route.resolverProvenance).escalation) !== undefined,
 				left: moved && view.role !== "registrar",
 			},

@@ -1,0 +1,147 @@
+import { describe, expect, mock, test } from "bun:test";
+import { eq } from "drizzle-orm";
+
+import type { AbuseMailClassification } from "../schema";
+
+let nextClassification: { classification: AbuseMailClassification; confidence: number; rationale: string } = {
+	classification: "acknowledged",
+	confidence: 0.99,
+	rationale: "Auto-acknowledgement.",
+};
+
+mock.module("../mail/reply", () => ({
+	...require("../mail/reply"),
+	classifyProviderReply: async () => nextClassification,
+	extractVerifiedProviderLinks: async () => [],
+}));
+
+import { getDb } from "../../db";
+import { useTemporaryDatabase } from "../../db/test_helpers";
+import { AbuseRepository } from "../repository";
+import { routeFixture } from "../providers/kit/testing";
+import { jobs } from "../schema";
+import { classifyReply } from "./mail";
+
+useTemporaryDatabase();
+
+let uidCounter = 100;
+
+async function setupEmailRoute(email = "abuse@nicenic.net") {
+	const { created, route } = await routeFixture({ mailbox: email, providerName: "NiceNIC" });
+	await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "verified", to: "awaiting_provider_reply" });
+	return { reportId: created.reportId, route };
+}
+
+async function ingestInboundReply(params: { reportId: bigint; routeId: bigint; from?: string; subject?: string; textBody: string }) {
+	const uid = ++uidCounter;
+	const { id } = await AbuseRepository.persistInboundMailWithArtifacts({
+		reportId: params.reportId,
+		routeId: params.routeId,
+		kind: "reply",
+		fromAddress: params.from ?? "abuse@nicenic.net",
+		toAddresses: ["abuse-token@reply.phishing.support"],
+		subject: params.subject ?? "Re: Abuse report for studiofork.net",
+		textBody: params.textBody,
+		messageId: `<inbound-${uid}@nicenic.net>`,
+		mailbox: "INBOX",
+		uidValidity: 1,
+		uid,
+		rawMime: { name: `reply-${uid}.eml`, buffer: Buffer.from(`Subject: ${params.subject ?? "Re: Abuse"}\r\n\r\n${params.textBody}`) },
+		attachments: [],
+	});
+	return id;
+}
+
+async function decisionFollowUpJobs(routeId: bigint) {
+	return (await getDb()).select().from(jobs).where(eq(jobs.routeId, routeId)).all()
+		.filter((job) => job.jobType === "follow_up_provider_decision");
+}
+
+describe("email reply classification and decision follow-up queueing", () => {
+	test("auto-ack followed by needs_more_information enqueues decision follow-up once without rejecting the route", async () => {
+		const { reportId, route } = await setupEmailRoute();
+
+		nextClassification = { classification: "acknowledged", confidence: 0.99, rationale: "Ticket created." };
+		const ackId = await ingestInboundReply({ reportId, routeId: route.id, textBody: "We received your abuse report and opened ticket #1234." });
+		await classifyReply(ackId);
+		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("acknowledged");
+		expect(await decisionFollowUpJobs(route.id)).toHaveLength(0);
+
+		nextClassification = { classification: "needs_more_information", confidence: 0.97, rationale: "Provider asked for screenshots and phishing evidence." };
+		const moreInfoId = await ingestInboundReply({ reportId, routeId: route.id, textBody: "Please provide screenshots and concrete evidence showing phishing on studiofork.net." });
+		await classifyReply(moreInfoId);
+
+		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("acknowledged");
+		const queued = await decisionFollowUpJobs(route.id);
+		expect(queued).toHaveLength(1);
+		expect(queued[0]).toMatchObject({
+			reportId,
+			routeId: route.id,
+			dedupeKey: `decision-follow-up:${route.id.toString()}:needs_more_information`,
+			payload: {
+				state: "needs_more_information",
+				detail: "Provider asked for screenshots and phishing evidence.",
+				messageId: moreInfoId.toString(),
+			},
+		});
+
+		// A second needs_more_information reply on the same route does not enqueue a duplicate follow-up job.
+		const secondMoreInfoId = await ingestInboundReply({ reportId, routeId: route.id, textBody: "Still waiting for more evidence." });
+		await classifyReply(secondMoreInfoId);
+		expect(await decisionFollowUpJobs(route.id)).toHaveLength(1);
+	});
+
+	test("needs_more_information directly from awaiting_provider_reply transitions to acknowledged and enqueues follow-up", async () => {
+		const { reportId, route } = await setupEmailRoute();
+
+		nextClassification = { classification: "needs_more_information", confidence: 0.95, rationale: "Asked for full URLs." };
+		const msgId = await ingestInboundReply({ reportId, routeId: route.id, textBody: "Please send the exact phishing URLs." });
+		await classifyReply(msgId);
+
+		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("acknowledged");
+		const queued = await decisionFollowUpJobs(route.id);
+		expect(queued).toHaveLength(1);
+		expect(queued[0]?.payload).toMatchObject({ state: "needs_more_information", messageId: msgId.toString() });
+	});
+
+	test("substantive rejected reply after auto-ack keeps acknowledged delivery status and enqueues follow-up", async () => {
+		const { reportId, route } = await setupEmailRoute();
+
+		nextClassification = { classification: "acknowledged", confidence: 0.99, rationale: "Received." };
+		await classifyReply(await ingestInboundReply({ reportId, routeId: route.id, textBody: "Auto-reply: ticket received." }));
+		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("acknowledged");
+
+		nextClassification = { classification: "rejected", confidence: 0.96, rationale: "Provider claimed no malicious content was found." };
+		const rejectedId = await ingestInboundReply({ reportId, routeId: route.id, textBody: "We reviewed studiofork.net and did not find abusive content." });
+		await classifyReply(rejectedId);
+
+		// Delivery status stays `acknowledged` (immutable); the rejection is recorded on the message and enqueues decision follow-up.
+		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("acknowledged");
+		expect((await AbuseRepository.getMailMessage(rejectedId))?.classification).toBe("rejected");
+		const queued = await decisionFollowUpJobs(route.id);
+		expect(queued).toHaveLength(1);
+		expect(queued[0]).toMatchObject({
+			dedupeKey: `decision-follow-up:${route.id.toString()}:rejected`,
+			payload: {
+				state: "rejected",
+				detail: "Provider claimed no malicious content was found.",
+				messageId: rejectedId.toString(),
+			},
+		});
+	});
+
+	test("not_monitored and empty rejected replies do not enqueue decision follow-up", async () => {
+		const { reportId, route } = await setupEmailRoute();
+
+		nextClassification = { classification: "not_monitored", confidence: 0.99, rationale: "Mailbox unmonitored." };
+		await classifyReply(await ingestInboundReply({ reportId, routeId: route.id, textBody: "This inbox is not monitored." }));
+		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("provider_rejected");
+		expect(await decisionFollowUpJobs(route.id)).toHaveLength(0);
+
+		const emptyRoute = await setupEmailRoute("abuse@other-registrar.example");
+		nextClassification = { classification: "rejected", confidence: 0.9, rationale: "Empty." };
+		await classifyReply(await ingestInboundReply({ reportId: emptyRoute.reportId, routeId: emptyRoute.route.id, textBody: "   " }));
+		expect((await AbuseRepository.getRoute(emptyRoute.route.id))?.status).toBe("provider_rejected");
+		expect(await decisionFollowUpJobs(emptyRoute.route.id)).toHaveLength(0);
+	});
+});

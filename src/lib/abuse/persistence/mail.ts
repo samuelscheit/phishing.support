@@ -57,6 +57,8 @@ export async function createOutboundMail(params: {
 	subject: string;
 	textBody: string;
 	messageId: string;
+	inReplyTo?: string;
+	references?: string[];
 	replyAddress: string;
 	correlationKey: string;
 	rawArtifactId: bigint;
@@ -77,6 +79,8 @@ export async function createOutboundMail(params: {
 		subject: params.subject,
 		textBody: params.textBody,
 		messageId: params.messageId,
+		...(params.inReplyTo ? { inReplyTo: params.inReplyTo } : {}),
+		...(params.references?.length ? { references: params.references } : {}),
 		replyAddress: params.replyAddress,
 		correlationKey: params.correlationKey,
 		rawArtifactId: params.rawArtifactId,

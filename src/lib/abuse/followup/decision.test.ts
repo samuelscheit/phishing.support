@@ -403,3 +403,192 @@ describe("answering through a provider's form", () => {
 		expect((await formAnswers(refused.reportId)).map(({ status, error }) => ({ status, error }))).toEqual([{ status: "failed", error: "Eranet refused the supplement: VerifyCode.NotFound.Code" }]);
 	});
 });
+
+describe("generic email route decision follow-up", () => {
+	async function genericEmailRoute(options: { replyFrom?: string; replySubject?: string; replyText?: string; state?: "needs_more_information" | "rejected" } = {}) {
+		const request = await validateAbuseReportRequest({
+			targets: ["studiofork.net"],
+			allegationCategory: "phishing",
+			description: "Credential harvesting page impersonating a bank.",
+			observedUrls: [{ target: "studiofork.net", urls: ["https://studiofork.net/login"] }],
+		});
+		const report = await AbuseRepository.createReport({ request, reporter: {} });
+		await AbuseRepository.saveArtifact({
+			reportId: report.reportId,
+			name: "capture.png",
+			kind: "user_evidence_original",
+			mimeType: "image/png",
+			buffer: PNG,
+		});
+		const [reportTarget] = await AbuseRepository.listTargets(report.reportId);
+		const route = await AbuseRepository.upsertResolvedRoute(reportTarget!.id, {
+			routeKey: "email:abuse@nicenic.net",
+			providerRegistryKey: "generic_email",
+			providerDisplayName: "NiceNIC",
+			routeType: "email",
+			verifiedEmail: "abuse@nicenic.net",
+			resolverProvenance: { source: "rdap" },
+			resolutionSnapshot: { source: "rdap" },
+			status: "acknowledged",
+		});
+		const run = await AbuseRepository.createProviderRun({ routeId: route.id, providerPayload: {}, correlationKey: `email-run:${route.id.toString()}` });
+		// No run.confirmationId — generic email routes do not have portal receipts.
+		const rawArtifactId = await AbuseRepository.saveArtifact({
+			reportId: report.reportId,
+			routeId: route.id,
+			runId: run.id,
+			name: "outbound.eml",
+			kind: "outbound_mail_mime",
+			mimeType: "message/rfc822",
+			buffer: Buffer.from("Subject: Abuse report for studiofork.net\r\n\r\nInitial report."),
+		});
+		const outboundId = await AbuseRepository.createOutboundMail({
+			reportId: report.reportId,
+			routeId: route.id,
+			runId: run.id,
+			fromAddress: "support@phishing.support",
+			toAddresses: ["abuse@nicenic.net"],
+			subject: "Phishing report for studiofork.net [CASE-123]",
+			textBody: "Please suspend studiofork.net.",
+			messageId: "<outbound-initial@reply.phishing.support>",
+			replyAddress: "abuse-nicenic-token@reply.phishing.support",
+			correlationKey: `email-run:${route.id.toString()}`,
+			rawArtifactId,
+			attachmentArtifactIds: [],
+		});
+		await AbuseRepository.settleOutboundMail({ messageId: outboundId, status: "sent" });
+		const ack = await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: report.reportId,
+			routeId: route.id,
+			kind: "reply",
+			fromAddress: "abuse@nicenic.net",
+			toAddresses: ["abuse-nicenic-token@reply.phishing.support"],
+			subject: "Re: Phishing report for studiofork.net [CASE-123]",
+			textBody: "Auto-reply: we received your message.",
+			messageId: "<ack-1@nicenic.net>",
+			inReplyTo: "<outbound-initial@reply.phishing.support>",
+			references: ["<outbound-initial@reply.phishing.support>"],
+			mailbox: "INBOX",
+			uidValidity: 1,
+			uid: Number(route.id % 1_000_000n) + 10,
+			rawMime: { name: "ack.eml", buffer: Buffer.from("Subject: Re: ack\r\n\r\nAuto-reply") },
+			attachments: [],
+		});
+		await AbuseRepository.setMailClassification(ack.id, "acknowledged", "Auto-ack");
+		const reply = await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: report.reportId,
+			routeId: route.id,
+			kind: "reply",
+			fromAddress: options.replyFrom ?? "ticket-42@nicenic.net",
+			toAddresses: ["abuse-nicenic-token@reply.phishing.support"],
+			subject: options.replySubject ?? "[Ticket #42] Re: Phishing report for studiofork.net [CASE-123]",
+			textBody: options.replyText ?? "Please provide a screenshot and URL evidence showing the phishing login page.",
+			messageId: "<more-info-2@nicenic.net>",
+			inReplyTo: "<outbound-initial@reply.phishing.support>",
+			references: ["<outbound-initial@reply.phishing.support>"],
+			mailbox: "INBOX",
+			uidValidity: 1,
+			uid: Number(route.id % 1_000_000n) + 11,
+			rawMime: { name: "more-info.eml", buffer: Buffer.from("Subject: more info\r\n\r\nPlease provide evidence.") },
+			attachments: [],
+		});
+		await AbuseRepository.setMailClassification(reply.id, options.state ?? "needs_more_information", "Asked for screenshot.");
+		return { reportId: report.reportId, route, replyId: reply.id };
+	}
+
+	test("replies in-thread on a generic email route with attachments, threading headers, and same-domain recipient, and guards against loops", async () => {
+		const { reportId, route, replyId } = await genericEmailRoute();
+		const { sent, send } = recordingSend();
+		const answerText = "Hello NiceNIC,\n\nAttached is the screenshot of the active phishing page at https://studiofork.net/login.\n\nThank you,\nphishing.support";
+		const { model, inputs } = scripted([
+			call("answer", { text: answerText, attachments: ["capture.png"], summary: "Sent requested screenshot and active URL." }),
+		]);
+
+		expect(await followUpProviderDecision(
+			{ routeId: route.id, state: "needs_more_information", detail: "Asked for screenshot.", messageId: replyId },
+			{ model, tools, send },
+		)).toBe("sent");
+
+		const context = JSON.parse(((inputs[0]![0] as { content: Array<{ text: string }> }).content[0]!).text);
+		expect(context.provider).toBe("NiceNIC");
+		expect(context.channel).toEqual({
+			kind: "email",
+			to: "ticket-42@nicenic.net",
+			subject: "Re: [Ticket #42] Re: Phishing report for studiofork.net [CASE-123]",
+		});
+		expect(context.correspondence).toHaveLength(3);
+		expect(context.correspondence[2].text).toContain("Please provide a screenshot");
+		expect(context.attachableFiles).toContainEqual({ name: "capture.png", mimeType: "image/png" });
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0]).toMatchObject({
+			recipient: "ticket-42@nicenic.net",
+			subject: "Re: [Ticket #42] Re: Phishing report for studiofork.net [CASE-123]",
+			body: answerText,
+			replyAddress: "abuse-nicenic-token@reply.phishing.support",
+			inReplyTo: "<more-info-2@nicenic.net>",
+			references: ["<outbound-initial@reply.phishing.support>", "<more-info-2@nicenic.net>"],
+			correlationKey: `decision-follow-up:${route.id.toString()}:needs_more_information`,
+		});
+		expect(sent[0]!.attachments!.map(({ filename }) => filename)).toEqual(["capture.png"]);
+		expect((await AbuseRepository.listEvents(reportId)).find((event) => event.eventType === "provider_decision.followed_up")?.data).toMatchObject({
+			state: "needs_more_information",
+			to: "ticket-42@nicenic.net",
+			summary: "Sent requested screenshot and active URL.",
+		});
+
+		// Record the sent outbound message so the loop guard observes it and skips any repeat.
+		const run = (await AbuseRepository.getLatestProviderRunForRoute(route.id))!;
+		const rawId = await AbuseRepository.saveArtifact({ reportId, routeId: route.id, runId: run.id, name: "reply.eml", kind: "outbound_mail_mime", mimeType: "message/rfc822", buffer: Buffer.from("x") });
+		await AbuseRepository.createOutboundMail({
+			reportId,
+			routeId: route.id,
+			runId: run.id,
+			fromAddress: "support@phishing.support",
+			toAddresses: ["ticket-42@nicenic.net"],
+			subject: sent[0]!.subject,
+			textBody: answerText,
+			messageId: "<decision-reply@reply.phishing.support>",
+			replyAddress: "abuse-nicenic-token@reply.phishing.support",
+			correlationKey: sent[0]!.correlationKey,
+			rawArtifactId: rawId,
+			attachmentArtifactIds: [],
+		});
+		const never = scripted();
+		expect(await followUpProviderDecision({ routeId: route.id, state: "needs_more_information", messageId: replyId }, { model: never.model, tools, send })).toBe("skipped");
+		expect(never.inputs).toHaveLength(0);
+	});
+
+	test("falls back to route.verifiedEmail when inbound sender is no-reply or off-domain", async () => {
+		const offDomain = await genericEmailRoute({ replyFrom: "support@zendesk.com" });
+		const firstSend = recordingSend();
+		const { model: m1 } = scripted([call("answer", { text: "Here is the evidence.", attachments: [], summary: "Replied." })]);
+		expect(await followUpProviderDecision({ routeId: offDomain.route.id, state: "needs_more_information", messageId: offDomain.replyId }, { model: m1, tools, send: firstSend.send })).toBe("sent");
+		expect(firstSend.sent[0]?.recipient).toBe("abuse@nicenic.net");
+
+		const noReply = await genericEmailRoute({ replyFrom: "no-reply@nicenic.net" });
+		const secondSend = recordingSend();
+		const { model: m2 } = scripted([call("answer", { text: "Here is the evidence.", attachments: [], summary: "Replied." })]);
+		expect(await followUpProviderDecision({ routeId: noReply.route.id, state: "needs_more_information", messageId: noReply.replyId }, { model: m2, tools, send: secondSend.send })).toBe("sent");
+		expect(secondSend.sent[0]?.recipient).toBe("abuse@nicenic.net");
+	});
+
+	test("sends nothing when the agent decides do_not_answer on a generic email route, and skips unsupported states", async () => {
+		const { reportId, route, replyId } = await genericEmailRoute({ state: "rejected", replyText: "We are not the host for this domain." });
+		const { sent, send } = recordingSend();
+
+		expect(await followUpProviderDecision({ routeId: route.id, state: "acknowledged" }, { model: scripted().model, tools, send })).toBe("skipped");
+
+		const { model } = scripted([call("do_not_answer", { reason: "Provider is right; nothing new to add." })]);
+		expect(await followUpProviderDecision({ routeId: route.id, state: "rejected", detail: "Not the host.", messageId: replyId }, { model, tools, send })).toBe("skipped");
+		expect(sent).toEqual([]);
+		expect((await AbuseRepository.listEvents(reportId)).find((event) => event.eventType === "provider_decision.not_answered")?.data).toMatchObject({
+			state: "rejected",
+			reason: "Provider is right; nothing new to add.",
+		});
+
+		const again = scripted();
+		expect(await followUpProviderDecision({ routeId: route.id, state: "rejected", messageId: replyId }, { model: again.model, tools, send })).toBe("skipped");
+		expect(again.inputs).toHaveLength(0);
+	});
+});
