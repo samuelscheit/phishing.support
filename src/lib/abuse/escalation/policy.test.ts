@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { DAY_MS, HOUR_MS } from "../../util/date_time";
+import { targetLadder } from "./ladder";
 import { escalationPlan, pendingEscalationSteps, stepKey, type EscalationLadder, type EscalationRoute } from "./policy";
 
 const SENT = new Date("2026-11-20T10:00:00Z");
@@ -82,6 +83,62 @@ describe("the escalation ladder", () => {
 		}
 		// Acknowledging receipt is no action.
 		expect(pending([route(1, "cdn", { decision: "received" })])).toEqual(["follow_up@1", "next_contact@1", "oversight", "exhausted"]);
+	});
+
+	test("a route with needs_more_information or an answered decision follow-up skips the generic 48h follow_up but keeps later ladder steps", () => {
+		expect(pending([route(1, "registrar", { decision: "received", decisionHandled: true })])).toEqual(["next_contact@1", "oversight", "exhausted"]);
+		expect(pending([route(1, "host", { decision: "received", decisionHandled: true })])).toEqual(["next_contact@1", "upstream@1", "oversight", "exhausted"]);
+
+		const targetId = 10n;
+		const routeRecord = { id: 1n, targetId, resolverProvenance: {} };
+		const baseView = {
+			id: 1n,
+			role: "host" as const,
+			outcome: { verdict: "delivered" as const, sentAt: SENT.toISOString(), label: "Sent" },
+			messages: [
+				{
+					id: 100n,
+					direction: "inbound" as const,
+					kind: "reply",
+					status: "received",
+					classification: "acknowledged" as const,
+					fromAddress: "abuse@nicenic.net",
+					toAddresses: ["abuse-token@reply.phishing.support"],
+					subject: "Re: report",
+					text: null,
+					providerState: null,
+					decision: null,
+					messageId: "<ack@nicenic.net>",
+					replyAddress: null,
+					rawArtifactId: null,
+					attachmentArtifactIds: [],
+					decisionReply: false,
+					moveNotice: false,
+					occurredAt: at(0, 1),
+				},
+			],
+		};
+
+		// Plain auto-ack still schedules generic follow_up.
+		const plain = targetLadder(targetId, [routeRecord], [baseView], []);
+		expect(names(pendingEscalationSteps(plain.ladder, at(1)))).toEqual(["follow_up@1", "next_contact@1", "upstream@1", "oversight", "exhausted"]);
+
+		// Auto-ack followed by needs_more_information suppresses generic follow_up while keeping later steps.
+		const moreInfoView = {
+			...baseView,
+			messages: [
+				...baseView.messages,
+				{ ...baseView.messages[0]!, id: 101n, classification: "needs_more_information" as const, occurredAt: at(0, 2) },
+			],
+		};
+		const moreInfo = targetLadder(targetId, [routeRecord], [moreInfoView], []);
+		expect(names(pendingEscalationSteps(moreInfo.ladder, at(1)))).toEqual(["next_contact@1", "upstream@1", "oversight", "exhausted"]);
+
+		// A route we already answered via decision follow-up also suppresses generic follow_up.
+		const answered = targetLadder(targetId, [routeRecord], [baseView], [
+			{ eventType: "provider_decision.followed_up", targetId, routeId: 1n, data: { state: "needs_more_information" }, createdAt: at(0, 3) },
+		]);
+		expect(names(pendingEscalationSteps(answered.ladder, at(1)))).toEqual(["next_contact@1", "upstream@1", "oversight", "exhausted"]);
 	});
 
 	test("a contact an escalation reached is followed up, never escalated past on its own", () => {

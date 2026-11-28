@@ -82,12 +82,35 @@ export async function classifyReply(messageId: bigint): Promise<void> {
 			data: { reason: "provider_mailbox_not_monitored_without_verified_form" },
 		});
 	} else if (result.classification === "needs_more_information") {
-		// No immutable route policy can currently determine which provider
-		// questions are safely answerable from stored evidence. Finish safely
-		// rather than making email text an instruction source.
-		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "provider_rejected", data: { reason: "provider_requested_information_without_route_policy" } });
+		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "acknowledged" });
+		if (route.routeType === "email" && route.verifiedEmail && Boolean(message.textBody?.trim())) {
+			await AbuseRepository.enqueueJobOnce({
+				jobType: "follow_up_provider_decision",
+				reportId: route.reportId,
+				routeId: route.id,
+				payload: {
+					state: result.classification,
+					...(result.rationale ? { detail: result.rationale } : {}),
+					messageId: message.id.toString(),
+				},
+				dedupeKey: `decision-follow-up:${route.id.toString()}:${result.classification}`,
+			});
+		}
 	} else if (result.classification === "rejected") {
 		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "provider_rejected" });
+		if (route.routeType === "email" && route.verifiedEmail && Boolean(message.textBody?.trim())) {
+			await AbuseRepository.enqueueJobOnce({
+				jobType: "follow_up_provider_decision",
+				reportId: route.reportId,
+				routeId: route.id,
+				payload: {
+					state: result.classification,
+					...(result.rationale ? { detail: result.rationale } : {}),
+					messageId: message.id.toString(),
+				},
+				dedupeKey: `decision-follow-up:${route.id.toString()}:${result.classification}`,
+			});
+		}
 	}
 }
 
