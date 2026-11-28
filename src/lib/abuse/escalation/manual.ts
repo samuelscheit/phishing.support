@@ -2,6 +2,7 @@ import { getReportsByIds } from "../../submissions/abuse_details";
 import type { PlannedEscalationStep } from "../../submissions/planned_escalation";
 import { nextPerTarget } from "../../submissions/report_view";
 import { asRecord } from "../../util/values";
+import { checkCaseAvailability } from "../approval/case_availability";
 import { OperatorActionError } from "../approval/drafted_mail";
 import { AbuseRepository } from "../repository";
 import type { AbuseEvent } from "../schema";
@@ -53,7 +54,9 @@ export async function openEscalationSteps(): Promise<OpenEscalationStep[]> {
 		const step = stepOf(event);
 		if (!step || settled.has(event.id.toString())) continue;
 		const [report, target] = await Promise.all([AbuseRepository.getReport(event.reportId), event.targetId === null ? undefined : AbuseRepository.getTarget(event.targetId)]);
-		if (!report || report.status === "canceled") continue;
+		if (!report) continue;
+		const availability = await checkCaseAvailability(report, { targetId: event.targetId, requireSiteAvailable: true });
+		if (!availability.available) continue;
 		open.push({
 			eventId: event.id.toString(),
 			reportId: report.id.toString(),
