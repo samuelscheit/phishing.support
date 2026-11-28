@@ -1,4 +1,5 @@
 import { serviceIdentity } from "../../network/service_identity";
+import { checkCaseAvailability } from "./case_availability";
 import { readVerifiedEmailDraft, verifiedEmailProviderPayload } from "../mail/draft";
 import { approvalDraftOf, type ApprovalDraft } from "../persistence/approvals";
 import { AbuseRepository } from "../repository";
@@ -77,9 +78,12 @@ export async function listDraftedMails(): Promise<DraftedMailView[]> {
 		const draft = approvalDraftOf(route);
 		if (!draft || !route.verifiedEmail) continue;
 		const [report, target] = await Promise.all([AbuseRepository.getReport(route.reportId), AbuseRepository.getTarget(route.targetId)]);
-		if (!report || report.status === "canceled") continue;
+		if (!report) continue;
 		const snapshot = route.resolutionSnapshot ?? {};
-		const kind = typeof snapshot.escalationKind === "string" ? snapshot.escalationKind : typeof snapshot.referralMailKind === "string" ? snapshot.referralMailKind : "mail";
+		const isEscalation = typeof snapshot.escalationKind === "string";
+		const availability = await checkCaseAvailability(report, { targetId: route.targetId, requireSiteAvailable: isEscalation });
+		if (!availability.available) continue;
+		const kind = isEscalation ? snapshot.escalationKind as string : typeof snapshot.referralMailKind === "string" ? snapshot.referralMailKind : "mail";
 		const context = report.campaignId
 			? { href: `/operator/campaigns/${report.campaignId.toString()}`, label: "campaign" as const }
 			: report.submissionId ? { href: `/submissions/${report.submissionId.toString()}`, label: "case" as const } : undefined;
@@ -142,6 +146,17 @@ export async function saveDraftedMail(routeId: bigint, edited: { subject: string
 /** Approve a drafted mail, optionally as edited; it is sent exactly as approved. */
 export async function approveDraftedMail(routeId: bigint, edited?: { subject: string; body: string }): Promise<void> {
 	const route = await requireDraftedMail(routeId);
+	const report = await AbuseRepository.getReport(route.reportId);
+	if (!report) throw new OperatorActionError("The mail's report no longer exists.");
+	const isEscalation = typeof (route.resolutionSnapshot ?? {}).escalationKind === "string";
+	const availability = await checkCaseAvailability(report, { targetId: route.targetId, requireSiteAvailable: isEscalation });
+	if (!availability.available) {
+		throw new OperatorActionError(
+			availability.reason === "site_unavailable"
+				? "The reported site is no longer available (taken down or removed); this escalation mail cannot be sent."
+				: "The underlying case is no longer available; this mail cannot be sent.",
+		);
+	}
 	if (!await AbuseRepository.approveDraftedRoute(route.id, await sendableDraft(route, edited))) throw new OperatorActionError("The mail changed meanwhile; reload it.");
 }
 

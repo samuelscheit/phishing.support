@@ -94,7 +94,15 @@ describe("the escalation ladder", () => {
 		const baseView = {
 			id: 1n,
 			role: "host" as const,
-			outcome: { verdict: "delivered" as const, sentAt: SENT.toISOString(), label: "Sent" },
+			outcome: {
+				verdict: "acknowledged" as const,
+				sentAt: SENT,
+				followUps: 0,
+				unansweredDecisions: 0,
+				overturnedByFollowUp: false,
+				inbound: 1,
+				outbound: 1,
+			},
 			messages: [
 				{
 					id: 100n,
