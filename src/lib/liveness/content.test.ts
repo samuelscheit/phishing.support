@@ -121,7 +121,7 @@ function stages(capturePage?: (url: string) => ScriptedPage | Error, verdict: st
 		if (result instanceof Error) throw result;
 		return result;
 	}, { walks });
-	const dependencies: Pick<ContentVerificationDependencies, "visitSite" | "classify" | "isShared"> = {
+	const dependencies: Pick<ContentVerificationDependencies, "visitSite" | "classify" | "isShared" | "loadPopularDomains"> = {
 		visitSite: async (options) => {
 			used.captures += 1;
 			try {
@@ -136,6 +136,7 @@ function stages(capturePage?: (url: string) => ScriptedPage | Error, verdict: st
 			return { finding: finding as "phishing", ...(finding === "phishing" ? {} : { reason: "a bakery menu, nothing asked of visitors" }) };
 		},
 		isShared: async () => false,
+		loadPopularDomains: async () => new Set(),
 	};
 	return { used, dependencies };
 }
@@ -378,5 +379,69 @@ describe("verifying that the reported content is still served", () => {
 		const verification = await verifyReportedContent(target, {}, { site: site({ [URL_]: { body: DECOY } }).dependencies, ...browser });
 		expect(verification).toMatchObject({ verdict: "unverified", tier: "analysis" });
 		expect(used).toEqual({ captures: 1, classifications: 0, walks: 0 });
+	});
+
+	test("a 404 page loading a third-party Google gstatic script is never matched as served (bharathelectrochem.com regression)", async () => {
+		const gstaticBody = `/* og/_/js */${"g".repeat(2_000)}`;
+		const gstatic: WebsiteKitResource = {
+			url: "https://www.gstatic.com/og/_/js/k=og.qtm.en_US.abc123.es5.O/rt=j/m=qabr,q_dnp,qapid/d=1/ed=1/rs=AA2YrTv123456",
+			mimeType: "application/javascript",
+			size: Buffer.byteLength(gstaticBody),
+			sha256: sha256Hex(gstaticBody),
+		};
+		const { target } = await reported({ rawPage: kitPage(HOST), kitResources: [gstatic] });
+		const notFound = "<html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1><p>The requested URL was not found on this server.</p></body></html>";
+		const removed = site({ [URL_]: { status: 404, body: notFound } });
+		const browser = stages((url) => capture(url, notFound, { kitResources: [gstatic] }), "insufficient_evidence");
+		const verification = await verifyReportedContent(target, {}, { site: removed.dependencies, ...browser.dependencies });
+		expect(verification).toMatchObject({ verdict: "not_malicious", tier: "analysis", state: "removed" });
+		expect(stillAbusive(verification)).toBe(false);
+		expect(browser.used.classifications).toBe(1);
+	});
+
+	test("an off-site redirect to a public or popular site never counts as served, even if scripts or markup overlap", async () => {
+		const kit = resource("/assets/kit.js", KIT_JS);
+		const { target } = await reported({ rawPage: kitPage(HOST), kitResources: [kit] });
+		const decoy = site({ [URL_]: { body: DECOY } });
+
+		// Redirected to google.com (built-in public domain) loading a script with the same hash.
+		const toGoogle = stages(() => capture("https://www.google.com/", kitPage("www.google.com"), { kitResources: [kit] }), "insufficient_evidence");
+		const googleResult = await verifyReportedContent(target, {}, { site: decoy.dependencies, ...toGoogle.dependencies });
+		expect(googleResult).toMatchObject({ verdict: "not_malicious", tier: "analysis" });
+		expect(toGoogle.used.classifications).toBe(1);
+
+		// Redirected to a Tranco-ranked brand domain.
+		const toBrand = stages(() => capture("https://www.brand-example.com/login", kitPage("www.brand-example.com"), { kitResources: [kit] }), "insufficient_evidence");
+		const brandResult = await verifyReportedContent(
+			target,
+			{},
+			{ site: decoy.dependencies, ...toBrand.dependencies, loadPopularDomains: async () => new Set(["brand-example.com"]) },
+		);
+		expect(brandResult).toMatchObject({ verdict: "not_malicious", tier: "analysis" });
+		expect(toBrand.used.classifications).toBe(1);
+	});
+
+	test("a bare 404 error page never matches by kit_file alone, while a live kit page under 404 still does", async () => {
+		const kit = resource("/assets/kit.js", KIT_JS);
+		const { target } = await reported({ rawPage: kitPage(HOST), kitResources: [kit] });
+		const notFoundHtml = "<html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1><p>Page not found.</p></body></html>";
+		const removed = site({ [URL_]: { status: 404, body: notFoundHtml } });
+
+		// Bare 404 error page on the reported host that happens to load a script with a matching hash.
+		const bare404 = stages((url) => capture(url, notFoundHtml, { kitResources: [kit] }), "insufficient_evidence");
+		const bareResult = await verifyReportedContent(target, {}, { site: removed.dependencies, ...bare404.dependencies });
+		expect(bareResult).toMatchObject({ verdict: "not_malicious", tier: "analysis", state: "removed" });
+
+		// A script served from a third-party CDN with the same bytes as a kit file never counts in browserMatches.
+		const cdnCopy: WebsiteKitResource = { ...kit, url: "https://cdn.jsdelivr.net/npm/pkg@1.0.0/dist/index.js" };
+		const viaCdn = stages((url) => capture(url, DECOY, { kitResources: [cdnCopy] }), "insufficient_evidence");
+		const cdnResult = await verifyReportedContent(target, { maxTier: "browser" }, { site: site({ [URL_]: { body: DECOY } }).dependencies, ...viaCdn.dependencies });
+		expect(cdnResult).toMatchObject({ verdict: "unverified", tier: "browser" });
+
+		// A live phishing page (with a form) served under HTTP 404 still matches by its distinctive kit script.
+		const live404Html = "<html><head><title>404</title></head><body><form><input name=\"email\"><button>Sign in</button></form></body></html>";
+		const live404 = stages((url) => capture(url, live404Html, { kitResources: [kit] }), "insufficient_evidence");
+		const liveResult = await verifyReportedContent(target, {}, { site: site({ [URL_]: { status: 404, body: live404Html } }).dependencies, ...live404.dependencies });
+		expect(liveResult).toMatchObject({ verdict: "served", tier: "browser", matches: [{ kind: "kit_file", url: kit.url, sha256: kit.sha256 }] });
 	});
 });
