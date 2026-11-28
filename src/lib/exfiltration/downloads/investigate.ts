@@ -42,6 +42,8 @@ export type InvestigationDependencies = {
 export type InvestigationOutcome = {
 	sha256: string;
 	action: DownloadAction;
+	/** Hash lookup answers from every queried provider, including benign verdicts when another provider received an upload. */
+	lookups?: LookupResult[];
 	/** One entry per provider the policy decided to upload to; empty when nothing was uploaded. */
 	uploads: UploadOutcome[];
 	/** Present only when the sample was kept in its protected archive. */
@@ -72,7 +74,7 @@ export async function investigateDownload(evidence: DownloadEvidence, deps: Inve
 	}
 	// Step 4: keep the sample only when a store is configured. Without one, the hash and
 	// verdicts are still recorded, so the investigation never fails for missing storage.
-	if (!deps.storeRoot) return { sha256, action, uploads };
+	if (!deps.storeRoot) return { sha256, action, lookups, uploads };
 	const stored = await storeSample({ root: deps.storeRoot, bytes: evidence.bytes, remoteName: evidence.remoteName, now: deps.now(), buildArchive: deps.buildArchive });
-	return { sha256, action, uploads, stored };
+	return { sha256, action, lookups, uploads, stored };
 }

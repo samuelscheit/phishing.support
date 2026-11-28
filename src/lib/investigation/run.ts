@@ -1,4 +1,5 @@
 import type { LinkedBrand } from "../abuse/linked_host_report";
+import { createMalwareProofHoldState, malwareProofPayloadFromEvidence, nextMalwareProofCheckDelayMs, payloadHasMaliciousProof, type MalwareProofPayload } from "../abuse/approval/malware_proof";
 import { reportRedirector } from "../abuse/origin/redirector_report";
 import { AbuseRepository } from "../abuse/repository";
 import { errorText } from "../util/error_text";
@@ -119,9 +120,15 @@ async function investigatePayloads(
 		const outcome = await deps.investigateSample({ bytes: fetched.body, remoteName: fetched.fileName }, config);
 		let evidence = payloadEvidence({ ...fetched, fetchedAt, sizeBytes: fetched.body.byteLength, outcome });
 		const analysis = evidence.submittedAnalyses.find((submitted) => submitted.provider === "virustotal");
-		if (!evidence.knownVerdict && analysis) {
+		if (!payloadHasMaliciousProof(evidence) && analysis) {
 			const verdict = await deps.awaitVerdict({ sha256: evidence.sha256, analysisId: analysis.analysisId, apiKey: config.virusTotalApiKey, ...(signal ? { signal } : {}) });
-			if (verdict.state === "known") evidence = { ...evidence, knownVerdict: { provider: verdict.provider, verdict: verdict.verdict } };
+			if (verdict.state === "known") {
+				const knownVerdicts = [
+					...(evidence.knownVerdicts ?? []).filter((item) => item.provider !== verdict.provider),
+					{ provider: verdict.provider, verdict: verdict.verdict },
+				];
+				evidence = { ...evidence, knownVerdict: { provider: verdict.provider, verdict: verdict.verdict }, knownVerdicts };
+			}
 		}
 		results.push({ url, delivery, evidence });
 	}
@@ -205,7 +212,22 @@ export async function runReportInvestigation(
 		buffer: Buffer.from(JSON.stringify(item, null, 2), "utf8"),
 		metadata: { payloadSha256: item.sha256 },
 	}] : []);
-	await AbuseRepository.releaseInvestigatedReport({ reportId, findings, evidence });
+	const downloadedPayloads = payloads.flatMap(({ evidence: item }) => (item ? [item] : []));
+	const holdPayloads: MalwareProofPayload[] = report.allegationCategory === "malware" && downloadedPayloads.length > 0 && !downloadedPayloads.some(payloadHasMaliciousProof)
+		? downloadedPayloads.map(malwareProofPayloadFromEvidence)
+		: [];
+	if (holdPayloads.length > 0) {
+		const heldAt = deps.now();
+		await AbuseRepository.holdInvestigatedReportForMalwareProof({
+			reportId,
+			findings,
+			evidence,
+			hold: createMalwareProofHoldState(holdPayloads, heldAt),
+			nextAttemptAt: new Date(heldAt.getTime() + nextMalwareProofCheckDelayMs(0)),
+		});
+	} else {
+		await AbuseRepository.releaseInvestigatedReport({ reportId, findings, evidence });
+	}
 	await setInvestigationStatus(submissionId, {
 		status: "completed",
 		backendCount: reportedDrops.length,

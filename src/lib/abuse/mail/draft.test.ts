@@ -250,6 +250,20 @@ describe("abuse email drafts", () => {
 		}, { recipient: "abuse@hostinger.com", description: report.description })).toBeUndefined();
 	});
 
+	test("preserves underscores in identifiers such as <all_urls> while stripping Markdown emphasis", async () => {
+		const draft = await createAbuseEmailDraft({
+			report: { ...report, allegationCategory: "malware", description: "The extension requests <all_urls> host permissions." },
+			target,
+			route: hostingerRoute,
+			recipient: "abuse@hostinger.com",
+		}, {
+			generateSummary: async () => "The extension requests **<all_urls>** and _broad_ `chrome_cookies` permissions to exfiltrate session tokens.",
+			groupHostUrls: async () => [],
+		});
+		expect(draft.body).toContain("The extension requests <all_urls> and broad chrome_cookies permissions to exfiltrate session tokens.");
+		expect(draft.body).not.toContain("<allurls>");
+	});
+
 	test("falls back to the mailbox domain only when resolver provenance has no provider identity", () => {
 		expect(abuseEmailRecipientLabel({
 			route: { createdAt: new Date("2026-11-19T00:00:00Z"), providerDisplayName: "Abuse team", resolverProvenance: {}, resolutionSnapshot: {} },

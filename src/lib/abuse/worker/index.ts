@@ -28,6 +28,7 @@ import { JOB_WAIT_LIMIT_MS, jobWaitOf, MAX_RETRIES, retryDelayMs } from "./retry
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { ensureWebsiteVisitJobs } from "../../website/visit_queue/run";
 import { backfillSiteGroups } from "../../website/visit_queue/site_group";
+import { ensureMalwareProofChecks } from "../approval/malware_proof";
 
 const RETRY_EXHAUSTED: JobGiveUp = { routeStatus: "failed", reason: "retry_exhausted" };
 
@@ -197,6 +198,7 @@ export class AbuseWorker {
 		await ensureOriginHostDisclosureJobs();
 		await ensureLivenessChecks();
 		await ensureRelayRefusalResends();
+		await ensureMalwareProofChecks();
 		// Website cases waiting for a visit get their job: the queue resumes after a restart.
 		await backfillSiteGroups();
 		await ensureWebsiteVisitJobs();
