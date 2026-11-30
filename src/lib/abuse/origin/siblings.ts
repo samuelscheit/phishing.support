@@ -15,6 +15,7 @@ import { isWebPage } from "../../network/web_page";
 import { isUrlscanBusy, searchUrlscan, type UrlscanDependencies } from "./urlscan";
 import { sha256Hex } from "../../util/hash";
 import { thirdPartyScript } from "./third_party_code";
+import { isPlatformOwnUrl } from "../../website/info/site";
 
 const MAX_CANDIDATES = 100;
 /** Below this, a file is too generic (a tracking snippet, a one-line loader) to identify a kit. */
@@ -54,8 +55,8 @@ export type KitFingerprint = {
 	/**
 	 * The third-party code a script is (`thirdPartyScript`: a framework,
 	 * runtime or vendor chunk, by its build file name or the content its
-	 * capture read): the same bytes in
-	 * unrelated apps, so it is never the kit's.
+	 * capture read, or a bundle without page access): the same bytes in
+	 * unrelated apps, or code that cannot phish, so it is never the kit's.
 	 */
 	thirdParty?: string;
 };
@@ -149,8 +150,12 @@ function frameDocumentHashes(frame: WebsiteHiddenFrame): Array<{ sha256: string;
  * where an exploit kit keeps its loader. A loader kit keeps its code on a
  * backend host, so files are not judged by where they came from; urlscan
  * rarity separates the kit from the libraries it loads. Images are never
- * used: stock logos and icons are shared by unrelated sites. The capture
- * bounds how many there are.
+ * used: stock logos and icons are shared by unrelated sites. Neither are the
+ * files a CDN injects (`/cdn-cgi/`) or a path-tenant platform serves as its
+ * own (`isPlatformOwnUrl`: Apps Script's runtime on script.google.com, which
+ * every Apps Script app loads, also when the reported page is one: urlscan
+ * collapses all those apps into one page domain, so such a file looks rare).
+ * The capture bounds how many there are.
  */
 export function kitFingerprints(capture: KitCapture): KitFingerprint[] {
 	const fingerprints = new Map<string, KitFingerprint>();
@@ -160,7 +165,7 @@ export function kitFingerprints(capture: KitCapture): KitFingerprint[] {
 	};
 	for (const resource of [...capture.kitResources ?? [], ...capture.urlscanKit?.resources ?? []]) {
 		const url = normalizePublicHttpUrl(resource.url);
-		if (!url || !KIT_MIME_TYPES.has(resource.mimeType) || isCdnInjectedFile(url)) continue;
+		if (!url || !KIT_MIME_TYPES.has(resource.mimeType) || isCdnInjectedFile(url) || isPlatformOwnUrl(url)) continue;
 		const script = SCRIPT_MIME_TYPES.has(resource.mimeType);
 		const thirdParty = script ? thirdPartyScript(url, resource.thirdParty) : undefined;
 		add({ sha256: resource.sha256, kind: script ? "script" : "stylesheet", url, size: resource.size, ...(thirdParty ? { thirdParty } : {}) });

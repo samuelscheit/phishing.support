@@ -93,7 +93,9 @@ export function isPublicKitHost(hostname: string, popular?: PopularDomains): boo
 /**
  * Whether a captured fingerprint can plausibly be the kit's own code: a script
  * or hidden frame (never a stylesheet), not third-party code (a framework or
- * bundler chunk, `thirdPartyScript`), not named like a public library any
+ * bundler chunk, or a bundle without page access, `thirdPartyScript`: that
+ * the host still serves code which cannot phish proves nothing about whether
+ * it still phishes, and a library chunk is any site's), not named like a public library any
  * page may load (`libraryFileName`), and not served from a public/popular/CDN
  * host.
  */

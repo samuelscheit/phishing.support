@@ -9,20 +9,25 @@ type PathTenantRule = {
 	segments: number | ((path: readonly string[]) => number);
 	/** Whether the platform treats the tenant path case-insensitively. */
 	caseInsensitive?: boolean;
+	/** Where the platform serves its own code and pages, a path no tenant controls: a URL there is no tenant's. */
+	platform?: RegExp;
 };
+
+/** Google's own frontend files: `/static/…` (Apps Script's runtime `/static/macros/client/js/…`, Docs' and Forms' clients) and `/_/…`. */
+const GOOGLE_FRONTEND: RegExp = /^\/(?:static|_)\//;
 
 /** One opaque code per link: `/<code>`. */
 const SHORT_LINK: PathTenantRule = { segments: 1 };
 
 const PATH_TENANT_HOSTS: Record<string, PathTenantRule> = {
 	// `/view/<site>`, `/<workspace-domain>/<site>`, `/site/<site>`.
-	"sites.google.com": { segments: 2, caseInsensitive: true },
+	"sites.google.com": { segments: 2, caseInsensitive: true, platform: GOOGLE_FRONTEND },
 	// `/forms/d/<id>`, `/document/d/<id>`, and published `/forms/d/e/<id>`.
-	"docs.google.com": { segments: (path) => (path[1] === "d" ? (path[2] === "e" ? 4 : 3) : 1) },
+	"docs.google.com": { segments: (path) => (path[1] === "d" ? (path[2] === "e" ? 4 : 3) : 1), platform: GOOGLE_FRONTEND },
 	// `/file/d/<id>`, `/drive/folders/<id>`.
-	"drive.google.com": { segments: 3 },
+	"drive.google.com": { segments: 3, platform: GOOGLE_FRONTEND },
 	// `/macros/s/<deployment>`.
-	"script.google.com": { segments: 3 },
+	"script.google.com": { segments: 3, platform: GOOGLE_FRONTEND },
 	// `/<bucket>` and `/v0/b/<bucket>`.
 	"storage.googleapis.com": { segments: 1 },
 	"firebasestorage.googleapis.com": { segments: 3 },
@@ -75,11 +80,21 @@ export function hasPathTenants(hostname: string): boolean {
 export function websiteSite(url: string | URL): string {
 	const parsed = typeof url === "string" ? new URL(url) : url;
 	const rule = PATH_TENANT_HOSTS[parsed.hostname];
-	if (!rule) return parsed.hostname;
+	if (!rule || rule.platform?.test(parsed.pathname)) return parsed.hostname;
 	const path = parsed.pathname.split("/").filter(Boolean);
 	const tenant = path.slice(0, typeof rule.segments === "number" ? rule.segments : rule.segments(path)).join("/");
 	if (!tenant) return parsed.hostname;
 	return `${parsed.hostname}/${rule.caseInsensitive ? tenant.toLowerCase() : tenant}`;
+}
+
+/**
+ * Whether a URL is a path-tenant platform's own (`websiteSite` names no
+ * tenant): Apps Script's runtime on script.google.com, which every Apps
+ * Script app loads. No tenant made it, so it says nothing about who runs a site.
+ */
+export function isPlatformOwnUrl(url: string | URL): boolean {
+	const parsed = typeof url === "string" ? new URL(url) : url;
+	return hasPathTenants(parsed.hostname) && websiteSite(parsed) === parsed.hostname;
 }
 
 export function isSameWebsite(a: string | URL, b: string | URL): boolean {

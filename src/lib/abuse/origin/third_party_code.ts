@@ -9,15 +9,26 @@
  *
  * - `thirdPartyBundle` reads the content of a webpack or Turbopack file while
  *   the capture has its bytes: a chunk whose every module is a recognized
- *   library (re-exports aside), or a bundler runtime alone, is third-party;
- *   any other bundle file is the app's own code, whatever it is called
- *   (unless a build tool's chunk name says otherwise). A file of no bundler
- *   (a flat Rollup or hand-written script) cannot be judged by its content.
+ *   library (re-exports aside), or a bundler runtime alone, is third-party.
+ *   So is a bundle whose own code (every module of no recognized library,
+ *   and the code outside them) has no page access at all (`PAGE_ACCESS`: no
+ *   rendering, DOM, address, event, form, storage or network access, and no
+ *   code built at run time or obfuscated). Such code computes (dates,
+ *   hashes, collections: lodash, moment, a crypto library) but cannot be the
+ *   part of a kit that phishes, and an npm package no signature names is the
+ *   same bytes on every site that uses it (production incident 2026-11-30: a
+ *   lodash chunk on 32 unrelated domains linked them). Any other bundle file
+ *   is the app's own code, whatever it is called (unless a build tool's chunk
+ *   name says otherwise). A file of no bundler (a flat Rollup or hand-written
+ *   script) cannot be judged by its content.
  * - `thirdPartyScript` combines that verdict with the file's name: the name a
  *   build tool gives its framework, runtime and vendor chunks is final (no
  *   build puts the app's code there; Next.js's `main-*.js` is its client
  *   router, whose modules no library signature names), else the content
- *   verdict. Linking, the kit sibling search and liveness all use it.
+ *   verdict. Linking, the kit sibling search and liveness all use it: none
+ *   links sites by such a file, searches it, or takes it for proof that a
+ *   site still serves its kit (code without page access is not what
+ *   phishes, so its being served proves nothing about the phishing).
  * - `libraryFileName` names a public library by its distribution file name.
  *   Kits dress their own code in such names (the exploit kit of production
  *   case 377486973465530391 served its lure as `/src/recaptcha.js`), so a
@@ -91,11 +102,16 @@ export function libraryFileName(url: string): string | undefined {
 
 /**
  * What only a library's own module holds; a kit's module using the library
- * calls it and never holds these. All are CommonJS packages, which webpack
- * and Turbopack keep as modules of their own (never concatenated with an
- * app's module). Matched with comments left out, so a comment naming one
- * proves nothing. Helpers Babel inlines into the app's own modules
- * (regenerator, object spread) are deliberately not among them.
+ * calls it and never holds these. All are CommonJS or UMD files (as webpack
+ * resolves the package for a browser), which webpack and Turbopack keep as
+ * modules of their own (never concatenated with an app's module). Packages
+ * whose browser entry is an ES module (chart.js 4, d3 7, katex, xlsx) get
+ * none: webpack may concatenate them into the module importing them, where
+ * a signature would make the kit's code a library's. Those that touch no
+ * page are third-party code anyway (`PAGE_ACCESS`). Matched with comments
+ * left out, so a comment naming one proves nothing. Helpers Babel inlines
+ * into the app's own modules (regenerator, object spread) are deliberately
+ * not among them. Each is checked against the package's published build.
  */
 const LIBRARY_SIGNATURES: ReadonlyArray<{ library: string; test: RegExp }> = [
 	{ library: "react-dom", test: /"__react(?:Fiber|Container)\$"|__REACT_DEVTOOLS_GLOBAL_HOOK__\.checkDCE/ },
@@ -103,13 +119,43 @@ const LIBRARY_SIGNATURES: ReadonlyArray<{ library: string; test: RegExp }> = [
 	{ library: "scheduler", test: /\.unstable_scheduleCallback\s*=/ },
 	{ library: "prop-types", test: /SECRET_DO_NOT_PASS_THIS_OR_YOU_WILL_BE_FIRED/ },
 	{ library: "object-assign", test: /Object\.assign cannot be called with null or undefined/ },
-	{ library: "core-js", test: /__core-js_shared__|Denis Pushkarev/ },
+	// Not `__core-js_shared__`: lodash reads core-js's store by that name.
+	{ library: "core-js", test: /Denis Pushkarev/ },
+	{ library: "lodash", test: /__lodash_hash_undefined__|__lodash_placeholder__/ },
+	// Its locale modules call `defineLocale`, as an app may; they have no page access.
+	{ library: "moment", test: /moment construction falls back to js Date\(\)/ },
+	{ library: "crypto-js", test: /Native crypto module could not be used to get secure random number/ },
+	{ library: "bn.js", test: /Number can only safely store up to 53 bits/ },
+	{ library: "elliptic", test: /The recovery param is more than two bits|ffffffff ffffffff ffffffff fffffffe ffffffff ffffffff/ },
+	{ library: "buffer", test: /Attempt to allocate Buffer larger than maximum|The "buf1", "buf2" arguments must be one of type Buffer or Uint8Array/ },
+	{ library: "highlight.js", test: /One of your code blocks includes unescaped HTML|Falling back to no-highlight mode for this block/ },
+	// A language module (`highlight.js/lib/languages/*`) is a grammar whose keywords name browser APIs (`document`, `fetch`): matched by the keys of its modes.
+	{ library: "highlight.js", test: /^(?=[\s\S]*\b(?:illegal:|aliases:\s*\[))(?=[\s\S]*\brelevance:\s*\d)(?=[\s\S]*\bcontains:\s*\[)(?=[\s\S]*\bbegin:\s*\/)/ },
+	{ library: "jszip", test: /This method has been removed in JSZip 3\.0/ },
 ];
 
 /** Ways code takes or sends what a visitor enters. No library module above holds one, so a module that does is the kit's. */
 const EXFILTRATION = /api\.telegram\.org|discord(?:app)?\.com\/api\/webhooks|sendBeacon|XMLHttpRequest|\bfetch\s*\(|\bWebSocket\b|\bEventSource\b|\bnew\s+Image\b|document\.cookie|\$\.(?:post|ajax|get|getJSON)\b|jQuery\.(?:post|ajax|get)\b|\baxios\b/;
 /** And what else a runtime alone never does: read or write a form, the page's content, storage or address (React 19's ReactDOM submits forms itself, so these are no module's proof). */
 const APP_CALLS = new RegExp(`${EXFILTRATION.source}|\\bFormData\\b|\\.submit\\s*\\(|localStorage|sessionStorage|innerHTML|outerHTML|insertAdjacentHTML|document\\.write|\\batob\\s*\\(|\\bbtoa\\s*\\(|location\\.(?:href\\s*=|replace|assign)|window\\.open\\s*\\(|querySelector\\s*\\(|getElementById`);
+/**
+ * And whatever else code needs to show a page or reach a visitor: rendering
+ * markup (React, Vue, Angular), any document, address, history or navigator
+ * access, event handlers, messages, any reference to `fetch`, a call an
+ * imported HTTP client or jQuery makes under any alias (`r.Z.post(…)`,
+ * `r.ajax(…)`), loading code (`import()`, `importScripts`, a worker, an
+ * image beacon), and code that hides which of these it does (evaluated or
+ * built at run time, a global or property reached by a computed or
+ * concatenated name, javascript-obfuscator's `_0x` names). Code holding
+ * none of these cannot phish; a runtime holds some (it loads chunks with
+ * script elements) and is recognized by `RUNTIMES` instead. Not `window`
+ * alone: libraries test for it (`typeof window`). When in doubt a pattern
+ * belongs here: a miss makes a kit file third-party, a false hit only lets
+ * an inert file link as before.
+ */
+const PAGE_ACCESS = new RegExp(`${APP_CALLS.source}|\\bfetch\\b|\\bdocument\\b|\\blocation\\b|\\bnavigator\\b|\\bhistory\\s*\\.|addEventListener|\\bon(?:Submit|Change|Click|Input|KeyDown|KeyUp)\\b|\\.on\\s*\\(\\s*["'\`]|postMessage|createElement|\\.jsxs?\\b|\\bjsxDEV\\b|createVNode|createElementVNode|createElementBlock|ɵɵelement|\\.(?:post|put|patch|ajax|getJSON|request)\\s*\\(|\\bimport\\s*\\(|\\bimportScripts\\b|\\bWorker\\b|\\bImage\\s*\\(|\\beval\\b|\\bnew\\s+Function\\b|\\bFunction\\s*\\(\\s*[^"')\\s]|\\.constructor\\s*\\.\\s*constructor\\b|\\b(?:window|self|globalThis|top|parent)\\s*\\[|\\[\\s*(["'\`])[\\w$]*\\1\\s*\\+|_0x[0-9a-f]{4,}\\b`);
+/** The verdict on a bundle whose own code has no page access. */
+export const NO_PAGE_ACCESS = "code without page or network access";
 
 /** Only files of these bundlers have modules or a runtime the content check reads. */
 const BUNDLER_MARK = /webpackChunk|webpackJsonp|__webpack_|TURBOPACK/;
@@ -274,6 +320,8 @@ const MODULE_KEY = /\s*(\d+|"[^"]*"|'[^']*')\s*:/y;
 const MODULE_ID = /\s*(\d+|"[^"]*")/y;
 /** A Turbopack chunk: `(globalThis.TURBOPACK||(globalThis.TURBOPACK=[])).push([script, id, factory, …])`. */
 const TURBOPACK_CHUNK = /^\s*(?:"use strict";)?\s*\(globalThis\.TURBOPACK\s*\|\|\s*\(globalThis\.TURBOPACK\s*=\s*\[\]\)\)\.push\(\[/;
+/** How a Turbopack chunk names its own script element, first in its push: the bundler's, not page access. */
+const TURBOPACK_SCRIPT = /^(\s*(?:"use strict";)?\s*\(globalThis\.TURBOPACK\s*\|\|\s*\(globalThis\.TURBOPACK\s*=\s*\[\]\)\)\.push\(\[)\s*"object"\s*==\s*typeof document\s*\?\s*document\.currentScript\s*:\s*void 0\s*,/;
 
 const matchesAt = (pattern: RegExp, source: string, at: number, end: number) => {
 	pattern.lastIndex = at;
@@ -358,35 +406,55 @@ function moduleLibrary(id: string, code: string): string | undefined {
 	return LIBRARY_SIGNATURES.find((signature) => signature.test.test(code))?.library;
 }
 
-/** A bundle's modules, each with its size and the library it is (none for the app's own), and the bytes outside them. */
-export function bundleComposition(source: string): { modules: Array<{ id: string; bytes: number; library?: string }>; outside: number } {
+type Composition = {
+	modules: Array<{ id: string; bytes: number; library?: string }>;
+	/** The bytes outside the modules. */
+	outside: number;
+	/** The app's own code: every module of no recognized library, and the code outside the modules. */
+	own: string[];
+};
+
+function readBundle(source: string): Composition {
 	const structure = scanStructure(source);
+	const own: string[] = [];
+	let at = 0;
 	const modules = bundleModules(source, structure).map((module) => {
-		const bytes = Buffer.byteLength(source.slice(module.start, module.end));
+		own.push(at ? source.slice(at, module.start) : source.slice(0, module.start).replace(TURBOPACK_SCRIPT, "$1"));
+		at = module.end;
+		const code = source.slice(module.start, module.end);
 		const library = moduleLibrary(module.id, codeWithoutComments(source, structure.comments, module.start, module.end));
-		return { id: module.id, bytes, ...(library ? { library } : {}) };
+		if (!library) own.push(code);
+		return { id: module.id, bytes: Buffer.byteLength(code), ...(library ? { library } : {}) };
 	});
-	return { modules, outside: Buffer.byteLength(source) - modules.reduce((sum, module) => sum + module.bytes, 0) };
+	own.push(source.slice(at));
+	return { modules, outside: Buffer.byteLength(source) - modules.reduce((sum, module) => sum + module.bytes, 0), own };
+}
+
+/** A bundle's modules, each with its size and the library it is (none for the app's own), and the bytes outside them. */
+export function bundleComposition(source: string): Omit<Composition, "own"> {
+	const { modules, outside } = readBundle(source);
+	return { modules, outside };
 }
 
 /**
  * The content verdict on a script: what third-party code it is when it
  * holds nothing of its own (e.g. "react, react-dom, scheduler" for Next.js's
- * framework chunk, or "webpack runtime"); null when it is a bundler's file
- * that holds the app's own code (any module of no recognized library beyond a
- * re-export, or a runtime that also reads, writes or sends what the page
- * shows); undefined when it is no webpack or Turbopack file, which its
+ * framework chunk, "webpack runtime", or `NO_PAGE_ACCESS`); null when it is
+ * a bundler's file that holds the app's own code (code of no recognized
+ * library beyond a re-export or glue, or beyond a runtime alone, that has
+ * page access); undefined when it is no webpack or Turbopack file, which its
  * content cannot judge.
  */
 export function thirdPartyBundle(body: Buffer | string): string | null | undefined {
 	const source = typeof body === "string" ? body : body.toString("utf8");
 	if (!BUNDLER_MARK.test(source)) return undefined;
-	const { modules, outside } = bundleComposition(source);
-	if (!modules.length) {
-		if (Buffer.byteLength(source) > MAX_RUNTIME_BYTES || APP_CALLS.test(source)) return null;
-		return RUNTIMES.find((runtime) => runtime.test(source))?.label ?? null;
+	const { modules, outside, own } = readBundle(source);
+	if (modules.length) {
+		const libraries = [...new Set(modules.flatMap((module) => module.library ?? []))].sort();
+		if (libraries.length && outside < MAX_GLUE_BYTES && modules.every((module) => module.library || module.bytes <= MAX_REEXPORT_BYTES)) return libraries.join(", ");
+	} else if (Buffer.byteLength(source) <= MAX_RUNTIME_BYTES && !APP_CALLS.test(source)) {
+		const runtime = RUNTIMES.find(({ test }) => test(source));
+		if (runtime) return runtime.label;
 	}
-	if (outside >= MAX_GLUE_BYTES || modules.some((module) => !module.library && module.bytes > MAX_REEXPORT_BYTES)) return null;
-	const libraries = [...new Set(modules.flatMap((module) => module.library ?? []))].sort();
-	return libraries.length ? libraries.join(", ") : null;
+	return own.some((code) => PAGE_ACCESS.test(code)) ? null : NO_PAGE_ACCESS;
 }

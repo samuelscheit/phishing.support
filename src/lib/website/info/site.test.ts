@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { isSameWebsite, websiteSite, websiteSiteName } from "./site";
+import { isPlatformOwnUrl, isSameWebsite, websiteSite, websiteSiteName } from "./site";
 
 describe("website site identity", () => {
 	test("an ordinary host is one site whatever the path", () => {
@@ -20,6 +20,26 @@ describe("website site identity", () => {
 	test("the platform's own pages without a tenant path stay the bare host", () => {
 		expect(websiteSite("https://sites.google.com/")).toBe("sites.google.com");
 		expect(websiteSite("https://bit.ly")).toBe("bit.ly");
+	});
+
+	test("Google's own frontend files on a path-tenant host are no tenant's, whatever their path's depth (production: Apps Script's runtime linked 9 unrelated apps)", () => {
+		const runtime = "https://script.google.com/static/macros/client/js/2047141887-warden_bin_i18n_warden.js";
+		expect(websiteSite(runtime)).toBe("script.google.com");
+		expect(isPlatformOwnUrl(runtime)).toBe(true);
+		expect(isPlatformOwnUrl("https://script.google.com/static/macros/client/css/2208734863-mae_html_css_ltr.css")).toBe(true);
+		expect(isPlatformOwnUrl("https://docs.google.com/static/forms/client/js/1234-formviewer_prod.js")).toBe(true);
+		expect(isPlatformOwnUrl("https://drive.google.com/_/drive_fe/_/js/k=x")).toBe(true);
+		expect(isPlatformOwnUrl("https://sites.google.com/_/atari/_/js/k=y")).toBe(true);
+		expect(isPlatformOwnUrl("https://script.google.com/")).toBe(true);
+		// A tenant's pages and files stay its own, also a path merely containing the platform's prefix.
+		expect(isPlatformOwnUrl("https://script.google.com/macros/s/AKfy/exec")).toBe(false);
+		expect(isPlatformOwnUrl("https://script.google.com/macros/s/static/exec")).toBe(false);
+		expect(isPlatformOwnUrl("https://sites.google.com/view/static/kit.js")).toBe(false);
+		expect(isPlatformOwnUrl("https://storage.googleapis.com/static/kit.js")).toBe(false);
+		expect(isPlatformOwnUrl("https://storage.googleapis.com/_/kit.js")).toBe(false);
+		// A host without path tenants is its own site: its files are judged elsewhere.
+		expect(isPlatformOwnUrl("https://kit.pages.dev/static/kit.js")).toBe(false);
+		expect(isPlatformOwnUrl("https://kit-test.com/static/js/app.js")).toBe(false);
 	});
 
 	test("Docs, Drive and Apps Script documents are told apart by their IDs", () => {
