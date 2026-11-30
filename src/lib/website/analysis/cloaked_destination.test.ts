@@ -88,6 +88,7 @@ async function analyze(id: bigint, answers: { first: Flow; retries?: Partial<Rec
 		getInfo: async () => ({ ip_rdaps: [] }),
 		analysisClient: model(),
 		domainRegistration: async () => undefined,
+		brandAffiliation: async () => undefined,
 		timestampEvidence: async () => undefined,
 		browserBackoffMs: [1],
 		visitSite: scriptedSiteVisit((options) => {

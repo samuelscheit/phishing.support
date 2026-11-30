@@ -144,7 +144,30 @@ export type VisitDataSent = {
 	fields: CanaryField[];
 	/** Sent to the page's own site, rather than to a bot, a webhook, or another host. */
 	sameSite: boolean;
+	/** Set when the other host was found to belong to the brand the page shows: its endpoint, not the kit's data drop. */
+	brandOwned?: BrandOwnership;
 };
+
+/**
+ * What makes a host a brand's own, beyond what a page claims: the brand's
+ * official site links to it, or both are served from one dedicated address,
+ * present one publicly trusted certificate, or are registered to one
+ * disclosed organization at one registrar. A redirect to the brand or files
+ * loaded from it prove nothing: kits do both.
+ */
+export type BrandAffiliation = {
+	signal: "same_site" | "backlink" | "shared_address" | "shared_certificate" | "same_registrant";
+	/** The fact, as a sentence's predicate: "https://dialogpay.com/ links to it (https://dialogpay.net/register)". */
+	evidence: string;
+};
+
+/** A host found to be a brand's own, and why. */
+export type BrandOwnership = BrandAffiliation & { brand: string; officialUrl: string };
+
+/** Why a host is a brand's own, as a clause: "dialogpay.net is DialogPay's own domain: https://dialogpay.com/ links to it (…)". */
+export function brandOwnSiteReason(ownership: BrandOwnership, host: string): string {
+	return `${host} is ${ownership.brand}'s own domain: ${ownership.evidence}`;
+}
 
 /** The visit as the case keeps it: what the agent did, and every request that carried synthetic values. */
 export type WebsiteVisitRecord = {
@@ -443,6 +466,11 @@ export type WebsiteSiteClassification = {
 	clipboardWrite?: { documentUrl: string; sha256: string };
 	/** Why the classifier's phishing or malware claim was not corroborated by the captured page. */
 	rejectedClaim?: string;
+	/**
+	 * Set for `benign` when the classifier took the page for phishing that
+	 * imitates a brand, but the page's domain was found to be that brand's own.
+	 */
+	brandOwnSite?: BrandOwnership;
 };
 
 /** The verdict of a hop's site: every hop of one site shares it, and a site that showed no page has insufficient evidence. */

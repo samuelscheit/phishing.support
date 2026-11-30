@@ -17,7 +17,7 @@ import { taskAgentVisit, type VisitAgent } from "../site_visit/agent";
 import { visitSite } from "../website/archive/visit_site";
 import { WebsiteCaptureFailedError, WebsiteHostOfflineError } from "../website/archive/errors";
 import type { WebsiteArchiveResult } from "../website/archive/types";
-import type { WebsiteSiteClassification } from "../website/types";
+import { brandOwnSiteReason, type WebsiteSiteClassification } from "../website/types";
 import { capturedArchiveHop, isReportable } from "../website/info/report_hops";
 import { isSameWebsite } from "../website/info/site";
 import { htmlFingerprints, pageFingerprints, sharedPageFingerprints, type PageFingerprints } from "../website/page_fingerprint";
@@ -290,7 +290,8 @@ function browserMatches(archive: WebsiteArchiveResult, targetUrl: string, refere
 
 async function defaultClassify({ submissionId, archive }: { submissionId: bigint; archive: WebsiteArchiveResult }) {
 	const { classification } = await classifyCapturedPage(submissionId, capturedArchiveHop(archive), archive, {}, undefined);
-	return { finding: classification.finding, ...(classification.rejectedClaim ? { reason: classification.rejectedClaim } : {}) };
+	const reason = classification.rejectedClaim ?? (classification.brandOwnSite && brandOwnSiteReason(classification.brandOwnSite, archive.hostname));
+	return { finding: classification.finding, ...(reason ? { reason } : {}) };
 }
 
 /**

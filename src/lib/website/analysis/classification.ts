@@ -399,7 +399,7 @@ export function buildWebsiteReportEvidence(
 					? `${hop.url}, where our visit entered a synthetic ${canaryFieldList(hop.visitorStep.submitted)} and submitted`
 					: hop.url)).join(", then ")}.`
 			: undefined,
-		...(capture.dataDrops ?? []).map((drop) => `In our visit with synthetic data, the site sent the entered ${canaryFieldList(drop.fields)} to ${drop.url.slice(0, 300)} (${drop.method}).`),
+		...(capture.dataDrops ?? []).map((drop) => `In our visit with synthetic data, the site sent the entered ${canaryFieldList(drop.fields)} to ${drop.url.slice(0, 300)} (${drop.method})${drop.brandOwned ? `, a host of ${drop.brandOwned.brand} itself, not of the site's operator: ${drop.brandOwned.evidence}` : ""}.`),
 		...(frame ? hiddenFrameStatements(frame) : []),
 		...(download ? offeredDownloadStatements(download) : []),
 		// A malware page's quote is the command or code itself; a command is quoted with its operators spelled out.

@@ -95,6 +95,7 @@ async function analyze(id: bigint, routes: { first: { egress: FabricEgress; show
 		getInfo: async () => ({ ip_rdaps: [] }),
 		analysisClient: model(prompts, inputs),
 		domainRegistration: async () => undefined,
+		brandAffiliation: async () => undefined,
 		timestampEvidence: async () => undefined,
 		browserBackoffMs: [1],
 		visitSite: scriptedSiteVisit((options) => {
