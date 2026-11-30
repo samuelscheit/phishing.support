@@ -98,11 +98,12 @@ export function isPublicKitHost(hostname: string, popular?: PopularDomains): boo
 
 /**
  * Whether a captured fingerprint can plausibly be the kit's own code: a script
- * or hidden frame (never a stylesheet), not a library by its path, and not
+ * or hidden frame (never a stylesheet), not third-party code (a framework or
+ * bundler chunk by its bytes or build name, a library by its path), and not
  * served from a public/popular/CDN host.
  */
 export function isDistinctiveKitCandidate(fingerprint: KitFingerprint, popular?: PopularDomains): boolean {
-	if (fingerprint.kind === "stylesheet") return false;
+	if (fingerprint.kind === "stylesheet" || fingerprint.thirdParty) return false;
 	const url = new URL(fingerprint.url);
 	return !LIBRARY_PATH.test(url.pathname) && !isPublicKitHost(url.hostname, popular);
 }

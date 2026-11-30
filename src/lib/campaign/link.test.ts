@@ -232,6 +232,55 @@ describe("campaign grouping on record", () => {
 		expect(summary).toMatchObject({ memberCount: 3, linkingIndicators: { operator_server: 1, kit_fingerprint: 1 } });
 	});
 
+	test("Next.js sites sharing only the framework's chunks are no campaign; a kit chunk they share still links (production campaign 381039176285426289)", async () => {
+		const FRAMEWORK = "33dc89018fe5aed90ddd9f9615cba7412569abfad7d4995d81001e532aac79c9";
+		const TURBOPACK_RUNTIME = "8".repeat(64);
+		const APP = "9".repeat(64);
+		const REACT_RENAMED = "a".repeat(64);
+		const next = (host: string, own: string, extra: WebsiteKitResource[] = []) => [
+			resource(`https://${host}/_next/static/chunks/framework-a070cbfff3c750c5.js`, FRAMEWORK, "application/javascript", 129_980),
+			resource(`https://${host}/_next/static/chunks/turbopack-80da49f704d6686a.js`, TURBOPACK_RUNTIME, "application/javascript", 9_945),
+			resource(`https://${host}/v2/assets/_next/static/chunks/pages/_app-b110beaf8232503c.js`, APP, "application/javascript", 4_210),
+			// The same React bytes under a name no build tool gives them: told by the content the capture read.
+			{ ...resource(`https://${host}/static/app-shell.js`, REACT_RENAMED, "application/javascript", 129_980), thirdParty: "react, react-dom, scheduler" },
+			resource(`https://${host}/_next/static/chunks/pages/index-${own.slice(0, 16)}.js`, own),
+			...extra,
+		];
+		const backend = (hostname: string): ExfiltrationBackend => ({ ...botBackend("1"), kind: "domain", key: `domain:${hostname}`, telegram: undefined, hostname, endpointUrl: `https://${hostname}/api` });
+		const sites = {
+			hashkifa: { submission: website(1n, "hashkifa-cloudflare.pages.dev", next("hashkifa-cloudflare.pages.dev", "b".repeat(64))), backends: [backend("hashkifa.com")] },
+			dialogpay: { submission: website(2n, "dialogpay.net", next("dialogpay.net", "c".repeat(64))), backends: [backend("dialog-pay.com")] },
+			dialogpayAgain: { submission: { ...website(3n, "dialogpay.net", next("dialogpay.net", "c".repeat(64))), dedupeKey: "dialogpay.net/again" }, backends: [backend("dialog-pay.com")] },
+			indemnity: { submission: website(4n, "indemnity-insurance.pages.dev", next("indemnity-insurance.pages.dev", "d".repeat(64))), backends: [backend("zealousvoice.com")] },
+			address: { submission: website(5n, "45.10.21.116", next("45.10.21.116", "e".repeat(64))), backends: [backend("collector-test.example")] },
+			// One kit's two deployments: besides the framework they share the kit's own page chunk.
+			kitOne: { submission: website(6n, "kit-one-test.com", next("kit-one-test.com", KIT)) },
+			kitTwo: { submission: website(7n, "kit-two-test.net", next("kit-two-test.net", KIT)) },
+		};
+		await store(...Object.values(sites).map((site) => site.submission));
+		const dependencies = fixtures(sites);
+		for (const id of [1n, 2n, 3n, 4n, 5n, 6n, 7n]) await link(id, dependencies);
+
+		const campaigns = await Promise.all([1n, 2n, 3n, 4n, 5n, 6n, 7n].map((id) => campaignOfCase(id)));
+		// The two cases of dialogpay.net are one site's; every other Next.js site is a campaign of its own.
+		expect(campaigns[1]).toBe(campaigns[2]!);
+		expect(new Set([campaigns[0], campaigns[1], campaigns[3], campaigns[4], campaigns[5]]).size).toBe(5);
+		expect(campaigns[6]).toBe(campaigns[5]!);
+		expect((await CampaignRepository.listMembers(campaigns[5]!)).map((member) => member.url)).toEqual(["https://kit-one-test.com/", "https://kit-two-test.net/"]);
+
+		const files = (await extractIndicators(memberOf(1n), dependencies)).filter(({ kind }) => kind === "kit_fingerprint").map(({ value, links, evidence }) => ({ value, links, library: evidence.library }));
+		expect(files).toEqual(expect.arrayContaining([
+			{ value: FRAMEWORK, links: false, library: "Next.js framework chunk" },
+			{ value: REACT_RENAMED, links: false, library: "react, react-dom, scheduler" },
+			{ value: TURBOPACK_RUNTIME, links: false, library: "Next.js turbopack chunk" },
+			{ value: APP, links: false, library: "Next.js pages/_app chunk" },
+			{ value: "b".repeat(64), links: true, library: undefined },
+		]));
+		// The server address is recorded but links nothing; an address has no registrable domain.
+		const address = await extractIndicators(memberOf(5n), dependencies);
+		expect(address.filter(({ links }) => links).map(({ kind, value }) => `${kind}:${value}`)).toEqual(["operator_server:host:collector-test.example", `kit_fingerprint:${"e".repeat(64)}`]);
+	});
+
 	test("sites whose only link is the kit's page body, under many domains and with differing <head>s, form one campaign; another page does not join", async () => {
 		// Production: 161 Vietnamese "TikTok coin" sites behind Cloudflare, with no backend, payment receiver or kit file captured, were 161 campaigns of one.
 		const hosts = ["napxu.saobangmedia.shop", "napxu.trungdungmedia.sbs", "deposit-dawn-hood.trycloudflare.com", "other-kit-test.com"];

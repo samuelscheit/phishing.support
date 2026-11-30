@@ -88,6 +88,15 @@ describe("distinctiveKitFiles", () => {
 		expect(files.map((file) => file.url)).toEqual([own.url]);
 	});
 
+	test("excludes a site's framework and bundler chunks, by name or by the content its capture read: the same bytes on every app built alike", async () => {
+		const framework = script("https://indemnity-insurance.pages.dev/_next/static/chunks/framework-a070cbfff3c750c5.js", "framework");
+		const runtime = script("https://kit-test.com/_next/static/chunks/turbopack-80da49f704d6686a.js", "runtime");
+		const renamed = { ...script("https://kit-test.com/static/app-shell.js", "react"), thirdParty: "react, react-dom, scheduler" };
+		const own = script("https://kit-test.com/_next/static/chunks/pages/index-5964dacf692a3075.js", "own");
+		const files = await distinctiveKitFiles({ kitResources: [framework, runtime, renamed, own] }, 1n, { isShared: noShared, loadPopularDomains: noPopular });
+		expect(files.map((file) => file.url)).toEqual([own.url]);
+	});
+
 	test("isPublicKitHost and isDistinctiveKitCandidate agree on stylesheets, library paths and hosts", () => {
 		expect(isPublicKitHost("www.gstatic.com")).toBe(true);
 		expect(isPublicKitHost("storage.googleapis.com")).toBe(false);
