@@ -2,16 +2,17 @@ import { reportSubjectOf } from "../abuse/case_report_subject";
 import { AbuseRepository } from "../abuse/repository";
 import type { AbuseReport, AbuseTarget } from "../abuse/schema";
 import { checkSite, type SiteCheckDependencies, type SiteCheckResult } from "./check";
-import { isUp, takedownOf } from "./layer";
+import { isUp, persistentlyUnreachable, takedownOf } from "./layer";
 import { listSiteChecksForTargets } from "./repository";
+import type { SiteCheck } from "./schema";
 
-/** A site whose case reported where it sends stolen data: its report and the URL that is visited. */
-export type ReportedSite = { reportId: bigint; url: string };
+/** A reported site: its report, its target and the URL that is visited. */
+export type ReportedSite = { reportId: bigint; targetId: bigint; url: string };
 
 /**
  * The hosts that receive the case's stolen data, when every one of them is
- * down by its own checks (`takedownOf`: a single `unreachable` is not
- * enough); undefined when one is still up, was never checked, or is a
+ * down by its own checks (`takedownOf`: not answering counts only once it
+ * lasts); undefined when one is still up, was never checked, or is a
  * service account (a Telegram bot or Discord webhook, which no check can
  * see), or when the case reported no backend. Only the case's own report
  * (no idempotency key) has backends: a linked report is one itself.
@@ -33,17 +34,28 @@ async function deadBackends(report: Pick<AbuseReport, "idempotencyKey" | "submis
 	return down ? [...new Set(backends.map(({ target }) => target.normalizedTarget))] : undefined;
 }
 
+/** `unreachable` that, after the target's earlier checks since its report, has lasted long enough to be a takedown. */
+function lastingOutage(result: SiteCheckResult, earlier: readonly SiteCheck[], reportedAt: Date): SiteCheckResult {
+	const run = [...earlier.filter((check) => check.checkedAt >= reportedAt), result];
+	if (result.state !== "unreachable" || !persistentlyUnreachable(run)) return result;
+	const since = run[run.findLastIndex((check) => check.state !== "unreachable" && check.state !== "persistently_unreachable") + 1]!.checkedAt;
+	return { ...result, state: "persistently_unreachable", detail: [result.detail, `Not answering on every check since ${since.toISOString()}.`].filter(Boolean).join(" ") };
+}
+
 /**
- * Check a reported site (`checkSite`), and when it answers, whether the
- * hosts it sends stolen data to are all down (`deadBackends`): the page
- * left then harvests nothing, which is `backend_down`. Liveness records
- * this, and escalation verifies with it, so both agree on a takedown.
+ * Check a reported site (`checkSite`) and read the visit against what is
+ * known of it: a site not answering for days on end is
+ * `persistently_unreachable` (`persistentlyUnreachable`, from its own
+ * earlier checks); a site that answers while every host it sends stolen
+ * data to is down (`deadBackends`) is `backend_down`, the page left
+ * harvesting nothing. Liveness records this, and escalation verifies with
+ * it, so both agree on a takedown.
  */
-export async function checkSiteAndBackends(site: ReportedSite, dependencies: SiteCheckDependencies = {}): Promise<SiteCheckResult> {
-	const result = await checkSite(site.url, dependencies);
-	if (!isUp(result.state)) return result;
-	const report = await AbuseRepository.getReport(site.reportId);
-	const dead = report ? await deadBackends(report) : undefined;
+export async function checkReportedSite(site: ReportedSite, dependencies: SiteCheckDependencies = {}): Promise<SiteCheckResult> {
+	const [result, report, earlier] = await Promise.all([checkSite(site.url, dependencies), AbuseRepository.getReport(site.reportId), listSiteChecksForTargets([site.targetId])]);
+	if (!report) return result;
+	if (!isUp(result.state)) return lastingOutage(result, earlier, report.createdAt);
+	const dead = await deadBackends(report);
 	if (!dead) return result;
 	return { ...result, state: "backend_down", detail: [result.detail, `Every host the site sends stolen data to is down: ${dead.join(", ")}.`].filter(Boolean).join(" ") };
 }

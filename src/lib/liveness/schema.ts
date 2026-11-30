@@ -17,6 +17,10 @@ import type { SiteHosting } from "./hosting";
  * - `unreachable`: no HTTP answer (timeout, refused connection, TLS failure),
  *   or only a bare gateway or server error page (or an empty 5xx).
  *   Servers fail for many reasons; only repeated it counts as down.
+ * - `persistently_unreachable`: `unreachable` once the target's checks show
+ *   it unbroken long enough to be a takedown (`persistentlyUnreachable`).
+ *   Derived by `checkReportedSite` from the target's earlier checks, never by
+ *   a visit alone.
  * - `removed`: the host deleted the site: its CNAME target or platform tenant
  *   is gone (NXDOMAIN), a platform's or bare server's not-found page answers
  *   (by its content, never its status), or an empty 404, 410 or 451.
@@ -25,7 +29,7 @@ import type { SiteHosting } from "./hosting";
  * - `backend_down`: the site answers, but every host it sends stolen data to
  *   (its exfiltration backends and data drops, each reported and checked on
  *   its own) is down: the kit is a shell that can no longer harvest. Derived
- *   by `checkSiteAndBackends`, never by a visit alone.
+ *   by `checkReportedSite`, never by a visit alone.
  * - `parked`: a parking or for-sale page replaced the site.
  * - `domain_suspended`: the registry or registrar put the domain on hold.
  * - `domain_gone`: the domain no longer resolves (NXDOMAIN).
@@ -34,6 +38,7 @@ export const siteCheckStates = [
 	"online",
 	"redirected",
 	"unreachable",
+	"persistently_unreachable",
 	"removed",
 	"host_suspended",
 	"cdn_blocked",
@@ -51,12 +56,14 @@ export type SiteCheckState = (typeof siteCheckStates)[number];
  * `cdn_blocked` is the CDN's own interstitial, served by the CDN in front of
  * the origin and identified by its `cf-ray` header and its page, so it is
  * the CDN acting, not the kit; `backend_down` means the hosts that received
- * the stolen data were taken down, so the page left harvests nothing.
+ * the stolen data were taken down, so the page left harvests nothing;
+ * `persistently_unreachable` is a site that has not answered for days on
+ * end, which no outage or cloaking that still wants victims lasts.
  * `removed` and `parked` are left out: a payload host shows a browser's
  * visit a not-found or parking page while it serves its command-line
  * downloaders.
  */
-export const TAKEN_DOWN_STATES: readonly SiteCheckState[] = ["domain_suspended", "domain_gone", "host_suspended", "cdn_blocked", "backend_down"];
+export const TAKEN_DOWN_STATES: readonly SiteCheckState[] = ["domain_suspended", "domain_gone", "host_suspended", "cdn_blocked", "backend_down", "persistently_unreachable"];
 
 /** One liveness check of a reported site, kept forever as the takedown record of its target. */
 export const siteChecks = sqliteTable(

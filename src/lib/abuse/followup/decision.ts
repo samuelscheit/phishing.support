@@ -89,7 +89,7 @@ export async function followUpProviderDecision(
 
 	// Our own look at the site, before anyone is contradicted: a site the registry or host took down needs no answer.
 	const tools = { ...dependencies.tools, ...(dependencies.signal ? { signal: dependencies.signal } : {}) };
-	const liveness = await checkReportedSites(target, tools);
+	const liveness = await checkReportedSites(route, target, tools);
 	if (takedownConfirmed(liveness)) {
 		const reason = `The provider's decision is confirmed by our own check: ${liveness.map((check) => `${check.url} is ${check.state} (${check.detail})`).join("; ")}.`;
 		if (dependencies.dryRun) {

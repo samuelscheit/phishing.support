@@ -80,6 +80,7 @@ export const SITE_STATE_LABEL: Record<SiteCheckState, string> = {
 	online: "Online",
 	redirected: "Redirects elsewhere",
 	unreachable: "Not answering",
+	persistently_unreachable: "Not answering for days",
 	removed: "Page removed",
 	host_suspended: "Suspended by host",
 	cdn_blocked: "Behind CDN warning",
