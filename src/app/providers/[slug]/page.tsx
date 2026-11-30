@@ -8,6 +8,7 @@ import { RouteTimeline } from "@/components/reports/RouteTimeline";
 import { Funnel, OutcomeBar, OutcomeLegend, StripPlot } from "@/components/provider_stats/charts";
 import { formatMinutes, formatPercent, ROLE_LABEL, ROLE_MEASURE, SITE_STATE_LABEL, VERDICT_BADGE, VERDICT_LABEL } from "@/components/provider_stats/labels";
 import { Figure, PageShell, Pagination } from "@/components/provider_stats/PageShell";
+import { reportHref } from "@/lib/abuse/report_href";
 import { LOW_DATA_THRESHOLD, percent, routeTakedownOf, type ProviderStats } from "@/lib/provider_stats/aggregate";
 import type { ProviderRole } from "@/lib/provider_stats/role";
 import { getProviderPage, isProviderSlug, pageOf, type ProviderRouteDetail } from "@/lib/provider_stats/views";
@@ -69,10 +70,6 @@ function RoleBlock({ stats }: { stats: ProviderStats }) {
 	);
 }
 
-function caseHref(detail: ProviderRouteDetail): string {
-	return detail.record.submissionId ? `/submissions/${detail.record.submissionId}` : `/reports/${detail.record.reportId}`;
-}
-
 function RouteEntry({ detail }: { detail: ProviderRouteDetail }) {
 	const { record, report, route } = detail;
 	const takedown = routeTakedownOf(record);
@@ -92,7 +89,7 @@ function RouteEntry({ detail }: { detail: ProviderRouteDetail }) {
 					<span className="text-xs text-muted-foreground group-open:hidden">{plural(record.outcome.inbound + record.outcome.outbound, "message", "messages")} <span aria-hidden>▾</span></span>
 				</summary>
 				<div className="space-y-3 border-t p-4">
-					<Link href={caseHref(detail)} className="text-sm text-primary hover:underline">Open the whole case →</Link>
+					<Link href={reportHref(detail.record)} className="text-sm text-primary hover:underline">Open the whole case →</Link>
 					<RouteTimeline route={route} report={report} />
 				</div>
 			</details>

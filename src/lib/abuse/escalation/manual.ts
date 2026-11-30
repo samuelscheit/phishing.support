@@ -4,6 +4,7 @@ import { nextPerTarget } from "../../submissions/report_view";
 import { asRecord } from "../../util/values";
 import { checkCaseAvailability } from "../approval/case_availability";
 import { OperatorActionError } from "../approval/drafted_mail";
+import { reportHref } from "../report_href";
 import { AbuseRepository } from "../repository";
 import type { AbuseEvent } from "../schema";
 import { RETRACTION_MANUAL_EVENT } from "../retraction/events";
@@ -26,7 +27,8 @@ export type OpenEscalationStep = {
 	reportId: string;
 	target: string;
 	at: string;
-	caseHref?: string;
+	/** The case page, or the report's own page for a report without a case (`reportHref`). */
+	caseHref: string;
 	formUrl?: string;
 	registrar?: string;
 	/** The provider a retraction goes to, and its address on record. */
@@ -81,7 +83,7 @@ export async function openEscalationSteps(): Promise<OpenEscalationStep[]> {
 			reportId: report.id.toString(),
 			target: target?.normalizedTarget ?? "",
 			at: event.createdAt.toISOString(),
-			...(report.submissionId ? { caseHref: `/submissions/${report.submissionId.toString()}` } : {}),
+			caseHref: reportHref({ reportId: report.id, submissionId: report.submissionId }),
 			...step,
 		});
 	}
@@ -96,7 +98,8 @@ export type UpcomingEscalationStep = Pick<PlannedEscalationStep, "key" | "step" 
 	target: string;
 	/** The provider a route's step is about; none for a step of the whole site. */
 	provider?: string;
-	caseHref?: string;
+	/** The case page, or the report's own page for a report without a case (`reportHref`). */
+	caseHref: string;
 };
 
 /**
@@ -123,7 +126,7 @@ export async function upcomingEscalationSteps(now = new Date()): Promise<Upcomin
 			...(step.heldUntil ? { heldUntil: step.heldUntil.toISOString() } : {}),
 			target: step.target,
 			...(provider ? { provider } : {}),
-			...(report.submissionId ? { caseHref: `/submissions/${report.submissionId.toString()}` } : {}),
+			caseHref: reportHref({ reportId: report.id, submissionId: report.submissionId }),
 		}));
 	});
 	return upcoming.sort((a, b) => a.at.localeCompare(b.at));

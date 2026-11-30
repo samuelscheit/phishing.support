@@ -1,12 +1,13 @@
 "use client";
 
-import { Clock, ExternalLink, Send, SkipForward } from "lucide-react";
+import { useState } from "react";
+import { ChevronRight, Clock, ExternalLink, Send, SkipForward } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import type { UpcomingEscalationStep } from "@/lib/abuse/escalation/manual";
-import { untilText } from "@/lib/submissions/report_view";
+import { groupUpcomingSteps, upcomingWindow } from "@/lib/abuse/escalation/step_groups";
 import { cn } from "@/lib/util/cn";
 import { formatUtcDateTime } from "@/lib/util/date_time";
 import { ErrorLine, useOperatorAction } from "../DraftedMail";
@@ -31,43 +32,130 @@ function what(step: UpcomingEscalationStep): string {
 	}
 }
 
-function StepRow({ step, now }: { step: UpcomingEscalationStep; now: string }) {
-	const { busy, error, run } = useOperatorAction();
-	const url = `/api/operator/escalation-plan/${step.targetId}`;
+const stepId = (step: UpcomingEscalationStep) => `${step.targetId}:${step.key}`;
+
+function StepTime({ step, now }: { step: UpcomingEscalationStep; now: string }) {
 	return (
-		<li className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-start sm:justify-between">
+		<span title={formatUtcDateTime(step.at)} className={cn("inline-flex items-center gap-1 text-xs tabular-nums", step.due ? "text-amber-700" : "text-muted-foreground")}>
+			<Clock className="h-3 w-3" aria-hidden />
+			{upcomingWindow(step, now)}{step.advanced ? " · brought forward" : ""}
+		</span>
+	);
+}
+
+/** Send now and Skip for one step or a whole group: each step is taken or refused on its own (`operatorBatch`). */
+function StepActions({ steps, action, scope }: { steps: UpcomingEscalationStep[]; action: ReturnType<typeof useOperatorAction>; scope?: string }) {
+	const body = (kind: "send_now" | "skip") => ({ action: kind, steps: steps.map((step) => ({ targetId: step.targetId, step: step.key })) });
+	return (
+		<span className="flex gap-2">
+			{/* Due: it goes out with the escalation's next run already, as the backend says when asked. */}
+			<Button size="sm" variant="outline" disabled={action.busy || steps.every((step) => step.due)} onClick={() => action.run("/api/operator/escalation-plan", body("send_now"))}><Send />Send now{scope}</Button>
+			<Button size="sm" variant="ghost" disabled={action.busy} onClick={() => action.run("/api/operator/escalation-plan", body("skip"))}><SkipForward />Skip{scope}</Button>
+		</span>
+	);
+}
+
+function CaseLink({ href }: { href: string }) {
+	return <a href={href} className="inline-flex items-center gap-1 text-xs text-primary underline-offset-4 hover:underline"><ExternalLink className="h-3 w-3" />Case</a>;
+}
+
+function HoldNote({ step }: { step: UpcomingEscalationStep }) {
+	return step.heldUntil ? <p className="text-xs text-muted-foreground">On hold until {formatUtcDateTime(step.heldUntil)}: the last check did not find the reported content.</p> : null;
+}
+
+/** One step alone: what it does, for which site, when, and its actions; its text lines up with the groups' beside their chevron. */
+function StepRow({ step, now }: { step: UpcomingEscalationStep; now: string }) {
+	const action = useOperatorAction();
+	return (
+		<li className="flex flex-col gap-2 py-3 pl-10 pr-4 sm:flex-row sm:items-start sm:justify-between">
 			<div className="min-w-0 space-y-1">
 				<div className="flex flex-wrap items-center gap-2 text-sm">
 					<span className="font-medium">{STEP_LABEL[step.step]}</span>
 					<span className="text-muted-foreground">{step.provider ?? "whole site"}</span>
 					<Badge variant="secondary" className="max-w-full truncate font-mono">{step.target}</Badge>
-					{step.caseHref ? <a href={step.caseHref} className="inline-flex items-center gap-1 text-xs text-primary underline-offset-4 hover:underline"><ExternalLink className="h-3 w-3" />Case</a> : null}
+					<CaseLink href={step.caseHref} />
 				</div>
 				<p className="break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{what(step)}</p>
-				{step.heldUntil ? <p className="text-xs text-muted-foreground">On hold until {formatUtcDateTime(step.heldUntil)}: the last check did not find the reported content.</p> : null}
-				<ErrorLine error={error} />
+				<HoldNote step={step} />
+				<ErrorLine error={action.error} />
 			</div>
 			<div className="flex shrink-0 flex-wrap items-center gap-2 sm:justify-end">
-				<span title={formatUtcDateTime(step.at)} className={cn("inline-flex items-center gap-1 text-xs tabular-nums", step.due ? "text-amber-700" : "text-muted-foreground")}>
-					<Clock className="h-3 w-3" aria-hidden />
-					{step.due ? "due" : untilText(step.at, now)}{step.advanced ? " · brought forward" : ""}
-				</span>
-				<span className="flex gap-2">
-					{/* Due: it goes out with the escalation's next run already, as the backend says when asked. */}
-					<Button size="sm" variant="outline" disabled={busy || step.due} onClick={() => run(url, { step: step.key, action: "send_now" })}><Send />Send now</Button>
-					<Button size="sm" variant="ghost" disabled={busy} onClick={() => run(url, { step: step.key, action: "skip" })}><SkipForward />Skip</Button>
-				</span>
+				<StepTime step={step} now={now} />
+				<StepActions steps={[step]} action={action} />
+			</div>
+		</li>
+	);
+}
+
+/** A site's row inside a group: the kind, recipient and window are the group's. */
+function GroupMember({ step, now, refusal }: { step: UpcomingEscalationStep; now: string; refusal?: string }) {
+	const action = useOperatorAction();
+	return (
+		<li className="flex flex-col gap-1.5 py-2 pl-10 pr-4 sm:flex-row sm:items-center sm:justify-between">
+			<div className="min-w-0 space-y-1">
+				<div className="flex flex-wrap items-center gap-2">
+					<Badge variant="secondary" className="max-w-full truncate font-mono">{step.target}</Badge>
+					<CaseLink href={step.caseHref} />
+				</div>
+				<HoldNote step={step} />
+				<ErrorLine error={action.error ?? refusal} />
+			</div>
+			<div className="flex shrink-0 flex-wrap items-center gap-2 sm:justify-end">
+				{step.advanced || step.heldUntil ? <StepTime step={step} now={now} /> : null}
+				<StepActions steps={[step]} action={action} />
 			</div>
 		</li>
 	);
 }
 
 /**
+ * Steps of one kind to one recipient in one window, as one row: the
+ * follow-ups of many sites at one registrar's mailbox. Send now and Skip act
+ * on all of them; the row opens to each site, its case and its own actions.
+ */
+function GroupRow({ steps, now }: { steps: UpcomingEscalationStep[]; now: string }) {
+	const action = useOperatorAction();
+	const [open, setOpen] = useState(false);
+	const [first] = steps as [UpcomingEscalationStep];
+	const expanded = open || action.failures.size > 0;
+	return (
+		<li>
+			<div className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-start sm:justify-between">
+				<button type="button" aria-expanded={expanded} onClick={() => setOpen(!expanded)} className="group flex min-w-0 items-start gap-2 text-left">
+					<ChevronRight aria-hidden className={cn("mt-0.5 h-4 w-4 shrink-0 text-muted-foreground transition-transform", expanded && "rotate-90")} />
+					<span className="min-w-0 space-y-1">
+						<span className="flex flex-wrap items-center gap-2 text-sm">
+							<span className="font-medium">{STEP_LABEL[first.step]}</span>
+							<span className="text-muted-foreground">{first.provider ?? "whole site"}</span>
+							<Badge variant="outline" className="tabular-nums group-hover:bg-muted">{steps.length} sites</Badge>
+						</span>
+						<span className="block break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{what(first)}</span>
+					</span>
+				</button>
+				<div className="flex shrink-0 flex-wrap items-center gap-2 pl-6 sm:justify-end sm:pl-0">
+					<StepTime step={{ ...first, advanced: false }} now={now} />
+					<StepActions steps={steps} action={action} scope={` (${steps.length})`} />
+				</div>
+			</div>
+			{action.error ? <div className="px-4 pb-2 pl-10"><ErrorLine error={action.error} /></div> : null}
+			{expanded ? (
+				<ul className="divide-y border-t bg-muted/30">
+					{steps.map((step) => <GroupMember key={stepId(step)} step={step} now={now} refusal={action.failures.get(stepId(step))} />)}
+				</ul>
+			) : null}
+		</li>
+	);
+}
+
+/**
  * The next escalation step of every route and site still on a ladder,
- * soonest first. Send now takes it right away (after the check that the site
- * still serves the reported content); Skip leaves it out and moves on.
+ * soonest first, the steps of one kind to one recipient in one window
+ * grouped (`groupUpcomingSteps`). Send now takes them right away (after the
+ * check that the site still serves the reported content); Skip leaves them
+ * out and moves on.
  */
 export function UpcomingSteps({ steps, now }: { steps: UpcomingEscalationStep[]; now: string }) {
+	const groups = groupUpcomingSteps(steps, now);
 	return (
 		<section className="space-y-3">
 			<div className="space-y-1">
@@ -75,7 +163,11 @@ export function UpcomingSteps({ steps, now }: { steps: UpcomingEscalationStep[];
 				<p className="text-sm text-muted-foreground">Each goes out on its own when due, if a check then finds the site still serving the reported content.</p>
 			</div>
 			<Card className="overflow-hidden p-0">
-				<ul className="divide-y">{steps.map((step) => <StepRow key={`${step.targetId}:${step.key}`} step={step} now={now} />)}</ul>
+				<ul className="divide-y">
+					{groups.map((group) => (group.steps.length === 1
+						? <StepRow key={group.key} step={group.steps[0]!} now={now} />
+						: <GroupRow key={group.key} steps={group.steps} now={now} />))}
+				</ul>
 			</Card>
 		</section>
 	);

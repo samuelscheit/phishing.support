@@ -46,6 +46,9 @@ const reportPayload = {
 	legalBrandUrl: "https://brand.example.com/",
 };
 
+/** The report payload about another host: the public API files one report per host while it is open. */
+const aboutHost = (host: string) => ({ targets: [host], observedUrls: [{ target: host, urls: [`https://login.${host}/collect`] }] });
+
 async function createPublicReport(overrides: Record<string, unknown> = {}) {
 	const request = await validateAbuseReportRequest({ ...reportPayload, ...overrides });
 	return AbuseRepository.createReport({
@@ -188,13 +191,13 @@ describe("abuse persistence boundary", () => {
 		const unattributed = await createReportRoute(new NextRequest("http://test.local/api/abuse/reports", {
 			method: "POST",
 			headers: { "content-type": "application/json", "user-agent": "Hermes-Phishing-Reporter/0.1" },
-			body: JSON.stringify({ ...withoutReporter, idempotencyKey: "hermes-20261020T121945Z-316fb2b3d923" }),
+			body: JSON.stringify({ ...withoutReporter, ...aboutHost("example.net"), idempotencyKey: "hermes-20261020T121945Z-316fb2b3d923" }),
 		}));
 		expect(unattributed.status).toBe(202);
 		const unattributedReport = await AbuseRepository.getReportByTrackingToken((await unattributed.json() as { trackingToken: string }).trackingToken);
 		expect(unattributedReport).toMatchObject({ reporterName: null, reporterContactEmail: null });
 
-		const emailOnly = await createPublicReport({ reporterName: undefined, reporterContactEmail: " Reporter@Example.ORG " });
+		const emailOnly = await createPublicReport({ ...aboutHost("example.org"), reporterName: undefined, reporterContactEmail: " Reporter@Example.ORG " });
 		expect(await AbuseRepository.getReport(emailOnly.reportId)).toMatchObject({ reporterName: null, reporterContactEmail: "reporter@example.org" });
 
 		const malformedEmail = await createReportRoute(new NextRequest("http://test.local/api/abuse/reports", {
