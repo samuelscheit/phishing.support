@@ -19,7 +19,7 @@ const BRAND_PROTECTION_REGISTRARS: Readonly<Record<number, string>> = {
 };
 
 /** A registrant name that hides the owner rather than naming it. */
-const PLACEHOLDER_REGISTRANT = /redact|privacy|private|proxy|withheld|not disclosed|disclosure|data protected|gdpr|whois|masked|on behalf|registrant|n\/a|^none$|^null$|unknown/i;
+const PLACEHOLDER_REGISTRANT = /redact|privacy|private|proxy|withheld|not disclosed|disclosure|protect|anonymi|mask|1337 services|c\/o|statutory|gdpr|whois|on behalf|registrant|n\/a|^none$|^null$|unknown/i;
 
 /**
  * Who holds the domain a page is on, from its registry's and registrar's

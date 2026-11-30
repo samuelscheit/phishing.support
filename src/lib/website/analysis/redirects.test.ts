@@ -101,6 +101,7 @@ function dependencies(archive: ScriptedPage, archiveCalls: SiteVisitOptions[] = 
 		getInfo: async () => ({ ip_rdaps: [] }),
 		analysisClient: phishingModel(),
 		domainRegistration: async () => undefined,
+		brandAffiliation: async () => undefined,
 		// Never reach a real time-stamping authority from a test.
 		timestampEvidence: async () => undefined,
 		// A gated page's direct visit answers with the page itself.

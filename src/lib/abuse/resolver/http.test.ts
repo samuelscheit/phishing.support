@@ -46,7 +46,7 @@ describe("resolver HTTP client", () => {
 					return new Response(null, { status: 302, headers: { location: "http://127.0.0.1/" } });
 				},
 			}),
-		).rejects.toThrow("unsafe RDAP endpoint");
+		).rejects.toThrow("unsafe endpoint");
 		expect(assertedHosts).toEqual(["rdap.example.test"]);
 		expect(requestedUrls).toEqual(["https://rdap.example.test/domain/example.test"]);
 	});

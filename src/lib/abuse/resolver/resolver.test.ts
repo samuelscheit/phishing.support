@@ -559,8 +559,8 @@ describe("abuse resolver", () => {
 		expect(result.routes.map((route) => route.providerRegistryKey)).toEqual(["netcraft"]);
 		// A tenant of Render's platform: only its hosting is asked, never onrender.com's registrar.
 		expect(result.lookupFailures).toEqual([
-			"IP RDAP for 216.24.57.16: Resolver request to rdap.test failed with HTTP 429.",
-			"IP RDAP for 216.24.57.18: Resolver request to rdap.test failed with HTTP 429.",
+			"IP RDAP for 216.24.57.16: Request to rdap.test failed with HTTP 429.",
+			"IP RDAP for 216.24.57.18: Request to rdap.test failed with HTTP 429.",
 		]);
 	});
 

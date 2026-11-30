@@ -61,7 +61,8 @@ export function sameBrand(a: Pick<GuidanceBrand, "name" | "officialUrl"> | undef
  * the public page would show it as the real address and link to it.
  */
 export function campaignBrand(dossier: Pick<Dossier, "sites">): GuidanceBrand | undefined {
-	const used = new Set(dossier.sites.flatMap((site) => [site.host, ...(site.dataDestinations ?? []).map((destination) => destination.url)])
+	// A host verified to be the brand's own (its real API a kit relays to) is the brand's, not the campaign's.
+	const used = new Set(dossier.sites.flatMap((site) => [site.host, ...(site.dataDestinations ?? []).filter((destination) => !destination.brandOwned).map((destination) => destination.url)])
 		.filter((value): value is string => Boolean(value))
 		.map((value) => registrableDomain(value))
 		.filter((domain): domain is string => Boolean(domain)));

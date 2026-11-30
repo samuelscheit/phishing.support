@@ -30,6 +30,8 @@ import { saveVisitEvidence, websiteEvidence } from "../analysis/evidence";
 import { challengeInconclusive, CHALLENGE_RETRY_EGRESS, continuedRevisit } from "./revisit";
 import type { WebsiteAnalysisDependencies, WebsiteCapture } from "../analysis/analysis_types";
 import type { ReporterInstructions } from "../../submissions/instructions";
+import { brandOwnedEndpoints, brandOwnSiteVerdict, checkBrandAffiliation, withBrandOwnership } from "../analysis/brand_affiliation";
+import type { BrandOwnership } from "../types";
 
 /** Every page's kit files, once per hash. */
 function mergedKitResources(...captures: WebsiteCapture[]): WebsiteKitResource[] {
@@ -38,7 +40,11 @@ function mergedKitResources(...captures: WebsiteCapture[]): WebsiteKitResource[]
 }
 
 
-/** The classifier's verdict on one captured page; it reads the page and records its model run with the case, nothing else. */
+/**
+ * The classifier's verdict on one captured page; it reads the page and
+ * records its model run with the case. A phishing verdict on a domain that
+ * turns out to be the imitated brand's own becomes benign.
+ */
 export async function classifyCapturedPage(submissionId: bigint, hop: WebsiteNavigationHop, archive: WebsiteEvidenceArchive, dependencies: WebsiteAnalysisDependencies, analysisInstructions: string | undefined) {
 	// A script, stylesheet or data file shown as text is not a page anyone is lured by; its source names paths, not deceptions.
 	if (!isWebPage(hop.contentType)) {
@@ -56,15 +62,16 @@ export async function classifyCapturedPage(submissionId: bigint, hop: WebsiteNav
 			stream: true,
 		},
 	}, { client: dependencies.analysisClient });
+	const classification = validateWebsiteSiteClassification(result.output_parsed, {
+		text: archive.text.toString("utf-8"),
+		html: archive.html.toString("utf-8"),
+		url: hop.url,
+		...(archive.hiddenFrames ? { hiddenFrames: archive.hiddenFrames } : {}),
+		...(archive.offeredDownload ? { offeredDownload: archive.offeredDownload } : {}),
+		...(archive.clipboardWrites ? { clipboardWrites: archive.clipboardWrites } : {}),
+	});
 	return {
-		classification: validateWebsiteSiteClassification(result.output_parsed, {
-			text: archive.text.toString("utf-8"),
-			html: archive.html.toString("utf-8"),
-			url: hop.url,
-			...(archive.hiddenFrames ? { hiddenFrames: archive.hiddenFrames } : {}),
-			...(archive.offeredDownload ? { offeredDownload: archive.offeredDownload } : {}),
-			...(archive.clipboardWrites ? { clipboardWrites: archive.clipboardWrites } : {}),
-		}),
+		classification: await brandOwnSiteVerdict(classification, hop.url, archive.dataSent ?? [], dependencies.brandAffiliation ?? checkBrandAffiliation),
 		mobileHandoff: websiteMobileHandoff(result.output_parsed),
 	};
 }
@@ -251,8 +258,6 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	const record = visitRecord(recording, pages);
 	// A visit that walked the live site is evidence of how the values were entered and where they went.
 	if (walk.recording) await saveVisitEvidence({ submissionId, route: params.route, url, device: first.device, recording, pages, canaries, dependencies });
-	const backends = discoverExfiltrationBackends({ requests: recording.requests, canaries, pageUrl: url });
-	const base = { backends, requests: recording.requests, canaries, record };
 
 	// Each page with the navigation that led to it, what it sent, and the file it delivered.
 	const lookups = dependencies.downloadLookups;
@@ -320,6 +325,17 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		verdicts.set(site, { position, capturedHop, classification: classified.classification });
 	}
 
+	// What a site sent to a host of the brand its verdict names went to the brand, not to a data drop of the kit.
+	const brandOwned = new Map<string, BrandOwnership>();
+	for (const { capturedHop, classification } of verdicts.values()) {
+		const sent = pages.flatMap((page) => (isSameWebsite(page.archive.url, capturedHop.url) ? page.dataSent : []));
+		for (const [host, ownership] of await brandOwnedEndpoints(classification, capturedHop.url, sent, dependencies.brandAffiliation ?? checkBrandAffiliation)) {
+			if (!brandOwned.has(host)) brandOwned.set(host, ownership);
+		}
+	}
+	const backends = discoverExfiltrationBackends({ requests: recording.requests, canaries, pageUrl: url }).filter((backend) => !brandOwned.has(backend.hostname.toLowerCase()));
+	const base = { backends, requests: recording.requests, canaries, record: { ...record, dataSent: record.dataSent.map((sent) => withBrandOwnership(sent, brandOwned)) } };
+
 	const chain = archives.at(-1)!.navigationHops;
 	// A site this visit did not reach again keeps the earlier visit's verdict.
 	const siteVerdicts = new Map<string, SiteVerdict>([...(params.revisit?.verdicts ?? []), ...[...verdicts].map(([site, { capturedHop, classification }]) => [site, { judgedHopIndex: capturedHop.index, classification }] as const)]);
@@ -332,7 +348,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 			archive: archives[position]!,
 			capturedHop,
 			classification,
-			dataDrops: pages.flatMap((page) => (isSameWebsite(page.archive.url, capturedHop.url) ? page.dataSent.filter((sent) => !sent.sameSite) : [])),
+			dataDrops: pages.flatMap((page) => (isSameWebsite(page.archive.url, capturedHop.url) ? page.dataSent.filter((sent) => !sent.sameSite).map((sent) => withBrandOwnership(sent, brandOwned)) : [])),
 		}));
 	const judged = { ...base, chain, assessments, reportable, pages: shownPages };
 	if (reportable.length) {
