@@ -10,9 +10,9 @@ import { isBlankCapture } from "../visit/page_preview";
  * How long a page that has content but pictures blank may take to paint it:
  * a wrapper whose app loads in frames it adds by script, nested frames of
  * another site (an Apps Script app, which fills its full-screen frame some
- * 10 s after the wrapper loaded), a site builder's late embed.
+ * 10–15 s after the wrapper loaded over a proxy), a site builder's late embed.
  */
-const SCREENSHOT_PAINT_WAIT_MS = 10_000;
+const SCREENSHOT_PAINT_WAIT_MS = 20_000;
 /** The longest pause between two attempts at a painted screenshot. */
 const MAX_PAINT_RETRY_PAUSE_MS = 2_000;
 
