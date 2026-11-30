@@ -1,7 +1,8 @@
 import { SubmissionsEntity } from "../../db/entities/submissions";
+import { CampaignRepository } from "../../campaign/repository";
 import { routeSiteAssessments } from "../../website/routes";
 import { isSameBrand, phishingBrands, type ImpersonatedBrand } from "../../website/brand";
-import { createWebsiteSubmission, websiteSubmissionDedupeKey } from "../../submissions/website";
+import { createWebsiteSubmission } from "../../submissions/website";
 import { fairKeyOfCaseId } from "../../website/visit_queue/queue";
 import { normalizePublicHttpUrl } from "../security/security";
 import { AbuseRepository } from "../repository";
@@ -36,8 +37,8 @@ const RETIRE_AFTER_HARMLESS = 8;
 type Submission = NonNullable<Awaited<ReturnType<typeof SubmissionsEntity.get>>>;
 
 /** The brands the phishing verdicts of the case behind a report name; none when the report has no website case. */
-async function seedBrands(reportId: bigint | null): Promise<ImpersonatedBrand[]> {
-	const report = reportId === null ? undefined : await AbuseRepository.getReport(reportId);
+async function seedBrands(reportId: bigint): Promise<ImpersonatedBrand[]> {
+	const report = await AbuseRepository.getReport(reportId);
 	const seed = report?.submissionId ? await SubmissionsEntity.get(report.submissionId) : undefined;
 	return seed?.data.kind === "website" ? phishingBrands(seed.data.website) : [];
 }
@@ -59,26 +60,42 @@ function siblingVerdict(sibling: Submission, brands: readonly ImpersonatedBrand[
 	return named.some((brand) => brands.some((seed) => isSameBrand(brand, seed))) ? "confirmed" : "harmless";
 }
 
-/** Of these kit files, those whose found sites so far were all harmless (`RETIRE_AFTER_HARMLESS`, `siblingVerdict`). */
+/**
+ * Of these kit files, those whose found sites so far were all harmless
+ * (`RETIRE_AFTER_HARMLESS` distinct sites, `siblingVerdict`). A site found
+ * by several seeds' searches is judged against each: one seed it confirms
+ * keeps the file.
+ */
 export async function retiredKitHashes(hashes: readonly string[]): Promise<Set<string>> {
 	const retired = new Set<string>();
-	const brandsBySeed = new Map<bigint | null, ImpersonatedBrand[]>();
+	const cases = new Map<string, Submission | undefined>();
+	const brandsBySeed = new Map<bigint, ImpersonatedBrand[]>();
+	const verdicts = new Map<string, ReturnType<typeof siblingVerdict>>();
+	const verdictOf = async (site: string, reportId: bigint) => {
+		const key = `${reportId.toString()} ${site}`;
+		if (verdicts.has(key)) return verdicts.get(key);
+		if (!cases.has(site)) {
+			const id = await SubmissionsEntity.findIdByDedupeKey(site);
+			cases.set(site, id === undefined ? undefined : await SubmissionsEntity.get(id));
+		}
+		const sibling = cases.get(site);
+		if (sibling && !brandsBySeed.has(reportId)) brandsBySeed.set(reportId, await seedBrands(reportId));
+		const verdict = sibling ? siblingVerdict(sibling, brandsBySeed.get(reportId)!) : undefined;
+		verdicts.set(key, verdict);
+		return verdict;
+	};
 	for (const hash of new Set(hashes)) {
-		let harmless = 0;
+		const harmless = new Set<string>();
 		let confirmed = false;
-		for (const { url, reportId } of await AbuseRepository.listKitSiblingAnalyses(hash)) {
-			const id = await SubmissionsEntity.findIdByDedupeKey(websiteSubmissionDedupeKey(url));
-			const sibling = id === undefined ? undefined : await SubmissionsEntity.get(id);
-			if (!sibling) continue;
-			if (!brandsBySeed.has(reportId)) brandsBySeed.set(reportId, await seedBrands(reportId));
-			const verdict = siblingVerdict(sibling, brandsBySeed.get(reportId)!);
+		for (const { site, reportId } of await CampaignRepository.listKitSiblingFinds(hash)) {
+			const verdict = await verdictOf(site, reportId);
 			if (verdict === "confirmed") {
 				confirmed = true;
 				break;
 			}
-			if (verdict === "harmless") harmless += 1;
+			if (verdict === "harmless") harmless.add(site);
 		}
-		if (!confirmed && harmless >= RETIRE_AFTER_HARMLESS) retired.add(hash);
+		if (!confirmed && harmless.size >= RETIRE_AFTER_HARMLESS) retired.add(hash);
 	}
 	return retired;
 }
