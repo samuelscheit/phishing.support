@@ -6,6 +6,7 @@ import { persistInboundAbuseMail, type InboundMailKind } from "./mail/inbound";
 import { authenticatedSender, caseSubmissionIdsIn, caseTagsIn } from "./mail/correlation";
 import { deliveryFailure } from "./mail/delivery_report";
 import { listProviderSubmissionProviders } from "./providers";
+import type { ProviderInboundMail } from "./providers/submission_contracts";
 import { registrableDomain } from "./security/security";
 import { AbuseRepository } from "./repository";
 
@@ -23,22 +24,33 @@ export type ProviderReplyMatch =
 
 /**
  * Mail from a direct provider's authenticated notification domain belongs to
- * the route whose receipt it names; one that names none falls through to the
- * regular reply matching. A provider without receipt matching reads
- * its correspondence from its API, so its mail is not attached again.
+ * the route whose receipt it names, else to the provider's one submitted
+ * route for the reported target it names; one that names neither falls
+ * through to the regular reply matching. A provider without either matcher
+ * reads its correspondence from its API, so its mail is not attached again.
  */
 async function matchProviderNotification(sender: string, text: string): Promise<ProviderReplyMatch | undefined> {
 	const domain = registrableDomain(sender.slice(sender.lastIndexOf("@") + 1));
 	const providers = listProviderSubmissionProviders().filter((provider) => provider.inboundMail?.senderDomains.includes(domain ?? ""));
 	if (providers.length === 0) return undefined;
-	const matchers = providers.filter((provider) => provider.inboundMail?.confirmationIds);
+	const matchers = providers.filter((provider) => provider.inboundMail?.confirmationIds || provider.inboundMail?.targetsNamed);
 	if (matchers.length === 0) return { kind: "provider_api" };
-	const route = await AbuseRepository.findRouteByConfirmationId({
-		providerRegistryKeys: matchers.map((provider) => provider.definition.key),
-		confirmationIds: [...new Set(matchers.flatMap((provider) => provider.inboundMail!.confirmationIds!(text)))],
-	});
-	// A mail naming no receipt of ours (a reply to a report mailed before the
-	// provider had a form) is matched like any other reply.
+	const named = (read: (mail: ProviderInboundMail) => ((text: string) => string[]) | undefined) => {
+		const readers = matchers.filter((provider) => read(provider.inboundMail!));
+		return {
+			providerRegistryKeys: readers.map((provider) => provider.definition.key),
+			values: [...new Set(readers.flatMap((provider) => read(provider.inboundMail!)!(text)))],
+		};
+	};
+	const receipts = named((mail) => mail.confirmationIds);
+	const byReceipt = await AbuseRepository.findRouteByConfirmationId({ providerRegistryKeys: receipts.providerRegistryKeys, confirmationIds: receipts.values });
+	const targets = named((mail) => mail.targetsNamed);
+	const { route, matched } = byReceipt
+		? { route: byReceipt, matched: true }
+		: await AbuseRepository.findSubmittedRouteByTarget({ providerRegistryKeys: targets.providerRegistryKeys, targets: targets.values });
+	if (matched && !route) return { kind: "ambiguous" };
+	// A mail naming no receipt or target of ours (a reply to a report mailed
+	// before the provider had a form) is matched like any other reply.
 	if (!route) return undefined;
 	const messageKind = matchers.find((provider) => provider.definition.key === route.providerRegistryKey)?.inboundMail?.messageKind;
 	return { kind: "reply", route, mailKind: messageKind ?? "notification" };

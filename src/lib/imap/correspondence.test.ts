@@ -26,6 +26,8 @@ import { mkdtemp, mkdir, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { inboundMail, noIntake } from "./test_helpers";
+import { readProviderMessage } from "../abuse/providers/message_decision";
+import { NAMESILO_INBOUND_MAIL, nameSiloDecision, nameSiloReportedDomains } from "../abuse/providers/namesilo/inbound";
 
 useTemporaryDatabase();
 
@@ -815,22 +817,83 @@ describe("delivery-status notifications", () => {
 });
 
 describe("provider notifications", () => {
-	async function netcraftRoute(confirmationId: string) {
-		const sent = await sentReport("netcraft-target.example.com", "abuse@unused.example");
+	async function submittedRoute(provider: { key: string; displayName: string }, domain: string, confirmationId?: string) {
+		const sent = await sentReport(domain, "abuse@unused.example");
 		const [target] = await AbuseRepository.listTargets(sent.reportId);
 		const route = await AbuseRepository.upsertResolvedRoute(target!.id, {
-			routeKey: "provider:netcraft",
-			providerRegistryKey: "netcraft",
-			providerDisplayName: "Netcraft",
+			routeKey: `provider:${provider.key}`,
+			providerRegistryKey: provider.key,
+			providerDisplayName: provider.displayName,
 			routeType: "provider_submission",
 			resolverProvenance: { source: "test" },
 			resolutionSnapshot: { source: "test" },
 			status: "verified",
 		});
-		const run = await AbuseRepository.createProviderRun({ routeId: route.id, providerPayload: {}, correlationKey: `netcraft:${route.id.toString()}` });
-		await AbuseRepository.settleProviderRun({ runId: run.id, executionStatus: "completed", routeStatus: "submitted", confirmationId, submittedTargets: ["netcraft-target.example.com"] });
+		const run = await AbuseRepository.createProviderRun({ routeId: route.id, providerPayload: {}, correlationKey: `${provider.key}:${route.id.toString()}` });
+		await AbuseRepository.settleProviderRun({ runId: run.id, executionStatus: "completed", routeStatus: "submitted", ...(confirmationId ? { confirmationId } : {}), submittedTargets: [domain] });
 		return { reportId: sent.reportId, route };
 	}
+	const netcraftRoute = (confirmationId: string) => submittedRoute({ key: "netcraft", displayName: "Netcraft" }, "netcraft-target.example.com", confirmationId);
+	const nameSiloRoute = (domain: string) => submittedRoute({ key: "namesilo", displayName: "NameSilo Phishing Report" }, domain);
+
+	/** NameSilo's result mail, as support@phishing.support received it on 2026-11-27. */
+	function nameSiloResult(uid: number, domain: string, body = `Hello,\r\n\r\nThank you for reporting domain: ${domain}\r\n\r\nWe have placed the domain on ClientHold status. Its website and email will stop resolving.\r\n\r\nRegards,\r\nNameSilo Abuse Team`) {
+		return ingestFetchedMail({
+			uid,
+			source: eml([
+				...icloudReceived("namesilo.com"),
+				"From: NameSilo Support <support@namesilo.com>",
+				"To: support@phishing.support",
+				`Subject: Phishing Report: #${492000 + uid} [${domain}]`,
+				`Message-ID: <namesilo-${uid}@namesilo.com>`,
+			], body),
+		}, config, { createIntakeSubmission: noIntake });
+	}
+
+	test("NameSilo's result attaches to its one submitted route for the domain it names, as the suspension it states", async () => {
+		const nameSilo = await nameSiloRoute("trylevo.app");
+		const other = await nameSiloRoute("robloxcopier.com");
+		expect(await nameSiloResult(1735, "trylevo.app")).toMatchObject({ route: "reply", reason: "stored_provider_reply" });
+		const [result] = (await AbuseRepository.listMailForReport(nameSilo.reportId)).filter((message) => message.routeId === nameSilo.route.id);
+		expect(result).toMatchObject({ kind: "notification" });
+		expect((await AbuseRepository.listMailForReport(other.reportId)).filter((message) => message.direction === "inbound")).toEqual([]);
+		await classifyReply(result!.id);
+		const stored = await AbuseRepository.getMailMessage(result!.id);
+		expect(stored).toMatchObject({ classification: "acknowledged", disposition: "provider_notification" });
+		expect(await AbuseRepository.getRoute(nameSilo.route.id)).toMatchObject({ status: "submitted" });
+		expect(readProviderMessage(nameSilo.route, stored!).decision).toEqual({
+			outcome: "action_taken",
+			label: "Domain suspended",
+			sentence: "Hello, Thank you for reporting domain: trylevo.app We have placed the domain on ClientHold status.",
+			excerpt: "We have placed the domain on ClientHold status.",
+		});
+		// A replay of the same delivery stores nothing new.
+		expect(await nameSiloResult(1735, "trylevo.app")).toMatchObject({ reason: "terminal_ledger_record" });
+	});
+
+	test("NameSilo's result for a domain two of our submitted reports name attaches to neither", async () => {
+		const first = await nameSiloRoute("tge-robinhood.top");
+		const second = await nameSiloRoute("tge-robinhood.top");
+		expect(await nameSiloResult(1432, "tge-robinhood.top")).toMatchObject({ route: "ignored", reason: "ambiguous_report_correlation" });
+		for (const sent of [first, second]) expect((await AbuseRepository.listMailForReport(sent.reportId)).filter((message) => message.direction === "inbound")).toEqual([]);
+	});
+
+	test("NameSilo's result for a domain we did not report through its form matches nothing", async () => {
+		await nameSiloRoute("cloude-shield.top");
+		expect(await nameSiloResult(1395, "unreported.example")).toMatchObject({ route: "ignored", reason: "no_report_match" });
+	});
+
+	test("NameSilo's result names its domain in the subject and the body; only a suspension is its action", () => {
+		expect(nameSiloReportedDomains("Phishing Report: #492125 [TryLevo.app]\nHello, Thank you for reporting domain: trylevo.app We have placed the domain on ClientHold status")).toEqual(["trylevo.app"]);
+		expect(nameSiloReportedDomains("Re: your ticket\nThank you for reporting domain: robloxcopier.com.")).toEqual(["robloxcopier.com"]);
+		expect(nameSiloReportedDomains("Hello, we received your message.")).toEqual([]);
+		expect(NAMESILO_INBOUND_MAIL.verdictOf("Hello, Thank you for reporting domain: trylevo.app We have placed the domain on ClientHold status pending review.")).toBe("acknowledged");
+		expect(nameSiloDecision({ text: "The domain has been suspended." })).toEqual({ outcome: "action_taken", label: "Domain suspended", sentence: "The domain has been suspended." });
+		expect(nameSiloDecision({ text: "Hi, thanks for reporting domain: x.top we suspended the domain today" })).toMatchObject({ excerpt: "We suspended the domain today" });
+		expect(nameSiloDecision({ text: "Thank you for reporting domain: trylevo.app. We are reviewing it." })).toBeUndefined();
+		expect(nameSiloDecision({ text: "The domain was not suspended." })).toBeUndefined();
+		expect(NAMESILO_INBOUND_MAIL.verdictOf("Thank you for reporting domain: trylevo.app. We are reviewing it.")).toBeUndefined();
+	});
 
 	test("Netcraft's analysis update attaches to the route whose receipt it links", async () => {
 		const netcraft = await netcraftRoute("xArh9S0UgpbG6onJF7a965QeNKP0dTwj");

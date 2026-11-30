@@ -300,6 +300,31 @@ export async function findRouteByConfirmationId(params: { providerRegistryKeys: 
 		.map((run) => run.routeId)));
 }
 
+/**
+ * The provider-submission route in `submitted` state whose run reported one
+ * of these targets (for example the domain a NameSilo result names). More
+ * than one such route is a match that names no single route.
+ */
+export async function findSubmittedRouteByTarget(params: { providerRegistryKeys: string[]; targets: string[] }): Promise<{ route: AbuseProviderRoute | undefined; matched: boolean }> {
+	if (params.providerRegistryKeys.length === 0 || params.targets.length === 0) return { route: undefined, matched: false };
+	const targets = sql.join(params.targets.map((target) => sql`${target.toLowerCase()}`), sql`, `);
+	const db = await getDb();
+	return db.transaction((tx) => {
+		const routeIds = tx
+			.select({ routeId: abuseProviderRuns.routeId })
+			.from(abuseProviderRuns)
+			.innerJoin(abuseProviderRoutes, eq(abuseProviderRoutes.id, abuseProviderRuns.routeId))
+			.where(and(
+				inArray(abuseProviderRoutes.providerRegistryKey, params.providerRegistryKeys),
+				eq(abuseProviderRoutes.status, "submitted"),
+				sql`exists (select 1 from json_each(${abuseProviderRuns.submittedTargets}) where lower(json_each.value) in (${targets}))`,
+			))
+			.all()
+			.map((run) => run.routeId);
+		return { route: soleRoute(tx, routeIds), matched: routeIds.length > 0 };
+	});
+}
+
 /** The outbound message a delivery-status notification returned, by our own Message-ID. */
 export async function findBouncedOutboundRoute(messageIds: string[]): Promise<AbuseProviderRoute | undefined> {
 	if (messageIds.length === 0) return undefined;

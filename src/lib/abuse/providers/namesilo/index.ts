@@ -1,5 +1,6 @@
 import { defineProvider } from "../kit/provider";
 import { NAMESILO_PROVIDER } from "./definition";
+import { NAMESILO_INBOUND_MAIL, nameSiloDecision } from "./inbound";
 import { makeNameSiloExplanation } from "./payload";
 import { reportAccess } from "../kit/report_payload";
 import { prepareNameSiloExternalSubmission, nameSiloDraft, submitNameSiloSubmission } from "./submission";
@@ -20,5 +21,7 @@ export const nameSiloProvider = defineProvider({
 		prepare: prepareNameSiloExternalSubmission,
 		submit: submitNameSiloSubmission,
 	},
+	inbound: NAMESILO_INBOUND_MAIL,
+	decisionOf: nameSiloDecision,
 	channel: "web form",
 });

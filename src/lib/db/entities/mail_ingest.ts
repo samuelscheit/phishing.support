@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { getDb } from "../index";
 import { mailIngest, type MailIngestRoute } from "../schema";
 import { generateId } from "../ids";
@@ -54,6 +54,27 @@ export class MailIngestEntity {
                     updatedAt: timestamp,
                 },
             });
+    }
+
+    /**
+     * Forget a terminal "ignored" decision so the message is ingested again,
+     * for mail an earlier release could not match. Returns the forgotten row;
+     * any other ledger state (a stored reply, an intake) is kept.
+     */
+    static async reopenIgnored(params: { mailbox: string; uidValidity: number; uid: number; reasons: readonly string[] }) {
+        const db = await getDb();
+        const [row] = await db
+            .delete(mailIngest)
+            .where(and(
+                eq(mailIngest.mailbox, params.mailbox),
+                eq(mailIngest.uidValidity, params.uidValidity),
+                eq(mailIngest.uid, params.uid),
+                eq(mailIngest.terminal, true),
+                eq(mailIngest.route, "ignored"),
+                inArray(mailIngest.reason, [...params.reasons]),
+            ))
+            .returning();
+        return row;
     }
 
     static async recordFailure(params: { mailbox: string; uidValidity: number; uid: number; messageId?: string; reason: string }) {
