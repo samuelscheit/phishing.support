@@ -1,5 +1,6 @@
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { routeSiteAssessments } from "../../website/routes";
+import { isSameBrand, phishingBrands, type ImpersonatedBrand } from "../../website/brand";
 import { createWebsiteSubmission, websiteSubmissionDedupeKey } from "../../submissions/website";
 import { fairKeyOfCaseId } from "../../website/visit_queue/queue";
 import { normalizePublicHttpUrl } from "../security/security";
@@ -32,20 +33,50 @@ export async function isKitSiblingSeed(submissionId: bigint): Promise<boolean> {
  */
 const RETIRE_AFTER_HARMLESS = 8;
 
-/** Of these kit files, those whose found sites so far were all harmless (`RETIRE_AFTER_HARMLESS`). */
+type Submission = NonNullable<Awaited<ReturnType<typeof SubmissionsEntity.get>>>;
+
+/** The brands the phishing verdicts of the case behind a report name; none when the report has no website case. */
+async function seedBrands(reportId: bigint | null): Promise<ImpersonatedBrand[]> {
+	const report = reportId === null ? undefined : await AbuseRepository.getReport(reportId);
+	const seed = report?.submissionId ? await SubmissionsEntity.get(report.submissionId) : undefined;
+	return seed?.data.kind === "website" ? phishingBrands(seed.data.website) : [];
+}
+
+/**
+ * What a found site's case says about the kit file that found it. A site
+ * reported as phishing for the brand the seed's kit imitates confirms the
+ * file; one reported for another brand is a different kit that happens to
+ * share the file (a framework chunk), so it counts as harmless, as does a
+ * site judged harmless or a report an operator retracted. A seed that names
+ * no brand (malware, a scam, a generic webmail kit) is confirmed by any
+ * reported site. A site still open, failed or never opened says nothing.
+ */
+function siblingVerdict(sibling: Submission, brands: readonly ImpersonatedBrand[]): "confirmed" | "harmless" | undefined {
+	if (sibling.status === "invalid" || sibling.status === "retracted" || sibling.verdictOverride) return "harmless";
+	if (sibling.status !== "reported") return undefined;
+	if (!brands.length) return "confirmed";
+	const named = sibling.data.kind === "website" ? phishingBrands(sibling.data.website) : [];
+	return named.some((brand) => brands.some((seed) => isSameBrand(brand, seed))) ? "confirmed" : "harmless";
+}
+
+/** Of these kit files, those whose found sites so far were all harmless (`RETIRE_AFTER_HARMLESS`, `siblingVerdict`). */
 export async function retiredKitHashes(hashes: readonly string[]): Promise<Set<string>> {
 	const retired = new Set<string>();
+	const brandsBySeed = new Map<bigint | null, ImpersonatedBrand[]>();
 	for (const hash of new Set(hashes)) {
 		let harmless = 0;
 		let confirmed = false;
-		for (const url of await AbuseRepository.listKitSiblingAnalysisUrls(hash)) {
+		for (const { url, reportId } of await AbuseRepository.listKitSiblingAnalyses(hash)) {
 			const id = await SubmissionsEntity.findIdByDedupeKey(websiteSubmissionDedupeKey(url));
-			const status = id === undefined ? undefined : (await SubmissionsEntity.get(id))?.status;
-			if (status === "reported") {
+			const sibling = id === undefined ? undefined : await SubmissionsEntity.get(id);
+			if (!sibling) continue;
+			if (!brandsBySeed.has(reportId)) brandsBySeed.set(reportId, await seedBrands(reportId));
+			const verdict = siblingVerdict(sibling, brandsBySeed.get(reportId)!);
+			if (verdict === "confirmed") {
 				confirmed = true;
 				break;
 			}
-			if (status === "invalid") harmless += 1;
+			if (verdict === "harmless") harmless += 1;
 		}
 		if (!confirmed && harmless >= RETIRE_AFTER_HARMLESS) retired.add(hash);
 	}
