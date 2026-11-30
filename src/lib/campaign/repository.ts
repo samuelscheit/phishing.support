@@ -8,7 +8,7 @@ import { assignCampaigns } from "./cluster";
 import type { VisitorGuidance } from "./guidance";
 import type { ExtractedIndicator } from "./indicators";
 import { judgedSitePage, memberKey, reportSite, type CampaignMember, type CampaignSite } from "./members";
-import { campaignIndicators, campaignMembers, campaigns, campaignSiteFacts, kitHashChecks, kitHostChecks, type Campaign, type CampaignIndicator } from "./schema";
+import { campaignIndicators, campaignMembers, campaigns, campaignSiteFacts, kitHashChecks, kitHostChecks, kitSiblingFinds, type Campaign, type CampaignIndicator } from "./schema";
 
 export type CampaignMemberView = CampaignSite & {
 	joinedAt: Date;
@@ -186,6 +186,20 @@ export const CampaignRepository = {
 		await db.insert(kitHashChecks)
 			.values({ sha256, library: library ?? null, checkedAt: new Date() })
 			.onConflictDoUpdate({ target: kitHashChecks.sha256, set: { library: library ?? null, checkedAt: new Date() } });
+	},
+
+	/** Record that a search under the seed's `reportId` found each site (its website dedupe key) through these kit files; a find already on record stays as first found. */
+	async recordKitSiblingFinds(reportId: bigint, finds: ReadonlyArray<{ site: string; hashes: readonly string[] }>, at = new Date()) {
+		const rows = finds.flatMap(({ site, hashes }) => [...new Set(hashes)].map((sha256) => ({ sha256, site, reportId, foundAt: at })));
+		if (!rows.length) return;
+		const db = await getDb();
+		await db.insert(kitSiblingFinds).values(rows).onConflictDoNothing();
+	},
+
+	/** Every site a kit file's searches found, once per seed report whose search found it. */
+	async listKitSiblingFinds(sha256: string): Promise<Array<{ site: string; reportId: bigint }>> {
+		const db = await getDb();
+		return db.select({ site: kitSiblingFinds.site, reportId: kitSiblingFinds.reportId }).from(kitSiblingFinds).where(eq(kitSiblingFinds.sha256, sha256)).orderBy(asc(kitSiblingFinds.foundAt), asc(kitSiblingFinds.site), asc(kitSiblingFinds.reportId)).all();
 	},
 
 	async getKitHostCheck(host: string) {

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { eq } from "drizzle-orm";
 
+import { CampaignRepository } from "../../campaign/repository";
 import { getDb } from "../../db";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { submissions, type SubmissionStatus } from "../../db/schema";
@@ -108,8 +109,10 @@ describe("kit file retirement", () => {
 		const id = (nextId += 1n);
 		await SubmissionsEntity.create({ id, kind: "website", data: { kind: "website", website: { url, ...(options.siteAssessments ? { routes: [{ hops: [], siteAssessments: options.siteAssessments }] } : {}) } }, dedupeKey: websiteSubmissionDedupeKey(url), status, source: `kit-sibling:x:${seedReport.toString()}` });
 		if (options.retracted) await (await getDb()).update(submissions).set({ verdictOverride: { verdict: "benign", reason: "The brand's own site.", at: "2026-11-30T00:00:00.000Z" } }).where(eq(submissions.id, id)).run();
-		await AbuseRepository.enqueueJobOnce({ jobType: "analyze_kit_sibling", reportId: seedReport, payload: { url, hashes: options.hashes ?? [LODASH] }, dedupeKey: `analyze-kit-sibling:${domain}` });
+		await foundAgain(seedReport, domain, options.hashes);
 	}
+	/** Another seed's search found a site that has its case already. */
+	const foundAgain = (seedReport: bigint, domain: string, hashes = [LODASH]) => CampaignRepository.recordKitSiblingFinds(seedReport, [{ site: websiteSubmissionDedupeKey(`https://${domain}/`), hashes }]);
 	const harmlessSites = async (seedReport: bigint, prefix: string, count: number) => {
 		for (let index = 0; index < count; index += 1) await found(seedReport, `${prefix}-${index}.example.net`, "invalid");
 	};
@@ -212,5 +215,26 @@ describe("kit file retirement", () => {
 		expect(await isRetired(SHARED_FILE)).toBe(true);
 		await found(xops, "xops-for-xops.example", "reported", { siteAssessments: brandedKit(XOPS), hashes: [SHARED_FILE] });
 		expect(await isRetired(SHARED_FILE)).toBe(false);
+	});
+
+	test("one site found by two seeds' searches is judged against each seed: the seed it names confirms the file", async () => {
+		const aws = await seed("awsamzon", brandedKit(AWS));
+		const xops = await seed("xops-kit", brandedKit(XOPS));
+		await harmlessSites(aws, "two-seeds", 7);
+		await found(aws, "login.alpha.xpops.example", "reported", { siteAssessments: brandedKit(XOPS) });
+		expect(await isRetired()).toBe(true);
+		// XOPS's own search finds the same site through the same file: it is that kit's copy after all.
+		await foundAgain(xops, "login.alpha.xpops.example");
+		expect(await isRetired()).toBe(false);
+	});
+
+	test("a harmless site found by several seeds counts once", async () => {
+		const aws = await seed("awsamzon", brandedKit(AWS));
+		const other = await seed("other-aws", brandedKit(AWS));
+		await harmlessSites(aws, "once", 7);
+		for (let index = 0; index < 7; index += 1) await foundAgain(other, `once-${index}.example.net`);
+		expect(await isRetired()).toBe(false);
+		await found(other, "once-7.example.net", "invalid");
+		expect(await isRetired()).toBe(true);
 	});
 });

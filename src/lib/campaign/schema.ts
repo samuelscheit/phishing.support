@@ -130,6 +130,19 @@ export const kitHashChecks = sqliteTable("kit_hash_checks", {
 	checkedAt: sqliteTimestamp("checked_at").notNull(),
 });
 
+/**
+ * A site a kit file's search found (`site`: its website dedupe key) and the
+ * report of the seed case whose campaign was searched. A site found by
+ * several campaigns' searches has a row for each, so its verdict is judged
+ * against every seed's brand (`retiredKitHashes`).
+ */
+export const kitSiblingFinds = sqliteTable("kit_sibling_finds", {
+	sha256: text("sha256").notNull(),
+	site: text("site").notNull(),
+	reportId: sqliteBigint("report_id").notNull().references(() => abuseReports.id, { onDelete: "cascade" }),
+	foundAt: sqliteTimestamp("found_at").notNull().default(sql`(unixepoch() * 1000)`),
+}, (table) => [primaryKey({ columns: [table.sha256, table.site, table.reportId] })]);
+
 /** Whether a host kit files are served from is a platform's (`isPlatformHost`), checked again after a while. */
 export const kitHostChecks = sqliteTable("kit_host_checks", {
 	host: text("host").primaryKey(),
