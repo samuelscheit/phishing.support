@@ -149,6 +149,27 @@ function pageLabel(url: string, withHost: boolean): string {
 }
 
 /**
+ * A finished visit's log from its record: what the agent and a person did,
+ * and where each page the walk recorded begins, in the order it happened: a
+ * page recorded before the first action after it. Records without times
+ * list their pages after the actions.
+ */
+export function recordedVisitLog(visit: WebsiteVisitRecord): LiveEntry[] {
+	const pages = visit.pages ?? [];
+	const log: LiveEntry[] = [];
+	let next = 0;
+	for (const action of visit.actions) {
+		while (action.at && next < pages.length && pages[next]!.at <= action.at) log.push(pageEntry(pages[next++]!));
+		log.push({ kind: "action", text: action.text, actionKind: action.kind, actor: action.actor });
+	}
+	return [...log, ...pages.slice(next).map(pageEntry)];
+}
+
+function pageEntry(page: NonNullable<WebsiteVisitRecord["pages"]>[number]): LiveEntry {
+	return { kind: "step", url: page.url, title: page.title ?? "" };
+}
+
+/**
  * What the visit did: the agent walking the site as a victim would, live while
  * the case runs and from its record afterwards, with where the synthetic data
  * went and what it downloaded. What a person did after taking the browser
@@ -191,7 +212,7 @@ export function SiteVisitTimeline({ running, visit, offeredDownload, live: { ent
 				</p>
 			) : null}
 			<ol ref={logRef} className="mt-2 max-h-[28rem] overflow-y-auto pr-1" aria-label="What the visit did" aria-live={running ? "polite" : undefined}>
-				{(running ? entries : (visit?.actions ?? []).map((action): LiveEntry => ({ kind: "action", text: action.text, actionKind: action.kind, actor: action.actor }))).map((entry, index) => (
+				{(running ? entries : visit ? recordedVisitLog(visit) : []).map((entry, index) => (
 					<LiveEntryRow key={index} entry={entry} />
 				))}
 				{!running && thirdParty.map((sent, index) => (

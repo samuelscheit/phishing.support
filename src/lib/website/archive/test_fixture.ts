@@ -195,8 +195,16 @@ export function archiveBrowserFixture(options: {
 			browser: () => browser,
 			browserContext: () => context,
 			mainFrame: () => mainFrame,
-			// The fake document draws no frame a verification gate could sit in.
-			frames: () => [],
+			// The fake document is its main frame alone: what it shows, and no verification gate.
+			frames: () => [{
+				detached: false,
+				url: () => currentUrl,
+				parentFrame: () => null,
+				evaluate: async (callback: () => unknown) => {
+					if (callback.toString().includes("embeds")) return { text: body.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim(), fields: [], embeds: false };
+					throw new Error("Unexpected frame evaluation");
+				},
+			}],
 			createCDPSession: async () => ({ send: async (method: string) => (method === "Browser.getWindowForTarget" ? { windowId: 1 } : {}) }),
 			on: (event: string, listener: (response: HTTPResponse) => void) => {
 				eventNames.push(event);
@@ -290,8 +298,7 @@ export function archiveBrowserFixture(options: {
 				if (callback === (providerWarningProbe as unknown)) return undefined;
 				const source = callback.toString();
 				if (source.includes("readyState")) return "interactive";
-				// The blank-screenshot retry asks whether the page shows text, then waits for a frame.
-				if (source.includes("innerText")) return body.trim().length > 0;
+				// The blank-screenshot retry waits for a frame to paint.
 				if (source.includes("requestAnimationFrame")) return undefined;
 				throw new Error("Unexpected page evaluation");
 			},

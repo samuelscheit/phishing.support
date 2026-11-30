@@ -129,6 +129,8 @@ export type SiteVisitDependencies = {
 	renderSettleMs?: number;
 	/** Test seam for how long one screenshot may take before the page is captured without one. */
 	screenshotTimeoutMs?: number;
+	/** Test seam for how long a page with content that pictures blank may take to paint. */
+	screenshotPaintWaitMs?: number;
 	/** Test seams for a visit: its budget, how often it looks at the page, and how long a changed page must stay the same. */
 	visitBudgetMs?: number;
 	visitPollMs?: number;

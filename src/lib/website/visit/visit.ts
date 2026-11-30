@@ -76,16 +76,18 @@ export async function classifyCapturedPage(submissionId: bigint, hop: WebsiteNav
 	};
 }
 
-/** The visit as the case keeps it: what the agent and a person who took over did, the steps that reach its pages, every request that carried synthetic values, and what its pages copied. */
-function visitRecord(recording: SiteVisitRecording<unknown>, pages: ReadonlyArray<VisitPage<{ url: string }>>): WebsiteVisitRecord {
+/** The visit as the case keeps it: what the agent and a person who took over did, the pages it recorded, the steps that reach them, every request that carried synthetic values, and what its pages copied. */
+function visitRecord(recording: SiteVisitRecording<unknown>, pages: ReadonlyArray<VisitPage<WebsiteCapture>>): WebsiteVisitRecord {
 	const { agent } = recording;
 	const clipboardWrites = pages.flatMap((page) => page.clipboardWrites);
+	const walked = pages.slice(1).map(({ archive, shownFrom }) => ({ url: archive.url, ...(pageTitle(archive.html) ? { title: pageTitle(archive.html) } : {}), at: shownFrom.toISOString() }));
 	return {
 		outcome: agent.outcome,
 		...(agent.failure ? { failure: agent.failure } : {}),
 		...(agent.reloadedFrom ? { reloadedFrom: agent.reloadedFrom } : {}),
 		...(agent.report ? { report: agent.report } : {}),
-		actions: agent.actions.slice(0, MAX_RECORDED_ACTIONS).map(({ kind, text, actor }) => ({ kind, text, actor })),
+		actions: agent.actions.slice(0, MAX_RECORDED_ACTIONS).map(({ kind, text, actor, at }) => ({ kind, text, actor, ...(at ? { at } : {}) })),
+		...(walked.length ? { pages: walked } : {}),
 		accessSteps: visitAccessSteps(agent.actions, pages.map((page) => ({ url: page.archive.url, shownFrom: page.shownFrom }))).slice(0, MAX_RECORDED_ACCESS_STEPS),
 		dataSent: pages.flatMap((page) => page.dataSent).slice(0, MAX_RECORDED_DATA_SENT),
 		downloadFailures: recording.downloadFailures,

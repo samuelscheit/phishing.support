@@ -177,7 +177,10 @@ export type WebsiteVisitRecord = {
 	/** The page had left the site for a document the agent cannot act on: the walk loaded this address again and started there. */
 	reloadedFrom?: string;
 	report?: { asksForPhone: boolean; blockedByChallenge: boolean; stoppedReason: string };
-	actions: Array<{ kind: string; text: string; actor: WebsiteAccessStep["actor"] }>;
+	/** What the agent and a person did or concluded, in order, with when (`at`, absent in records made before it was kept). */
+	actions: Array<{ kind: string; text: string; actor: WebsiteAccessStep["actor"]; at?: string }>;
+	/** Each page the walk recorded after the first, with the document's title and when it was recorded: where the log's pages begin. */
+	pages?: Array<{ url: string; title?: string; at: string }>;
 	/** What was done in the pages, in order: the steps a provider's reviewer repeats to get where the visit got. */
 	accessSteps: WebsiteAccessStep[];
 	dataSent: VisitDataSent[];

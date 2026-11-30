@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { SiteVisitBrowser, SiteVisitTimeline } from "./SiteVisitPanel";
+import { recordedVisitLog, SiteVisitBrowser, SiteVisitTimeline } from "./SiteVisitPanel";
 import type { LiveControl } from "./live_visit/live_state";
 import type { LiveFrame, LiveVisit } from "./live_visit/useLiveVisit";
 import type { WebsiteVisitRecord } from "@/lib/website/types";
@@ -59,6 +59,31 @@ describe("the case's browser while the site loads", () => {
 		const finished = (record: WebsiteVisitRecord) => renderToStaticMarkup(<SiteVisitTimeline running={false} visit={record} live={liveVisit(undefined)} pageCount={1} />);
 		expect(finished({ ...visit, reloadedFrom: "https://kit.example/wp-blog.html" })).toContain("The page had left the site before the walk; the visit loaded <span class=\"break-all font-mono\">https://kit.example/wp-blog.html</span> again and walked from there.");
 		expect(finished(visit)).not.toContain("loaded");
+	});
+
+	test("a finished visit's log shows each page it captured where it began among the actions", () => {
+		const visit = {
+			outcome: "completed",
+			actions: [
+				{ kind: "click", text: "clicked button \"Login Admin\"", actor: "agent", at: "2026-11-28T20:41:54.000Z" },
+				{ kind: "type", text: "typed into textbox \"Password\"", actor: "agent", at: "2026-11-28T20:42:11.000Z" },
+				{ kind: "click", text: "clicked button \"Login\"", actor: "agent", at: "2026-11-28T20:42:18.000Z" },
+			],
+			pages: [
+				{ url: "https://wrapper.example/", title: "Dashboard", at: "2026-11-28T20:41:56.000Z" },
+				{ url: "https://wrapper.example/", at: "2026-11-28T20:42:13.000Z" },
+				{ url: "https://wrapper.example/", at: "2026-11-28T20:42:21.000Z" },
+			],
+			accessSteps: [], dataSent: [], downloadFailures: [],
+		} satisfies WebsiteVisitRecord;
+		expect(recordedVisitLog(visit).map((entry) => (entry.kind === "action" ? entry.text : entry.kind))).toEqual([
+			"clicked button \"Login Admin\"", "step", "typed into textbox \"Password\"", "step", "clicked button \"Login\"", "step",
+		]);
+		// A record without times lists its pages after its actions.
+		expect(recordedVisitLog({ ...visit, actions: visit.actions.map(({ kind, text, actor }) => ({ kind, text, actor })) }).map((entry) => entry.kind)).toEqual(["action", "action", "action", "step", "step", "step"]);
+		const html = renderToStaticMarkup(<SiteVisitTimeline running={false} visit={visit} live={liveVisit(undefined)} pageCount={4} />);
+		expect(html).toContain("Captured the page on <span class=\"font-mono\">wrapper.example</span><span class=\"text-muted-foreground\"> · Dashboard</span>");
+		expect(html).toContain("clicked button &quot;Login Admin&quot;");
 	});
 
 	test("the timeline says what happens until the agent's first step", () => {

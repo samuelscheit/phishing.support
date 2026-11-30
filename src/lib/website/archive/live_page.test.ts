@@ -109,11 +109,24 @@ test("a page that cannot be pictured is captured without a screenshot, not faile
 	await expect(firstPage({ url: "https://example.test/" }, { ...fast, getBrowser: closed.getBrowser })).rejects.toThrow("Target closed");
 });
 
-test("a page that stays blank is captured blank after a bounded number of attempts", async () => {
+test("a page with text that stays blank is tried again until the paint wait ends, then captured without a picture", async () => {
 	const fixture = archiveBrowserFixture({ screenshots: [BLANK_PNG] });
+
+	const started = Date.now();
+	const archive = await firstPage({ url: "https://example.test/" }, { ...fast, screenshotPaintWaitMs: 1_000, getBrowser: fixture.getBrowser });
+
+	expect(Date.now() - started).toBeLessThan(3_000);
+	expect(fixture.screenshotCount).toBeGreaterThan(2);
+	// A blank picture shows a reader nothing: the MHTML and the text are the evidence.
+	expect(archive.screenshotPng).toBeUndefined();
+	expect(archive.text.toString()).toContain("Captured page text");
+});
+
+test("a page that shows nothing pictures blank once and is captured without a picture", async () => {
+	const fixture = archiveBrowserFixture({ networkIdle: async ({ render }) => render(""), screenshots: [BLANK_PNG] });
 
 	const archive = await firstPage({ url: "https://example.test/" }, { ...fast, getBrowser: fixture.getBrowser });
 
-	expect(fixture.screenshotCount).toBe(4);
-	expect(archive.screenshotPng?.equals(BLANK_PNG)).toBeTrue();
+	expect(fixture.screenshotCount).toBe(1);
+	expect(archive.screenshotPng).toBeUndefined();
 });
