@@ -26,7 +26,8 @@ import type { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
 import type { DecisionAnswer } from "../providers/submission_contracts";
 import { AbuseRepository } from "../repository";
-import { abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReportCases, abuseReports, jobs, type AbuseRouteStatus, type Job, type JobType } from "../schema";
+import { validateAbuseReportRequest } from "../contracts";
+import { abuseLocks, abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReportCases, abuseReports, jobs, type AbuseRouteStatus, type Job, type JobType } from "../schema";
 import { sendRouteNotice } from "../followup/route_notice";
 import { MAX_RETRACTION_REASON } from "@/lib/submissions/retraction";
 import { POST } from "@/app/api/operator/submissions/[id]/retraction/route";
@@ -459,9 +460,79 @@ describe("what a retraction cannot know yet, and runs at once", () => {
 		}) as typeof sendAbuseEmailRoute;
 		const notice = { body: "Please take no action.", attachments: [], correlationKey: `retraction:${cloudflare.id}` };
 		const outcomes = await Promise.all([sendRouteNotice(cloudflare, notice, { send: slowSend }), sendRouteNotice(cloudflare, notice, { send: slowSend })]);
-		expect(outcomes.map((outcome) => outcome.status).sort()).toEqual(["already_sent", "sent"]);
+		// The second finds it claimed: in flight, since the holder may still fail.
+		expect(outcomes.map((outcome) => outcome.status).sort()).toEqual(["in_flight", "sent"]);
 		expect(recorder.sent).toHaveLength(1);
 		expect(await sendRouteNotice(cloudflare, notice, { send: slowSend })).toEqual({ status: "already_sent" });
+	});
+});
+
+describe("the claims of a run", () => {
+	test("a crashed run's claim blocks the next run only until its short lease lapses, and the refusal says when", async () => {
+		await seedCase();
+		const db = await getDb();
+		const lapses = new Date(Date.now() + 90_000);
+		db.insert(abuseLocks).values({ lockKey: `retraction:${CASE}`, owner: "crashed-run", leaseExpiresAt: lapses }).run();
+		await expect(retractSubmission({ submissionId: CASE, reason: REASON }, { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT })).rejects.toThrow(`its claim lapses at ${lapses.toISOString()}`);
+		db.update(abuseLocks).set({ leaseExpiresAt: new Date(Date.now() - 1_000) }).where(eq(abuseLocks.lockKey, `retraction:${CASE}`)).run();
+		expect((await retractSubmission({ submissionId: CASE, reason: REASON }, { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT })).verdict.reason).toBe(REASON);
+		// The run that finished gave its claim back.
+		expect(db.select().from(abuseLocks).where(eq(abuseLocks.lockKey, `retraction:${CASE}`)).all()).toEqual([]);
+	});
+
+	test("a live run keeps renewing its claim, so a second run is refused for as long as the first runs, however long that is", async () => {
+		await seedCase();
+		const recorder = recordingSend();
+		const slowSend = (async (params) => {
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			return recorder.send(params);
+		}) as typeof sendAbuseEmailRoute;
+		const claim = { leaseMs: 120, heartbeatMs: 25 };
+		const first = retractSubmission({ submissionId: CASE, reason: REASON }, { send: slowSend, providerFor: providers().providerFor, now: () => AT, claim });
+		// Well past one lease: only the heartbeat keeps the claim alive.
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		await expect(retractSubmission({ submissionId: CASE, reason: REASON }, { send: slowSend, providerFor: providers().providerFor, now: () => AT, claim })).rejects.toThrow("is running right now");
+		await first;
+		expect(recorder.sent).toHaveLength(2);
+	});
+
+	test("a message another sender holds right now is in flight: no step is settled on its account until it is known to have gone", async () => {
+		const { payloadHost } = await seedCase();
+		const db = await getDb();
+		const lost = (await AbuseRepository.listRoutes(payloadHost.reportId)).find((route) => route.providerRegistryKey === "cloudflare")!;
+		db.update(jobs).set({ status: "failed" }).where(and(eq(jobs.routeId, lost.id), eq(jobs.jobType, "find_provider_receipt"))).run();
+		const { providerFor } = providers();
+		const sent = recordingSend();
+		await retractSubmission({ submissionId: CASE, reason: REASON }, { send: sent.send, providerFor, now: () => AT });
+		const openFor = async () => (await openEscalationSteps()).filter((step) => step.kind === "retraction" && step.provider === "Cloudflare Abuse");
+		expect(await openFor()).toHaveLength(1);
+
+		db.update(abuseProviderRuns).set({ executionStatus: "completed", confirmationId: "f00dcafe12345678" }).where(eq(abuseProviderRuns.routeId, lost.id)).run();
+		db.insert(abuseLocks).values({ lockKey: `notice:retraction:${lost.id}`, owner: "another-sender", leaseExpiresAt: new Date(Date.now() + 60_000) }).run();
+		const held = await retractSubmission({ submissionId: CASE, reason: REASON }, { send: sent.send, providerFor, now: () => AT });
+		expect(held.routes.find((route) => route.routeId === lost.id.toString())!.action).toBe("in_flight");
+		expect(await openFor()).toHaveLength(1);
+		expect(sent.sent.filter((mail) => mail.subject.startsWith("[f00dcafe12345678]"))).toHaveLength(0);
+
+		// The other sender gave up without sending: the next run sends it and settles the step.
+		db.delete(abuseLocks).where(eq(abuseLocks.lockKey, `notice:retraction:${lost.id}`)).run();
+		const after = await retractSubmission({ submissionId: CASE, reason: REASON }, { send: sent.send, providerFor, now: () => AT });
+		expect(after.routes.find((route) => route.routeId === lost.id.toString())!.action).toBe("retraction_sent");
+		expect(await openFor()).toEqual([]);
+	});
+
+	test("another report of a blocked group filed while the case was being read is listed, in the dry run and the run", async () => {
+		await seedCase();
+		const request = await validateAbuseReportRequest({ targets: ["trylevo.app"], allegationCategory: "phishing", description: "Phishing.", observedUrls: [{ target: "trylevo.app", urls: ["https://trylevo.app/other"] }] });
+		const other = (await AbuseRepository.createReport({ request, reporter: {} })).reportId;
+		const unrelated = await AbuseRepository.createReport({ request: await validateAbuseReportRequest({ targets: ["levo-mac.com"], allegationCategory: "phishing", description: "Phishing." }), reporter: {} });
+		const options = { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT };
+		expect((await retractSubmission({ submissionId: CASE, reason: REASON, dryRun: true }, options)).otherReportsInBlockedGroups).toEqual([other.toString()]);
+		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON }, options);
+		expect(outcome.otherReportsInBlockedGroups).toEqual([other.toString()]);
+		expect(outcome.otherReportsInBlockedGroups).not.toContain(unrelated.reportId.toString());
+		// It stands on its own: listed for the operator, not withdrawn.
+		expect((await AbuseRepository.getReport(other))!.status).not.toBe("canceled");
 	});
 });
 

@@ -34,4 +34,4 @@ const outcome = await sendOperatorFollowUp({
 	dryRun: process.argv.includes("--dry-run"),
 });
 console.log(JSON.stringify({ routeId: request.routeId, ...outcome }, null, 2));
-if (outcome.status === "no_channel" || outcome.status === "already_sent") process.exitCode = 1;
+if (outcome.status === "no_channel" || outcome.status === "already_sent" || outcome.status === "in_flight") process.exitCode = 1;

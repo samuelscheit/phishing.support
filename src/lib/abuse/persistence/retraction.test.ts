@@ -56,12 +56,16 @@ describe("a site group an operator found legitimate", () => {
 		await expect(unlessRetractedSite(Promise.reject(new Error("smtp down")))).rejects.toThrow("smtp down");
 	});
 
-	test("an email sent from an address an operator found legitimate is not reported; the message alone blocks nothing", async () => {
+	test("an email sent from an address an operator found legitimate is reported without that address", async () => {
 		await retracted(401n, "https://100.25.19.69/login");
 		await SubmissionsEntity.create({ id: 402n, kind: "email", data: { kind: "email" }, dedupeKey: "email-402" });
-		const email = (sendingIp?: string) => reportConfirmedEmailPhishing({ submissionId: 402n, analysisText: "Phishing.", redactedEml: "Subject: x\r\n\r\nbody", ...(sendingIp ? { sendingIp } : {}), reporter: {} });
-		await expect(email("100.25.19.69")).rejects.toBeInstanceOf(RetractedSiteError);
-		expect((await email()).created).toBeTrue();
+		const created = await reportConfirmedEmailPhishing({ submissionId: 402n, analysisText: "Phishing.", redactedEml: "Subject: x\r\n\r\nbody", sendingIp: "100.25.19.69", reporter: {} });
+		expect(created.created).toBeTrue();
+		expect((await AbuseRepository.listTargets(created.reportId)).map((target) => target.targetType)).toEqual(["email"]);
+		// Another sender's address is reported as before.
+		await SubmissionsEntity.create({ id: 403n, kind: "email", data: { kind: "email" }, dedupeKey: "email-403" });
+		const other = await reportConfirmedEmailPhishing({ submissionId: 403n, analysisText: "Phishing.", redactedEml: "Subject: y\r\n\r\nbody", sendingIp: "199.102.178.225", reporter: {} });
+		expect((await AbuseRepository.listTargets(other.reportId)).map((target) => target.normalizedTarget)).toContain("199.102.178.225");
 	});
 
 	test("is only that tenant of a shared platform, and only that form of a shared host", async () => {

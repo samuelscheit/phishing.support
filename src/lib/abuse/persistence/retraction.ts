@@ -1,10 +1,10 @@
-import { and, asc, eq, gt, inArray, ne, notInArray } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, like, ne, notInArray, or } from "drizzle-orm";
 
 import { getDb, type DbExecutor } from "../../db";
 import { submissions, type SubmissionVerdictOverride } from "../../db/schema";
 import { siteGroupOf } from "../../network/registered_domain";
 import { REPORT_RETRACTED_EVENT } from "../retraction/events";
-import { abuseProviderRoutes, abuseReports, jobs, retractedSiteGroups, type AbuseRouteStatus, type AbuseTargetType, type JobType, type RetractedSiteGroup } from "../schema";
+import { abuseProviderRoutes, abuseReports, abuseTargets, jobs, retractedSiteGroups, type AbuseRouteStatus, type AbuseTargetType, type JobType, type RetractedSiteGroup } from "../schema";
 import { AbuseInputError } from "../security/security";
 import { now, recordEvent } from "./shared";
 
@@ -64,6 +64,27 @@ export async function liftRetractedSiteGroup(siteGroup: string): Promise<boolean
 	return db.delete(retractedSiteGroups).where(eq(retractedSiteGroups.siteGroup, siteGroup)).returning({ siteGroup: retractedSiteGroups.siteGroup }).all().length > 0;
 }
 
+/** Open reports (not canceled) but `except` that name a site or address of one of `groups`, oldest first. */
+export function openReportsInGroups(executor: DbExecutor, groups: readonly string[], except: readonly bigint[]): bigint[] {
+	const found = new Set<bigint>();
+	for (const group of groups) {
+		const host = group.split("/")[0]!;
+		const targets = executor
+			.select({ reportId: abuseTargets.reportId, targetType: abuseTargets.targetType, normalizedTarget: abuseTargets.normalizedTarget, observedUrls: abuseTargets.observedUrls })
+			.from(abuseTargets)
+			.innerJoin(abuseReports, eq(abuseReports.id, abuseTargets.reportId))
+			.where(and(or(eq(abuseTargets.normalizedTarget, host), like(abuseTargets.normalizedTarget, `%.${host}`)), ne(abuseReports.status, "canceled")))
+			.orderBy(asc(abuseReports.createdAt))
+			.all();
+		for (const target of targets) if (!except.includes(target.reportId) && targetSiteGroup(target) === group) found.add(target.reportId);
+	}
+	return [...found];
+}
+
+export async function listOpenReportsInGroups(groups: readonly string[], except: readonly bigint[]): Promise<bigint[]> {
+	return openReportsInGroups(await getDb(), groups, except);
+}
+
 /** The jobs of these reports that a worker holds right now (running under a live lease): they may be acting this very moment. */
 export async function listHeldJobs(reportIds: readonly bigint[]): Promise<Array<{ reportId: bigint | null; routeId: bigint | null; jobType: JobType }>> {
 	if (!reportIds.length) return [];
@@ -89,11 +110,13 @@ export async function withdrawRetractedCases(params: {
 	reportIds: readonly bigint[];
 	routes: ReadonlyArray<{ id: bigint; from: AbuseRouteStatus }>;
 	siteGroups: readonly string[];
+	/** The groups whose other open reports are read back once the block is written. */
+	listGroups: readonly string[];
 	keepJobTypes: readonly JobType[];
 	override: SubmissionVerdictOverride;
 	submissionId: bigint;
 	at: Date;
-}): Promise<{ canceled: bigint[]; inFlight: bigint[] }> {
+}): Promise<{ canceled: bigint[]; inFlight: bigint[]; otherReports: bigint[] }> {
 	const db = await getDb();
 	return db.transaction((tx) => {
 		if (params.submissionIds.length) {
@@ -132,6 +155,8 @@ export async function withdrawRetractedCases(params: {
 			recordEvent(tx, { reportId: route.reportId, routeId: planned.id, eventType: "route.status_changed", data: { from: planned.from, to: "canceled", reason: "case_retracted" } });
 			canceled.push(planned.id);
 		}
-		return { canceled, inFlight };
+		// Read after the block in the same transaction: a report filed while the case was being read is found here,
+		// and none can be filed in the group after it (`createReport` checks the block in its own transaction).
+		return { canceled, inFlight, otherReports: openReportsInGroups(tx, params.listGroups, params.reportIds) };
 	}, { behavior: "immediate" });
 }
