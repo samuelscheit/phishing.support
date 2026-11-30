@@ -14,6 +14,8 @@ import { ESCALATION_EVENT, ESCALATION_HELD_EVENT, escalationJobKey } from "./lad
 import type { EscalationDependencies } from "./run";
 import { scriptedSiteVisit } from "../../site_visit/test_helpers";
 import { day, DOMAIN, relay, reported, SENT, site, URL_, work } from "./run.fixtures";
+import { livenessJobKey } from "../../liveness/repository";
+import { runLivenessCheck, scheduleLivenessChecks } from "../../liveness/schedule";
 
 useTemporaryDatabase();
 
@@ -122,7 +124,7 @@ describe("escalating a report nobody acts on", () => {
 		await expect(resolveEscalationStep(followUp.id, "filed")).rejects.toThrow("not an escalation step waiting for you");
 	});
 
-	test("a site taken down holds the ladder; a page that cannot be confirmed is looked at again a day later", async () => {
+	test("a site taken down holds the ladder and drops its job until liveness finds it back up; a page that cannot be confirmed is looked at again a day later", async () => {
 		const { reportId, targetId } = await reported();
 		const { sent, send } = relay();
 		await work(targetId, { verify: { site: site("gone"), isShared: async () => false }, send, now: () => day(2) });
@@ -130,7 +132,20 @@ describe("escalating a report nobody acts on", () => {
 		expect(sent).toEqual([]);
 		const held = (await AbuseRepository.listEvents(reportId)).filter((event) => event.eventType === ESCALATION_HELD_EVENT);
 		expect(held.map((event) => event.data)).toEqual([{ at: day(2).toISOString(), verdict: "gone", tier: "check", checkedAt: expect.any(String), due: ["follow_up", "follow_up"] }]);
-		// Looked at again a day later, while the month lasts.
+		// A takedown is not verified again every day: no job is left.
+		expect(await queued(targetId)).toEqual([]);
+
+		// Liveness finds it still down: the ladder stays without a job.
+		const live = async (state: "kit" | "gone", at: Date) => {
+			await scheduleLivenessChecks(targetId);
+			const job = (await getDb()).select().from(jobs).where(eq(jobs.dedupeKey, livenessJobKey(targetId))).all().find((candidate) => candidate.status === "queued")!;
+			await runLivenessCheck({ jobId: job.id, targetId, dependencies: { ...site(state), now: () => at } });
+			(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, job.id)).run();
+		};
+		await live("gone", day(2.2));
+		expect(await queued(targetId)).toEqual([]);
+		// Back up: liveness puts it back on the ladder, once the hold's day is over.
+		await live("kit", day(2.5));
 		expect(await queued(targetId)).toEqual([day(3)]);
 
 		// A job that runs during the hold neither checks nor takes anything: the hold is part of the plan.

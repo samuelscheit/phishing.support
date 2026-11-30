@@ -24,7 +24,8 @@ import { htmlFingerprints, pageFingerprints, sharedPageFingerprints, type PageFi
 import { websiteRoutes } from "../website/routes";
 import { chainHopBodyFileName, isPageHop, latestArtifactNamed, routePage, websiteCaptureFileNames } from "../website/visit/capture_files";
 import { classifyCapturedPage } from "../website/visit/visit";
-import { checkSite, type SiteCheckDependencies, type SiteCheckResult } from "./check";
+import { checkSiteAndBackends } from "./backends";
+import type { SiteCheckDependencies, SiteCheckResult } from "./check";
 import { distinctiveKitFiles, isDistinctiveKitCandidate, isPublicKitHost, proofFilesOn, safeLoadPopularDomains, servedKitFiles, type IsSharedKitFile } from "./kit_files";
 import { TAKEN_DOWN_STATES, type SiteCheckState } from "./schema";
 
@@ -44,8 +45,10 @@ export type ContentMatch = { kind: "kit_file" | "page_body" | "page_structure" |
  * Whether the reported site still serves what was reported, and the
  * cheapest way that was known:
  *
- * - `gone`: the registry or host took the site down (`TAKEN_DOWN_STATES`,
- *   `check`), or its host name is gone from DNS (`browser`: every route
+ * - `gone`: a provider took the site down (`TAKEN_DOWN_STATES`, `check`):
+ *   the registry or host removed it, the CDN put its warning in front of it,
+ *   or every host it sends stolen data to is down; or its host name is gone
+ *   from DNS (`browser`: every route
  *   failed to reach it and public DNS confirmed NXDOMAIN).
  * - `served`: the site serves files or a page the case recorded, byte for
  *   byte or by template; `fetch` found it with plain requests, `browser`
@@ -298,8 +301,9 @@ async function defaultClassify({ submissionId, archive }: { submissionId: bigint
  * reported, from the cheapest evidence up, stopping at the first that
  * decides:
  *
- * 1. The plain check (DNS, RDAP, one request): a site the registry or host
- *    took down is gone.
+ * 1. The plain check (DNS, RDAP, one request, the case's data drops as
+ *    liveness checked them; `checkSiteAndBackends`): a site a provider took
+ *    down is gone.
  * 2. Plain requests: the page the check got, the kit's own files on the
  *    site's host and the reported payload, compared by hash with what the
  *    case recorded. A match needs no browser.
@@ -333,7 +337,7 @@ export async function verifyReportedContent(
 	const [report, events] = await Promise.all([AbuseRepository.getReport(target.reportId), AbuseRepository.listEvents(target.reportId)]);
 	const submission = report?.submissionId ? await SubmissionsEntity.get(report.submissionId) : undefined;
 	const website = submission?.data.kind === "website" ? submission.data.website : undefined;
-	const check = dependencies.check ?? await checkSite(target.url, site);
+	const check = dependencies.check ?? await checkSiteAndBackends(target, site);
 	const base = { url: target.url, checkedAt: check.checkedAt.toISOString(), state: check.state, detail: check.detail ?? null };
 	const record = async (verdict: ContentVerdict, observed?: PageFingerprints): Promise<ContentVerification> => {
 		const verification: ContentVerification = { ...base, ...verdict, ...(observed ? { observed } : {}) };

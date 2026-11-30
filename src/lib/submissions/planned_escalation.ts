@@ -67,8 +67,9 @@ function reach(step: EscalationStep, state: State, reached: ReadonlyArray<string
  * The escalation steps still to come for the report's targets at `now`,
  * soonest first, read from the same ladder the escalation job takes them
  * from. Only a target the job acts on (`escalates`) and whose job is queued
- * has any: the job is what takes them, and liveness queues it only while the
- * site is up.
+ * has any: the job is what takes them, liveness queues it only while the
+ * site is not taken down, and the job drops itself when it finds the site
+ * taken down.
  */
 export function plannedEscalation(params: {
 	report: Pick<AbuseReport, "status" | "submissionId" | "allegationCategory" | "legalBrandUrl">;

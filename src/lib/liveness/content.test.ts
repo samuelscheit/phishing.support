@@ -28,7 +28,8 @@ const kitPage = (host: string, token = "a1") => `<html><head><title>Verify</titl
 /** What a cloaking kit shows plain requests and reviewers. */
 const DECOY = `<html><head><title>Welcome</title></head><body>${templatePage(6, (card) => `Our bakery menu item ${card} `.repeat(5), () => "menu")}</body></html>`;
 
-type Answer = { status?: number; body: string | Buffer; type?: string } | ((headers: Headers) => { status?: number; body: string | Buffer; type?: string });
+type Reply = { status?: number; body: string | Buffer; type?: string; headers?: Record<string, string> };
+type Answer = Reply | ((headers: Headers) => Reply);
 
 /** A site answering by URL, recording every request; DNS resolves unless `gone`. */
 function site(answers: Record<string, Answer>, options: { gone?: boolean } = {}) {
@@ -50,8 +51,8 @@ function site(answers: Record<string, Answer>, options: { gone?: boolean } = {})
 			requested.push(url);
 			const answer = answers[url];
 			if (!answer) return new Response("Not Found", { status: 404, headers: { "content-type": "text/html" } });
-			const { status = 200, body, type = "text/html" } = typeof answer === "function" ? answer(new Headers(init?.headers)) : answer;
-			return new Response(typeof body === "string" ? body : new Uint8Array(body), { status, headers: { "content-type": type } });
+			const { status = 200, body, type = "text/html", headers = {} } = typeof answer === "function" ? answer(new Headers(init?.headers)) : answer;
+			return new Response(typeof body === "string" ? body : new Uint8Array(body), { status, headers: { "content-type": type, ...headers } });
 		},
 	};
 	return { requested, dependencies };
@@ -151,6 +152,25 @@ describe("verifying that the reported content is still served", () => {
 		expect(stillAbusive(verification)).toBe(false);
 		expect(requested).toEqual([]);
 		expect(used).toEqual({ captures: 0, classifications: 0, walks: 0 });
+	});
+
+	test("the CDN's phishing interstitial is gone at the check, without a browser, a kit file request or a classifier", async () => {
+		const { target } = await reported({ rawPage: kitPage(HOST), kitResources: [resource("/assets/kit.js", KIT_JS)] });
+		const interstitial = "<html><head><title>Suspected Phishing | Cloudflare</title></head><body><h1>Warning: Suspected Phishing</h1><form action=\"/cdn-cgi/phish-bypass\"></form></body></html>";
+		const { requested, dependencies } = site({ [URL_]: { status: 403, body: interstitial, headers: { server: "cloudflare", "cf-ray": "8f3a2b1c9d0e4f56-FRA" } } });
+		const { used, dependencies: browser } = stages();
+		const verification = await verifyReportedContent(target, {}, { site: dependencies, ...browser });
+		expect(verification).toMatchObject({ verdict: "gone", tier: "check", state: "cdn_blocked", detail: "Cloudflare phishing interstitial (HTTP 403)." });
+		expect(stillAbusive(verification)).toBe(false);
+		expect(requested).toEqual([URL_]);
+		expect(used).toEqual({ captures: 0, classifications: 0, walks: 0 });
+
+		// The same page from a server that is not Cloudflare is a kit's replica: not gone, the browser looks.
+		const replica = site({ [URL_]: { status: 403, body: interstitial, headers: { server: "nginx" } } });
+		const decoyed = stages(() => new WebsiteCaptureFailedError([new WebsiteUnreachableError("residential", "net::ERR_TIMED_OUT")]));
+		const unconfirmed = await verifyReportedContent(target, {}, { site: replica.dependencies, ...decoyed.dependencies });
+		expect(unconfirmed).toMatchObject({ verdict: "unverified", tier: "browser", state: "online" });
+		expect(decoyed.used.captures).toBe(1);
 	});
 
 	test("a plain request that gets the case's page by its template is the site serving it, with no browser; a fresh token changes nothing", async () => {

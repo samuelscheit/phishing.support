@@ -46,7 +46,9 @@ function holdStatus(statuses: readonly string[]): string | undefined {
  * is a bare error page. The HTTP status alone decides only for an empty
  * body: kits answer 403, 404, 451 or 500 with their live page, and a site
  * could forge a takedown by its status. No status or bare error page ever
- * yields a state of `TAKEN_DOWN_STATES`.
+ * yields a state of `TAKEN_DOWN_STATES`: those come from the registry, DNS,
+ * or a provider's own page matched by its content (and, for the CDN's
+ * interstitial, its `cf-ray` header).
  */
 export function classifySite(observation: SiteObservation): SiteVerdict {
 	const host = urlHostname(new URL(observation.url));

@@ -5,6 +5,8 @@ import { ArtifactsEntity } from "../../db/entities/artifacts";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { generateId } from "../../db/ids";
 import { recordSiteCheck } from "../../liveness/repository";
+import { scriptedSiteVisit } from "../../site_visit/test_helpers";
+import { WebsiteCaptureFailedError, WebsiteUnreachableError } from "../../website/archive/errors";
 import { DAY_MS } from "../../util/date_time";
 import { templatePage } from "../../website/test_mhtml";
 import { validateAbuseReportRequest } from "../contracts";
@@ -36,6 +38,15 @@ export function site(state: "kit" | "gone" | "decoy"): NonNullable<EscalationDep
 		assertPublicHost: async () => undefined,
 		now: () => new Date(),
 		fetch: async () => new Response(state === "decoy" ? `<html><body>${templatePage(4, () => "bakery", () => "b")}</body></html>` : KIT("now"), { headers: { "content-type": "text/html" } }),
+	};
+}
+
+/** Verification that cannot confirm the content (`unverified`): a decoy for plain requests, and every network failing in the browser. */
+export function unconfirmed(): NonNullable<EscalationDependencies["verify"]> {
+	return {
+		site: site("decoy"),
+		isShared: async () => false,
+		visitSite: scriptedSiteVisit(() => { throw new WebsiteCaptureFailedError([new WebsiteUnreachableError("residential", "net::ERR_TIMED_OUT")]); }),
 	};
 }
 

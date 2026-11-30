@@ -195,6 +195,8 @@ describe("the CDN layer", () => {
 	test("Cloudflare's phishing interstitial is the CDN blocking the site", () => {
 		expect(classify({ status: 403, headers: CLOUDFLARE, body: CLOUDFLARE_PHISHING_INTERSTITIAL })).toEqual({ state: "cdn_blocked", detail: "Cloudflare phishing interstitial (HTTP 403)." });
 		expect(classify({ status: 403, headers: CLOUDFLARE, body: CLOUDFLARE_PHISHING_INTERSTITIAL_2025 }).state).toBe("cdn_blocked");
+		// The CDN serves it in front of the origin: the kit cannot, so it is a takedown.
+		expect(TAKEN_DOWN_STATES).toContain("cdn_blocked");
 	});
 
 	test("a copy of the interstitial served without Cloudflare is the kit itself", () => {

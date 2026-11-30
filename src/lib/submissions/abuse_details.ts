@@ -20,6 +20,7 @@ import { FaviconStore } from "@/lib/favicon/store";
 import { roleOf, type ProviderRole } from "@/lib/provider_stats/role";
 import { routeEventFacts, routeOutcomeOf, type RouteOutcome } from "@/lib/provider_stats/route_outcome";
 import { plannedEscalation, type PlannedEscalationStep } from "./planned_escalation";
+import { reportSubjectOf, type ReportSubject } from "@/lib/abuse/case_report_subject";
 
 function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value : undefined;
@@ -107,27 +108,6 @@ export type SubmissionReportRoute = {
 };
 
 export type SubmissionReportArtifact = { id: bigint; name: string; kind: string; mimeType: string; size: number };
-
-/**
- * What a report is about for its case: the reported site or email itself, or
- * a host its evidence led to: the host serving the payload its command
- * downloads, a data drop its form sends to, a redirector in front of it, or
- * the business of a deceptive funnel.
- */
-export type ReportSubject = "site" | "email" | "payload_host" | "data_drop" | "redirector" | "funnel" | "linked";
-
-const SUBJECT_BY_KEY_PREFIX: Readonly<Record<string, ReportSubject>> = {
-	"payload-host": "payload_host",
-	"data-drop": "data_drop",
-	exfil: "data_drop",
-	redirector: "redirector",
-	funnel: "funnel",
-};
-
-function reportSubjectOf(idempotencyKey: string | null, target: string | undefined): ReportSubject {
-	if (!idempotencyKey) return target === "phishing-email" ? "email" : "site";
-	return SUBJECT_BY_KEY_PREFIX[idempotencyKey.slice(0, idempotencyKey.indexOf(":"))] ?? "linked";
-}
 
 /** "Sollutium-NL - SOLLUTIUM EU Sp z.o.o., PL" → "Sollutium-NL"; "NameSilo Phishing Report" → "NameSilo". */
 function shortProviderName(displayName: string): string {

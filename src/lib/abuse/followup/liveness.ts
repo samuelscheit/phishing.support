@@ -24,7 +24,7 @@ export async function checkReportedSites(target: { normalizedTarget: string; obs
 	return results.filter((result): result is SiteCheckResult => result !== undefined);
 }
 
-/** Every reported site is taken down at the registry or host: the provider's decision stands. */
+/** Every reported site is taken down (`TAKEN_DOWN_STATES`): the provider's decision stands. */
 export function takedownConfirmed(checks: readonly SiteCheckResult[]): boolean {
 	return checks.length > 0 && checks.every((check) => TAKEN_DOWN_STATES.includes(check.state));
 }

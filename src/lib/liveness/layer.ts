@@ -1,7 +1,7 @@
 import type { SiteCheck, SiteCheckState } from "./schema";
 
-/** The part of a site's infrastructure that took it down. */
-export type SiteCheckLayer = "registrar" | "host" | "cdn";
+/** The part of a site's infrastructure that took it down; `backend` is the hosting of the data drops it sends stolen data to. */
+export type SiteCheckLayer = "registrar" | "host" | "cdn" | "backend";
 
 /** Which layer a state shows acting on the site; undefined while the site is up. */
 export function siteCheckLayer(state: SiteCheckState): SiteCheckLayer | undefined {
@@ -16,6 +16,8 @@ export function siteCheckLayer(state: SiteCheckState): SiteCheckLayer | undefine
 			return "host";
 		case "cdn_blocked":
 			return "cdn";
+		case "backend_down":
+			return "backend";
 		case "online":
 		case "redirected":
 			return undefined;

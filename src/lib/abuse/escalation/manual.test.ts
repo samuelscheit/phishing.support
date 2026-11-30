@@ -12,7 +12,7 @@ import { ESCALATION_ADVANCED_EVENT, ESCALATION_EVENT, ESCALATION_HELD_EVENT, esc
 import { pendingEscalationSteps } from "./policy";
 import { openEscalationSteps, sendEscalationStepNow, skipEscalationStep, upcomingEscalationSteps } from "./manual";
 import { escalationState, scheduleEscalation, type EscalationDependencies } from "./run";
-import { day, DOMAIN, relay, reported, SENT, site, URL_, work } from "./run.fixtures";
+import { day, DOMAIN, relay, reported, SENT, site, unconfirmed, URL_, work } from "./run.fixtures";
 
 useTemporaryDatabase();
 
@@ -107,7 +107,7 @@ describe("the planned escalation steps on the case page", () => {
 	test("a hold shows when the ladder looks again; the hosting the site left plans nothing; a month after the report nothing is planned", async () => {
 		const { reportId, targetId, host } = await onLadder();
 		const { send } = relay();
-		await work(targetId, { verify: { site: site("gone"), isShared: async () => false }, send, now: () => day(2) });
+		await work(targetId, { verify: unconfirmed(), send, now: () => day(2) });
 		const held = (await view(reportId, day(2))).routes.find((route) => route.id === host)!.escalation[0]!;
 		expect(held).toMatchObject({ step: "follow_up", at: day(3), heldUntil: day(3), due: false });
 		expect(plannedStepText(held, "Example Hosting", SENT).notes[0]).toBe("On hold until 23 Nov 10:00 UTC: our last check did not find the reported content.");
@@ -121,6 +121,20 @@ describe("the planned escalation steps on the case page", () => {
 		expect(moved.routes.flatMap((route) => route.escalation)).toEqual([]);
 		expect(moved.siteEscalation.map((step) => step.step)).toEqual(["oversight", "exhausted"]);
 		expect((await view(reportId, day(30.1))).siteEscalation).toEqual([]);
+	});
+
+	test("a site found taken down plans nothing, and Send now is refused, until liveness puts it back on the ladder", async () => {
+		const { reportId, targetId, host } = await onLadder();
+		const { send } = relay();
+		await work(targetId, { verify: { site: site("gone"), isShared: async () => false }, send, now: () => day(2) });
+		const down = await view(reportId, day(2));
+		expect(down.routes.flatMap((route) => route.escalation)).toEqual([]);
+		expect(down.siteEscalation).toEqual([]);
+		await expect(sendEscalationStepNow(targetId, `route:${host}:1`, day(2))).rejects.toThrow("not on an escalation ladder (it is down");
+
+		// Back up: the ladder resumes after the hold's day.
+		await scheduleEscalation({ reportId, targetId }, day(2.5));
+		expect((await view(reportId, day(2.5))).routes.find((route) => route.id === host)!.escalation[0]).toMatchObject({ step: "follow_up", at: day(3), heldUntil: day(3), due: false });
 	});
 });
 
@@ -175,13 +189,13 @@ describe("the operator's upcoming escalation steps", () => {
 	test("Send now lifts a hold, and the step still waits for the site to serve the reported content", async () => {
 		const { reportId, targetId, host } = await onLadder();
 		const { sent, send } = relay();
-		await work(targetId, { verify: { site: site("gone"), isShared: async () => false }, send, now: () => day(2) });
+		await work(targetId, { verify: unconfirmed(), send, now: () => day(2) });
 		expect(await queued(targetId)).toEqual([day(3)]);
 		const now = new Date(day(2).getTime() + 3_600_000);
 		await sendEscalationStepNow(targetId, `route:${host}:1`, now);
 		expect(await queued(targetId)).toEqual([now]);
-		// Gone again: held again, and the operator may send it now once more.
-		await work(targetId, { verify: { site: site("gone"), isShared: async () => false }, send, now: () => now });
+		// Unconfirmed again: held again, and the operator may send it now once more.
+		await work(targetId, { verify: unconfirmed(), send, now: () => now });
 		expect(await taken(reportId)).toEqual([]);
 		await sendEscalationStepNow(targetId, `route:${host}:1`, now);
 		await work(targetId, kit(now, send));
@@ -226,7 +240,7 @@ describe("the operator's upcoming escalation steps", () => {
 		expect((await AbuseRepository.listEvents(reportId)).some((event) => event.eventType === ESCALATION_ADVANCED_EVENT)).toBe(false);
 
 		const { send } = relay();
-		await work(targetId, { verify: { site: site("gone"), isShared: async () => false }, send, now: () => day(2) });
+		await work(targetId, { verify: unconfirmed(), send, now: () => day(2) });
 		expect(await followUp(late)).toMatchObject({ due: false, heldUntil: day(3), at: day(3) });
 		await sendEscalationStepNow(targetId, `route:${host}:1`, late);
 		// Its time had come: the hold is lifted, nothing is brought forward, and it is due as the operator now sees.

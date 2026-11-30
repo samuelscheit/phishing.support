@@ -186,9 +186,11 @@ function verificationSummary(verification: ContentVerification) {
 /**
  * Take the target's escalation steps that are due, once its site is
  * confirmed to still serve what was reported (`verifyReportedContent`).
- * A site that no longer does holds the ladder; one whose content could not
- * be confirmed is looked at again a day later, within a month of the first
- * report. Every step is recorded as a `route.escalated` event, which also
+ * A site that no longer does holds the ladder: one taken down (`gone`)
+ * loses its job, and liveness queues it again once a check finds the site
+ * back up (schedule.ts); one whose content could not be confirmed is looked
+ * at again a day later, a harmless page a week later, within a month of the
+ * first report. Every step is recorded as a `route.escalated` event, which also
  * keeps it from being taken twice; then the next step is scheduled.
  */
 export async function runEscalation(params: { targetId: bigint; jobId?: bigint; signal?: AbortSignal }, dependencies: EscalationDependencies = {}): Promise<void> {
@@ -208,8 +210,10 @@ export async function runEscalation(params: { targetId: bigint; jobId?: bigint; 
 	const verification = await verifyReportedContent({ reportId: report.id, targetId: target.id, url }, params.signal ? { signal: params.signal } : {}, dependencies.verify ?? {});
 	if (!stillAbusive(verification)) {
 		await AbuseRepository.appendEvent({ reportId: report.id, targetId: target.id, eventType: ESCALATION_HELD_EVENT, data: { at: now.toISOString(), ...verificationSummary(verification), due: plan.due.map((step) => step.step) } });
+		// A takedown is not verified again every day: liveness re-arms the ladder once the site is back.
+		if (verification.verdict === "gone") await AbuseRepository.discardQueuedJob(escalationJobKey(target.id));
 		// Looked at again after the hold, while the month since the first report lasts.
-		await scheduleEscalation(owner, now, params.jobId);
+		else await scheduleEscalation(owner, now, params.jobId);
 		return;
 	}
 
