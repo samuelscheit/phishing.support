@@ -1,16 +1,17 @@
 "use client";
 
 import { useState } from "react";
+import { WhatToDo } from "@/app/campaigns/[id]/WhatToDo";
+import { CasePage } from "@/components/case_page/CasePage";
+import { LanguageSwitch } from "@/components/LanguageSwitch";
 import { SubmissionStatus } from "@/components/SubmissionStatus";
 import { ExternalLinkConfirm } from "@/components/ExternalLinkConfirm";
 import { WhoisTab } from "@/components/WhoisTab";
 import { ReporterMeta } from "@/components/ReporterMeta";
 import { SubmissionReports } from "@/components/reports/ReportsTab";
 import { Badge } from "@/components/ui/badge";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ExternalLink, Mail, Globe, RotateCcw } from "lucide-react";
 import type { Locale } from "@/lib/i18n/locale";
-import Link from "next/link";
 import type { SubmissionDetail } from "@/lib/submissions/details";
 import { formatUtcDateTime } from "@/lib/util/date_time";
 import { selectDisplayAnalysisRuns } from "@/lib/analysis/run_view";
@@ -27,7 +28,8 @@ import { NavigationTab } from "./_components/NavigationTab";
 import { QueuedVisit, RunsTab } from "./_components/RunsTab";
 import { RotationNote } from "./_components/RotationNote";
 import { RouteSelector } from "./_components/RouteSelector";
-import { OutcomePanel, ReporterInstructionsPanel, VerdictPanel } from "./_components/StatusPanels";
+import { OutcomePanel, ReporterInstructionsPanel, SubmissionTakedownCard, VerdictPanel } from "./_components/StatusPanels";
+import { submissionVisitor } from "./_components/submissionVisitor";
 import { caseReportedAs } from "@/lib/submissions/finding";
 import { caseRetraction } from "@/lib/submissions/retraction";
 import { canAnalyzeAgain, deceptiveFunnels, reportedSites, retryCountLabel, routeLabel } from "./_components/helpers";
@@ -165,23 +167,21 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 		<QueuedVisit queue={submission.visitQueue} />
 	) : null;
 
+	const joinedCases = reports.every((report) => report.submissionId !== null && String(report.submissionId) !== id)
+		? [...new Set(reports.map((report) => String(report.submissionId)))]
+		: [];
+	const visitorGuide = isReported && !retraction ? submissionVisitor(confirmedSites) : null;
+
 	return (
-		<div className="container mx-auto max-w-7xl py-8 px-4 space-y-6">
-			<header className="space-y-3">
-				<nav className="flex items-center gap-2 text-sm" aria-label="Breadcrumb">
-					<Link href="/" className="text-muted-foreground hover:underline">Submissions</Link>
-					<span className="text-muted-foreground">/</span>
-					<span className="truncate font-medium">{targetName}</span>
-				</nav>
-				<div className="flex flex-wrap items-start justify-between gap-3">
-					<div className="min-w-0 space-y-1">
-						<h1 className="flex items-center gap-2 text-xl font-semibold leading-tight tracking-tight sm:text-2xl">
-							{submission.kind === "website" ? <Globe className="h-6 w-6 shrink-0 text-muted-foreground" /> : <Mail className="h-6 w-6 shrink-0 text-muted-foreground" />}
-							<span className="min-w-0">{targetName}</span>
-						</h1>
-						<ReporterMeta reporterCountry={submission.reporterCountry} reporterHeaders={submission.reporterHeaders} />
-					</div>
-					<div className="flex flex-wrap items-center gap-2">
+		<div className="container mx-auto max-w-7xl px-4 py-8">
+			<CasePage
+				breadcrumb={{ href: "/", back: "Submissions", current: targetName ?? "Untitled Submission" }}
+				actions={<LanguageSwitch locale={locale} />}
+				icon={submission.kind === "website" ? <Globe className="size-6 shrink-0 text-muted-foreground" /> : <Mail className="size-6 shrink-0 text-muted-foreground" />}
+				title={targetName}
+				meta={<ReporterMeta reporterCountry={submission.reporterCountry} reporterHeaders={submission.reporterHeaders} />}
+				badges={
+					<>
 						<Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
 							{formatUtcDateTime(submission.createdAt) ?? "Unknown time"}
 						</Badge>
@@ -192,91 +192,111 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 							</span>
 						) : null}
 						<SubmissionStatus status={submission.status} reportedAs={caseReportedAs(submission.data)} queue={submission.visitQueue} />
-					</div>
-				</div>
-			</header>
-
-			{submission.campaigns.map((campaign) => <CampaignLink key={campaign.id} campaign={campaign} locale={locale} />)}
-
-			{/* On a phone the side column follows the whole page: the outcome comes first instead, the side column keeps it on wide screens. */}
-			{outcome ? <div className="lg:hidden">{outcome}</div> : null}
-
-			<div className="grid items-start gap-6 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">
-				<div className="min-w-0 space-y-6">
-					{routes.length > 1 ? <RouteSelector routes={routes} selected={route} submittedSite={targetName} onSelect={setChosenRoute} /> : null}
-					{website ? (
-						// Keyed by route: a newly picked route opens on its own judged page, not the index picked on another.
-						<SiteVisitBrowser key={route} running={isRunning} unvisited={statusKey === "queued" ? "Not visited yet: the site waits for its turn." : statusKey === "collected" ? "Not visited." : undefined} pages={visitPages} initialPage={routeAnalyzed?.page.step} live={liveVisit} fallbackUrl={website.url ?? ""} openAction={openSite} />
-					) : null}
-					{submission.data.kind === "email" && <EmailFacts email={submission.data.email} />}
-					<Tabs value={tab} onValueChange={setTab} className="w-full min-w-0">
-						<TabsList className="h-auto max-w-full flex-wrap justify-start">
-							{submission.kind === "email" ? <TabsTrigger value="email">Email</TabsTrigger> : null}
-							<TabsTrigger value="runs">Analysis</TabsTrigger>
-							{submission.kind === "website" && hasNavigation ? <TabsTrigger value="navigation">Navigation</TabsTrigger> : null}
-							<TabsTrigger value="reports">Reports ({reportCount})</TabsTrigger>
-							<TabsTrigger value="artifacts">Files ({artifacts.length})</TabsTrigger>
-							{submission.kind === "website" && websiteMhtml ? <TabsTrigger value="website">Archived page</TabsTrigger> : null}
-							{submission.kind === "website" ? <TabsTrigger value="whois">WHOIS</TabsTrigger> : null}
-						</TabsList>
-						{website && websiteMhtml ? (
-							<TabsContent value="website" className="space-y-4 mt-4">
-								<ArchivedFrame
-									title="Archived Website"
-									date={formatUtcDateTime(websiteMhtml.archivedAt ?? websiteMhtml.createdAt) ?? "unknown date"}
-									subtitle={`Captured page: ${archivedPage!.url}${routes.length > 1 ? ` · ${routeLabel(archivedPage!.page.route)}` : ""}`}
-									warning="DO NOT ENTER ANY SENSITIVE INFORMATION"
-									{...websiteArchive}
-								/>
-							</TabsContent>
-						) : null}
-						{submission.kind === "email" && emailEml ? (
-							<TabsContent value="email" className="space-y-4 mt-4">
-								<ArchivedFrame
-									title="Archived Email"
-									date={formatUtcDateTime(emailEml.createdAt) ?? "unknown date"}
-									warning="DO NOT CLICK ANY LINKS NOR ENTER ANY SENSITIVE INFORMATION"
-									{...emailArchive}
-								/>
-							</TabsContent>
-						) : null}
+					</>
+				}
+				banner={
+					submission.campaigns.length > 0 ? (
+						<div className="space-y-3">
+							{submission.campaigns.map((campaign) => <CampaignLink key={campaign.id} campaign={campaign} locale={locale} />)}
+						</div>
+					) : null
+				}
+				main={
+					<>
+						{routes.length > 1 ? <RouteSelector routes={routes} selected={route} submittedSite={targetName} onSelect={setChosenRoute} /> : null}
 						{website ? (
-							<TabsContent value="whois" className="space-y-4 mt-4">
-								<WhoisTab url={website.url} whois={website.whois} />
-							</TabsContent>
+							// Keyed by route: a newly picked route opens on its own judged page, not the index picked on another.
+							<SiteVisitBrowser key={route} running={isRunning} unvisited={statusKey === "queued" ? "Not visited yet: the site waits for its turn." : statusKey === "collected" ? "Not visited." : undefined} pages={visitPages} initialPage={routeAnalyzed?.page.step} live={liveVisit} fallbackUrl={website.url ?? ""} openAction={openSite} />
 						) : null}
-						<TabsContent value="reports" className="space-y-4 mt-4">
-							<SubmissionReports reports={reports} caseId={id} {...(website?.investigation ? { investigation: website.investigation } : {})} />
-						</TabsContent>
-						{website && hasNavigation ? (
-							<TabsContent value="navigation" className="space-y-2 mt-4">
+						{submission.data.kind === "email" && <EmailFacts email={submission.data.email} />}
+					</>
+				}
+				activeTab={tab}
+				onTabChange={setTab}
+				tabs={[
+					{
+						value: "email",
+						label: "Email",
+						hidden: !(submission.kind === "email" && emailEml),
+						content: emailEml ? (
+							<ArchivedFrame
+								title="Archived Email"
+								date={formatUtcDateTime(emailEml.createdAt) ?? "unknown date"}
+								warning="DO NOT CLICK ANY LINKS NOR ENTER ANY SENSITIVE INFORMATION"
+								{...emailArchive}
+							/>
+						) : null,
+					},
+					{
+						value: "runs",
+						label: "Analysis",
+						content: <RunsTab submission={submission} runs={runsToShow} isRunning={isRunning} />,
+					},
+					{
+						value: "navigation",
+						label: "Navigation",
+						hidden: !(website && hasNavigation),
+						contentClassName: "space-y-2",
+						content: website && hasNavigation ? (
+							<>
 								{website.rotation ? <RotationNote rotation={website.rotation} onSelect={setChosenRoute} /> : null}
 								{walked ? <NavigationTab route={route} walked={walked} headline={headlineRoute} website={website} artifacts={submissionArtifacts} /> : null}
-							</TabsContent>
+							</>
+						) : null,
+					},
+					{
+						value: "reports",
+						label: `Reports (${reportCount})`,
+						content: <SubmissionReports reports={reports} caseId={id} {...(website?.investigation ? { investigation: website.investigation } : {})} />,
+					},
+					{
+						value: "artifacts",
+						label: `Files (${artifacts.length})`,
+						contentClassName: "grid grid-cols-1 gap-4 space-y-0 sm:grid-cols-2 xl:grid-cols-3",
+						content: <ArtifactsTab artifacts={artifacts} />,
+					},
+					{
+						value: "website",
+						label: "Archived page",
+						hidden: !(website && websiteMhtml),
+						content: website && websiteMhtml ? (
+							<ArchivedFrame
+								title="Archived Website"
+								date={formatUtcDateTime(websiteMhtml.archivedAt ?? websiteMhtml.createdAt) ?? "unknown date"}
+								subtitle={`Captured page: ${archivedPage!.url}${routes.length > 1 ? ` · ${routeLabel(archivedPage!.page.route)}` : ""}`}
+								warning="DO NOT ENTER ANY SENSITIVE INFORMATION"
+								{...websiteArchive}
+							/>
+						) : null,
+					},
+					{
+						value: "whois",
+						label: "WHOIS",
+						hidden: !website,
+						content: website ? <WhoisTab url={website.url} whois={website.whois} /> : null,
+					},
+				]}
+				stickySide
+				side={
+					<>
+						{outcome}
+						{isReported && !retraction && reportCount > 0 ? (
+							<SubmissionTakedownCard reports={reports} reportCount={reportCount} joinedCases={joinedCases} onShowReports={() => setTab("reports")} />
 						) : null}
-						<TabsContent value="runs" className="space-y-4 mt-4">
-							<RunsTab submission={submission} runs={runsToShow} isRunning={isRunning} />
-						</TabsContent>
-						<TabsContent value="artifacts" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4 mt-4">
-							<ArtifactsTab artifacts={artifacts} />
-						</TabsContent>
-					</Tabs>
-				</div>
-
-				<aside className="flex min-w-0 flex-col gap-4 lg:sticky lg:top-6">
-					{outcome ? <div className="hidden lg:block">{outcome}</div> : null}
-					{website?.instructions ? <ReporterInstructionsPanel instructions={website.instructions} /> : null}
-					{website ? (
-						<SiteVisitTimeline running={isRunning} visit={walked?.visit} offeredDownload={offeredDownload} live={liveVisit} pageCount={visitPages.length} routeName={routes.length > 1 ? routeLabel(route) : undefined} />
-					) : null}
-					{emailScreenshot ? (
-						<div className="overflow-hidden rounded-lg border bg-muted">
-							{/* eslint-disable-next-line @next/next/no-img-element */}
-							<img src={`/api/artifacts/${emailScreenshot.id}`} alt="The reported email, rendered" className="block h-auto w-full" />
-						</div>
-					) : null}
-				</aside>
-			</div>
+						{visitorGuide ? <WhatToDo visitor={visitorGuide.visitor} basis={visitorGuide.basis} locale={locale} /> : null}
+						{website?.instructions ? <ReporterInstructionsPanel instructions={website.instructions} /> : null}
+						{website ? (
+							<SiteVisitTimeline running={isRunning} visit={walked?.visit} offeredDownload={offeredDownload} live={liveVisit} pageCount={visitPages.length} routeName={routes.length > 1 ? routeLabel(route) : undefined} />
+						) : null}
+						{emailScreenshot ? (
+							<div className="overflow-hidden rounded-lg border bg-muted">
+								{/* eslint-disable-next-line @next/next/no-img-element */}
+								<img src={`/api/artifacts/${emailScreenshot.id}`} alt="The reported email, rendered" className="block h-auto w-full" />
+							</div>
+						) : null}
+					</>
+				}
+			/>
 		</div>
 	);
 }
