@@ -185,6 +185,11 @@ export function SiteVisitTimeline({ running, visit, offeredDownload, live: { ent
 			<p className={cn("mt-2 text-xs", visit && visit.outcome !== "completed" ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground")}>
 				<span className="font-medium">{summary}</span>{note ? <> · {note}</> : null}
 			</p>
+			{visit?.reloadedFrom ? (
+				<p className="mt-1 text-xs text-muted-foreground">
+					The page had left the site before the walk; the visit loaded <span className="break-all font-mono">{visit.reloadedFrom}</span> again and walked from there.
+				</p>
+			) : null}
 			<ol ref={logRef} className="mt-2 max-h-[28rem] overflow-y-auto pr-1" aria-label="What the visit did" aria-live={running ? "polite" : undefined}>
 				{(running ? entries : (visit?.actions ?? []).map((action): LiveEntry => ({ kind: "action", text: action.text, actionKind: action.kind, actor: action.actor }))).map((entry, index) => (
 					<LiveEntryRow key={index} entry={entry} />

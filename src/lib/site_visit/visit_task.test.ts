@@ -3,6 +3,8 @@ import { describe, expect, test } from "bun:test";
 import type { ExfiltrationCanaries } from "../exfiltration/types";
 import { buildSiteVisitTask, MAX_FORM_SUBMISSIONS, visitAgentReport, VISIT_MAX_STEPS } from "./visit_task";
 
+const site = { url: "https://phish.example/", origin: "https://phish.example" };
+
 const canaries: ExfiltrationCanaries = {
 	marker: "psprobe_0123456789abcdef",
 	email: "probe.0123456789abcdef@probe-canary.invalid",
@@ -13,15 +15,15 @@ const canaries: ExfiltrationCanaries = {
 };
 
 describe("the site visit task", () => {
-	const goal = buildSiteVisitTask("https://phish.example/", canaries, 80).goal;
+	const goal = buildSiteVisitTask(site, canaries, 80).goal;
 
 	test("carries an investigator's instructions for this visit, under the same safety rules; none by default", () => {
-		const instructed = buildSiteVisitTask("https://phish.example/", canaries, 80, "  Open the Download for Mac dialog and report the command it shows.  ").goal;
+		const instructed = buildSiteVisitTask(site, canaries, 80, "  Open the Download for Mac dialog and report the command it shows.  ").goal;
 		expect(instructed).toContain("For this visit, the investigator who asked for it adds: Open the Download for Mac dialog and report the command it shows. Follow that as well; every rule above on synthetic values and on never running, installing, or opening anything still applies.");
 		// Before the closing line, so the agent's report rules stay last.
 		expect(instructed.trim().endsWith("finish with done and say so in stoppedReason.")).toBeTrue();
 		expect(goal).not.toContain("the investigator who asked for it");
-		expect(buildSiteVisitTask("https://phish.example/", canaries, 80, "   ").goal).not.toContain("the investigator who asked for it");
+		expect(buildSiteVisitTask(site, canaries, 80, "   ").goal).not.toContain("the investigator who asked for it");
 	});
 
 	test("goes through the site as its victim would, with synthetic values only", () => {
@@ -63,22 +65,23 @@ describe("the site visit task", () => {
 		expect(goal).toContain("The visit has a time limit of about 20 minutes.");
 	});
 
-	test("refuses a URL with credentials or another scheme, and bounds the step limit", () => {
-		expect(() => buildSiteVisitTask("https://user:pass@phish.example/", canaries, 80)).toThrow("credential-free HTTP URL");
-		expect(() => buildSiteVisitTask("file:///etc/passwd", canaries, 80)).toThrow("credential-free HTTP URL");
-		expect(() => buildSiteVisitTask("data:text/html,<h1>Sign in</h1>", canaries, 80)).toThrow("credential-free HTTP URL");
-		expect(() => buildSiteVisitTask("blob:null/2f1d", canaries, 80)).toThrow();
-		expect(() => buildSiteVisitTask("blob:file:///2f1d", canaries, 80)).toThrow("credential-free HTTP URL");
-		expect(() => buildSiteVisitTask("blob:https://user:pass@phish.example/2f1d", canaries, 80)).toThrow("credential-free HTTP URL");
-		// A kit that replaced itself with a page it built in the browser (production case 381783517136165791) is still visited.
-		expect(buildSiteVisitTask("blob:https://solatclock.com/d23bb6f3-711d-487f-a2bb-308e4305ce77#", canaries, 80).goal)
-			.toContain("The browser is already on its page (blob:https://solatclock.com/d23bb6f3-711d-487f-a2bb-308e4305ce77#)");
-		expect(buildSiteVisitTask("https://phish.example/", canaries)).toMatchObject({ maxSteps: VISIT_MAX_STEPS });
-		expect(buildSiteVisitTask("https://phish.example/", canaries, 150)).toMatchObject({ maxSteps: 150 });
+	test("names the page it starts on, with the origin of a document the page made in the browser; refuses one the agent cannot act on", () => {
+		expect(goal).toContain("The browser is already on its page (https://phish.example/).");
+		expect(buildSiteVisitTask({ url: "blob:https://solatclock.com/d23bb6f3-711d-487f-a2bb-308e4305ce77#", origin: "https://solatclock.com" }, canaries, 80).goal)
+			.toContain("The browser is already on its page (blob:https://solatclock.com/d23bb6f3-711d-487f-a2bb-308e4305ce77#, a document of https://solatclock.com).");
+		expect(buildSiteVisitTask({ url: "about:blank", origin: "https://phish.example" }, canaries, 80).goal)
+			.toContain("The browser is already on its page (about:blank, a document of https://phish.example).");
+		expect(() => buildSiteVisitTask({ url: "data:text/html,<h1>Sign in</h1>", origin: "https://phish.example" }, canaries, 80)).toThrow("A site visit cannot start on an opaque data: document.");
+		expect(() => buildSiteVisitTask({ url: "https://user:pass@phish.example/", origin: "https://phish.example" }, canaries, 80)).toThrow("A site visit cannot start on an address with credentials.");
+	});
+
+	test("bounds the step limit", () => {
+		expect(buildSiteVisitTask(site, canaries)).toMatchObject({ maxSteps: VISIT_MAX_STEPS });
+		expect(buildSiteVisitTask(site, canaries, 150)).toMatchObject({ maxSteps: 150 });
 	});
 
 	test("passes the credential-shaped synthetic values as secrets: the goal holds only their placeholders", () => {
-		const task = buildSiteVisitTask("https://phish.example/", canaries, 80);
+		const task = buildSiteVisitTask(site, canaries, 80);
 		expect(task.secrets).toEqual({ password: canaries.password, cardNumber: canaries.cardNumber, oneTimeCode: canaries.oneTimeCode });
 		for (const value of [canaries.password, canaries.cardNumber]) expect(task.goal).not.toContain(value);
 		expect(task.goal).toContain('"password":"{{secret:password}}"');
@@ -90,7 +93,7 @@ describe("the site visit task", () => {
 	});
 
 	test("asks the agent only for what the recording cannot know", () => {
-		expect(Object.keys(buildSiteVisitTask("https://phish.example/", canaries, 80).resultSchema.properties as object)).toEqual(["asksForPhone", "blockedByChallenge", "stoppedReason"]);
+		expect(Object.keys(buildSiteVisitTask(site, canaries, 80).resultSchema.properties as object)).toEqual(["asksForPhone", "blockedByChallenge", "stoppedReason"]);
 	});
 
 	test("reads the agent's report; anything else is no report", () => {
