@@ -4,7 +4,8 @@ import type { AbuseMailClassification } from "@/lib/abuse/schema";
 import { leadSentence } from "@/lib/abuse/mail/clean_text";
 import type { EscalationStepName } from "@/lib/abuse/escalation/policy";
 import { currentMove, hostMoveText, type HostMove } from "@/lib/liveness/moves";
-import type { ReportSubject, SubmissionReport, SubmissionReportMessage, SubmissionReportRoute } from "./abuse_details";
+import type { ReportSubject } from "@/lib/abuse/case_report_subject";
+import type { SubmissionReport, SubmissionReportMessage, SubmissionReportRoute } from "./abuse_details";
 import type { PlannedEscalationStep } from "./planned_escalation";
 
 /**

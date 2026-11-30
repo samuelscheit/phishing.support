@@ -1,7 +1,8 @@
 import { AbuseRepository } from "../abuse/repository";
 import type { Job } from "../abuse/schema";
 import { DAY_MS, HOUR_MS } from "../util/date_time";
-import { checkSite, type SiteCheckDependencies } from "./check";
+import { checkSiteAndBackends } from "./backends";
+import type { SiteCheckDependencies } from "./check";
 import { attributeCheck, observeHostMove, type HostMoveDependencies } from "./host_move";
 import { listLivenessTargets, listSiteChecksForTargets, livenessJobKey, recordSiteCheck, type LivenessTarget } from "./repository";
 import { scheduleEscalation } from "../abuse/escalation/run";
@@ -92,8 +93,10 @@ export async function ensureLivenessChecks(): Promise<void> {
  * reported), record what the check found, and queue the next check on its
  * schedule: within the hour after a move, unless this check was itself the
  * recheck of one (a site flapping between hosts gets no hourly chain). A
- * site still up is put on its escalation ladder (abuse/escalation), which
- * acts only once the site is confirmed to serve what was reported.
+ * site not taken down (`TAKEN_DOWN_STATES`) is put on its escalation ladder
+ * (abuse/escalation), which acts only once the site is confirmed to serve
+ * what was reported; this is also what puts it back on the ladder after the
+ * escalation found it taken down and dropped its job.
  */
 export async function runLivenessCheck(params: { jobId: bigint; targetId: bigint; dependencies?: SiteCheckDependencies & HostMoveDependencies }): Promise<void> {
 	const [target] = await listLivenessTargets({ targetId: params.targetId });
@@ -101,7 +104,7 @@ export async function runLivenessCheck(params: { jobId: bigint; targetId: bigint
 	if (!target) return;
 	const dependencies = params.dependencies ?? {};
 	const checks = await listSiteChecksForTargets([target.targetId]);
-	const result = await attributeCheck(await checkSite(target.url, dependencies), checks.at(-1), dependencies);
+	const result = await attributeCheck(await checkSiteAndBackends(target, dependencies), checks.at(-1), dependencies);
 	const { move, recheck } = await observeHostMove({ target, result, checks, jobId: params.jobId }, dependencies);
 	await recordSiteCheck(target, result);
 	await queueLivenessCheck({ ...target, lastCheckedAt: result.checkedAt }, {

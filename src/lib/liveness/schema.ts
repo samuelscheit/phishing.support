@@ -22,6 +22,10 @@ import type { SiteHosting } from "./hosting";
  *   (by its content, never its status), or an empty 404, 410 or 451.
  * - `host_suspended`: the hosting provider's suspension page.
  * - `cdn_blocked`: the CDN's phishing interstitial in front of the site.
+ * - `backend_down`: the site answers, but every host it sends stolen data to
+ *   (its exfiltration backends and data drops, each reported and checked on
+ *   its own) is down: the kit is a shell that can no longer harvest. Derived
+ *   by `checkSiteAndBackends`, never by a visit alone.
  * - `parked`: a parking or for-sale page replaced the site.
  * - `domain_suspended`: the registry or registrar put the domain on hold.
  * - `domain_gone`: the domain no longer resolves (NXDOMAIN).
@@ -36,16 +40,23 @@ export const siteCheckStates = [
 	"parked",
 	"domain_suspended",
 	"domain_gone",
+	"backend_down",
 ] as const;
 export type SiteCheckState = (typeof siteCheckStates)[number];
 
 /**
- * The states that say the site is gone at the registry or the host, which a
- * cloaking kit cannot fake: none follows from an HTTP status. `removed` and
- * `parked` are left out: a payload host shows a browser's visit a not-found
- * or parking page while it serves its command-line downloaders.
+ * The states that say a provider neutralized the site, which a cloaking kit
+ * cannot fake: none follows from an HTTP status. The registry's hold or
+ * deletion and the host's suspension page take the site away;
+ * `cdn_blocked` is the CDN's own interstitial, served by the CDN in front of
+ * the origin and identified by its `cf-ray` header and its page, so it is
+ * the CDN acting, not the kit; `backend_down` means the hosts that received
+ * the stolen data were taken down, so the page left harvests nothing.
+ * `removed` and `parked` are left out: a payload host shows a browser's
+ * visit a not-found or parking page while it serves its command-line
+ * downloaders.
  */
-export const TAKEN_DOWN_STATES: readonly SiteCheckState[] = ["domain_suspended", "domain_gone", "host_suspended"];
+export const TAKEN_DOWN_STATES: readonly SiteCheckState[] = ["domain_suspended", "domain_gone", "host_suspended", "cdn_blocked", "backend_down"];
 
 /** One liveness check of a reported site, kept forever as the takedown record of its target. */
 export const siteChecks = sqliteTable(

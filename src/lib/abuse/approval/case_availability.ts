@@ -5,7 +5,7 @@ import type { AbuseReport } from "../schema";
 
 /**
  * Liveness states that mean the reported site is no longer available (taken
- * down at the registry/host, or removed from its server). Escalation
+ * down by a provider, `TAKEN_DOWN_STATES`, or removed from its server). Escalation
  * complaints and pending malware-proof holds should be dequeued rather than
  * sent once the underlying case is gone.
  */

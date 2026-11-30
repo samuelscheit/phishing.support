@@ -42,6 +42,7 @@ describe("layers", () => {
 			parked: "registrar",
 			domain_suspended: "registrar",
 			domain_gone: "registrar",
+			backend_down: "backend",
 		});
 		for (const state of siteCheckStates) expect(isDown(state)).toBe(layers[state] !== undefined);
 		for (const state of siteCheckStates) expect(isUp(state)).toBe(!isDown(state));

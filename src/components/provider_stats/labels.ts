@@ -83,6 +83,7 @@ export const SITE_STATE_LABEL: Record<SiteCheckState, string> = {
 	parked: "Parked",
 	domain_suspended: "Domain on hold",
 	domain_gone: "Domain deleted",
+	backend_down: "Data drop down",
 };
 
 /** A duration in minutes, short: "45 min", "5 h", "3.5 d". */

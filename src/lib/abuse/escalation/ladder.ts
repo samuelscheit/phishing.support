@@ -59,8 +59,9 @@ function eventStepKey(event: LadderEvent): string | undefined {
  * When the ladder may look at the site again after it held: a day after
  * content that could not be confirmed, a week after a page the classifier
  * found harmless. The operator bringing a step forward after the hold lifts
- * it. A site taken down is not checked by liveness for escalation at all
- * until it is back up.
+ * it. A site found taken down has no escalation job at all until a liveness
+ * check finds it back up and queues one, which this hold delays to a day
+ * after it.
  */
 function heldUntil(events: readonly LadderEvent[], targetId: bigint): Date | undefined {
 	const ofTarget = events.filter((event) => event.targetId === targetId);
