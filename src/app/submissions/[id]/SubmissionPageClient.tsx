@@ -141,7 +141,7 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 	const outcome = retraction ? (
 		<OutcomePanel
 			title="Report retracted: false positive"
-			info={`On ${formatUtcDateTime(retraction.at) ?? retraction.at} we found that this case was reported in error. ${retraction.reason}\nEvery report about it was withdrawn: providers that had received one were asked to take no action and to reinstate anything they suspended, and the rest were never sent.`}
+			info={submission.info ?? retraction.reason}
 			analyzeAgain={{ ...analyzeAgain, offered: false }}
 		/>
 	) : isReported ? (

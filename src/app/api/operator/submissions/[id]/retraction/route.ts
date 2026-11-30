@@ -6,7 +6,8 @@ import { operatorHandler, parseId } from "@/lib/http/operator_handler";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const bodySchema = z.object({ reason: z.string().min(1).max(4_000), dryRun: z.boolean().optional() });
+// The reason's length is checked once, by the retraction itself (MAX_RETRACTION_REASON), whatever calls it.
+const bodySchema = z.object({ reason: z.string(), dryRun: z.boolean().optional() });
 
 /**
  * Retract a case as a false positive (`retractSubmission`): its verdict,

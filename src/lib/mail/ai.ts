@@ -16,6 +16,7 @@ import { errorText } from "../util/error_text";
 import type { EmailSubmissionData } from "../db/schema";
 import type { ReporterMetadata } from "../http/reporter_headers";
 import { emitStep } from "../website/visit/progress";
+import { RetractedSiteError } from "../abuse/persistence/retraction";
 
 function buildMailEvidence(mail: MailData, analysisText?: string) {
 	return toon.encode({
@@ -225,14 +226,21 @@ async function reportConfirmedPhishing(params: { submissionId: bigint; mail: Mai
 		reporterCountry: submission?.reporterCountry ?? undefined,
 		reporterHeaders: submission?.reporterHeaders ?? undefined,
 	};
-	await reportConfirmedEmailPhishing({
-		submissionId,
-		analysisText: params.analysisText,
-		redactedEml: mail.eml,
-		sendingIp: mail.headers.routing.originatingIp,
-		screenshotPng: params.screenshotPng,
-		reporter,
-	});
+	try {
+		await reportConfirmedEmailPhishing({
+			submissionId,
+			analysisText: params.analysisText,
+			redactedEml: mail.eml,
+			sendingIp: mail.headers.routing.originatingIp,
+			screenshotPng: params.screenshotPng,
+			reporter,
+		});
+	} catch (error) {
+		// Its sender lies in a site group an operator found legitimate: nothing is reported.
+		if (!(error instanceof RetractedSiteError)) throw error;
+		await SubmissionsEntity.update(submissionId, { status: "invalid", info: `Not reported: ${error.message}` });
+		return;
+	}
 	const linkedWebsites = await handOffMailLinks({ mail, submissionId, reporter });
 	await SubmissionsEntity.update(submissionId, { status: "reported", info: undefined, data: { kind: "email", email: { ...mail, linkedWebsites } } });
 }

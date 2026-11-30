@@ -21,6 +21,7 @@ import { AbuseInputError, createIdempotentTrackingToken, createTrackingToken, ha
 import { listArtifacts } from "./artifacts";
 import { insertQueuedJob } from "./jobs";
 import { insertArtifact, now, recordEvent } from "./shared";
+import { RetractedSiteError, retractedSiteGroupIn, targetSiteGroup } from "./retraction";
 import { stableJson } from "../../util/hash";
 import { siteChecks, TAKEN_DOWN_STATES } from "../../liveness/schema";
 import { websiteSite } from "../../website/info/site";
@@ -129,11 +130,6 @@ function siteGroupReports(tx: DbExecutor, group: string): SubjectReport[] {
 		.map((candidate) => ({ ...candidate, site: targetSite(candidate) }));
 }
 
-/** The website case reports of a site group (`siteGroupReports`), oldest first. */
-export async function listSiteGroupReports(group: string): Promise<SubjectReport[]> {
-	return siteGroupReports(await getDb(), group);
-}
-
 /** The case reports of a subject, oldest first, each with whether a check of ours confirmed its target's takedown. */
 function subjectReports(tx: Transaction, subject: ReportSubject): SubjectReport[] {
 	if ("key" in subject) {
@@ -211,6 +207,8 @@ export async function createReport(params: {
 	 */
 	campaignId?: bigint;
 }): Promise<CreatedAbuseReport> {
+	// Every kind of report (a case's site, its payload host, data drop or redirector, an email's sender, the public API)
+	// passes here: a site group an operator found legitimate is reported by none of them (RetractedSiteError).
 	const db = await getDb();
 	const { request, reporter } = params;
 	const idempotencyKey = request.idempotencyKey;
@@ -221,6 +219,12 @@ export async function createReport(params: {
 
 	return db.transaction(
 		(tx) => {
+			// Any site or address it names: an email report names the message first and its sender's address after it.
+			for (const target of request.targets) {
+				const siteGroup = targetSiteGroup(target);
+				const blocked = siteGroup ? retractedSiteGroupIn(tx, siteGroup) : undefined;
+				if (blocked) throw new RetractedSiteError(blocked);
+			}
 			// A case's own reports stay idempotent by case and subject, also when a replayed analysis saw its chain
 			// anew (other times, other evidence). Derived reports without a subject carry stable idempotency keys.
 			if (params.submissionId !== undefined && (params.subject || !idempotencyKey)) {

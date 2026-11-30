@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { errorText as describeError } from "../../util/error_text";
 import { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
@@ -11,6 +13,8 @@ import type { AttachableFile } from "./tools";
 
 const MAILBOX = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const NO_REPLY_MAILBOX = /^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster)@/i;
+/** How long one sender holds a notice's correlation key: longer than a browser form takes to file it. */
+const NOTICE_CLAIM_MS = 30 * 60_000;
 
 /** A message on a route after its report: an answer to the provider's decision, or news about the reported site. */
 export type RouteMessage = {
@@ -93,7 +97,7 @@ export async function messageThroughForm(message: RouteMessage & { channel: Extr
  */
 type NoticeChannel =
 	| { kind: "email"; recipient: string; subject: string; runId: bigint; confirmationId: string; replyAddress?: string; inReplyTo?: string; references?: string[] }
-	| { kind: "form"; channel: Extract<DecisionAnswerChannel, { kind: "form" }>; subject: string; runId: bigint; confirmationId: string };
+	| { kind: "form"; recipient: string; channel: Extract<DecisionAnswerChannel, { kind: "form" }>; subject: string; runId: bigint; confirmationId: string };
 
 /** Accept an inbound reply address only when it belongs to the same registrable domain as the route's verified mailbox and is not a no-reply address. */
 function verifiedSameDomainReplyAddress(verifiedEmail: string, candidate: string | null | undefined): string | undefined {
@@ -156,21 +160,34 @@ export function emailReplyThread(
 	};
 }
 
-/** The provider's own channel for more messages on a report filed through it, when it defines one. */
-function providerNoticeChannel(route: Pick<AbuseProviderRoute, "routeType" | "providerRegistryKey">, providerFor: typeof getProviderSubmissionProvider = getProviderSubmissionProvider): DecisionAnswerChannel | undefined {
-	return route.routeType === "provider_submission" ? providerFor(route.providerRegistryKey)?.noticeChannel : undefined;
+/**
+ * The provider's own channel for more messages on a report it took with a
+ * receipt, when it defines one and it takes this message: a form that refuses
+ * a message without a file takes none that has none.
+ */
+function providerNoticeChannel(
+	route: Pick<AbuseProviderRoute, "routeType" | "providerRegistryKey">,
+	receipt: string | null,
+	withAttachments: boolean,
+	providerFor: typeof getProviderSubmissionProvider = getProviderSubmissionProvider,
+): DecisionAnswerChannel | undefined {
+	const channel = route.routeType === "provider_submission" ? providerFor(route.providerRegistryKey)?.noticeChannel : undefined;
+	if (!channel || !receipt || (channel.kind === "form" && channel.requiresAttachment && !withAttachments)) return undefined;
+	return channel;
 }
+
+/** Whom a channel reaches: a mailbox, or the provider's form by name. */
+const channelRecipient = (channel: DecisionAnswerChannel): string => (channel.kind === "email" ? channel.replyAddress : channel.name);
 
 /**
  * Where a route's text-only notice goes, as far as its record tells before
  * sending: the mailbox of a mail report, or the provider's follow-up channel
- * for a report it took with a receipt, unless that form needs a file.
+ * for a report it took with a receipt.
  */
 export function noticeRecipient(route: Pick<AbuseProviderRoute, "routeType" | "providerRegistryKey" | "verifiedEmail">, confirmationId: string | null, providerFor?: typeof getProviderSubmissionProvider): string | undefined {
 	if (route.routeType === "email") return route.verifiedEmail ?? undefined;
-	const channel = providerNoticeChannel(route, providerFor);
-	if (!channel || !confirmationId || (channel.kind === "form" && channel.requiresAttachment)) return undefined;
-	return channel.kind === "email" ? channel.replyAddress : channel.name;
+	const channel = providerNoticeChannel(route, confirmationId, false, providerFor);
+	return channel && channelRecipient(channel);
 }
 
 /**
@@ -204,13 +221,12 @@ async function noticeChannelOf(
 			...(thread.references.length ? { references: thread.references } : {}),
 		};
 	}
-	const channel = providerNoticeChannel(route, providerFor);
-	if (!channel || !run.confirmationId) return undefined;
-	if (channel.kind === "form" && channel.requiresAttachment && !notice.attachments.length) return undefined;
-	const receipt = run.confirmationId;
+	const channel = providerNoticeChannel(route, run.confirmationId, notice.attachments.length > 0, providerFor);
+	if (!channel) return undefined;
+	const receipt = run.confirmationId!;
 	return channel.kind === "email"
-		? { kind: "email", recipient: channel.replyAddress, subject: notice.subject?.(receipt) ?? channel.subject(receipt), runId: run.id, confirmationId: receipt }
-		: { kind: "form", channel, subject: notice.subject?.(receipt) ?? `Additional evidence for report ${receipt}`, runId: run.id, confirmationId: receipt };
+		? { kind: "email", recipient: channelRecipient(channel), subject: notice.subject?.(receipt) ?? channel.subject(receipt), runId: run.id, confirmationId: receipt }
+		: { kind: "form", recipient: channelRecipient(channel), channel, subject: notice.subject?.(receipt) ?? `Additional evidence for report ${receipt}`, runId: run.id, confirmationId: receipt };
 }
 
 export type RouteNotice = {
@@ -239,33 +255,39 @@ async function pendingNotice(route: AbuseProviderRoute, notice: RouteNotice, pro
 export async function planRouteNotice(route: AbuseProviderRoute, notice: RouteNotice, dependencies: Pick<NoticeDependencies, "providerFor"> = {}): Promise<NoticePlan> {
 	const channel = await pendingNotice(route, notice, dependencies.providerFor);
 	if (typeof channel === "string") return { status: channel };
-	return { status: "would_send", to: channel.kind === "email" ? channel.recipient : channel.channel.name, subject: channel.subject, channel: channel.kind };
+	return { status: "would_send", to: channel.recipient, subject: channel.subject, channel: channel.kind };
 }
 
 /**
  * Send a message about the reported site on a route through its channel,
  * once per correlation key: a message recorded under the key as sent or in
  * flight is never sent again; one that definitely failed may be sent again.
+ * The key is claimed (`abuse_locks`) from the check to the record, so two
+ * senders at once (a double click, the script beside the API) send it once:
+ * the one that finds it claimed takes it as sent.
  */
 export async function sendRouteNotice(route: AbuseProviderRoute, notice: RouteNotice, dependencies: NoticeDependencies = {}): Promise<NoticeOutcome> {
-	const channel = await pendingNotice(route, notice, dependencies.providerFor);
-	if (typeof channel === "string") return { status: channel };
-	const target = await AbuseRepository.getTarget(route.targetId);
-	const message = { route, runId: channel.runId, confirmationId: channel.confirmationId, reportedUrls: target?.observedUrls ?? [], subject: channel.subject, body: notice.body, attachments: notice.attachments, correlationKey: notice.correlationKey };
-	if (channel.kind === "email") {
-		return {
-			status: "sent",
-			to: channel.recipient,
-			messageId: await messageByMail({
+	const claim = `notice:${notice.correlationKey}`;
+	const owner = randomUUID();
+	if (!(await AbuseRepository.tryAcquireLock(claim, owner, NOTICE_CLAIM_MS))) return { status: "already_sent" };
+	try {
+		const channel = await pendingNotice(route, notice, dependencies.providerFor);
+		if (typeof channel === "string") return { status: channel };
+		const target = await AbuseRepository.getTarget(route.targetId);
+		const message = { route, runId: channel.runId, confirmationId: channel.confirmationId, reportedUrls: target?.observedUrls ?? [], subject: channel.subject, body: notice.body, attachments: notice.attachments, correlationKey: notice.correlationKey };
+		const messageId = channel.kind === "email"
+			? await messageByMail({
 				...message,
 				recipient: channel.recipient,
 				...(channel.replyAddress ? { replyAddress: channel.replyAddress } : {}),
 				...(channel.inReplyTo ? { inReplyTo: channel.inReplyTo } : {}),
 				...(channel.references?.length ? { references: channel.references } : {}),
-			}, dependencies.send),
-		};
+			}, dependencies.send)
+			: await messageThroughForm({ ...message, channel: channel.channel });
+		return { status: "sent", to: channel.recipient, messageId };
+	} finally {
+		await AbuseRepository.releaseLock(claim, owner);
 	}
-	return { status: "sent", to: channel.channel.name, messageId: await messageThroughForm({ ...message, channel: channel.channel }) };
 }
 
 /**

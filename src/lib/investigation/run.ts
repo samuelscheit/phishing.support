@@ -20,6 +20,7 @@ import { SubmissionsEntity } from "../db/entities/submissions";
 import { isPageHop, routePage } from "../website/visit/capture_files";
 import { websiteRoutes } from "../website/routes";
 import { pageScreenshots } from "../website/analysis/evidence";
+import { unlessRetractedSite } from "../abuse/persistence/retraction";
 
 /** Payloads fetched per case: a command's few, plus an exploit loader's stages. */
 const MAX_PAYLOADS = 12;
@@ -178,8 +179,9 @@ export async function runReportInvestigation(
 	let screenshot: ReturnType<typeof lurePageScreenshot> | undefined;
 	const lureScreenshot = () => (screenshot ??= lurePageScreenshot(reportId));
 	const pageScreenshot = linkedPayloads.length || dataDrops.length ? await lureScreenshot() : undefined;
+	// A payload host, data drop, redirector or backend in a site group an operator found legitimate is left out.
 	for (const { delivery, evidence } of linkedPayloads) {
-		await deps.reportPayloadHost({
+		await unlessRetractedSite(deps.reportPayloadHost({
 			submissionId,
 			sourceReportId: reportId,
 			pageUrl: payload.pageUrl,
@@ -188,10 +190,10 @@ export async function runReportInvestigation(
 			...(pageScreenshot ? { pageScreenshot } : {}),
 			...brand,
 			reporter,
-		});
+		}));
 	}
 	for (const upload of dataDrops) {
-		await deps.reportDataDrop({
+		await unlessRetractedSite(deps.reportDataDrop({
 			submissionId,
 			sourceReportId: reportId,
 			pageUrl: payload.pageUrl,
@@ -200,7 +202,7 @@ export async function runReportInvestigation(
 			...(pageScreenshot ? { pageScreenshot } : {}),
 			...brand,
 			reporter,
-		});
+		}));
 	}
 
 	const reportedDrops = await reportCaseLinks({ reportId, submissionId, payload, reporter, signal, pageScreenshot: lureScreenshot, ...brand }, deps);
@@ -252,7 +254,7 @@ async function reportCaseLinks(
 ): Promise<ExfiltrationBackend[]> {
 	const { reportId, submissionId, payload, reporter, signal } = params;
 	const brand = params.legalBrandUrl ? { legalBrandUrl: params.legalBrandUrl } : {};
-	const redirector = await deps.reportRedirector({ reportId, submissionId, pageUrl: payload.pageUrl, finding: payload.finding, reporter, pageScreenshot: params.pageScreenshot, signal, ...brand });
+	const redirector = await unlessRetractedSite(deps.reportRedirector({ reportId, submissionId, pageUrl: payload.pageUrl, finding: payload.finding, reporter, pageScreenshot: params.pageScreenshot, signal, ...brand }));
 	if (redirector) {
 		await AbuseRepository.appendEvent({
 			reportId,
@@ -271,7 +273,7 @@ async function reportCaseLinks(
 		signal?.throwIfAborted();
 		const enriched = await deps.enrich(backend, signal).catch(() => backend);
 		reportedDrops.push(enriched);
-		await deps.reportBackend({
+		await unlessRetractedSite(deps.reportBackend({
 			submissionId,
 			sourceReportId: reportId,
 			backend: enriched,
@@ -280,7 +282,7 @@ async function reportCaseLinks(
 			...(backendScreenshot ? { pageScreenshot: backendScreenshot } : {}),
 			...brand,
 			reporter,
-		});
+		}));
 	}
 	return reportedDrops;
 }

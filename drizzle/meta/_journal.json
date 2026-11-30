@@ -281,6 +281,13 @@
       "when": 1796025544643,
       "tag": "0039_submission_verdict_override",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "6",
+      "when": 1796027285060,
+      "tag": "0040_retracted_site_groups",
+      "breakpoints": true
     }
   ]
 }
