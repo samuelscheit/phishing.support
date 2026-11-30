@@ -23,9 +23,9 @@ import type { OperatorBatchFailure } from "@/lib/http/operator_handler";
 
 /**
  * One operator action against an API route: busy while it runs, its refusal
- * shown, the page refreshed after it. A batch (`operatorBatch`) that took
- * some items refreshes too, and keeps why each of the others was refused
- * in `failures`, by item id.
+ * shown, the page refreshed after it, also after a failure (a batch,
+ * `operatorBatch`, may have taken some of its items). A batch keeps why each
+ * item it did not take was refused in `failures`, by item id.
  */
 export function useOperatorAction() {
 	const router = useRouter();
@@ -40,13 +40,11 @@ export function useOperatorAction() {
 		const refused = result.ok ? result.data?.failures ?? [] : [];
 		setBusy(false);
 		if (!result.ok) setError(result.error);
-		else {
-			if (refused.length) {
-				setFailures(new Map(refused.map((failure) => [failure.id, failure.error])));
-				setError(`${refused.length} of them ${refused.length === 1 ? "was" : "were"} refused; see below.`);
-			}
-			router.refresh();
+		else if (refused.length) {
+			setFailures(new Map(refused.map((failure) => [failure.id, failure.error])));
+			setError(`${refused.length} of them ${refused.length === 1 ? "was" : "were"} refused; see below.`);
 		}
+		router.refresh();
 		return result.ok && !refused.length;
 	};
 	return { busy, error, failures, run };

@@ -2,8 +2,15 @@ import { OperatorActionError } from "../abuse/approval/drafted_mail";
 import { errorText } from "../util/error_text";
 import { isOperatorAuthorization, operatorChallenge } from "./operator_auth";
 
+const MAX_ID = 2n ** 63n - 1n;
+
+/** Whether `value` is a row id: decimal digits within SQLite's signed 64-bit integers. */
+export function isId(value: string): boolean {
+	return /^\d{1,19}$/.test(value) && BigInt(value) <= MAX_ID;
+}
+
 export function parseId(value: string): bigint | undefined {
-	return /^\d{1,20}$/.test(value) ? BigInt(value) : undefined;
+	return isId(value) ? BigInt(value) : undefined;
 }
 
 /**
@@ -30,25 +37,31 @@ export type OperatorBatchFailure = { id: string; error: string };
 /**
  * Run an operator action on each item of a batch, one after another. Each
  * item is taken whole or not at all and stands alone: a refused item (taken
- * already, its site down) neither undoes nor blocks the others. Answers 200
- * with the failures when any item was taken, else 409 with the refusal the
- * page shows (the one reason, or the first of several) and every failure.
+ * already, its site down) neither undoes nor blocks the others. Answers 500
+ * when an item failed for another reason than a refusal (a fault, not the
+ * operator's to fix), else 200 with the refusals when any item was taken,
+ * else 409; a failing answer carries the reason the page shows (the one
+ * reason, or the first of several), and every answer each item's failure.
  */
 export async function operatorBatch<T>(items: readonly T[], idOf: (item: T) => string, act: (item: T) => Promise<void>): Promise<Response> {
 	const failures: OperatorBatchFailure[] = [];
+	let faulted = false;
 	for (const item of items) {
 		try {
 			await act(item);
 		} catch (error) {
-			if (!(error instanceof OperatorActionError)) console.error("Operator action failed:", error);
+			if (!(error instanceof OperatorActionError)) {
+				faulted = true;
+				console.error("Operator action failed:", error);
+			}
 			failures.push({ id: idOf(item), error: errorText(error) });
 		}
 	}
 	const done = items.length - failures.length;
-	if (done > 0 || failures.length === 0) return Response.json({ done, failures });
+	if (!faulted && (done > 0 || failures.length === 0)) return Response.json({ done, failures });
 	const reasons = [...new Set(failures.map((failure) => failure.error))];
-	const error = reasons.length === 1 ? reasons[0]! : `${reasons[0]} (and ${failures.length - 1} more refused)`;
-	return Response.json({ error, done, failures }, { status: 409 });
+	const error = reasons.length === 1 ? reasons[0]! : `${reasons[0]} (and ${failures.length - 1} more failed)`;
+	return Response.json({ error, done, failures }, { status: faulted ? 500 : 409 });
 }
 
 export function zipResponse(body: ReadableStream<Uint8Array>, filename: string): Response {

@@ -447,8 +447,6 @@ export class AbuseWorker {
 	}
 
 	private async processJob(job: Job, signal?: AbortSignal): Promise<void> {
-		// A canceled report contacts no one any more, whatever was queued for it before or after its cancellation.
-		if (isExternalJob(job) && job.reportId !== null && (await AbuseRepository.getReport(job.reportId))?.status === "canceled") return;
 		await JOB_HANDLERS[job.jobType](job, {
 			...(signal ? { signal } : {}),
 			services: this.servicesFor(signal),
