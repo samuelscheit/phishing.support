@@ -106,7 +106,7 @@ export function visitNarrativeEvidence(context: WebsiteNarrativeContext): string
 			},
 		})}`);
 		parts.push(visit.dataSent.length
-			? `Every request through which the site sent the synthetic values, observed in the browser's network traffic:\n${toon.encode({ data_sent_during_visit: visit.dataSent.map((sent) => ({ url: sent.url.slice(0, 300), method: sent.method, values: canaryFieldList(sent.fields), to_the_site_itself: sent.sameSite })) })}`
+			? `Every request through which the site sent the synthetic values, observed in the browser's network traffic:\n${toon.encode({ data_sent_during_visit: visit.dataSent.map((sent) => ({ url: sent.url.slice(0, 300), method: sent.method, values: canaryFieldList(sent.fields), to_the_site_itself: sent.sameSite, ...(sent.brandOwned ? { host_belongs_to_brand: `${sent.brandOwned.brand}: ${sent.brandOwned.evidence}` } : {}) })) })}\nA host with host_belongs_to_brand was verified to be that brand's own: never call it unrelated, a lookalike, or the operator's.`
 			: "No request during the visit carried the synthetic values off the page.");
 	}
 	if (visit?.clipboardWrites?.length) {

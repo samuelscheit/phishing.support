@@ -152,35 +152,47 @@ function certificateNames(certificate: X509Certificate): string[] {
 }
 
 /**
- * Ask one address for a domain's certificate, the way a browser would. It
- * only completes a TLS handshake and never sends an HTTP request.
+ * Complete a TLS handshake with one address for a domain, the way a browser
+ * would, and read what it presented; undefined when it fails, times out, or
+ * presents nothing `read` accepts. It never sends an HTTP request.
  */
-export const presentedCertificate: TlsProbe = (ip, serverName, timeoutMs) => new Promise((resolve) => {
-	let settled = false;
-	const finish = (value: PresentedCertificate | undefined) => {
-		if (settled) return;
-		settled = true;
-		socket.destroy();
-		resolve(value);
-	};
-	const socket = tls.connect({ host: ip, port: 443, servername: serverName, rejectUnauthorized: false, timeout: timeoutMs }, () => {
-		const raw = socket.getPeerX509Certificate();
-		if (!raw) return finish(undefined);
-		try {
-			finish({
-				names: certificateNames(raw),
-				notBefore: new Date(raw.validFrom).toISOString(),
-				notAfter: new Date(raw.validTo).toISOString(),
-				issuer: raw.issuer.replace(/\n/g, ", ").slice(0, 500),
-				fingerprint256: raw.fingerprint256,
-			});
-		} catch {
-			finish(undefined);
-		}
+function tlsHandshake<T>(ip: string, serverName: string, timeoutMs: number, read: (certificate: X509Certificate, socket: tls.TLSSocket) => T | undefined): Promise<T | undefined> {
+	return new Promise((resolve) => {
+		let settled = false;
+		const finish = (value: T | undefined) => {
+			if (settled) return;
+			settled = true;
+			socket.destroy();
+			resolve(value);
+		};
+		const socket = tls.connect({ host: ip, port: 443, servername: serverName, rejectUnauthorized: false, timeout: timeoutMs }, () => {
+			const raw = socket.getPeerX509Certificate();
+			if (!raw) return finish(undefined);
+			try {
+				finish(read(raw, socket));
+			} catch {
+				finish(undefined);
+			}
+		});
+		socket.once("timeout", () => finish(undefined));
+		socket.once("error", () => finish(undefined));
 	});
-	socket.once("timeout", () => finish(undefined));
-	socket.once("error", () => finish(undefined));
-});
+}
+
+/** Ask one address for a domain's certificate, whoever issued it. */
+export const presentedCertificate: TlsProbe = (ip, serverName, timeoutMs) => tlsHandshake(ip, serverName, timeoutMs, (raw) => ({
+	names: certificateNames(raw),
+	notBefore: new Date(raw.validFrom).toISOString(),
+	notAfter: new Date(raw.validTo).toISOString(),
+	issuer: raw.issuer.replace(/\n/g, ", ").slice(0, 500),
+	fingerprint256: raw.fingerprint256,
+}));
+
+/** The names a certificate covers, only when a publicly trusted authority issued it: who holds it proved control of every one. */
+export type TrustedCertificateProbe = (ip: string, serverName: string, timeoutMs: number) => Promise<string[] | undefined>;
+
+/** Ask one address for a domain's certificate and keep its names only when its chain is publicly trusted (a self-signed one can name anything). */
+export const trustedCertificateNames: TrustedCertificateProbe = (ip, serverName, timeoutMs) => tlsHandshake(ip, serverName, timeoutMs, (raw, socket) => (socket.authorized ? certificateNames(raw) : undefined));
 
 const ipv4Integer = (address: ipaddr.IPv4) => address.toByteArray().reduce((value, byte) => value * 256 + byte, 0);
 

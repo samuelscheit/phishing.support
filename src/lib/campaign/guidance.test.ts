@@ -173,6 +173,13 @@ describe("the brand a campaign impersonates", () => {
 		expect(campaignBrand({ sites: [collector, impersonating("Google", "https://www.google.com/")] })).toEqual({ name: "Google", officialUrl: "https://www.google.com/", domain: "google.com" });
 	});
 
+	test("the brand's own API a kit relays to, verified as the brand's, does not take the brand away", () => {
+		const relay = (brandOwned?: string) => ({ ...impersonating("DialogPay", "https://dialogpay.com/"), host: "dialogpay-verify.com", dataDestinations: [{ url: "https://api.dialogpay.com/v1/login", method: "POST", fields: ["password"], sameSite: false, ...(brandOwned ? { brandOwned } : {}) }] });
+		expect(campaignBrand({ sites: [relay("DialogPay's own server: it is on dialogpay.com, the brand's own domain")] })).toEqual({ name: "DialogPay", officialUrl: "https://dialogpay.com/", domain: "dialogpay.com" });
+		// Unverified, a server the forms send to is the campaign's.
+		expect(campaignBrand({ sites: [relay()] })).toBeUndefined();
+	});
+
 	test("domains are registrable domains of public suffixes only", () => {
 		expect(registrableDomain("https://accounts.google.co.uk/x")).toBe("google.co.uk");
 		expect(registrableDomain("https://kit.github.io/")).toBe("github.io");

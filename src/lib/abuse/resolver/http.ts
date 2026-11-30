@@ -1,5 +1,5 @@
 import { AbuseInputError, assertPublicDnsHost } from "../security/security";
-import { retryWithTimeout } from "../../network/bounded_fetch";
+import { readResponseBody, retryWithTimeout } from "../../network/bounded_fetch";
 import { fetchAs } from "../../http/fetch";
 import { serviceUserAgent } from "../../network/service_identity";
 import { asRecord } from "../../util/values";
@@ -11,81 +11,53 @@ const MAX_REDIRECTS = 3;
 const DEFAULT_HTTP_TIMEOUT_MS = 12_000;
 const DEFAULT_HTTP_RETRY_ATTEMPTS = 2;
 
-type JsonRequestResult =
+/** What one SSRF-safe request asks for and how much of it is read. */
+type SafeRequest = {
+	accept: string;
+	maxBytes: number;
+	/** Who the request says it is: the service for APIs, a browser for a site's own pages. */
+	userAgent?: string;
+};
+
+/** A document an SSRF-safe request received: where it ended after redirects, and what that server answered. */
+export type SafeResponse = { url: string; status: number; headers: Headers; body: Buffer };
+
+type RequestResult =
 	| { kind: "redirect"; location: string }
-	| { kind: "result"; value: JsonRecord | undefined };
-
-function responseError(url: URL, response: Response): Error {
-	return new Error(`Resolver request to ${url.hostname} failed with HTTP ${response.status}.`);
-}
-
-async function responseBody(response: Response): Promise<Buffer> {
-	const contentLength = Number(response.headers.get("content-length"));
-	if (Number.isFinite(contentLength) && contentLength > MAX_JSON_BYTES) throw new Error("Resolver response exceeded its size limit.");
-	if (!response.body) return Buffer.alloc(0);
-
-	const reader = response.body.getReader();
-	const chunks: Buffer[] = [];
-	let size = 0;
-	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (!value) continue;
-			size += value.byteLength;
-			if (size > MAX_JSON_BYTES) {
-				void reader.cancel();
-				throw new Error("Resolver response exceeded its size limit.");
-			}
-			chunks.push(Buffer.from(value));
-		}
-	} finally {
-		reader.releaseLock();
-	}
-	return Buffer.concat(chunks, size);
-}
-
-async function responseJson(response: Response, url: URL): Promise<JsonRecord | undefined> {
-	if (response.status === 404) return undefined;
-	if (!response.ok) throw responseError(url, response);
-	const body = await responseBody(response);
-	try {
-		return asRecord(JSON.parse(body.toString("utf8")));
-	} catch {
-		throw new Error(`Resolver response from ${url.hostname} was not valid JSON.`);
-	}
-}
+	| { kind: "result"; response: SafeResponse };
 
 function timeoutMs(dependencies: ResolverDependencies): number {
 	const configured = dependencies.httpTimeoutMs;
 	return typeof configured === "number" && Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_HTTP_TIMEOUT_MS;
 }
 
-async function requestJson(url: URL, dependencies: ResolverDependencies): Promise<JsonRequestResult> {
-	const fetchImplementation = fetchAs(serviceUserAgent, dependencies.fetch);
+async function requestOnce(url: URL, request: SafeRequest, dependencies: ResolverDependencies): Promise<RequestResult> {
+	const fetchImplementation = fetchAs(request.userAgent ?? serviceUserAgent, dependencies.fetch);
 	const controller = new AbortController();
 	let timeout: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<never>((_, reject) => {
 		timeout = setTimeout(() => {
 			controller.abort();
-			reject(new Error("Resolver HTTP request timed out."));
+			reject(new Error(`Request to ${url.hostname} timed out.`));
 		}, timeoutMs(dependencies));
 	});
 	try {
 		return await Promise.race([
-			(async () => {
+			(async (): Promise<RequestResult> => {
 				const response = await fetchImplementation(url, {
 					method: "GET",
 					redirect: "manual",
-					headers: { Accept: "application/rdap+json, application/json;q=0.9" },
+					headers: { Accept: request.accept },
 					signal: controller.signal,
 				});
 				if (response.status >= 300 && response.status < 400) {
 					const location = response.headers.get("location");
-					if (!location) throw new Error("Resolver received a redirect without a location.");
-					return { kind: "redirect" as const, location };
+					if (!location) throw new Error(`Request to ${url.hostname} received a redirect without a location.`);
+					return { kind: "redirect", location };
 				}
-				return { kind: "result" as const, value: await responseJson(response, url) };
+				if (response.status === 404) return { kind: "result", response: { url: url.toString(), status: 404, headers: response.headers, body: Buffer.alloc(0) } };
+				if (!response.ok) throw new Error(`Request to ${url.hostname} failed with HTTP ${response.status}.`);
+				return { kind: "result", response: { url: url.toString(), status: response.status, headers: response.headers, body: await readResponseBody(response, request.maxBytes) } };
 			})(),
 			deadline,
 		]);
@@ -94,36 +66,53 @@ async function requestJson(url: URL, dependencies: ResolverDependencies): Promis
 	}
 }
 
-/** The record from its authoritative RDAP server; undefined when no server or record exists. */
-export async function fetchRdapRecord(object: RdapObject, value: string, dependencies: ResolverDependencies): Promise<JsonRecord | undefined> {
-	const url = await (dependencies.rdapLocator ?? defaultRdapLocator)(object, value);
-	return url ? safeJsonFetch(url, dependencies) : undefined;
-}
-
-/** Fetch an RDAP/RIPE endpoint while enforcing the resolver's SSRF contract. */
-export async function safeJsonFetch(urlValue: string, dependencies: ResolverDependencies): Promise<JsonRecord | undefined> {
+/**
+ * GET a public HTTPS document while enforcing the service's SSRF contract:
+ * only https on the default port without credentials, every host of every
+ * redirect hop resolved and refused unless all its addresses are public, the
+ * body bounded in size and every attempt in time. A 404 is a response with
+ * an empty body; other failures throw.
+ */
+export async function safeFetch(urlValue: string, request: SafeRequest, dependencies: ResolverDependencies): Promise<SafeResponse> {
 	const assertHost = dependencies.assertPublicHost ?? assertPublicDnsHost;
 	let url = new URL(urlValue);
 	for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount++) {
 		if (url.protocol !== "https:" || url.username || url.password || url.port) {
-			throw new AbuseInputError("Resolver attempted an unsafe RDAP endpoint.");
+			throw new AbuseInputError(`Refused to request an unsafe endpoint (${url.protocol}//${url.host}).`);
 		}
 		await assertHost(url.hostname);
 		const result = await retryWithTimeout(
-			() => requestJson(url, dependencies),
+			() => requestOnce(url, request, dependencies),
 			{
-				label: `Resolver request to ${url.hostname}`,
+				label: `Request to ${url.hostname}`,
 				timeoutMs: timeoutMs(dependencies),
 				attempts: dependencies.httpRetryAttempts ?? DEFAULT_HTTP_RETRY_ATTEMPTS,
 				retryDelayMs: 250,
-				shouldRetry: (error) => !(error instanceof Error && /size limit|valid JSON|redirect without a location/i.test(error.message)),
+				shouldRetry: (error) => !(error instanceof Error && /size limit|redirect without a location/i.test(error.message)),
 			},
 		);
 		if (result.kind === "redirect") {
 			url = new URL(result.location, url);
 			continue;
 		}
-		return result.value;
+		return result.response;
 	}
-	throw new Error("Resolver exceeded its redirect limit.");
+	throw new Error("HTTP request exceeded its redirect limit.");
+}
+
+/** The record from its authoritative RDAP server; undefined when no server or record exists. */
+export async function fetchRdapRecord(object: RdapObject, value: string, dependencies: ResolverDependencies): Promise<JsonRecord | undefined> {
+	const url = await (dependencies.rdapLocator ?? defaultRdapLocator)(object, value);
+	return url ? safeJsonFetch(url, dependencies) : undefined;
+}
+
+/** Fetch an RDAP/RIPE endpoint while enforcing the resolver's SSRF contract; undefined when it answers 404. */
+export async function safeJsonFetch(urlValue: string, dependencies: ResolverDependencies): Promise<JsonRecord | undefined> {
+	const response = await safeFetch(urlValue, { accept: "application/rdap+json, application/json;q=0.9", maxBytes: MAX_JSON_BYTES }, dependencies);
+	if (response.status === 404) return undefined;
+	try {
+		return asRecord(JSON.parse(response.body.toString("utf8")));
+	} catch {
+		throw new Error(`Response from ${new URL(response.url).hostname} was not valid JSON.`);
+	}
 }

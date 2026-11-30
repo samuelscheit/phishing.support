@@ -2,7 +2,7 @@ import { ExternalLink } from "lucide-react";
 import { ExternalLinkConfirm } from "@/components/ExternalLinkConfirm";
 import { OfferedFile } from "@/components/OfferedFile";
 import { Badge } from "@/components/ui/badge";
-import { CANARY_FIELD_LABEL, describeDataEntryField, revisitWording } from "@/lib/website/types";
+import { brandOwnSiteReason, CANARY_FIELD_LABEL, describeDataEntryField, revisitWording } from "@/lib/website/types";
 import { chainHopBodyFileName, isPageHop, latestArtifactNamed, routePage, websiteCaptureFileNames } from "@/lib/website/visit/capture_files";
 import type { WebsiteRoute } from "@/lib/website/types";
 import type { SubmissionDetail } from "@/lib/submissions/details";
@@ -114,6 +114,7 @@ function SiteVerdict({ run, assessment }: { run: SiteRun; assessment: SiteAssess
 				<div className="text-xs text-muted-foreground">Collects data through: {assessment.collectionFields.map((field) => `“${describeDataEntryField(field)}”`).join(", ")}</div>
 			) : null}
 			{judgedHere && assessment?.rejectedClaim ? <div className="text-xs text-muted-foreground">Classifier&apos;s finding not corroborated: {assessment.rejectedClaim}</div> : null}
+			{judgedHere && assessment?.brandOwnSite ? <div className="text-xs text-muted-foreground">Not phishing: {brandOwnSiteReason(assessment.brandOwnSite, run.site)}</div> : null}
 		</div>
 	);
 }

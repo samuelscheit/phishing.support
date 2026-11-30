@@ -299,7 +299,8 @@ export async function getPublicCampaign(campaignId: bigint, dependencies: Public
 	const shared = dossier.indicators.filter((indicator) => indicator.links);
 	const destinations = new Map<string, PublicCampaign["technical"]["destinations"][number]>();
 	for (const site of dossier.sites) {
-		for (const destination of site.dataDestinations) {
+		// The campaign's own endpoints, which defenders block: the brand's own API a kit relays to is not one.
+		for (const destination of site.dataDestinations.filter((each) => !each.brandOwned)) {
 			let endpoint = destination.url;
 			if (destination.sameSite) {
 				try {
