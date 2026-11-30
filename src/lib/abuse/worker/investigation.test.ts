@@ -309,6 +309,41 @@ describe("drive-by exploit investigation", () => {
 		expect((await SubmissionsEntity.get(submissionId))?.data).toMatchObject({ website: { investigation: { status: "completed", backendCount: 0 } } });
 	});
 
+	test("a cross-site hidden exploit loader frame is fetched and reported as a linked payload host even with no stage URLs", async () => {
+		const submissionId = 521n;
+		const REMOTE_FRAME = "https://sajrtjcd.xyz/gooll/gooll.html";
+		await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: PAGE } }, dedupeKey: `investigation:${submissionId.toString()}` });
+		const report = await reportConfirmedWebsiteAbuse({
+			submissionId,
+			urls: [PAGE],
+			analysisText: "The page loads a hidden exploit loader from another host.",
+			reporter: {},
+			finding: { finding: "malware" },
+			screenshots: [{ filename: "website.png", png: SCREENSHOT }],
+			hiddenFrame: {
+				...hiddenFrame(),
+				url: REMOTE_FRAME,
+				signals: { platformGate: ["iPhone OS", "CPU OS"], runsFetchedCode: true, stageUrls: [], dataUploads: [] },
+			},
+		});
+
+		const { deps, fetched } = offline();
+		expect(await workerWith(deps, "investigation-drive-by-cross-site-frame").processOne({ jobTypes: ["investigate_report"] })).toBeTrue();
+
+		expect(fetched).toEqual([{ url: REMOTE_FRAME, userAgent: IPHONE_USER_AGENT }]);
+		const released = await AbuseRepository.getReport(report.reportId);
+		expect(released?.status).toBe("accepted");
+		expect(released?.description).toContain(`We downloaded the hidden exploit loader ${REMOTE_FRAME} as the browser it attacks would`);
+
+		const linked = (await AbuseRepository.listReportsForSubmission(submissionId)).filter((item) => item.id !== report.reportId);
+		expect(linked).toHaveLength(1);
+		const loaderReport = linked[0]!;
+		expect(loaderReport).toMatchObject({ allegationCategory: "malware", reportedUserAgent: IPHONE_USER_AGENT });
+		expect(loaderReport.description).toContain(`loads this exploit loader (${REMOTE_FRAME}) in a frame no visitor can see`);
+		const targets = await AbuseRepository.listTargets(loaderReport.id);
+		expect(targets.map((target) => [target.normalizedTarget, target.observedUrls])).toEqual([["sajrtjcd.xyz", [REMOTE_FRAME]]]);
+	});
+
 	test("a job stored with a malformed exploit loader is a programming error, not a site verdict", () => {
 		const base = { submissionId: "1", pageUrl: PAGE, finding: { finding: "malware" }, pasteCommands: [] };
 		expect(() => readInvestigationJobPayload({ ...base, exploitLoader: { frameUrl: FRAME, stageUrls: [] } })).toThrow("malformed payload.exploitLoader");
