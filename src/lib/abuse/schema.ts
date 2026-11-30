@@ -123,7 +123,10 @@ export const abuseMailDirections = ["outbound", "inbound"] as const;
 export type AbuseMailDirection = (typeof abuseMailDirections)[number];
 
 export const abuseMailClassifications = [
+	/** The provider received the report or is investigating it, and states no action yet. */
 	"acknowledged",
+	/** The provider states it acted on the report: suspended the domain, blocklisted, removed or restricted the content. */
+	"action_taken",
 	"not_monitored",
 	"needs_more_information",
 	"rejected",

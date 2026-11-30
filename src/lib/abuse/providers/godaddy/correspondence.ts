@@ -8,12 +8,13 @@ import { type AnswerFetch } from "../../../http/fetch";
 
 /**
  * What GoDaddy's states mean for the report. The API's `closeReason`
- * `actioned` and the portal's `Closed` ("reviewed and resolved. Appropriate
- * action has been taken") are acknowledgements; anything else is no decision
- * yet or an undocumented reason that a person reads.
+ * `actioned` states its action; the portal's `Closed` ("reviewed and
+ * resolved. Appropriate action has been taken") also closes reports it did
+ * not act on, so it is an acknowledgement. Anything else is no decision yet
+ * or an undocumented reason that a person reads.
  */
 export const GODADDY_REVIEW_VERDICTS: Readonly<Record<string, AbuseMailClassification>> = {
-	actioned: "acknowledged",
+	actioned: "action_taken",
 	closed: "acknowledged",
 };
 

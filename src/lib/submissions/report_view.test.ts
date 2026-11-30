@@ -217,6 +217,10 @@ describe("routeStanding and the timeline from a route's own record", () => {
 		const restricted = message({ at: "19:00:46", decision: { outcome: "action_taken", label: "Access restricted", sentence: "We have restricted access to the reported URL(s)." } });
 		expect(decisionOf([restricted, state("19:05:12", "accepted", { classification: "acknowledged" })])?.decision.label).toBe("Access restricted");
 		expect(decisionOf([restricted, state("19:30:00", "denied", { classification: "rejected" })])?.decision).toEqual({ outcome: "declined", label: "Declined" });
+		// A reply the classifier read as an action, with no provider rule behind it, is an action too; a receipt after it keeps it.
+		const acted = message({ at: "19:00:00", kind: "reply", classification: "action_taken" });
+		expect(decisionOf([acted])?.decision).toEqual({ outcome: "action_taken", label: "Action taken" });
+		expect(decisionOf([acted, message({ at: "19:10:00", kind: "reply", classification: "acknowledged" })])?.decision.label).toBe("Action taken");
 		// A review state that decides nothing is a report under review, quoted as its state.
 		expect(decisionOf([state("18:51:54", "material auditing")])?.decision).toEqual({ outcome: "received", label: "Under review", sentence: "Status “material auditing”" });
 		// A bounce or our own relay's refusal is not the provider's answer.

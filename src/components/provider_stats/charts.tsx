@@ -85,7 +85,8 @@ export function Funnel({ stats, takedownLabel }: { stats: ProviderStats; takedow
 	const steps: Array<{ label: string; value: number; base: number; note?: string }> = [
 		{ label: "Delivered", value: stats.delivered, base: stats.delivered },
 		{ label: "Answered", value: answered, base: stats.delivered },
-		{ label: "Acknowledged", value: stats.verdicts.acknowledged, base: stats.delivered },
+		{ label: "Acknowledged", value: stats.verdicts.acknowledged + stats.verdicts.action_taken, base: stats.delivered, note: "or acted" },
+		{ label: "Acted", value: stats.verdicts.action_taken, base: stats.delivered },
 		{ label: takedownLabel, value: stats.takenDown, base: stats.checked, note: `of ${stats.checked} sites checked${stats.siteDown > stats.takenDown ? ` · ${stats.siteDown - stats.takenDown} more went down through another layer` : ""}` },
 	];
 	return (

@@ -17,6 +17,8 @@ import { queueRelayResend } from "./email";
 import { isAuthorityRoute } from "../../referral/routes";
 import { approvalDraftOf } from "../persistence/approvals";
 import type { AbuseMailMessage, AbuseProviderRoute } from "../schema";
+import { providerVerdict } from "../providers/message_decision";
+import { acceptsReport } from "../mail/types";
 
 export async function classifyReply(messageId: bigint): Promise<void> {
 	const message = await AbuseRepository.getMailMessage(messageId);
@@ -27,9 +29,15 @@ export async function classifyReply(messageId: bigint): Promise<void> {
 	if (message.kind === "notification") {
 		// A provider status update about a report it received is part of the
 		// case record; it never changes the route by itself. Its classification
-		// is the decision it states, or receipt.
-		const verdict = getProviderSubmissionProvider(route.providerRegistryKey)?.inboundMail?.verdictOf?.(message.textBody ?? "");
-		await AbuseRepository.setMailClassification(message.id, verdict ?? "acknowledged", "provider_notification");
+		// is the decision the provider's own rules read in it, a receipt they
+		// know included; wording they do not know is read like any reply, so a
+		// refusal never passes for a receipt.
+		const verdict = providerVerdict(route, message);
+		if (verdict) await AbuseRepository.setMailClassification(message.id, verdict, "provider_notification");
+		else {
+			const result = await classifyProviderReply({ text: message.textBody ?? "", from: message.fromAddress ?? undefined });
+			await AbuseRepository.setMailClassification(message.id, result.classification, result.rationale);
+		}
 		return;
 	}
 	if (message.kind === "bounce") {
@@ -52,7 +60,7 @@ export async function classifyReply(messageId: bigint): Promise<void> {
 		})
 		: [];
 	await AbuseRepository.setMailClassification(message.id, result.classification, result.rationale);
-	if (result.classification === "acknowledged") {
+	if (acceptsReport(result.classification)) {
 		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "acknowledged" });
 	} else if (result.classification === "not_monitored" && links.length > 0) {
 		// A link only reaches this point after exact provider-origin and every
@@ -193,7 +201,7 @@ async function classifyApprovedMailReply(message: AbuseMailMessage, route: Abuse
 		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "acknowledged" });
 		return;
 	}
-	const to = result.classification === "rejected" || result.classification === "not_monitored" ? "provider_rejected" : result.classification === "acknowledged" ? "acknowledged" : undefined;
+	const to = result.classification === "rejected" || result.classification === "not_monitored" ? "provider_rejected" : acceptsReport(result.classification) ? "acknowledged" : undefined;
 	if (to) await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to });
 }
 

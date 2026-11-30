@@ -1,10 +1,10 @@
 import { netcraftSubmissionIdsFromText } from "./api";
 import type { ProviderDecision, ProviderDecisionSource, ProviderInboundMail } from "../submission_contracts";
-import { notificationVerdict } from "../kit/notification_verdict";
 import { sentenceContaining } from "../../../util/text";
 
 const BLOCKED = /\bclassified as (?:malicious|suspicious|phishing|malware)\b/i;
 const NO_THREAT = /\bno threats were found\b/i;
+const RECEIPT = /\bthanks for (?:the|your) report\b/i;
 
 /**
  * What Netcraft decided, from its "We've analysed your submission" and
@@ -21,6 +21,9 @@ export function netcraftDecision({ text, state }: ProviderDecisionSource): Provi
 		const clean = sentenceContaining(text, NO_THREAT);
 		const excerpt = clean && /\b(?:automatically analysed, and )?no threats were found\b\.?/i.exec(clean)?.[0];
 		if (clean) return { outcome: "no_threat", label: "No threat found", sentence: clean, ...(excerpt ? { excerpt: excerpt.charAt(0).toUpperCase() + excerpt.slice(1) } : {}) };
+		// Its receipt, "Thanks for the report! We'll review your submission shortly.", decides nothing yet.
+		const receipt = sentenceContaining(text, RECEIPT);
+		if (receipt) return { outcome: "received", label: "Received", sentence: receipt };
 		return undefined;
 	}
 	if (state === "malicious" || state === "suspicious") return { outcome: "action_taken", label: "Blocklisted" };
@@ -28,12 +31,8 @@ export function netcraftDecision({ text, state }: ProviderDecisionSource): Provi
 	return undefined;
 }
 
-/** The verdict a Netcraft notification states, in the reply classifier's terms. */
-export const netcraftNotificationVerdict = notificationVerdict(netcraftDecision);
-
 /** Netcraft's report-update emails name the submission they are about in their result links. */
 export const NETCRAFT_INBOUND_MAIL: ProviderInboundMail = {
 	senderDomains: ["netcraft.com"],
 	confirmationIds: netcraftSubmissionIdsFromText,
-	verdictOf: netcraftNotificationVerdict,
 };

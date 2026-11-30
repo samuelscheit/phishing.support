@@ -145,3 +145,47 @@ describe("email reply classification and decision follow-up queueing", () => {
 		expect(await decisionFollowUpJobs(emptyRoute.route.id)).toHaveLength(0);
 	});
 });
+
+describe("provider notification classification", () => {
+	async function notification(supplemental: string, from: string, textBody: string) {
+		const { created, route } = await routeFixture({ mailbox: { supplemental }, providerName: supplemental });
+		const uid = ++uidCounter;
+		const { id } = await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: created.reportId,
+			routeId: route.id,
+			kind: "notification",
+			fromAddress: from,
+			toAddresses: ["support@phishing.support"],
+			subject: "Provider notification",
+			textBody,
+			messageId: `<notification-${uid}@provider.example>`,
+			mailbox: "phishing.support",
+			uidValidity: 1,
+			uid,
+			rawMime: { name: `notification-${uid}.eml`, buffer: Buffer.from(`Subject: Provider notification\r\n\r\n${textBody}`) },
+			attachments: [],
+		});
+		await classifyReply(id);
+		return { message: await AbuseRepository.getMailMessage(id), route: await AbuseRepository.getRoute(route.id), before: route };
+	}
+
+	test("a NameSilo result in wording its rules do not know goes to the reply classifier, so a refusal never passes for a receipt", async () => {
+		nextClassification = { classification: "rejected", confidence: 0.93, rationale: "NameSilo found no violation and takes no action." };
+		const { message, route, before } = await notification("namesilo", "support@namesilo.com", "Hello, Thank you for reporting domain: trylevo.app After reviewing the content we did not find a violation of our policies and will not take any action at this time.");
+		expect(message).toMatchObject({ classification: "rejected", disposition: "NameSilo found no violation and takes no action." });
+		// A notification never moves its route by itself.
+		expect(route?.status).toBe(before.status);
+	});
+
+	test("a NameSilo suspension is stored as the action it states, without the classifier", async () => {
+		nextClassification = { classification: "ambiguous", confidence: 0, rationale: "must not be asked" };
+		const { message } = await notification("namesilo", "support@namesilo.com", "Hello, Thank you for reporting domain: trylevo.app We have placed the domain on ClientHold status");
+		expect(message).toMatchObject({ classification: "action_taken", disposition: "provider_notification" });
+	});
+
+	test("a receipt its provider names is stored as one, without the classifier", async () => {
+		nextClassification = { classification: "rejected", confidence: 0.9, rationale: "must not be asked" };
+		const { message } = await notification("netcraft", "noreply@netcraft.com", "Thanks for the report! We'll review your submission shortly. Click the link below to check your submission's progress.");
+		expect(message).toMatchObject({ classification: "acknowledged", disposition: "provider_notification" });
+	});
+});

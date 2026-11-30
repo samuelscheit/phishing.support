@@ -10,8 +10,9 @@ import { pollProviderCorrespondence } from "../../worker/correspondence";
 
 import { netcraftProvider } from ".";
 import { netcraftMailProvider } from "../netcraft_mail";
-import { fetchNetcraftCorrespondence, NETCRAFT_REVIEW_VERDICTS } from "./correspondence";
-import { NETCRAFT_INBOUND_MAIL, netcraftNotificationVerdict } from "./inbound";
+import { fetchNetcraftCorrespondence } from "./correspondence";
+import { netcraftDecision } from "./inbound";
+import { verdictOfDecision } from "../message_decision";
 import { jsonResponse } from "../kit/testing";
 
 const UUID = "0123456789abcdef0123456789abcdef";
@@ -40,27 +41,29 @@ describe("Netcraft correspondence", () => {
 		await expect(fetchNetcraftCorrespondence({ confirmationId: "../../etc" })).rejects.toThrow(/invalid submission UUID/);
 	});
 
-	test("its verdicts: a threat is accepted, no threat is rejected, everything else is no decision yet", () => {
-		expect(NETCRAFT_REVIEW_VERDICTS.malicious).toBe("acknowledged");
-		expect(NETCRAFT_REVIEW_VERDICTS.suspicious).toBe("acknowledged");
-		expect(NETCRAFT_REVIEW_VERDICTS["no threats"]).toBe("rejected");
-		expect(NETCRAFT_REVIEW_VERDICTS.processing).toBeUndefined();
-		expect(NETCRAFT_REVIEW_VERDICTS.unavailable).toBeUndefined();
+	test("its verdicts: a threat is its action, no threat is rejected, everything else is no decision yet", () => {
+		const verdict = (state: string) => verdictOfDecision(netcraftDecision({ state }));
+		expect(verdict("malicious")).toBe("action_taken");
+		expect(verdict("suspicious")).toBe("action_taken");
+		expect(verdict("no threats")).toBe("rejected");
+		expect(verdict("processing")).toBeUndefined();
+		expect(verdict("unavailable")).toBeUndefined();
 	});
 
 	test("its notification mails state their verdict; its receipt states none", () => {
 		// Texts of production notifications, 2026-09 to 2026-11.
-		expect(netcraftNotificationVerdict("We've analysed your submission! The submission you made to report.netcraft.com on 01-Nov-2026 at 05:57 UTC has been automatically analysed, and no threats were\nfound. The analysis was completed at 05:59 UTC.")).toBe("rejected");
-		expect(netcraftNotificationVerdict("has been automatically analysed, and has been classified as malicious. The analysis was completed at 08:31 UTC.")).toBe("acknowledged");
-		expect(netcraftNotificationVerdict("We've updated your submission! The submission you made ... has been reanalysed, and has been classified as malicious.")).toBe("acknowledged");
-		expect(netcraftNotificationVerdict("Thanks for your report. We will analyse your submission shortly.")).toBeUndefined();
-		expect(NETCRAFT_INBOUND_MAIL.verdictOf).toBe(netcraftNotificationVerdict);
+		const verdict = (text: string) => verdictOfDecision(netcraftDecision({ text }));
+		expect(verdict("We've analysed your submission! The submission you made to report.netcraft.com on 01-Nov-2026 at 05:57 UTC has been automatically analysed, and no threats were\nfound. The analysis was completed at 05:59 UTC.")).toBe("rejected");
+		expect(verdict("has been automatically analysed, and has been classified as malicious. The analysis was completed at 08:31 UTC.")).toBe("action_taken");
+		expect(verdict("We've updated your submission! The submission you made ... has been reanalysed, and has been classified as malicious.")).toBe("action_taken");
+		expect(verdict("Thanks for your report. We will analyse your submission shortly.")).toBe("acknowledged");
+		expect(verdict("Your submission could not be processed.")).toBeUndefined();
 	});
 
 	test("both Netcraft channels are polled and share the verdicts", () => {
 		for (const provider of [netcraftProvider, netcraftMailProvider]) {
 			expect(provider.fetchCorrespondence).toBeFunction();
-			expect(provider.reviewVerdicts).toBe(NETCRAFT_REVIEW_VERDICTS);
+			expect(provider.decisionOf).toBe(netcraftDecision);
 		}
 	});
 });

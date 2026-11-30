@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 
 import { TRYLEVO_MAIL } from "../../mail/trylevo_mail.fixtures";
-import { netcraftDecision, netcraftNotificationVerdict } from "./inbound";
+import { netcraftDecision } from "./inbound";
+import { verdictOfDecision } from "../message_decision";
+
+const netcraftNotificationVerdict = (text: string) => verdictOfDecision(netcraftDecision({ text }));
 
 describe("netcraftDecision", () => {
 	test("its automatic analysis that found nothing, with its own sentence", () => {
@@ -17,12 +20,12 @@ describe("netcraftDecision", () => {
 	test("a classification as malicious blocklists the site", () => {
 		const text = "We've updated the classification of your submission. The URL you reported has been classified as malicious.";
 		expect(netcraftDecision({ text })).toEqual({ outcome: "action_taken", label: "Blocklisted", sentence: "The URL you reported has been classified as malicious." });
-		expect(netcraftNotificationVerdict(text)).toBe("acknowledged");
+		expect(netcraftNotificationVerdict(text)).toBe("action_taken");
 	});
 
-	test("its receipt decides nothing", () => {
-		expect(netcraftDecision({ text: TRYLEVO_MAIL.netcraftThanks })).toBeUndefined();
-		expect(netcraftNotificationVerdict(TRYLEVO_MAIL.netcraftThanks)).toBeUndefined();
+	test("its receipt is a receipt and decides nothing", () => {
+		expect(netcraftDecision({ text: TRYLEVO_MAIL.netcraftThanks })).toMatchObject({ outcome: "received", label: "Received" });
+		expect(netcraftNotificationVerdict(TRYLEVO_MAIL.netcraftThanks)).toBe("acknowledged");
 	});
 
 	test("its API states", () => {

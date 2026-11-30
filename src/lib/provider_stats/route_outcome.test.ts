@@ -29,6 +29,20 @@ describe("routeOutcomeOf", () => {
 		expect(outcome).toMatchObject({ verdict: "acknowledged", decisionAt: at(5), followUps: 1, overturnedByFollowUp: true });
 	});
 
+	test("a stated action is its own verdict, and the receipts that follow it do not undo it", () => {
+		const acted = routeOutcomeOf(facts({
+			routeType: "provider_submission",
+			status: "submitted",
+			statusChanges: [{ to: "submitted", at: at(0) }],
+			messages: [reply(0.1, "acknowledged", "notification"), reply(4, "action_taken", "provider_api"), reply(5, "acknowledged", "provider_api"), reply(6, "acknowledged", "notification")],
+		}));
+		expect(acted).toMatchObject({ verdict: "action_taken", firstReplyAt: at(0.1), decisionAt: at(4) });
+		// A refusal after the action is a change of mind and wins, like any later decision.
+		expect(routeOutcomeOf(facts({ messages: [sent(0), reply(2, "action_taken"), reply(9, "rejected")] })).verdict).toBe("rejected");
+		// An action after a follow-up to a refusal turns it around.
+		expect(routeOutcomeOf(facts({ messages: [sent(0), reply(5, "rejected"), sent(6, "decision-follow-up:1:x"), reply(6.05, "action_taken")] }))).toMatchObject({ verdict: "action_taken", overturnedByFollowUp: true });
+	});
+
 	test("a follow-up that changed nothing is not an overturn", () => {
 		const outcome = routeOutcomeOf(facts({ messages: [sent(0), reply(5, "rejected"), sent(6, "decision-follow-up:1:x"), reply(9, "rejected")] }));
 		expect(outcome).toMatchObject({ verdict: "rejected", followUps: 1, overturnedByFollowUp: false });

@@ -37,6 +37,7 @@ export const ROLE_MEASURE: Record<ProviderRole, string> = {
 };
 
 export const VERDICT_LABEL: Record<RouteVerdict, string> = {
+	action_taken: "Acted",
 	acknowledged: "Acknowledged",
 	rejected: "Rejected",
 	not_monitored: "Mailbox not monitored",
@@ -50,7 +51,8 @@ export const VERDICT_LABEL: Record<RouteVerdict, string> = {
 
 /** Fill colours of the outcome bar, from good to bad. */
 export const VERDICT_FILL: Record<RouteVerdict, string> = {
-	acknowledged: "bg-emerald-500",
+	action_taken: "bg-emerald-600",
+	acknowledged: "bg-emerald-300",
 	no_decision: "bg-sky-400",
 	needs_more_information: "bg-amber-400",
 	no_reply: "bg-slate-300",
@@ -62,6 +64,7 @@ export const VERDICT_FILL: Record<RouteVerdict, string> = {
 };
 
 export const VERDICT_BADGE: Record<RouteVerdict, string> = {
+	action_taken: "border-emerald-300 bg-emerald-100 text-emerald-900",
 	acknowledged: "border-emerald-200 bg-emerald-50 text-emerald-800",
 	no_decision: "border-sky-200 bg-sky-50 text-sky-800",
 	needs_more_information: "border-amber-200 bg-amber-50 text-amber-800",
