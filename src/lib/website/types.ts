@@ -375,8 +375,13 @@ export type WebsiteKitResource = {
 	mimeType: string;
 	size: number;
 	sha256: string;
-	/** The third-party code a script's bytes are and nothing else (`thirdPartyBundle`), e.g. "react, react-dom, scheduler"; read when captured. */
-	thirdParty?: string;
+	/**
+	 * The capture's verdict on a script's bytes (`thirdPartyBundle`): the
+	 * third-party code it is and nothing else, e.g. "react, react-dom,
+	 * scheduler"; null for a bundler's file holding the app's own code; absent
+	 * when its content could not be judged or was not read (older captures).
+	 */
+	thirdParty?: string | null;
 };
 
 /**

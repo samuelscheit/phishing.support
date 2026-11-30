@@ -257,7 +257,8 @@ export async function extractIndicators(member: CampaignSite, dependencies: Indi
 		for (const fingerprint of fingerprints) {
 			const servedFrom = new URL(fingerprint.url).hostname;
 			if (isPopularSite(servedFrom, popular)) continue;
-			const library = fingerprint.thirdParty ?? await (dependencies.libraryFor ?? cachedLibraryFor)(fingerprint.sha256);
+			// The published package a file is names it best; otherwise what third-party code it is, if any.
+			const library = await (dependencies.libraryFor ?? cachedLibraryFor)(fingerprint.sha256) ?? fingerprint.thirdParty;
 			const platform = library === undefined && servedFrom !== siteHost && await (dependencies.isPlatformHost ?? cachedPlatformHost)(servedFrom);
 			add({
 				kind: "kit_fingerprint",

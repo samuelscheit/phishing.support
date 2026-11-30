@@ -70,6 +70,34 @@ describe("a rebuild preview", () => {
 		expect((await CampaignRepository.listMembers(kitCampaign)).map(memberKey)).toEqual([kitOne, kitTwo].map(memberKey));
 	});
 
+	test("links each site through the link jobs' own path, its page texts included, without touching its language or preview", async () => {
+		const a = await site(1n, "iban-one-test.com", []);
+		const b = await site(2n, "iban-two-test.net", []);
+		const preview = await previewRebuild({
+			...offline,
+			loadPageTexts: async () => [{ name: "website.mhtml", text: "Bitte überweisen Sie an DE89 3704 0044 0532 0130 00" }],
+			saveThumbnail: async () => {
+				throw new Error("a preview stores no thumbnail");
+			},
+		});
+		expect(preview).toMatchObject({ groupedBefore: 0, groupedAfter: 1, failed: [] });
+		expect(await CampaignRepository.campaignForMember(b)).toBe((await CampaignRepository.campaignForMember(a))!);
+		expect(await CampaignRepository.listSiteFacts([a, b])).toEqual([]);
+	});
+
+	test("counts the links each kind of indicator loses, a page template's apart", async () => {
+		const a = await site(1n, "hashkifa-cloudflare.pages.dev", [framework("hashkifa-cloudflare.pages.dev")]);
+		const b = await site(2n, "indemnity-insurance.pages.dev", [framework("indemnity-insurance.pages.dev")]);
+		const template = { kind: "kit_fingerprint" as const, value: "f".repeat(64), links: true, evidence: { fileKind: "page_structure", url: "https://x/", size: 1, tags: 31 } };
+		await oldRules(a, [FRAMEWORK]);
+		await oldRules(b, [FRAMEWORK]);
+		const recorded = await CampaignRepository.snapshot();
+		for (const member of [a, b]) {
+			await CampaignRepository.recordIndicators(member, [...recorded.indicators.filter((indicator) => memberKey(indicator) === memberKey(member)), template]);
+		}
+		expect((await previewRebuild(offline)).lostLinks).toEqual({ "kit_fingerprint:script": 1, "kit_fingerprint:page_structure": 1 });
+	});
+
 	test("a rebuild under unchanged rules changes nothing", async () => {
 		await site(1n, "kit-one-test.com", [own("kit-one-test.com", KIT)]);
 		await site(2n, "kit-two-test.net", [own("kit-two-test.net", KIT)]);

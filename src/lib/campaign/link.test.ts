@@ -235,12 +235,12 @@ describe("campaign grouping on record", () => {
 	test("Next.js sites sharing only the framework's chunks are no campaign; a kit chunk they share still links (production campaign 381039176285426289)", async () => {
 		const FRAMEWORK = "33dc89018fe5aed90ddd9f9615cba7412569abfad7d4995d81001e532aac79c9";
 		const TURBOPACK_RUNTIME = "8".repeat(64);
-		const APP = "9".repeat(64);
+		const CLIENT = "9".repeat(64);
 		const REACT_RENAMED = "a".repeat(64);
 		const next = (host: string, own: string, extra: WebsiteKitResource[] = []) => [
 			resource(`https://${host}/_next/static/chunks/framework-a070cbfff3c750c5.js`, FRAMEWORK, "application/javascript", 129_980),
 			resource(`https://${host}/_next/static/chunks/turbopack-80da49f704d6686a.js`, TURBOPACK_RUNTIME, "application/javascript", 9_945),
-			resource(`https://${host}/v2/assets/_next/static/chunks/pages/_app-b110beaf8232503c.js`, APP, "application/javascript", 4_210),
+			resource(`https://${host}/v2/assets/_next/static/chunks/main-6112f8dc20a72f47.js`, CLIENT, "application/javascript", 108_210),
 			// The same React bytes under a name no build tool gives them: told by the content the capture read.
 			{ ...resource(`https://${host}/static/app-shell.js`, REACT_RENAMED, "application/javascript", 129_980), thirdParty: "react, react-dom, scheduler" },
 			resource(`https://${host}/_next/static/chunks/pages/index-${own.slice(0, 16)}.js`, own),
@@ -273,12 +273,35 @@ describe("campaign grouping on record", () => {
 			{ value: FRAMEWORK, links: false, library: "Next.js framework chunk" },
 			{ value: REACT_RENAMED, links: false, library: "react, react-dom, scheduler" },
 			{ value: TURBOPACK_RUNTIME, links: false, library: "Next.js turbopack chunk" },
-			{ value: APP, links: false, library: "Next.js pages/_app chunk" },
+			{ value: CLIENT, links: false, library: "Next.js main chunk" },
 			{ value: "b".repeat(64), links: true, library: undefined },
 		]));
 		// The server address is recorded but links nothing; an address has no registrable domain.
 		const address = await extractIndicators(memberOf(5n), dependencies);
 		expect(address.filter(({ links }) => links).map(({ kind, value }) => `${kind}:${value}`)).toEqual(["operator_server:host:collector-test.example", `kit_fingerprint:${"e".repeat(64)}`]);
+	});
+
+	test("a page chunk the capture read as the app's own code links its sites, whatever it is called; one never read is judged by its name", async () => {
+		// Next.js's `pages/_app` of one kit, with its Telegram drop, on two domains: the content verdict (null: own code) is final.
+		const app = (host: string): WebsiteKitResource => ({ ...resource(`https://${host}/_next/static/chunks/pages/_app-b110beaf8232503c.js`, KIT, "application/javascript", 6_120), thirdParty: null });
+		// A library-named file the capture read as a bundle of the kit's own: it links too.
+		const disguised = (host: string): WebsiteKitResource => ({ ...resource(`https://${host}/js/jquery.min.js`, OTHER_KIT), thirdParty: null });
+		const sites = {
+			a: { submission: website(1n, "app-one-test.com", [app("app-one-test.com")]) },
+			b: { submission: website(2n, "app-two-test.net", [app("app-two-test.net")]) },
+			c: { submission: website(3n, "jq-one-test.com", [disguised("jq-one-test.com")]) },
+			d: { submission: website(4n, "jq-two-test.net", [disguised("jq-two-test.net")]) },
+			// A kit's lure dressed as a library, never read (an older capture): its name sets nothing aside.
+			e: { submission: website(5n, "lure-one-test.com", [resource("https://lure-one-test.com/src/recaptcha.js", PLATFORM_FILE)]) },
+			f: { submission: website(6n, "lure-two-test.net", [resource("https://lure-two-test.net/src/recaptcha.js", PLATFORM_FILE)]) },
+		};
+		await store(...Object.values(sites).map((site) => site.submission));
+		const dependencies = { ...fixtures(sites), libraryFor: async () => undefined };
+		for (const id of [1n, 2n, 3n, 4n, 5n, 6n]) await link(id, dependencies);
+		expect(await campaignOfCase(2n)).toBe((await campaignOfCase(1n))!);
+		expect(await campaignOfCase(4n)).toBe((await campaignOfCase(3n))!);
+		expect(await campaignOfCase(6n)).toBe((await campaignOfCase(5n))!);
+		expect(new Set(await Promise.all([1n, 3n, 5n].map((id) => campaignOfCase(id)))).size).toBe(3);
 	});
 
 	test("sites whose only link is the kit's page body, under many domains and with differing <head>s, form one campaign; another page does not join", async () => {
