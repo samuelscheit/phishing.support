@@ -1,0 +1,16 @@
+/** A report was withdrawn with its case, retracted as a false positive (`data.reason`). */
+export const REPORT_RETRACTED_EVENT = "report.retracted";
+/** A route's provider was told the report it received was a false positive (`data.to`). */
+export const RETRACTION_SENT_EVENT = "route.retraction_sent";
+/** Telling a route's provider failed (`data.error`); the next retraction run tries again. */
+export const RETRACTION_FAILED_EVENT = "route.retraction_failed";
+/**
+ * A route's provider has no channel that takes a message about a filed
+ * report (a form-only provider): the operator withdraws it by hand, with the
+ * prepared text (`data.text`). Listed with the escalation steps only a person
+ * can take, and settled the same way.
+ */
+export const RETRACTION_MANUAL_EVENT = "route.retraction_manual";
+
+/** The correlation key of a route's retraction message: one per route, ever. */
+export const retractionKey = (routeId: bigint) => `retraction:${routeId.toString()}`;

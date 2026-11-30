@@ -15,14 +15,14 @@ export const cloudflareProvider = defineProvider({
 	external: { prepare: prepareCloudflareExternalSubmission, submit: submitCloudflareSubmission },
 	// Cloudflare's decision mail: "please send an email to abusereply@cloudflare.com with
 	// the report identification number included in the subject line".
+	noticeChannel: {
+		kind: "email",
+		replyAddress: "abusereply@cloudflare.com",
+		subject: (confirmationId) => `[${confirmationId}] Additional evidence for abuse report ${confirmationId}`,
+	},
 	decisionFollowUp: {
 		contestedStates: ["denied"],
 		addressee: "Cloudflare",
-		channel: {
-			kind: "email",
-			replyAddress: "abusereply@cloudflare.com",
-			subject: (confirmationId) => `[${confirmationId}] Additional evidence for abuse report ${confirmationId}`,
-		},
 		// A Turnstile widget's sitekey names the Cloudflare account that created it.
 		accountIdentifiers: extractTurnstileSitekeys,
 	},

@@ -51,6 +51,8 @@ export function describeProviderReportStatus(report: ProviderReportLifecycle): s
 			return "The report is being escalated to the provider's reporting portal.";
 		case "no_route":
 			return report.error || "No verified provider reporting route was available.";
+		case "canceled":
+			return "Withdrawn before it was sent: the case was retracted as a false positive.";
 		default:
 			return report.error || "The provider report has not reached a terminal state.";
 	}

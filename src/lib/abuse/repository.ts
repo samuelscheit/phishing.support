@@ -28,6 +28,7 @@ import { approveDraftedRoute, getCampaignReport, listRoutesAwaitingApproval, sav
 import {
 	claimNextJob,
 	completeJob,
+	skipJob,
 	discardQueuedJob,
 	discardQueuedJobs,
 	enqueueJob,
@@ -189,6 +190,7 @@ export const AbuseRepository = {
 	claimNextJob,
 	renewJobLease,
 	completeJob,
+	skipJob,
 	retryJob,
 	deferJob,
 	markJobUnknownExternalState,

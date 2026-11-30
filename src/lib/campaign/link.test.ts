@@ -49,6 +49,7 @@ function website(id: bigint, host: string, kitResources: WebsiteKitResource[] = 
 		siteGroup: null,
 		title: `https://${host}/`,
 		reportedAs: null,
+		verdictOverride: null,
 		data: { kind: "website", website: { url: `https://${host}/`, kitResources, routes: [{ hops: [] }], whois: { ip_rdaps: [{ ip: "203.0.113.7", name: "EXAMPLE-NET", country: "NL", origin_asns: [{ asn: 64500, source: "ripe-stat" }], abuse: null } as never] } } },
 		dedupeKey: host,
 		status: "reported",

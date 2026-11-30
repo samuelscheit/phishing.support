@@ -82,6 +82,8 @@ const UNDELIVERED_AS: Record<AbuseRouteStatus, "not_delivered" | "pending" | "de
 	needs_human: "not_delivered",
 	no_route: "not_delivered",
 	discarded: "not_delivered",
+	// Withdrawn before it was sent: its case was retracted as a false positive.
+	canceled: "not_delivered",
 	// Our relay refused the mail, or preparing it failed: never sent.
 	delivery_failed: "not_delivered",
 	// The provider's form refused the submission before filing it (a duplicate, a failed captcha, a missing field).

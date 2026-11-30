@@ -15,10 +15,16 @@ export type SubmissionKind = (typeof submissionKind)[number];
 /**
  * `queued`: a website case waiting in the visit queue for its turn;
  * `collected`: a host of a site group already reported, named by that report
- * without a visit of its own (website/visit_queue).
+ * without a visit of its own (website/visit_queue);
+ * `retracted`: an operator found the case a false positive after it was
+ * reported (`verdictOverride` says why); its reports were withdrawn and
+ * nothing reports it again (abuse/retraction).
  */
-export const submissionStatus = ["queued", "running", "failed", "reported", "invalid", "collected"] as const;
+export const submissionStatus = ["queued", "running", "failed", "reported", "invalid", "collected", "retracted"] as const;
 export type SubmissionStatus = (typeof submissionStatus)[number];
+
+/** An operator's verdict that replaces the analysis' own: the case is benign, for `reason`, since `at`. Set with status `retracted`. */
+export type SubmissionVerdictOverride = { verdict: "benign"; reason: string; at: string };
 
 export const analysisRunStatus = ["running", "completed", "failed"] as const;
 export type AnalysisRunStatus = (typeof analysisRunStatus)[number];
@@ -132,6 +138,8 @@ export const submissions = sqliteTable(
 		title: text("title"),
 		/** What the case's findings would report it for (`caseReportedAs`), kept with its data so the list never reads the data. */
 		reportedAs: text("reported_as").$type<ReportedAs>(),
+		/** The operator's verdict that replaces the analysis' (`caseRetraction` reads it). */
+		verdictOverride: text("verdict_override", { mode: "json" }).$type<SubmissionVerdictOverride>(),
 		createdAt: sqliteTimestamp("created_at")
 			.notNull()
 			.default(sql`(unixepoch() * 1000)`),

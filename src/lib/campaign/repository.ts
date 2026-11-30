@@ -1,5 +1,5 @@
 import type { CapturePage } from "../website/visit/capture_files";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 
 import { getDb, type DbExecutor, type Transaction } from "../db";
 import { generateId } from "../db/ids";
@@ -84,12 +84,16 @@ function reportSites(executor: DbExecutor, reportIds: readonly bigint[]): Map<bi
 /**
  * Recompute every campaign from the linking indicators on record. Members
  * keep the oldest campaign id of their group; merged and emptied campaigns
- * are marked, never deleted, because referrals were filed under them.
+ * are marked, never deleted, because referrals were filed under them. A
+ * retracted case is no member, and its indicators link nothing: a member it
+ * held is dropped, and sites joined only through it part.
  */
 function recluster(tx: Transaction): void {
+	const standing = and(eq(submissions.id, campaignIndicators.submissionId), ne(submissions.status, "retracted"));
 	const links = tx
 		.select({ submissionId: campaignIndicators.submissionId, reportId: campaignIndicators.reportId, kind: campaignIndicators.kind, value: campaignIndicators.value })
 		.from(campaignIndicators)
+		.innerJoin(submissions, standing)
 		.where(eq(campaignIndicators.links, true))
 		.all();
 	const existingRows = tx.select().from(campaignMembers).all();
@@ -97,7 +101,7 @@ function recluster(tx: Transaction): void {
 	// Every site a reported website case confirmed is a member, and every member with indicators on record was one.
 	const sites = [
 		...siteReports(tx, { reportedOnly: true }),
-		...tx.selectDistinct({ submissionId: campaignIndicators.submissionId, reportId: campaignIndicators.reportId }).from(campaignIndicators).all(),
+		...tx.selectDistinct({ submissionId: campaignIndicators.submissionId, reportId: campaignIndicators.reportId }).from(campaignIndicators).innerJoin(submissions, standing).all(),
 	];
 	const members = new Map<string, CampaignMember>();
 	for (const member of [...existingRows, ...sites]) members.set(memberKey(member), { submissionId: member.submissionId, reportId: member.reportId });
@@ -345,6 +349,25 @@ export const CampaignRepository = {
 		const rows = db.select().from(campaignSiteFacts).where(inArray(campaignSiteFacts.submissionId, members.map((member) => member.submissionId))).all();
 		const byMember = new Map(rows.map((row) => [memberKey(row), row]));
 		return members.flatMap((member) => byMember.get(memberKey(member)) ?? []);
+	},
+
+	/**
+	 * Take retracted cases out of every campaign: their indicators and site
+	 * facts go, and campaigns are regrouped without them in the same
+	 * transaction (a campaign left empty stays, emptied, for its referrals).
+	 * Returns the campaigns they were members of.
+	 */
+	async removeRetractedCases(submissionIds: readonly bigint[]): Promise<bigint[]> {
+		if (!submissionIds.length) return [];
+		const db = await getDb();
+		return db.transaction((tx) => {
+			const ids = [...submissionIds];
+			const held = tx.selectDistinct({ campaignId: campaignMembers.campaignId }).from(campaignMembers).where(inArray(campaignMembers.submissionId, ids)).all();
+			tx.delete(campaignIndicators).where(inArray(campaignIndicators.submissionId, ids)).run();
+			tx.delete(campaignSiteFacts).where(inArray(campaignSiteFacts.submissionId, ids)).run();
+			recluster(tx);
+			return held.map(({ campaignId }) => campaignId);
+		}, { behavior: "immediate" });
 	},
 
 	/** Drop a member whose case no longer stands in the report (a collected host visited on its own after all). */

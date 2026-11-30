@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { Check, Copy, ExternalLink, Flag, Mail, Send, ShieldAlert, X } from "lucide-react";
+import { Check, Copy, ExternalLink, Flag, Mail, Send, ShieldAlert, Undo2, X } from "lucide-react";
 
 import { useCopy } from "@/components/useCopy";
 import { Badge } from "@/components/ui/badge";
@@ -106,6 +106,34 @@ function IcannCard({ step }: { step: OpenEscalationStep }) {
 	);
 }
 
+function RetractionCard({ step }: { step: OpenEscalationStep }) {
+	const { copied, copy } = useCopy();
+	return (
+		<Card>
+			<CardHeader className="gap-1 pb-3">
+				<CardTitle className="flex flex-wrap items-center gap-2 text-base">
+					<Undo2 className="h-4 w-4" />Withdraw the report at {step.provider ?? "the provider"}
+					<Badge variant="secondary" className="font-mono">{step.target}</Badge>
+				</CardTitle>
+				<CardDescription>
+					The case was retracted as a false positive, and {step.provider ?? "this provider"} takes no message about a filed report. Tell it by hand{step.contact ? <> ({step.contact})</> : null}. Since {formatUtcDateTime(step.at)}{step.caseHref && <> · <ContextLink href={step.caseHref} label="Open case" /></>}
+				</CardDescription>
+			</CardHeader>
+			<CardContent className="space-y-3">
+				<label className="block space-y-1">
+					<span className="text-xs font-medium text-muted-foreground">Retraction text (read-only, copy it)</span>
+					<Textarea readOnly value={step.text ?? ""} className="max-h-[60vh] [field-sizing:content] font-mono text-xs leading-relaxed" />
+				</label>
+				<StepActions step={step} filed="Mark as sent">
+					<Button size="sm" variant="outline" onClick={() => copy(step.text ?? "")}>{copied ? <Check /> : <Copy />}{copied ? "Copied" : "Copy text"}</Button>
+				</StepActions>
+			</CardContent>
+		</Card>
+	);
+}
+
+const STEP_CARDS = { icann_complaint: IcannCard, decision: DecisionCard, retraction: RetractionCard } satisfies Record<OpenEscalationStep["kind"], (props: { step: OpenEscalationStep }) => ReactNode>;
+
 function DecisionCard({ step }: { step: OpenEscalationStep }) {
 	return (
 		<Card>
@@ -194,7 +222,10 @@ export function ApprovalsClient({ malwareHolds, mails, steps, upcoming, now }: {
 			{steps.length > 0 && (
 				<section className="space-y-3">
 					<h2 className="text-lg font-semibold">Steps only you can take <span className="text-muted-foreground">({steps.length})</span></h2>
-					{steps.map((step) => (step.kind === "icann_complaint" ? <IcannCard key={step.eventId} step={step} /> : <DecisionCard key={step.eventId} step={step} />))}
+					{steps.map((step) => {
+						const StepCard = STEP_CARDS[step.kind];
+						return <StepCard key={step.eventId} step={step} />;
+					})}
 				</section>
 			)}
 			{upcoming.length > 0 && <UpcomingSteps steps={upcoming} now={now} />}

@@ -3,6 +3,7 @@ import { truncateAtWord } from "@/lib/util/text";
 import { websiteSiteName } from "@/lib/website/info/site";
 import { routeSiteAssessments } from "@/lib/website/routes";
 import { utcDate } from "@/lib/util/date_time";
+import { caseRetraction } from "@/lib/submissions/retraction";
 
 /** What a submission's page tells search engines and share cards: who it is about and what was found. */
 export type SubmissionSeo = {
@@ -13,7 +14,11 @@ export type SubmissionSeo = {
 	tone: "danger" | "safe" | "pending" | "neutral";
 	title: string;
 	description: string;
+	/** Whether search engines may index the page: a retracted case's is not for them, so the legitimate owner is not listed beside "scam". */
+	indexable: boolean;
 };
+
+const RETRACTED = { verdict: "Report retracted: legitimate", tone: "safe", phrase: "was wrongly reported as a phishing site; we withdrew every report about it" } as const;
 
 const VERDICT_STATUSES = new Set<Submission["status"]>(["reported", "invalid"]);
 
@@ -62,16 +67,19 @@ export function submissionSeo(submission: Submission): SubmissionSeo {
 	const subject = isWebsite
 		? websiteSiteName(submission.data.kind === "website" ? submission.data.website?.url : undefined) ?? "Website"
 		: (submission.data.kind === "email" && submission.data.email?.subject?.trim()) || "Email without a subject";
-	const { verdict, tone, phrase } = isWebsite ? websiteVerdict(submission) : emailVerdict(submission);
+	const retraction = caseRetraction(submission);
+	const { verdict, tone, phrase } = retraction ? RETRACTED : isWebsite ? websiteVerdict(submission) : emailVerdict(submission);
 	const named = isWebsite ? subject : `The email “${truncateAtWord(subject, 70, { ellipsis: true })}”`;
 	const checked = `Checked on ${utcDate(submission.createdAt)} by Phishing Support.`;
-	// Only a finished verdict's text says what was found; a failure's is a technical error.
-	const finding = VERDICT_STATUSES.has(submission.status) ? (submission.info ?? "") : "";
+	// Only a finished verdict's text says what was found; a failure's is a technical error. A retraction's is the operator's reason.
+	const finding = retraction ? retraction.reason : VERDICT_STATUSES.has(submission.status) ? (submission.info ?? "") : "";
 	return {
 		subject,
 		verdict,
 		tone,
-		title: isWebsite ? `Is ${subject} a scam? ${verdict}` : `“${truncateAtWord(subject, 60, { ellipsis: true })}” – ${verdict}`,
-		description: truncateAtWord(`${named} ${phrase}. ${checked} ${finding}`, DESCRIPTION_LENGTH, { ellipsis: true }),
+		title: retraction ? `${isWebsite ? subject : `“${truncateAtWord(subject, 60, { ellipsis: true })}”`} – ${verdict}`
+			: isWebsite ? `Is ${subject} a scam? ${verdict}` : `“${truncateAtWord(subject, 60, { ellipsis: true })}” – ${verdict}`,
+		description: truncateAtWord(`${named} ${phrase}. ${retraction ? "" : `${checked} `}${finding}`, DESCRIPTION_LENGTH, { ellipsis: true }),
+		indexable: !retraction,
 	};
 }

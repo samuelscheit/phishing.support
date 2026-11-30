@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, or, sql, type SQL } from "drizzle-orm";
 import type { SQLiteUpdateSetSource } from "drizzle-orm/sqlite-core";
 import { getDb } from "../index";
 import { analysisRuns, submissions, type SubmissionData, type SubmissionKind, type SubmissionStatus } from "../schema";
@@ -189,12 +189,13 @@ export class SubmissionsEntity {
             .where(eq(submissions.id, id));
     }
 
-	/** The newest submissions' ids and change times, for the sitemap. */
+	/** The newest submissions' ids and change times, for the sitemap; a retracted case's page is not for search engines. */
 	static async listSitemapEntries(limit: number) {
 		const db = await getDb();
 		return db
 			.select({ id: submissions.id, createdAt: submissions.createdAt, updatedAt: submissions.updatedAt })
 			.from(submissions)
+			.where(ne(submissions.status, "retracted"))
 			.orderBy(desc(submissions.createdAt))
 			.limit(limit);
 	}
