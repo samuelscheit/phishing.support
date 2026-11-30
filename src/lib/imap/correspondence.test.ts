@@ -836,8 +836,8 @@ describe("provider notifications", () => {
 	const netcraftRoute = (confirmationId: string) => submittedRoute({ key: "netcraft", displayName: "Netcraft" }, "netcraft-target.example.com", confirmationId);
 	const nameSiloRoute = (domain: string) => submittedRoute({ key: "namesilo", displayName: "NameSilo Phishing Report" }, domain);
 
-	/** NameSilo's result mail, as support@phishing.support received it on 2026-11-27. */
-	function nameSiloResult(uid: number, domain: string, body = `Hello,\r\n\r\nThank you for reporting domain: ${domain}\r\n\r\nWe have placed the domain on ClientHold status. Its website and email will stop resolving.\r\n\r\nRegards,\r\nNameSilo Abuse Team`) {
+	/** NameSilo's result mail, as support@phishing.support received it on 2026-11-27: no punctuation, its text twice. */
+	function nameSiloResult(uid: number, domain: string, body = `Hello, Thank you for reporting domain: ${domain} We have placed the domain on ClientHold status Hello, Thank you for reporting domain: ${domain} We have placed the domain on ClientHold status`) {
 		return ingestFetchedMail({
 			uid,
 			source: eml([
@@ -864,7 +864,7 @@ describe("provider notifications", () => {
 		expect(readProviderMessage(nameSilo.route, stored!).decision).toEqual({
 			outcome: "action_taken",
 			label: "Domain suspended",
-			sentence: "Hello, Thank you for reporting domain: trylevo.app We have placed the domain on ClientHold status.",
+			sentence: "Hello, Thank you for reporting domain: trylevo.app We have placed the domain on ClientHold status Hello, Thank you for reporting domain: trylevo.app We have placed the domain on ClientHold status",
 			excerpt: "We have placed the domain on ClientHold status.",
 		});
 		// A replay of the same delivery stores nothing new.
@@ -889,7 +889,8 @@ describe("provider notifications", () => {
 		expect(nameSiloReportedDomains("Hello, we received your message.")).toEqual([]);
 		expect(NAMESILO_INBOUND_MAIL.verdictOf("Hello, Thank you for reporting domain: trylevo.app We have placed the domain on ClientHold status pending review.")).toBe("acknowledged");
 		expect(nameSiloDecision({ text: "The domain has been suspended." })).toEqual({ outcome: "action_taken", label: "Domain suspended", sentence: "The domain has been suspended." });
-		expect(nameSiloDecision({ text: "Hi, thanks for reporting domain: x.top we suspended the domain today" })).toMatchObject({ excerpt: "We suspended the domain today" });
+		expect(nameSiloDecision({ text: "Hi, thanks for reporting domain: x.top we suspended the domain today" })).toMatchObject({ excerpt: "We suspended the domain." });
+		expect(nameSiloDecision({ text: "Thank you for reporting domain: x.top. We have placed the domain on clientHold." })).toEqual({ outcome: "action_taken", label: "Domain suspended", sentence: "We have placed the domain on clientHold." });
 		expect(nameSiloDecision({ text: "Thank you for reporting domain: trylevo.app. We are reviewing it." })).toBeUndefined();
 		expect(nameSiloDecision({ text: "The domain was not suspended." })).toBeUndefined();
 		expect(NAMESILO_INBOUND_MAIL.verdictOf("Thank you for reporting domain: trylevo.app. We are reviewing it.")).toBeUndefined();
