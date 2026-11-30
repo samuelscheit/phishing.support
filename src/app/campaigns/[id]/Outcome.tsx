@@ -1,6 +1,7 @@
 import { ShieldAlert } from "lucide-react";
 
-import { Address } from "@/components/Address";
+import { BrandAddressCompare } from "@/components/case_page/BrandAddressCompare";
+import { TakedownProgressCard } from "@/components/case_page/TakedownProgressCard";
 import type { PublicCampaign, PublicCampaignSite, SiteTakedown } from "@/lib/campaign/public_view";
 import type { Locale } from "@/lib/i18n/locale";
 import { COPY, type Basis } from "./copy";
@@ -26,15 +27,14 @@ export function VerdictCard({ campaign, finding, basis, shown, locale }: { campa
 			{brand && <p className="mt-2 text-sm">{copy.impersonates} <span className="font-medium">{brand.name}</span><span className="text-muted-foreground"> · {copy.officialSite} {brand.domain}</span></p>}
 			<p className="mt-1 text-pretty text-sm text-muted-foreground">{copy.lede(n, brand?.name, basis)}</p>
 			{brand && (
-				<>
-					<p className={`${LABEL} mt-3`}>{copy.tellApart}</p>
-					{/* A long fake address wraps anywhere rather than widen the page. */}
-					<dl className="mt-1 space-y-1 text-xs [&_dd]:min-w-0 [&_dd]:break-all [&_dd_*]:whitespace-normal [&_dt]:w-16 [&_dt]:shrink-0 [&_dt]:font-semibold">
-						<div className="flex items-baseline gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1.5"><dt className="text-emerald-800">{copy.real}</dt><dd><Address url={brand.signInHost ? `https://${brand.signInHost}/` : brand.officialUrl} /></dd></div>
-						<div className="flex items-baseline gap-2 rounded-md border border-red-200 bg-red-50 px-2.5 py-1.5"><dt className="text-red-800">{copy.fake}</dt><dd><Address url={shown.url} /></dd></div>
-					</dl>
-					<p className="mt-1.5 text-pretty text-xs text-muted-foreground">{brand.signInHost ? copy.ruleSignIn(brand.name, brand.signInHost) : copy.ruleGeneric(brand.name, brand.domain)}</p>
-				</>
+				<BrandAddressCompare
+					heading={copy.tellApart}
+					realLabel={copy.real}
+					fakeLabel={copy.fake}
+					realUrl={brand.signInHost ? `https://${brand.signInHost}/` : brand.officialUrl}
+					fakeUrl={shown.url}
+					rule={brand.signInHost ? copy.ruleSignIn(brand.name, brand.signInHost) : copy.ruleGeneric(brand.name, brand.domain)}
+				/>
 			)}
 			{kinds.length > 0 && (
 				<>
@@ -60,23 +60,17 @@ export function TakedownCard({ sites, locale, onShowReports }: { sites: PublicCa
 	const count = (state: SiteTakedown) => parts.find((part) => part.state === state)?.count ?? 0;
 	const reports = sites.reduce((total, site) => total + site.reports.length, 0);
 	return (
-		<section className="rounded-lg border bg-card p-4">
-			<div className="flex items-baseline justify-between gap-2">
-				<p className="text-sm font-semibold">{copy.takedown}</p>
-				{reports > 0 && <button type="button" onClick={onShowReports} className="text-xs font-medium text-primary hover:underline">{copy.reportsLink(reports)} →</button>}
-			</div>
-			<p className="mt-0.5 text-xs text-muted-foreground">{copy.takedownSub(count("taken_down"), n, n - count("none"))}</p>
-			<div className="mt-3 flex h-2.5 gap-0.5 overflow-hidden rounded-full bg-muted" aria-hidden>
-				{parts.map((part) => <span key={part.state} className={TAKEDOWN_STYLE[part.state].dot} style={{ flexGrow: part.count }} />)}
-			</div>
-			<ul className="mt-2 grid grid-cols-3 gap-2 text-xs">
-				{parts.map((part) => (
-					<li key={part.state}>
-						<span className="block text-lg font-semibold leading-tight tabular-nums">{part.count}</span>
-						<span className="flex items-start gap-1 text-muted-foreground"><span className={`mt-1 size-2 shrink-0 rounded-full ${TAKEDOWN_STYLE[part.state].dot}`} />{copy.takedownState[part.state]}</span>
-					</li>
-				))}
-			</ul>
-		</section>
+		<TakedownProgressCard
+			title={copy.takedown}
+			subtitle={copy.takedownSub(count("taken_down"), n, n - count("none"))}
+			reportsLabel={reports > 0 ? copy.reportsLink(reports) : undefined}
+			onShowReports={reports > 0 ? onShowReports : undefined}
+			segments={parts.map((part) => ({
+				key: part.state,
+				count: part.count,
+				label: copy.takedownState[part.state],
+				dotClassName: TAKEDOWN_STYLE[part.state].dot,
+			}))}
+		/>
 	);
 }

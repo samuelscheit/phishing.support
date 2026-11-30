@@ -5,7 +5,7 @@ import { ClipboardCopy, Loader2, Maximize2, Send, ShieldAlert } from "lucide-rea
 
 import { cn } from "../lib/util/cn";
 import { canaryFieldList, type WebsiteOfferedDownload, type WebsiteVisitRecord } from "@/lib/website/types";
-import { Address } from "./Address";
+import { BrowserFrame } from "./case_page/BrowserFrame";
 import { scrollToEnd } from "./scrollToEnd";
 import { hostOf } from "@/lib/network/url";
 import { OfferedFile } from "@/components/OfferedFile";
@@ -58,81 +58,79 @@ export function SiteVisitBrowser({ running, unvisited, pages, initialPage, live:
 	const fit = !live && picture ? "content" : "viewport";
 
 	return (
-		<div className="overflow-hidden rounded-lg border bg-card shadow-sm">
-			<div className="flex items-center gap-2 border-b bg-muted/60 px-3 py-2">
-				<div className="flex gap-1.5" aria-hidden>
-					<span className="h-2.5 w-2.5 rounded-full bg-muted-foreground/30" />
-					<span className="h-2.5 w-2.5 rounded-full bg-muted-foreground/30" />
-					<span className="h-2.5 w-2.5 rounded-full bg-muted-foreground/30" />
-				</div>
-				<div className="min-w-0 flex-1 truncate rounded-md bg-background px-2.5 py-1 font-mono text-xs" title={url}>
-					<Address url={url} />
-				</div>
-				{live ? (
-					<span className="flex items-center gap-1.5 rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive">
-						<span className="relative flex h-1.5 w-1.5">
-							<span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-destructive opacity-60 motion-reduce:hidden" />
-							<span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-destructive" />
-						</span>
-						Live
-					</span>
-				) : null}
-				{openAction}
-			</div>
-			<div className={cn("relative w-full", fit === "viewport" ? "aspect-[2/1] bg-background" : "max-h-[70vh] overflow-y-auto bg-muted/50")}>
-				{live ? (
-					<>
-						<button
-							type="button"
-							onClick={() => setConsoleOpen(true)}
-							aria-label={control?.mode === "loading" ? "Open the live view to watch the site load in full screen" : "Open the live view: watch in full screen, take over the browser or message the agent"}
-							className="group absolute inset-0 block cursor-zoom-in focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-						>
-							{/* eslint-disable-next-line @next/next/no-img-element */}
-							<img src={frame!.src} alt="The visited site, live" className="absolute inset-0 h-full w-full object-contain object-top" />
-							<span className="absolute bottom-2.5 right-2.5 flex items-center gap-1.5 rounded-full bg-background/90 px-2.5 py-1 text-xs font-medium text-foreground shadow-md ring-1 ring-border backdrop-blur transition-[background-color,scale] duration-150 group-hover:bg-background group-active:scale-[0.96] motion-reduce:transition-none">
-								<Maximize2 className="h-3.5 w-3.5" aria-hidden />
-								Open live view
+		<BrowserFrame
+			url={url}
+			monoAddress
+			barRight={
+				<>
+					{live ? (
+						<span className="flex items-center gap-1.5 rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive">
+							<span className="relative flex h-1.5 w-1.5">
+								<span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-destructive opacity-60 motion-reduce:hidden" />
+								<span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-destructive" />
 							</span>
-						</button>
-						{control?.mode === "loading" ? <ScreenNote busy>{control.status ?? "Loading the site…"}</ScreenNote> : null}
-					</>
-				) : picture ? (
-					<a href={`/api/artifacts/${page.screenshotId ?? picture}`} target="_blank" rel="noreferrer" className="block focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" title="Open the full screenshot">
+							Live
+						</span>
+					) : null}
+					{openAction}
+				</>
+			}
+			viewportClassName={fit === "viewport" ? "aspect-[2/1] bg-background" : "max-h-[70vh] overflow-y-auto bg-muted/50"}
+			strip={
+				!live && pages.length > 1 ? (
+					<ol className="flex gap-2 overflow-x-auto border-t p-2" aria-label="Pages of the visit">
+						{pages.map((candidate, index) => (
+							<li key={`${index}:${candidate.url}`} className="shrink-0">
+								<button
+									type="button"
+									title={candidate.url}
+									onClick={() => setSelected(index)}
+									aria-current={index === shown ? "step" : undefined}
+									className={cn("w-28 overflow-hidden rounded-md border text-left transition-[border-color,box-shadow] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", index === shown ? "border-primary ring-1 ring-primary" : "hover:border-foreground/30")}
+								>
+									<div className="relative aspect-[2/1] bg-muted">
+										{candidate.previewId ?? candidate.screenshotId ? (
+											// eslint-disable-next-line @next/next/no-img-element
+											<img src={`/api/artifacts/${candidate.previewId ?? candidate.screenshotId}`} alt="" className="absolute inset-0 h-full w-full object-cover object-top" />
+										) : null}
+									</div>
+									<div className="truncate px-1.5 py-1 text-[10px] text-muted-foreground"><span className="font-medium text-foreground">{index + 1}</span> · {pageLabel(candidate.url, hosts.size > 1)}</div>
+								</button>
+							</li>
+						))}
+					</ol>
+				) : null
+			}
+		>
+			{live ? (
+				<>
+					<button
+						type="button"
+						onClick={() => setConsoleOpen(true)}
+						aria-label={control?.mode === "loading" ? "Open the live view to watch the site load in full screen" : "Open the live view: watch in full screen, take over the browser or message the agent"}
+						className="group absolute inset-0 block cursor-zoom-in focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+					>
 						{/* eslint-disable-next-line @next/next/no-img-element */}
-						<img src={`/api/artifacts/${picture}`} alt={`Page ${shown + 1} of the visit: ${page.url}`} className="mx-auto block h-auto max-w-full" />
-					</a>
-				) : (
-					<div role={running ? "status" : undefined} className="absolute inset-0 flex items-center justify-center gap-2 px-4 text-center text-xs text-muted-foreground">
-						{running ? <><Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden />{control?.status ?? "Waiting for the browser…"}</> : unvisited ?? "No screenshot of this page."}
-					</div>
-				)}
-			</div>
-			{!live && pages.length > 1 ? (
-				<ol className="flex gap-2 overflow-x-auto border-t p-2" aria-label="Pages of the visit">
-					{pages.map((candidate, index) => (
-						<li key={`${index}:${candidate.url}`} className="shrink-0">
-							<button
-								type="button"
-								title={candidate.url}
-								onClick={() => setSelected(index)}
-								aria-current={index === shown ? "step" : undefined}
-								className={cn("w-28 overflow-hidden rounded-md border text-left transition-[border-color,box-shadow] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", index === shown ? "border-primary ring-1 ring-primary" : "hover:border-foreground/30")}
-							>
-								<div className="relative aspect-[2/1] bg-muted">
-									{candidate.previewId ?? candidate.screenshotId ? (
-										// eslint-disable-next-line @next/next/no-img-element
-										<img src={`/api/artifacts/${candidate.previewId ?? candidate.screenshotId}`} alt="" className="absolute inset-0 h-full w-full object-cover object-top" />
-									) : null}
-								</div>
-								<div className="truncate px-1.5 py-1 text-[10px] text-muted-foreground"><span className="font-medium text-foreground">{index + 1}</span> · {pageLabel(candidate.url, hosts.size > 1)}</div>
-							</button>
-						</li>
-					))}
-				</ol>
-			) : null}
+						<img src={frame!.src} alt="The visited site, live" className="absolute inset-0 h-full w-full object-contain object-top" />
+						<span className="absolute bottom-2.5 right-2.5 flex items-center gap-1.5 rounded-full bg-background/90 px-2.5 py-1 text-xs font-medium text-foreground shadow-md ring-1 ring-border backdrop-blur transition-[background-color,scale] duration-150 group-hover:bg-background group-active:scale-[0.96] motion-reduce:transition-none">
+							<Maximize2 className="h-3.5 w-3.5" aria-hidden />
+							Open live view
+						</span>
+					</button>
+					{control?.mode === "loading" ? <ScreenNote busy>{control.status ?? "Loading the site…"}</ScreenNote> : null}
+				</>
+			) : picture ? (
+				<a href={`/api/artifacts/${page.screenshotId ?? picture}`} target="_blank" rel="noreferrer" className="block focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" title="Open the full screenshot">
+					{/* eslint-disable-next-line @next/next/no-img-element */}
+					<img src={`/api/artifacts/${picture}`} alt={`Page ${shown + 1} of the visit: ${page.url}`} className="mx-auto block h-auto max-w-full" />
+				</a>
+			) : (
+				<div role={running ? "status" : undefined} className="absolute inset-0 flex items-center justify-center gap-2 px-4 text-center text-xs text-muted-foreground">
+					{running ? <><Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden />{control?.status ?? "Waiting for the browser…"}</> : unvisited ?? "No screenshot of this page."}
+				</div>
+			)}
 			{consoleOpen && liveVisit.frame ? <LiveVisitConsole visit={liveVisit} onClose={() => setConsoleOpen(false)} /> : null}
-		</div>
+		</BrowserFrame>
 	);
 }
 

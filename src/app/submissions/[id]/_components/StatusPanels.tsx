@@ -1,6 +1,9 @@
 import Link from "next/link";
 import { Fragment, useState, type ReactNode } from "react";
 import { RotateCcw, ShieldAlert } from "lucide-react";
+import { BrandAddressCompare } from "@/components/case_page/BrandAddressCompare";
+import { TakedownProgressCard } from "@/components/case_page/TakedownProgressCard";
+import { BUCKET_STYLE } from "@/components/reports/standing";
 import { instructionsDraft, ReporterInstructionsFields, ReporterInstructionsView } from "@/components/ReporterInstructionsFields";
 import type { ReporterInstructions } from "@/lib/submissions/instructions";
 import { Button } from "@/components/ui/button";
@@ -9,6 +12,7 @@ import { findingLabel, routeLabel, type ConfirmedSite, type DeceptiveRoute } fro
 import { hostOf } from "@/lib/network/url";
 import { cn } from "@/lib/util/cn";
 import type { SubmissionReport } from "@/lib/submissions/details";
+import { routeBuckets, takedownSummary } from "@/lib/submissions/report_view";
 import { FunnelVerdict } from "./FunnelVerdict";
 
 const PANEL = "rounded-lg border bg-muted/30 p-4";
@@ -43,11 +47,22 @@ function SiteVerdict({ confirmed: { site, assessment, routes }, named, onShowRou
 				</div>
 			) : null}
 			{assessment.impersonatedBrand ? (
-				<p className="mt-2 text-sm">
-					Impersonates <span className="font-medium">{assessment.impersonatedBrand.name}</span>
-					<span className="text-muted-foreground"> · official site </span>
-					<span className="text-muted-foreground">{hostOf(assessment.impersonatedBrand.officialUrl)}</span>
-				</p>
+				<>
+					<p className="mt-2 text-sm">
+						Impersonates <span className="font-medium">{assessment.impersonatedBrand.name}</span>
+						<span className="text-muted-foreground"> · official site </span>
+						<span className="text-muted-foreground">{hostOf(assessment.impersonatedBrand.officialUrl)}</span>
+					</p>
+					{assessment.impersonatedBrand.officialUrl ? (
+						<BrandAddressCompare
+							heading="Tell them apart"
+							realLabel="Real"
+							fakeLabel="Fake"
+							realUrl={assessment.impersonatedBrand.officialUrl}
+							fakeUrl={`https://${site}/`}
+						/>
+					) : null}
+				</>
 			) : null}
 			{assessment.evidenceQuote ? (
 				<>
@@ -152,6 +167,47 @@ function AnalyzeAgainAction({ analyzeAgain }: { analyzeAgain: AnalyzeAgain }) {
 				<span className="text-xs text-muted-foreground">{analyzeAgain.hint}</span>
 			</div>
 		</div>
+	);
+}
+
+/**
+ * Takedown progress card for a single submission, matching the campaign page's
+ * `TakedownCard` layout and visual language.
+ */
+export function SubmissionTakedownCard({
+	reports,
+	reportCount,
+	joinedCases,
+	onShowReports,
+}: {
+	reports: readonly SubmissionReport[];
+	reportCount: number;
+	joinedCases: string[];
+	onShowReports: () => void;
+}) {
+	if (!reportCount) return null;
+	const summary = takedownSummary(reports);
+	const counts = routeBuckets.map((bucket) => ({
+		key: bucket,
+		count: summary.counts[bucket],
+		label: BUCKET_STYLE[bucket].legend,
+		dotClassName: BUCKET_STYLE[bucket].fill,
+	}));
+	const subtitle = summary.moved
+		? summary.moved.text
+		: summary.counts.action_taken > 0
+			? `Action taken on ${summary.counts.action_taken} of ${summary.total} route${summary.total === 1 ? "" : "s"}.`
+			: joinedCases.length
+				? `Covered by the open report${reportCount === 1 ? "" : "s"} of case ${joinedCases.join(", ")}.`
+				: `Reported to ${summary.providers} provider${summary.providers === 1 ? "" : "s"}.`;
+	return (
+		<TakedownProgressCard
+			title="Takedown"
+			subtitle={subtitle}
+			reportsLabel={`${reportCount} report${reportCount === 1 ? "" : "s"}`}
+			onShowReports={onShowReports}
+			segments={counts}
+		/>
 	);
 }
 

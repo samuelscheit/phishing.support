@@ -1,6 +1,7 @@
 import { ArrowRight } from "lucide-react";
 import Link from "next/link";
 import { COPY as CAMPAIGN_COPY } from "@/app/campaigns/[id]/copy";
+import { AlertBanner } from "@/components/case_page/AlertBanner";
 import type { Locale } from "@/lib/i18n/locale";
 import type { SubmissionDetail } from "@/lib/submissions/details";
 
@@ -12,11 +13,15 @@ import type { SubmissionDetail } from "@/lib/submissions/details";
 export function CampaignLink({ campaign, locale }: { campaign: SubmissionDetail["campaigns"][number]; locale: Locale }) {
 	const copy = CAMPAIGN_COPY[locale];
 	return (
-		<section lang={locale} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3">
-			<p className="min-w-0 text-sm font-semibold">{copy.caseCard(campaign.siteCount)}</p>
-			<Link href={`/campaigns/${campaign.id}?lang=${locale}#${campaign.host}`} className="inline-flex shrink-0 items-center gap-2 rounded-xl border bg-background px-4 py-2.5 text-sm font-medium shadow-sm transition-colors hover:bg-accent">
-				{copy.caseCardButton(campaign.siteCount)}<ArrowRight className="size-4" />
-			</Link>
-		</section>
+		<AlertBanner
+			tone="soft"
+			lang={locale}
+			title={copy.caseCard(campaign.siteCount)}
+			action={
+				<Link href={`/campaigns/${campaign.id}?lang=${locale}#${campaign.host}`} className="inline-flex shrink-0 items-center gap-2 rounded-xl border bg-background px-4 py-2 text-sm font-medium shadow-sm transition-colors hover:bg-accent">
+					{copy.caseCardButton(campaign.siteCount)}<ArrowRight className="size-4" />
+				</Link>
+			}
+		/>
 	);
 }
