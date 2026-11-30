@@ -164,7 +164,7 @@ export type ProviderCorrespondence = {
 	messages: ProviderCorrespondenceMessage[];
 	/** Review state, for example `accepted` or `denied`, with the provider's reason. */
 	status?: { state: string; detail?: string };
-	/** The provider says the review is over (Netcraft's `pending: false`): no further reads are needed. */
+	/** The provider says the review is over (Netcraft's `pending: false`) or no longer has the report (Cloudflare's 404): no further reads are needed. */
 	final?: boolean;
 };
 

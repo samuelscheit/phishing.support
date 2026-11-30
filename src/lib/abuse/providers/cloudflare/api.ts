@@ -325,6 +325,18 @@ function submittedReportUrl(accountId: string, reportId: string, suffix = ""): s
 	return `${CLOUDFLARE_PROVIDER.apiBaseUrl}/accounts/${accountId}/abuse-reports/submitted/${reportId}${suffix}`;
 }
 
+/**
+ * Cloudflare answers 404 for a report it no longer keeps among the account's
+ * submitted reports (seen 2026-11-28/30: four reports it had confirmed and
+ * listed as `submitted` an hour earlier). Reading it again cannot bring it back.
+ */
+class CloudflareReportGoneError extends Error {
+	constructor(readonly detail: string) {
+		super(`Cloudflare submitted-report read failed with HTTP 404: ${detail}`);
+		this.name = "CloudflareReportGoneError";
+	}
+}
+
 /** A successful read of Cloudflare's documented submitted-report API. */
 function parseCloudflareRead(status: number, rawBody: string): Record<string, unknown> {
 	const json = parseJsonRecord(rawBody.slice(0, MAX_RESPONSE_CHARS));
@@ -332,6 +344,7 @@ function parseCloudflareRead(status: number, rawBody: string): Record<string, un
 	if (status === 403 && (String(json?.err_code) === "9300" || errors.some((error) => String(error?.code) === "9300"))) throw new CloudflareSessionExpiredError();
 	if (status < 200 || status >= 300 || json?.success !== true) {
 		const detail = errors.map((error) => text(error?.message)).filter(Boolean).join("; ") || snippet(rawBody);
+		if (status === 404) throw new CloudflareReportGoneError(detail);
 		throw new Error(`Cloudflare submitted-report read failed with HTTP ${status}: ${detail}`);
 	}
 	const result = asRecord(json.result);
@@ -344,7 +357,13 @@ function parseCloudflareRead(status: number, rawBody: string): Record<string, un
  * delivered to us about it. Both are read-only.
  */
 export async function fetchCloudflareSubmittedReport(params: CloudflareRequestContext & { reportId: string }): Promise<ProviderCorrespondence> {
-	const report = await cloudflareDashboardRequest(params, { url: submittedReportUrl(params.config.accountId, params.reportId), method: "GET" }, parseCloudflareRead);
+	let report: Record<string, unknown>;
+	try {
+		report = await cloudflareDashboardRequest(params, { url: submittedReportUrl(params.config.accountId, params.reportId), method: "GET" }, parseCloudflareRead);
+	} catch (error) {
+		if (!(error instanceof CloudflareReportGoneError)) throw error;
+		return { messages: [], status: { state: "removed", detail: `Cloudflare no longer lists this report (HTTP 404: ${error.detail}).` }, final: true };
+	}
 	const messages: ProviderCorrespondenceMessage[] = [];
 	for (let page = 1; page <= MAX_EMAIL_PAGES; page++) {
 		const result = await cloudflareDashboardRequest(
