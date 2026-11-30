@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Brain, Camera, CheckSquare, Download, Flag, Globe, Hand, Keyboard, ListChecks, MessageSquare, Move, MousePointerClick, MoveVertical, PanelTop, RotateCw, Sparkles, Undo2, Upload, UserRound } from "lucide-react";
+import { ArrowLeft, ArrowRight, Brain, Camera, CheckSquare, Download, Flag, Globe, Hand, Keyboard, ListChecks, MessageSquare, Move, MousePointerClick, MoveVertical, PanelTop, RotateCw, Undo2, Upload, UserRound } from "lucide-react";
 
 import { cn } from "@/lib/util/cn";
 import { hostOf } from "@/lib/network/url";
@@ -58,12 +58,12 @@ function PersonTag() {
 	);
 }
 
-/** One entry of a visit's log: a page reached, an action (the agent's or a person's), or a download. */
+/** One entry of a visit's log: a page captured (reached, or changed in place), an action (the agent's or a person's), or a download. */
 export function LiveEntryRow({ entry }: { entry: LiveEntry }) {
 	if (entry.kind === "step") {
 		return (
-			<TimelineRow icon={<Sparkles className="h-3 w-3" />}>
-				Reached <span className="font-mono">{hostOf(entry.url)}</span>{entry.title ? <span className="text-muted-foreground"> · {entry.title}</span> : null}
+			<TimelineRow icon={<Camera className="h-3 w-3" />}>
+				Captured the page on <span className="font-mono">{hostOf(entry.url)}</span>{entry.title ? <span className="text-muted-foreground"> · {entry.title}</span> : null}
 			</TimelineRow>
 		);
 	}

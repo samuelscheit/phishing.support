@@ -1,18 +1,19 @@
 import type { Page } from "rebrowser-puppeteer-core";
-import sharp from "sharp";
 
+import { drawsContent, shownFrames } from "../../browser/shown_frames";
 import { errorText } from "../../util/error_text";
 import { sleep } from "../../util/sleep";
 import { raceTimeout } from "../../util/async";
+import { isBlankCapture } from "../visit/page_preview";
 
-/** Attempts at a screenshot that shows what the page has rendered. */
-const SCREENSHOT_PAINT_ATTEMPTS = 4;
-
-/** Whether a screenshot is one flat colour: no text, no edges, nothing drawn. */
-async function isBlankScreenshot(png: Uint8Array): Promise<boolean> {
-	const { channels } = await sharp(png).stats();
-	return channels.slice(0, 3).every((channel) => channel.stdev < 2);
-}
+/**
+ * How long a page that has content but pictures blank may take to paint it:
+ * a wrapper whose app loads in frames it adds by script, nested frames of
+ * another site (an Apps Script app), a site builder's late embed.
+ */
+const SCREENSHOT_PAINT_WAIT_MS = 10_000;
+/** The longest pause between two attempts at a painted screenshot. */
+const MAX_PAINT_RETRY_PAUSE_MS = 2_000;
 
 /**
  * A page that cannot be pictured: Chromium refuses a document with no
@@ -37,13 +38,18 @@ const SCREENSHOT_TIMEOUT_MS = 20_000;
 class ScreenshotTimeoutError extends Error {}
 
 /**
- * A full-page screenshot of what the page shows. Headless Chromium sometimes
- * returns a frame it has not painted yet, a blank page over a document full of
- * text (a Google Site captured right after its embedded kit navigated). When
- * the document shows text but the image is blank, wait for the next frames to
- * paint and capture again; a page that is truly empty stays blank.
+ * A full-page screenshot of what the page shows, never a blank one. Headless
+ * Chromium sometimes returns a frame it has not painted yet: a blank page over
+ * a document full of text (a Google Site captured right after its embedded
+ * kit navigated), or over frames that have not painted yet (a wrapper whose
+ * only content is a full-screen frame of another site, which nests its own
+ * frames, production case 385161350663380482). While any frame shows text or
+ * embeds content but the picture is blank, wait for the next frames to paint
+ * and capture again, up to `SCREENSHOT_PAINT_WAIT_MS`. A page that pictures
+ * blank after all has no picture: one flat colour shows a reader nothing, and
+ * its MHTML and text remain the evidence.
  */
-export async function capturePaintedScreenshot(page: Page, timeoutMs = SCREENSHOT_TIMEOUT_MS): Promise<Uint8Array | undefined> {
+export async function capturePaintedScreenshot(page: Page, timeoutMs = SCREENSHOT_TIMEOUT_MS, paintWaitMs = SCREENSHOT_PAINT_WAIT_MS): Promise<Uint8Array | undefined> {
 	let fullPage = true;
 	const capture = async (): Promise<Uint8Array | undefined> => {
 		const shot = page.screenshot({ fullPage, captureBeyondViewport: fullPage, type: "png" });
@@ -68,12 +74,15 @@ export async function capturePaintedScreenshot(page: Page, timeoutMs = SCREENSHO
 			throw error;
 		}
 	};
+	const deadline = Date.now() + paintWaitMs;
 	let screenshot = await capture();
-	for (let attempt = 1; screenshot && attempt < SCREENSHOT_PAINT_ATTEMPTS && await isBlankScreenshot(screenshot); attempt++) {
-		const showsText = await page.evaluate(() => (document.body?.innerText ?? "").trim().length > 0).catch(() => false);
-		if (!showsText) break;
+	for (let attempt = 1; screenshot && await isBlankCapture(Buffer.from(screenshot)); attempt++) {
+		if (Date.now() >= deadline || !drawsContent(await shownFrames(page))) {
+			console.warn(`Screenshot of ${page.url()} stayed blank; captured without one.`);
+			return undefined;
+		}
 		await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))).catch(() => undefined);
-		await sleep(500 * attempt);
+		await sleep(Math.min(250 * attempt, MAX_PAINT_RETRY_PAUSE_MS, Math.max(0, deadline - Date.now())));
 		screenshot = await capture();
 	}
 	return screenshot;

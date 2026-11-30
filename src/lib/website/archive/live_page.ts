@@ -211,7 +211,7 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 		const snapshot = async (shown: Page, tab: RecordedTab, chainTo: (capturedDocumentUrl: string) => CapturedChain): Promise<WebsiteArchiveResult> => {
 			const documentUrl = tab.recording.documents.at(-1)?.url ?? tab.loadedUrl ?? shown.url();
 			const shownAddress = documentAddress(await tabDocument(shown), documentUrl);
-			const screenshotBytes = await capturePaintedScreenshot(shown, dependencies.screenshotTimeoutMs);
+			const screenshotBytes = await capturePaintedScreenshot(shown, dependencies.screenshotTimeoutMs, dependencies.screenshotPaintWaitMs);
 			const cdp = await shown.target().createCDPSession();
 			const resolvedMhtml = Buffer.from((await cdp.send("Page.captureSnapshot", { format: "mhtml" })).data, "utf-8");
 			await cdp.detach().catch(() => undefined);

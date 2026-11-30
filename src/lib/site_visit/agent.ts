@@ -85,8 +85,11 @@ export function stepActions(step: StepLog, at: string): VisitAgentAction[] {
 	const thought = squash(step.thought);
 	if (thought) actions.push({ id: `${step.step}`, kind: "thought", text: thought.slice(0, MAX_ACTION_TEXT), actor: "agent", at });
 	step.actions.forEach((action, index) => {
-		const outcome = action.output.split("\n")[0]!.trim();
-		const selector = action.target ?? (typeof action.args.ref === "string" && action.args.ref ? action.args.ref : undefined);
+		const ref = typeof action.args.ref === "string" && action.args.ref ? action.args.ref : undefined;
+		// The outcome names the element by its ref (`clicked f3e4`), which means nothing outside the observation: a reader reads its name.
+		const said = action.output.split("\n")[0]!.trim();
+		const outcome = ref && action.target ? said.replace(new RegExp(`(?<![\\w-])${ref.replace(/[^\w]/g, "\\$&")}(?![\\w-])`), action.target) : said;
+		const selector = action.target ?? ref;
 		const value = actionValue(action.args);
 		actions.push({
 			id: `${step.step}.${index + 1}`, kind: action.tool, text: (outcome || action.tool).slice(0, MAX_ACTION_TEXT), actor: "agent",

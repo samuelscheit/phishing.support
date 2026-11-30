@@ -453,14 +453,15 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 			// The live log reads the agent's thoughts and what each action did.
 			expect(live).toContainEqual({ type: "browser.action", kind: "thought", text: "The kit asks to log in; I enter the synthetic values.", actor: "agent" });
 			expect(recording.agent.actions.map((action) => action.kind)).toEqual(["thought", "type", "type", "click", "thought", "click", "click", "done"]);
-			expect(recording.agent.actions.find((action) => action.kind === "click")?.text).toStartWith("clicked e");
+			// The element as the agent's observation named it, never its ref, which means nothing outside the observation.
+			expect(recording.agent.actions.find((action) => action.kind === "click")?.text).toBe("clicked button \"Log In\"; the page navigated");
 
 			// The password never reached the model: only its placeholder did.
 			expect(model.seen()).not.toContain(canaries.password);
 			expect(model.seen()).toContain("{{secret:password}}");
 			// The evidence and the live log say what was entered where and when: the element's ref, the
 			// synthetic value the browser typed (a secret with the placeholder the agent typed it as), and the time its step acted.
-			const typedPassword = { id: "1.2", kind: "type", text: `typed into e2; its value is now ${JSON.stringify(canaries.password)}`, actor: "agent" as const, value: canaries.password, typedAs: "{{secret:password}}", at: expect.any(String) };
+			const typedPassword = { id: "1.2", kind: "type", text: `typed into textbox "Password"; its value is now ${JSON.stringify(canaries.password)}`, actor: "agent" as const, value: canaries.password, typedAs: "{{secret:password}}", at: expect.any(String) };
 			expect(recording.agent.actions).toContainEqual(expect.objectContaining(typedPassword));
 			expect(live).toContainEqual({ type: "browser.action", kind: "type", text: typedPassword.text, actor: "agent" });
 			// The element as the agent's observation named it, and the page the agent acted on.
@@ -968,8 +969,8 @@ describe("the agent's steps in the live log", () => {
 			],
 		}, at)).toEqual([
 			{ id: "3", kind: "thought", text: "Submit the form.", actor: "agent", at },
-			// The element as the observation named it; its ref when the log has no name for it.
-			{ id: "3.1", kind: "type", text: "typed into e1; its value is now \"(password entered)\"", actor: "agent", selector: "textbox \"Password\"", value: "{{secret:password}}", page: "https://kit.example/", at },
+			// The element as the observation named it, in the text too; its ref when the log has no name for it.
+			{ id: "3.1", kind: "type", text: "typed into textbox \"Password\"; its value is now \"(password entered)\"", actor: "agent", selector: "textbox \"Password\"", value: "{{secret:password}}", page: "https://kit.example/", at },
 			{ id: "3.2", kind: "click", text: "clicked e2; the page navigated", actor: "agent", selector: "e2", page: "https://kit.example/", at },
 			{ id: "3.3", kind: "wait", text: "wait", actor: "agent", page: "https://kit.example/", at },
 			{ id: "3.4", kind: "select", text: "selected \"Deutschland\" in e3", actor: "agent", selector: "e3", value: "Deutschland, DE", page: "https://kit.example/", at },

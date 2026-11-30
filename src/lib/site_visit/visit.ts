@@ -1,6 +1,9 @@
 import type { Browser, Page, Protocol } from "rebrowser-puppeteer-core";
 
 import type { ClipboardRecorder, ClipboardWrite } from "../browser/clipboard";
+import { shownFrames } from "../browser/shown_frames";
+import type { TaskSteering } from "../browser/task/agent";
+import { matchedCanaries } from "../exfiltration/analysis";
 import { VisitorTabs, type TabSetup, type VisitorTab } from "../browser/visitor_tabs";
 import { errorText } from "../util/error_text";
 import { ExfiltrationNetworkRecorder } from "../exfiltration/recorder";
@@ -154,11 +157,35 @@ async function stopLoading(page: Page): Promise<void> {
 	await cdp?.detach().catch(() => undefined);
 }
 
-/** The page's address and a fingerprint of what it shows, to tell one step from the next. */
-async function pageState(page: Page): Promise<{ url: string; text: string; title: string } | undefined> {
-	return page.evaluate(() => ({ url: location.href, text: (document.body?.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 20_000), title: document.title }))
-		.catch(() => undefined);
+/** The tab's address and title, what all its frames show (`text`), and what is typed into their fields (`fields`). */
+type PageState = { url: string; title: string; text: string; fields: string };
+
+/**
+ * The tab's page as a fingerprint, to tell one step from the next: its
+ * address and the text of every frame, so a site that lives in frames
+ * (a wrapper of an Apps Script app) changes steps as its frames do. Digits
+ * do not count: a page's clock or countdown is not a new page.
+ */
+async function pageState(page: Page): Promise<PageState | undefined> {
+	const top = await page.evaluate(() => ({ url: location.href, title: document.title })).catch(() => undefined);
+	if (!top) return undefined;
+	const frames = await shownFrames(page);
+	return { ...top, text: frames.map((frame) => frame.text).join("\n").replace(/\d/g, "0"), fields: JSON.stringify(frames.map((frame) => frame.fields)) };
 }
+
+/** Whether two states show the same page, whatever is typed into its fields. */
+function showsSame(state: PageState, other: PageState | undefined): boolean {
+	return state.url === other?.url && state.text === other.text;
+}
+
+/**
+ * When the walk looks at the page: `poll` records a page that changed and
+ * then stayed the same for the quiet period; `turn`, before each of the
+ * agent's turns, records the page it is about to act on at once, and holds
+ * it when only its fields changed (see `walkSite`); `force` records any
+ * change at once.
+ */
+type StepTrigger = "poll" | "turn" | "force";
 
 /** A visit's recording, running from before the site loads: the visitor's tabs, and the walk it may take. */
 export type SiteRecording = {
@@ -244,34 +271,67 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 		let recorded = await pageState(page);
 		// Where the agent starts, before anyone may drive: a reload must not race a person's input.
 		const start = await walkStart(page, params.siteUrl, stopped);
-		let pending: { url: string; text: string; since: number } | undefined;
+		let pending: { state: PageState; since: number } | undefined;
+		/**
+		 * The page as the agent was about to act on it with values typed into
+		 * its fields: the filled form before its submit. It becomes a step once
+		 * a request carries synthetic values off while it is the newest page
+		 * (the submit sent them, and the request belongs to the page that sent
+		 * it); any other step drops it, and the agent's next turn replaces it.
+		 */
+		let held: { step: Step; observedAt: Date; state: PageState } | undefined;
 		let announcedDownloads = 0;
-		/** Record the visitor's tab once its page has changed and then stayed the same for the quiet period. */
-		/** Whether it recorded a step. */
-		const recordChangedStep = async (force: boolean): Promise<boolean> => {
-			if (steps.length >= (control?.tookOver ? MAX_STEPS_WITH_PERSON : MAX_STEPS)) return false;
+		const maxSteps = () => (control?.tookOver ? MAX_STEPS_WITH_PERSON : MAX_STEPS);
+		const addStep = (step: Step, observedAt: Date, state: PageState) => {
+			recorded = state;
+			held = undefined;
+			steps.push({ step, observedAt });
+			live({ type: "browser.step", index: steps.length, url: state.url, title: state.title });
+		};
+		const sentSyntheticSince = (since: Date) => network.snapshot().some((request) => Date.parse(request.timestamp) >= since.getTime() && matchedCanaries(request, params.canaries).length > 0);
+		/** Record the visitor's tab when its page changed (see `StepTrigger`); whether it recorded a step. */
+		const recordChangedStep = async (trigger: StepTrigger): Promise<boolean> => {
+			// A walk that ended (a broken snapshot threw) records nothing more.
+			if (walkAbort.signal.aborted) return false;
+			if (held && steps.length < maxSteps() && sentSyntheticSince(held.observedAt)) addStep(held.step, held.observedAt, held.state);
+			if (steps.length >= maxSteps()) return false;
 			const tab = visitorTabs.active();
 			const state = tab.page ? await pageState(tab.page) : undefined;
-			if (!state || (state.url === recorded?.url && state.text === recorded?.text)) {
+			if (!state) return false;
+			if (showsSame(state, recorded)) {
 				pending = undefined;
+				// Values typed into the page the agent acts on next, unlike the page held before.
+				if (trigger === "turn" && state.fields !== (held?.state ?? recorded)?.fields) held = { step: await params.snapshot(tab), observedAt: new Date(), state };
 				return false;
 			}
-			if (!force && (!pending || pending.url !== state.url || pending.text !== state.text)) {
-				pending = { url: state.url, text: state.text, since: Date.now() };
-				return false;
+			if (trigger === "poll") {
+				if (!pending || !showsSame(state, pending.state)) {
+					pending = { state, since: Date.now() };
+					return false;
+				}
+				if (Date.now() - pending.since < quietMs) return false;
 			}
-			if (!force && Date.now() - pending!.since < quietMs) return false;
 			pending = undefined;
 			const step = await params.snapshot(tab);
 			// Only a page whose snapshot was taken counts as recorded: one that failed is tried again.
-			recorded = state;
-			steps.push({ step, observedAt: new Date() });
-			live({ type: "browser.step", index: steps.length, url: state.url, title: state.title });
+			addStep(step, new Date(), state);
 			return true;
 		};
-		// The poll and a person's "record this page" never snapshot at the same time.
+		// The poll, the agent's turns and a person's "record this page" never snapshot at the same time.
 		let recording: Promise<boolean> = Promise.resolve(false);
-		const recordStep = (force = false) => (recording = recording.catch(() => false).then(() => recordChangedStep(force)));
+		const recordStep = (trigger: StepTrigger) => (recording = recording.catch(() => false).then(() => recordChangedStep(trigger)));
+		// Before each of its turns, the agent acts on the page as it stands: that page is a step, also when the address
+		// never changes (a dialog opened in a frame, an error a fetch submit showed). A person's steering comes first.
+		/** A snapshot that failed before one of the agent's turns: the poll ends the walk with it, as with its own. */
+		let turnFailure: unknown;
+		const steering: TaskSteering = {
+			checkpoint: async (signal) => {
+				const resumed = control ? await control.steering.checkpoint(signal) : { notes: [] };
+				await recordStep("turn").catch((error: unknown) => { turnFailure ??= error; });
+				return resumed;
+			},
+			turn: () => control?.steering.turn() ?? new AbortController().signal,
+		};
 		const publishAction = (action: VisitAgentAction) => {
 			if (!actions.includes(action)) actions.push(action);
 			live({ type: "browser.action", kind: action.kind, text: action.text, actor: action.actor });
@@ -280,7 +340,7 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 			tabs: visitorTabs,
 			touch: params.touch ?? false,
 			values: syntheticVisitValues(params.canaries),
-			recordStep: () => recordStep(true),
+			recordStep: () => recordStep("force"),
 			onAction: publishAction,
 			onDriving: (driving) => (driving ? clock.pause() : clock.resume()),
 		});
@@ -304,7 +364,7 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 				cdpEndpoint: params.agentAddress,
 				targetId: visitorTabs.first.targetId,
 				signal: stopped,
-				...(control ? { steering: control.steering } : {}),
+				steering,
 				onAction: (logged) => publishAction(revealSyntheticSecret(logged, params.canaries)),
 			}).catch((error: unknown) => ({ state: "failed" as const, reason: errorText(error).slice(0, 300) }));
 		} catch (error) {
@@ -322,7 +382,8 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 			while ((!ended || control?.holding) && !stopped.aborted) {
 				await Promise.race([sleep(pollMs, stopped), ...(ended ? [] : [walk])]);
 				await control?.follow();
-				await recordStep();
+				if (turnFailure) throw turnFailure;
+				await recordStep("poll");
 				announceDownloads();
 			}
 			// An aborted walk winds down on its own signal; wait for it so it no longer acts.
@@ -343,7 +404,7 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 		// The page the walk ended on is a step of its own, whatever the quiet period,
 		// also when the walk ended right after opening a tab puppeteer has no page for yet.
 		await visitorTabs.settled(FINAL_TAB_WAIT_MS);
-		await recordStep(true);
+		await recordStep("force");
 		await downloads.settled();
 		announceDownloads();
 		return {
