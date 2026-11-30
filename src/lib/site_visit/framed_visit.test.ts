@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import sharp from "sharp";
 
 import { createExfiltrationCanaries } from "../exfiltration/canaries";
 import { visitSite } from "../website/archive/visit_site";
@@ -47,8 +48,9 @@ document.getElementById("login").onclick = async () => {
 };
 </script></div>`, "App");
 			}
-			// The app's shell: an empty frame whose script loads the app itself a moment later.
-			return html(`<style>html,body{margin:0;height:100%}iframe{border:0;width:100%;height:100%}</style>
+			// The app's shell: a full-screen frame whose script loads the app itself a moment later. Until then it
+			// paints only a sliver of its frame, as the Apps Script shell did: not one flat colour, yet nothing to see.
+			return html(`<style>html,body{margin:0;height:100%}iframe{border:0;width:100%;height:100%}</style><div style="position:fixed;left:0;top:0;width:3px;height:70px;background:#0b1e3a"></div>
 <script>setTimeout(() => { const frame = document.createElement("iframe"); frame.src = "/inner"; document.body.appendChild(frame); }, 1500);</script>`, "Shell");
 		},
 	});
@@ -89,6 +91,7 @@ describe.skipIf(!chromiumAvailable)("a visit of a site that lives in late, cross
 		// The first picture shows the app, not the white page before its frames painted.
 		expect(initial.screenshotPng).toBeDefined();
 		expect(await isBlankCapture(initial.screenshotPng!)).toBe(false);
+		expect((await sharp(initial.screenshotPng!).stats()).channels[2]!.mean).toBeLessThan(200);
 
 		expect(recording?.agent.outcome).toBe("completed");
 		expect(posts).toHaveLength(1);
@@ -96,9 +99,11 @@ describe.skipIf(!chromiumAvailable)("a visit of a site that lives in late, cross
 		// The open dialog, the filled form, and the error: the address never changed.
 		expect(pages.length).toBeGreaterThanOrEqual(4);
 		expect(new Set(pages.map((page) => page.archive.url))).toEqual(new Set([url]));
-		for (const page of pages.slice(1)) {
+		for (const page of pages) {
 			expect(page.archive.screenshotPng).toBeDefined();
 			expect(await isBlankCapture(page.archive.screenshotPng!)).toBe(false);
+			// Every picture shows the desktop screen the visit presents, as wide as its first.
+			expect(await sharp(page.archive.screenshotPng!).metadata()).toMatchObject({ width: 1920 });
 		}
 		// The submit sent the password while the filled form was shown: that page is the one that sent it.
 		const submitted = pages.findIndex((page) => page.dataSent.some((sent) => sent.fields.includes("password")));

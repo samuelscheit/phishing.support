@@ -31,6 +31,8 @@ export async function launchTestChromium(hosts: Record<string, number> = {}, arg
 	return puppeteer.launch({
 		executablePath: chromiumExecutable,
 		headless: true,
+		// As in production: the visit presents its own screen; puppeteer's 800×600 default would override it.
+		defaultViewport: null,
 		args: ["--no-first-run", "--disable-features=LocalNetworkAccessChecks", ...(rules ? [`--host-resolver-rules=${rules}`, "--ignore-certificate-errors"] : []), ...args],
 	});
 }

@@ -1,6 +1,6 @@
 import type { Page } from "rebrowser-puppeteer-core";
 
-import { drawsContent, shownFrames } from "../../browser/shown_frames";
+import { drawsContent, settleFrames, shownFrames } from "../../browser/shown_frames";
 import { errorText } from "../../util/error_text";
 import { sleep } from "../../util/sleep";
 import { raceTimeout } from "../../util/async";
@@ -9,7 +9,8 @@ import { isBlankCapture } from "../visit/page_preview";
 /**
  * How long a page that has content but pictures blank may take to paint it:
  * a wrapper whose app loads in frames it adds by script, nested frames of
- * another site (an Apps Script app), a site builder's late embed.
+ * another site (an Apps Script app, which fills its full-screen frame some
+ * 10 s after the wrapper loaded), a site builder's late embed.
  */
 const SCREENSHOT_PAINT_WAIT_MS = 10_000;
 /** The longest pause between two attempts at a painted screenshot. */
@@ -43,7 +44,8 @@ class ScreenshotTimeoutError extends Error {}
  * a document full of text (a Google Site captured right after its embedded
  * kit navigated), or over frames that have not painted yet (a wrapper whose
  * only content is a full-screen frame of another site, which nests its own
- * frames, production case 385161350663380482). While any frame shows text or
+ * frames, production case 385161350663380482). The picture is taken once the
+ * page's frames settled (`settleFrames`); while any frame shows text or
  * embeds content but the picture is blank, wait for the next frames to paint
  * and capture again, up to `SCREENSHOT_PAINT_WAIT_MS`. A page that pictures
  * blank after all has no picture: one flat colour shows a reader nothing, and
@@ -75,6 +77,7 @@ export async function capturePaintedScreenshot(page: Page, timeoutMs = SCREENSHO
 		}
 	};
 	const deadline = Date.now() + paintWaitMs;
+	await settleFrames(page, deadline);
 	let screenshot = await capture();
 	for (let attempt = 1; screenshot && await isBlankCapture(Buffer.from(screenshot)); attempt++) {
 		if (Date.now() >= deadline || !drawsContent(await shownFrames(page))) {
