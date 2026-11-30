@@ -58,6 +58,8 @@ export const abuseRouteStatuses = [
 	"failed",
 	"needs_human",
 	"unknown_external_state",
+	/** Withdrawn before it reached the provider: its case was retracted as a false positive. Nothing sends it any more. */
+	"canceled",
 ] as const;
 export type AbuseRouteStatus = (typeof abuseRouteStatuses)[number];
 
@@ -425,6 +427,21 @@ export const abuseEvents = sqliteTable(
 	]
 );
 
+/**
+ * Site groups (`siteGroupOf` keys: a registrable domain, a platform tenant,
+ * an address) an operator found legitimate when retracting the case that
+ * reported them: no report names a target of such a group again
+ * (`createReport`) until an operator lifts the block.
+ */
+export const retractedSiteGroups = sqliteTable("retracted_site_groups", {
+	siteGroup: text("site_group").primaryKey(),
+	submissionId: sqliteBigint("submission_id")
+		.notNull()
+		.references(() => submissions.id, { onDelete: "cascade" }),
+	reason: text("reason").notNull(),
+	createdAt: sqliteTimestamp("created_at").notNull().default(sql`(unixepoch() * 1000)`),
+});
+
 /** Lease-backed singleton locks for provider-owned external resources. */
 export const abuseLocks = sqliteTable(
 	"abuse_locks",
@@ -461,3 +478,4 @@ export type AbuseArtifact = AbuseArtifactRecord & { blob: Buffer };
 export type AbuseMailMessage = InferSelectModel<typeof abuseMailMessages>;
 export type Job = InferSelectModel<typeof jobs>;
 export type AbuseEvent = InferSelectModel<typeof abuseEvents>;
+export type RetractedSiteGroup = InferSelectModel<typeof retractedSiteGroups>;

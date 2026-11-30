@@ -1,4 +1,4 @@
-import { asc, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
 
 import { abuseEvents, abuseMailMessages, abuseProviderRoutes, abuseReports, abuseTargets } from "../abuse/schema";
 import { getDb } from "../db";
@@ -31,7 +31,8 @@ function routeTakedown(checks: readonly SiteCheck[] | undefined, since: Date) {
 /**
  * Every provider route with its outcome and the takedown record of its site.
  * Five reads, none of them of message bodies: the whole history fits in
- * memory, and one pass over it serves every page.
+ * memory, and one pass over it serves every page. A canceled report (held
+ * and dismissed, or retracted as a false positive) measures no provider.
  */
 export async function loadProviderRouteRecords(): Promise<ProviderRouteRecord[]> {
 	const db = await getDb();
@@ -40,7 +41,7 @@ export async function loadProviderRouteRecords(): Promise<ProviderRouteRecord[]>
 		.from(abuseProviderRoutes)
 		.innerJoin(abuseTargets, eq(abuseTargets.id, abuseProviderRoutes.targetId))
 		.innerJoin(abuseReports, eq(abuseReports.id, abuseProviderRoutes.reportId))
-		.where(ne(abuseProviderRoutes.routeType, "manual_unroutable"))
+		.where(and(ne(abuseProviderRoutes.routeType, "manual_unroutable"), ne(abuseReports.status, "canceled")))
 		.all();
 	const messages = Map.groupBy(
 		db.select({
@@ -100,6 +101,7 @@ export type ReportSummary = {
 	targets: string[];
 };
 
+/** Every report the public list shows, newest first; a canceled one (dismissed while held, or retracted as a false positive) is withdrawn and not listed. */
 export async function loadReportSummaries(): Promise<ReportSummary[]> {
 	const db = await getDb();
 	const targets = Map.groupBy(
@@ -109,6 +111,7 @@ export async function loadReportSummaries(): Promise<ReportSummary[]> {
 	return db
 		.select({ reportId: abuseReports.id, submissionId: abuseReports.submissionId, status: abuseReports.status, allegationCategory: abuseReports.allegationCategory, createdAt: abuseReports.createdAt })
 		.from(abuseReports)
+		.where(ne(abuseReports.status, "canceled"))
 		.orderBy(desc(abuseReports.createdAt))
 		.all()
 		.map((report) => ({ ...report, targets: (targets.get(report.reportId) ?? []).map((target) => target.normalizedTarget) }));

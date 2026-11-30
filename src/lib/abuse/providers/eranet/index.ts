@@ -29,15 +29,16 @@ export const eranetProvider = defineProvider({
 		: state === "submitted" || state === "material auditing" ? { outcome: "received", label: "Under review" }
 		: undefined,
 	channel: "web form",
+	noticeChannel: {
+		kind: "form",
+		name: "Eranet's supplement form",
+		requirements: "The form takes plain text and requires at least one screenshot (PNG, JPG or GIF, up to 8 MB, at most 12).",
+		requiresAttachment: true,
+		submit: submitEranetSupplement,
+	},
 	// "Supplement required": Eranet could not confirm the abuse from the report and waits on more material.
 	decisionFollowUp: {
 		contestedStates: ["supplement required"],
 		addressee: "Eranet",
-		channel: {
-			kind: "form",
-			name: "Eranet's supplement form",
-			requirements: "The form takes plain text and requires at least one screenshot (PNG, JPG or GIF, up to 8 MB, at most 12).",
-			submit: submitEranetSupplement,
-		},
 	},
 });

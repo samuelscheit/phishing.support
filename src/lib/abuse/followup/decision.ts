@@ -54,9 +54,10 @@ export async function followUpProviderDecision(
 	if (!route) return "skipped";
 	const provider = (dependencies.providerFor ?? getProviderSubmissionProvider)(route.providerRegistryKey);
 	const followUp = route.routeType === "provider_submission" ? provider?.decisionFollowUp : undefined;
+	const channel = followUp ? provider?.noticeChannel : undefined;
 	const genericEmailRoute = !followUp && route.routeType === "email" && Boolean(route.verifiedEmail);
 	if (followUp) {
-		if (!followUp.contestedStates.includes(params.state)) return "skipped";
+		if (!channel || !followUp.contestedStates.includes(params.state)) return "skipped";
 	} else if (!genericEmailRoute || !EMAIL_CONTESTED_STATES.has(params.state)) {
 		return "skipped";
 	}
@@ -80,7 +81,6 @@ export async function followUpProviderDecision(
 	if (genericEmailRoute && !emailThread) return "skipped";
 
 	const addressee = followUp?.addressee ?? route.providerDisplayName;
-	const channel = followUp?.channel;
 	const recipient = channel ? (channel.kind === "email" ? channel.replyAddress : channel.name) : emailThread!.recipient;
 	const confirmationId = run.confirmationId ?? emailThread?.confirmationId ?? run.correlationKey;
 	const subject = channel
@@ -197,7 +197,7 @@ export async function followUpProviderDecision(
 	}
 
 	const attachments = outcome.attachments.map((name) => attachable.get(name)).filter((file): file is AttachableFile => file !== undefined);
-	const answer = { route, runId: run.id, confirmationId, subject, body: outcome.text, attachments, correlationKey };
+	const answer = { route, runId: run.id, confirmationId, reportedUrls: target.observedUrls, subject, body: outcome.text, attachments, correlationKey };
 	const messageId = channel?.kind === "form"
 		? await messageThroughForm({ ...answer, channel })
 		: await messageByMail({

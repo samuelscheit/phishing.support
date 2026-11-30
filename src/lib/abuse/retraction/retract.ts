@@ -1,0 +1,415 @@
+import { randomUUID } from "node:crypto";
+
+import { CampaignRepository } from "../../campaign/repository";
+import { SubmissionsEntity } from "../../db/entities/submissions";
+import type { Submission, SubmissionVerdictOverride } from "../../db/schema";
+import { routeEventFacts, routeOutcomeOf, type RouteMessageFact } from "../../provider_stats/route_outcome";
+import { MAX_RETRACTION_REASON } from "../../submissions/retraction";
+import { errorText } from "../../util/error_text";
+import { asRecord } from "../../util/values";
+import { OperatorActionError } from "../approval/drafted_mail";
+import { ESCALATION_STEP_RESOLVED_EVENT } from "../escalation/ladder";
+import { planRouteNotice, sendRouteNotice, type RouteNotice } from "../followup/route_notice";
+import { abuseCaseTag } from "../mail/correlation";
+import { abuseEmailCaseUrl } from "../mail/draft";
+import type { sendAbuseEmailRoute } from "../mail/send";
+import { listHeldJobs, listOpenReportsInGroups, targetSiteGroup, withdrawRetractedCases } from "../persistence/retraction";
+import { getProviderSubmissionProvider } from "../providers";
+import { AbuseRepository } from "../repository";
+import type { AbuseEvent, AbuseMailMessage, AbuseProviderRoute, AbuseProviderRun, AbuseReport, AbuseRunStatus, AbuseTarget, JobType } from "../schema";
+import { JOB_POLICY } from "../worker/jobs";
+import { RETRACTION_FAILED_EVENT, RETRACTION_MANUAL_EVENT, RETRACTION_SENT_EVENT, retractionKey } from "./events";
+import { retractionNotice, retractionSubject } from "./notice";
+
+/** A run in these states may have crossed its provider's boundary: its route is treated as delivered. */
+const MAY_HAVE_REACHED: ReadonlySet<AbuseRunStatus> = new Set(["task_started", "submission_started", "delivered", "completed", "unknown_external_state"]);
+/** A run in these states is crossing its provider's boundary, or was cut off there and awaits reconciliation: its outcome, and its receipt, are not known yet. */
+const UNSETTLED_RUNS: ReadonlySet<AbuseRunStatus> = new Set(["task_started", "submission_started", "running"]);
+/** A case being analyzed would write its own verdict over the retraction. */
+const BUSY: ReadonlySet<Submission["status"]> = new Set(["queued", "running"]);
+/**
+ * One run's claim on a case's retraction: a short lease its heartbeat keeps
+ * renewing while the run lives, so a crashed run blocks the next one for at
+ * most one lease.
+ */
+const RETRACTION_CLAIM = { leaseMs: 2 * 60_000, heartbeatMs: 30_000 };
+/** Jobs that only read what providers say: they keep running for a canceled report. */
+const PASSIVE_JOB_TYPES = (Object.keys(JOB_POLICY) as JobType[]).filter((type) => JOB_POLICY[type].passive);
+
+/**
+ * What a retraction did, or would do in a dry run, on one route:
+ * - `canceled`: it never reached the provider; it never will (now or before).
+ * - `in_flight`: its job is running, its run is crossing the provider's boundary, or its receipt is still being
+ *   looked up: what it reached is not known yet. Run the retraction again once it settled.
+ * - `retraction_sent` / `would_send`: the provider was told (would be told) through the route's own channel.
+ * - `already_retracted`: an earlier run told it, or its message may be in flight.
+ * - `manual_step`: no channel takes the message; the operator withdraws it by hand (an open step on the approvals page).
+ * - `failed`: telling it failed; recorded, and tried again by the next run.
+ */
+export type RouteRetraction = {
+	routeId: string;
+	reportId: string;
+	provider: string;
+	target: string;
+	action: "canceled" | "in_flight" | "retraction_sent" | "would_send" | "already_retracted" | "manual_step" | "failed";
+	to?: string;
+	subject?: string;
+	error?: string;
+	/** The message, in a dry run and for a manual step. */
+	text?: string;
+};
+
+export type RetractionOutcome = {
+	submissionId: string;
+	dryRun: boolean;
+	verdict: SubmissionVerdictOverride;
+	/** The cases retracted: the case and every case of its site group its reports name (a collected host, a re-submission). */
+	cases: string[];
+	/**
+	 * Cases of another site group its reports name (a lure that reached the site, a funnel's other link): they stand
+	 * on verdicts of their own. Nothing is retracted while one stands: retract it first if it is wrong too.
+	 */
+	standingCases: Array<{ submissionId: string; reportId: string }>;
+	/** Its reports, all canceled. */
+	reports: string[];
+	/**
+	 * Open reports of other cases (or the public API) that name a site group
+	 * it blocked, read after the block was written, so one filed while this
+	 * run read the case is listed too: they stand on their own verdicts;
+	 * retract their cases if they are wrong too.
+	 */
+	otherReportsInBlockedGroups: string[];
+	/** Reports whose job runs right now and may add routes after this run read them: run the retraction again once it settled. */
+	inFlightReports: string[];
+	routes: RouteRetraction[];
+	/**
+	 * The site groups it reported, blocked from being reported again
+	 * (`retracted_site_groups`) in the same transaction that first retracts
+	 * the case; a later run never blocks again what an operator lifted.
+	 */
+	siteGroups: string[];
+	/** The campaigns its sites were members of; each is regrouped without them. */
+	campaigns: string[];
+	/** Other cases' reports this case joined: they stand on those cases' own verdicts; retract those cases if they are wrong too. */
+	joinedReports: string[];
+};
+
+export type RetractionDependencies = {
+	send?: typeof sendAbuseEmailRoute;
+	providerFor?: typeof getProviderSubmissionProvider;
+	now?: () => Date;
+	/** Test hook: the claim's lease and heartbeat. */
+	claim?: { leaseMs: number; heartbeatMs: number };
+};
+
+type RouteContext = {
+	report: AbuseReport;
+	target: AbuseTarget | undefined;
+	/** The legitimate site the case reported, which this route's target serves or hosts when it is not that site itself. */
+	site: string;
+	route: AbuseProviderRoute;
+	runs: AbuseProviderRun[];
+	messages: AbuseMailMessage[];
+	events: AbuseEvent[];
+	/** Jobs of the route still queued (a receipt lookup among them). */
+	queuedJobTypes: JobType[];
+};
+
+type RoutePlan = { context: RouteContext; plan: "canceled" | "cancel" | "tell" | "in_flight" };
+
+/**
+ * Whether a route's report may have reached its provider: what its record
+ * shows it delivered (provider stats' reading: a report sent, a filing, an
+ * answer), or a run that may have crossed the provider's boundary.
+ */
+function mayHaveReached({ route, runs, messages, events }: RouteContext): boolean {
+	const outcome = routeOutcomeOf({
+		routeType: route.routeType,
+		status: route.status,
+		createdAt: route.createdAt,
+		...routeEventFacts(events.filter((event) => event.routeId === route.id)),
+		messages: messages.filter((message) => message.routeId === route.id && !message.correlationKey?.startsWith("retraction:")) as RouteMessageFact[],
+	});
+	return outcome.sentAt !== undefined || route.status === "unknown_external_state" || runs.some((run) => run.routeId === route.id && MAY_HAVE_REACHED.has(run.executionStatus));
+}
+
+/**
+ * What to do with one route. A route a job holds right now, whose latest run
+ * is crossing the provider's boundary, or whose lost answer is still being
+ * looked up (no receipt yet) is in flight: telling its provider now would
+ * miss the channel the receipt opens, and canceling it would not stop it. A
+ * route that may have reached its provider is told; any other is canceled.
+ */
+function planRoute(context: RouteContext, heldRoutes: ReadonlySet<bigint>): RoutePlan["plan"] {
+	const { route, runs } = context;
+	if (route.status === "canceled") return "canceled";
+	if (heldRoutes.has(route.id)) return "in_flight";
+	const latest = runs.find((run) => run.routeId === route.id);
+	if (latest && UNSETTLED_RUNS.has(latest.executionStatus)) return "in_flight";
+	if (latest?.executionStatus === "unknown_external_state" && !latest.confirmationId && context.queuedJobTypes.includes("find_provider_receipt")) return "in_flight";
+	return mayHaveReached(context) ? "tell" : "cancel";
+}
+
+function retractionNoticeOf(context: RouteContext, reason: string, providerFor: typeof getProviderSubmissionProvider): RouteNotice {
+	const { report, target, route, runs, site } = context;
+	const reported = target?.normalizedTarget ?? site;
+	const facts = {
+		url: target?.observedUrls[0] ?? `https://${reported}/`,
+		target: reported,
+		site,
+		reason,
+		tag: abuseCaseTag(report.id),
+		...(abuseEmailCaseUrl(report.submissionId) ? { caseUrl: abuseEmailCaseUrl(report.submissionId)! } : {}),
+	};
+	const addressee = route.routeType === "provider_submission" ? providerFor(route.providerRegistryKey)?.decisionFollowUp?.addressee : undefined;
+	const reference = runs.find((run) => run.routeId === route.id && run.confirmationId)?.confirmationId ?? undefined;
+	return {
+		body: retractionNotice({ organisation: route.providerDisplayName, ...(addressee ? { addressee } : {}), ...(reference ? { reference } : {}), facts }),
+		attachments: [],
+		correlationKey: retractionKey(route.id),
+		subject: (receipt) => retractionSubject(facts, receipt),
+	};
+}
+
+function validReason(reason: string): string {
+	const trimmed = reason.replace(/\s+/g, " ").trim();
+	if (!trimmed) throw new OperatorActionError("Say why the case is a false positive: whose site it is and how you know.");
+	if (trimmed.length > MAX_RETRACTION_REASON) throw new OperatorActionError(`The reason is ${trimmed.length} characters long; keep it under ${MAX_RETRACTION_REASON}.`);
+	return trimmed;
+}
+
+/** The site group a report's first target stands for. */
+function reportGroup(targets: readonly AbuseTarget[]): string | undefined {
+	return targets[0] && targetSiteGroup(targets[0]);
+}
+
+/**
+ * The other cases its reports name: those of the report's own site group
+ * (a host collected into it, another submission of the site) fall with the
+ * case; those of another group (a lure that reached the site) stand on their
+ * own verdicts.
+ */
+async function joinedCases(reports: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>, submissionId: bigint) {
+	const falling: Submission[] = [];
+	const standing: RetractionOutcome["standingCases"] = [];
+	for (const { report, targets } of reports) {
+		const group = reportGroup(targets);
+		for (const joinedId of await AbuseRepository.listJoinedCases(report.id)) {
+			if (joinedId === submissionId || falling.some((item) => item.id === joinedId)) continue;
+			const joined = await SubmissionsEntity.get(joinedId);
+			if (!joined) continue;
+			if (group !== undefined && joined.siteGroup === group) falling.push(joined);
+			else if (joined.status !== "retracted") standing.push({ submissionId: joinedId.toString(), reportId: report.id.toString() });
+		}
+	}
+	return { falling, standing };
+}
+
+/** The legitimate site a case reported: the first site report it owns, else its submitted URL's host. */
+function caseSite(submission: Submission, reports: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>): string {
+	const primary = reports.find(({ report }) => report.idempotencyKey === null)?.targets[0]?.normalizedTarget;
+	if (primary) return primary;
+	try {
+		return submission.data.kind === "website" ? new URL(submission.data.website.url).hostname : primary ?? "the reported site";
+	} catch {
+		return "the reported site";
+	}
+}
+
+async function loadReports(reports: readonly AbuseReport[]) {
+	return Promise.all(reports.map(async (report) => {
+		const [targets, routes, runs, messages, events, queued] = await Promise.all([
+			AbuseRepository.listTargets(report.id),
+			AbuseRepository.listRoutes(report.id),
+			AbuseRepository.listProviderRunsForReport(report.id),
+			AbuseRepository.listMailForReport(report.id),
+			AbuseRepository.listEvents(report.id),
+			AbuseRepository.listQueuedJobsForReport(report.id),
+		]);
+		return { report, targets, routes, runs, messages, events, queued };
+	}));
+}
+
+const describe = ({ report, target, route }: RouteContext) => ({ routeId: route.id.toString(), reportId: report.id.toString(), provider: route.providerDisplayName, target: target?.normalizedTarget ?? "" });
+
+/**
+ * Retract a case an operator found to be a false positive, after its reports
+ * went out:
+ *
+ * 1. The case, and every case of its site group its reports name, takes the
+ *    operator's verdict (benign, the reason, when) and the status
+ *    `retracted`, which every page, card, list, API and sitemap shows instead
+ *    of the analysis' verdict. A case of another group its reports name
+ *    stands on its own verdict: nothing is retracted while one does.
+ * 2. The site groups it reported are blocked: no report of any kind names
+ *    them again until an operator lifts the block (`createReport`).
+ * 3. Its reports are canceled: their waiting jobs are dropped, and any job
+ *    queued for them later is skipped when claimed (worker/withdrawn.ts), so
+ *    no follow-up, escalation, liveness check or re-report goes out. Each
+ *    route that never reached its provider is canceled.
+ * 4. Its campaigns are regrouped without it; sites linked only through its
+ *    indicators part, and each campaign it was in is described again.
+ * 5. Each provider its report reached is told, through the route's own
+ *    channel (`sendRouteNotice`). A provider without one becomes a step for
+ *    the operator, closed by a later run that finds a channel after all.
+ *    Each route is told once (`retraction:<route>`); a failure is recorded
+ *    and the next run tries it again, the other routes go ahead. A route in
+ *    flight is left for a later run.
+ *
+ * One run at a time per case, under a lease its heartbeat renews. Running it again changes nothing that was done
+ * and retries what failed. A dry run reads exactly what a run would read,
+ * writes and sends nothing, and returns what it would do, with each message.
+ */
+export async function retractSubmission(params: { submissionId: bigint; reason: string; dryRun?: boolean }, dependencies: RetractionDependencies = {}): Promise<RetractionOutcome> {
+	if (params.dryRun) return runRetraction(params, dependencies);
+	const claim = `retraction:${params.submissionId.toString()}`;
+	const owner = randomUUID();
+	const { leaseMs, heartbeatMs } = dependencies.claim ?? RETRACTION_CLAIM;
+	if (!(await AbuseRepository.tryAcquireLock(claim, owner, leaseMs))) {
+		const until = await AbuseRepository.lockExpiry(claim);
+		throw new OperatorActionError(`A retraction of case ${params.submissionId.toString()} is running right now; run it again when it has finished${until ? ` (its claim lapses at ${until.toISOString()} unless that run is still alive)` : ""}.`);
+	}
+	const heartbeat = setInterval(() => {
+		void AbuseRepository.renewLock(claim, owner, leaseMs).catch((error) => console.error(`Failed to renew the retraction claim of case ${params.submissionId.toString()}:`, error));
+	}, heartbeatMs);
+	try {
+		return await runRetraction(params, dependencies);
+	} finally {
+		clearInterval(heartbeat);
+		await AbuseRepository.releaseLock(claim, owner);
+	}
+}
+
+async function runRetraction(params: { submissionId: bigint; reason: string; dryRun?: boolean }, dependencies: RetractionDependencies): Promise<RetractionOutcome> {
+	const providerFor = dependencies.providerFor ?? getProviderSubmissionProvider;
+	const submission = await SubmissionsEntity.get(params.submissionId);
+	if (!submission) throw new OperatorActionError(`Case ${params.submissionId.toString()} does not exist.`);
+	if (BUSY.has(submission.status)) throw new OperatorActionError(`Case ${submission.id.toString()} is ${submission.status}; retract it once its analysis has finished.`);
+	const at = dependencies.now?.() ?? new Date();
+	// A case retracted before keeps the verdict it was retracted with: a second run only finishes what the first left.
+	const verdict: SubmissionVerdictOverride = submission.status === "retracted" && submission.verdictOverride
+		? submission.verdictOverride
+		: { verdict: "benign", reason: validReason(params.reason), at: at.toISOString() };
+
+	const loaded = await loadReports(await AbuseRepository.listReportsForSubmission(submission.id));
+	const { falling, standing } = await joinedCases(loaded, submission.id);
+	if (standing.length && !params.dryRun) {
+		throw new OperatorActionError(`Its reports also name ${standing.map((item) => `case ${item.submissionId}`).join(", ")}, of another site group, which stand${standing.length === 1 ? "s" : ""} on ${standing.length === 1 ? "its" : "their"} own verdict. Retract ${standing.length === 1 ? "it" : "them"} first if wrong, then run this again.`);
+	}
+	const cases = [submission, ...falling];
+	const site = caseSite(submission, loaded);
+	const held = await listHeldJobs(loaded.map(({ report }) => report.id));
+	const heldRoutes = new Set(held.flatMap((job) => (job.routeId === null ? [] : [job.routeId])));
+	// A report job running right now (its resolution, its investigation) may add routes after they were read here.
+	const inFlightReports = [...new Set(held.filter((job) => job.routeId === null && job.reportId !== null && !JOB_POLICY[job.jobType].passive).map((job) => job.reportId!.toString()))];
+	const plans: RoutePlan[] = loaded.flatMap(({ report, targets, routes, runs, messages, events, queued }) => routes.map((route) => {
+		const context: RouteContext = {
+			report, target: targets.find((target) => target.id === route.targetId), site, route, runs, messages, events,
+			queuedJobTypes: queued.filter((job) => job.routeId === route.id).map((job) => job.jobType),
+		};
+		return { context, plan: planRoute(context, heldRoutes) };
+	}));
+	const siteGroups = [...new Set(loaded.filter(({ report }) => report.idempotencyKey === null).flatMap(({ targets }) => reportGroup(targets) ?? []))];
+	const joinedReports = (await AbuseRepository.listJoinedReportsForSubmission(submission.id)).map((report) => report.id.toString());
+	const campaigns = [...new Set((await Promise.all(cases.map((item) => CampaignRepository.listCaseMemberships(item.id)))).flat().map((member) => member.campaignId.toString()))];
+	const outcome = (routes: RouteRetraction[], otherReports: string[] = []): RetractionOutcome => ({
+		submissionId: submission.id.toString(),
+		dryRun: Boolean(params.dryRun),
+		verdict,
+		cases: cases.map((item) => item.id.toString()),
+		standingCases: standing,
+		reports: loaded.map(({ report }) => report.id.toString()),
+		otherReportsInBlockedGroups: otherReports,
+		inFlightReports,
+		routes,
+		siteGroups,
+		campaigns,
+		joinedReports,
+	});
+	const settled = plans.filter(({ plan }) => plan === "canceled" || plan === "in_flight").map(({ context, plan }): RouteRetraction => ({ ...describe(context), action: plan === "canceled" ? "canceled" : "in_flight" }));
+	const toCancel = plans.filter(({ plan }) => plan === "cancel").map(({ context }) => context);
+	const toTell = plans.filter(({ plan }) => plan === "tell").map(({ context }) => context);
+
+	if (params.dryRun) {
+		const planned: RouteRetraction[] = toCancel.map((context) => ({ ...describe(context), action: "canceled" }));
+		for (const context of toTell) {
+			const notice = retractionNoticeOf(context, verdict.reason, providerFor);
+			const plan = await planRouteNotice(context.route, notice, { providerFor });
+			planned.push(plan.status === "would_send"
+				? { ...describe(context), action: "would_send", to: plan.to, subject: plan.subject, text: notice.body }
+				: plan.status === "already_sent" ? { ...describe(context), action: "already_retracted" } : { ...describe(context), action: "manual_step", text: notice.body });
+		}
+		const otherReports = await listOpenReportsInGroups(siteGroups, loaded.map(({ report }) => report.id));
+		return outcome([...settled, ...planned], otherReports.map((id) => id.toString()));
+	}
+
+	const withdrawn = await withdrawRetractedCases({
+		submissionIds: cases.map((item) => item.id),
+		reportIds: loaded.map(({ report }) => report.id),
+		routes: toCancel.map(({ route }) => ({ id: route.id, from: route.status })),
+		siteGroups: submission.status === "retracted" ? [] : siteGroups,
+		listGroups: siteGroups,
+		keepJobTypes: PASSIVE_JOB_TYPES,
+		override: verdict,
+		submissionId: submission.id,
+		at,
+	});
+	const done: RouteRetraction[] = toCancel.map((context) => ({ ...describe(context), action: withdrawn.inFlight.includes(context.route.id) ? "in_flight" : "canceled" }));
+
+	for (const campaignId of await CampaignRepository.removeRetractedCases(cases.map((item) => item.id))) {
+		const current = await CampaignRepository.currentCampaignId(campaignId);
+		if (current !== undefined) await AbuseRepository.enqueueJob({ jobType: "describe_campaign", payload: { campaignId: current.toString() }, dedupeKey: `campaign-describe:${current.toString()}` });
+	}
+
+	for (const context of toTell) done.push(await tellProvider(context, verdict.reason, { ...dependencies, providerFor }));
+	return outcome([...settled, ...done], withdrawn.otherReports.map((id) => id.toString()));
+}
+
+/** The route's retraction steps no one settled yet. */
+function openManualSteps(context: RouteContext): AbuseEvent[] {
+	const settled = new Set(context.events.filter((event) => event.eventType === ESCALATION_STEP_RESOLVED_EVENT).map((event) => String(asRecord(event.data)?.eventId)));
+	return context.events.filter((event) => event.routeId === context.route.id && event.eventType === RETRACTION_MANUAL_EVENT && !settled.has(event.id.toString()));
+}
+
+/**
+ * Tell one provider its report was a false positive, through the route's
+ * channel, or leave the operator a step when it has none. Once the message
+ * went (now, or by an earlier run), a step left open for the route is
+ * settled, so the operator never sends it a second time.
+ */
+async function tellProvider(context: RouteContext, reason: string, dependencies: RetractionDependencies & { providerFor: typeof getProviderSubmissionProvider }): Promise<RouteRetraction> {
+	const { route } = context;
+	const notice = retractionNoticeOf(context, reason, dependencies.providerFor);
+	const owner = { reportId: route.reportId, routeId: route.id, ...(context.target ? { targetId: context.target.id } : {}) };
+	const settleSteps = async () => {
+		for (const step of openManualSteps(context)) {
+			await AbuseRepository.appendEvent({ ...owner, eventType: ESCALATION_STEP_RESOLVED_EVENT, data: { eventId: step.id.toString(), resolution: "sent_automatically" } });
+		}
+	};
+	try {
+		const sent = await sendRouteNotice(route, notice, { providerFor: dependencies.providerFor, ...(dependencies.send ? { send: dependencies.send } : {}) });
+		// Another sender holds the message right now and may still fail: no step is settled on its account.
+		if (sent.status === "in_flight") return { ...describe(context), action: "in_flight" };
+		if (sent.status === "already_sent") {
+			await settleSteps();
+			return { ...describe(context), action: "already_retracted" };
+		}
+		if (sent.status === "sent") {
+			await AbuseRepository.appendEvent({ ...owner, eventType: RETRACTION_SENT_EVENT, data: { to: sent.to, messageId: sent.messageId } });
+			await settleSteps();
+			return { ...describe(context), action: "retraction_sent", to: sent.to };
+		}
+		if (!context.events.some((event) => event.routeId === route.id && event.eventType === RETRACTION_MANUAL_EVENT)) {
+			await AbuseRepository.appendEvent({
+				...owner,
+				eventType: RETRACTION_MANUAL_EVENT,
+				data: { provider: route.providerDisplayName, ...(route.verifiedEmail ? { contact: route.verifiedEmail } : {}), text: notice.body },
+			});
+		}
+		return { ...describe(context), action: "manual_step", text: notice.body };
+	} catch (error) {
+		const message = errorText(error);
+		await AbuseRepository.appendEvent({ ...owner, eventType: RETRACTION_FAILED_EVENT, data: { error: message } });
+		return { ...describe(context), action: "failed", error: message };
+	}
+}

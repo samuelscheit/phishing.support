@@ -24,6 +24,7 @@ describe("submission page SEO", () => {
 			tone: "danger",
 			title: "Is login.x-com.email a scam? Confirmed phishing site",
 			description: "login.x-com.email is a phishing site, reported for takedown. Checked on 2026-11-12 by Phishing Support. Phishing confirmed at…",
+			indexable: true,
 		});
 		expect(seo.description.length).toBeLessThanOrEqual(160);
 	});
@@ -46,6 +47,24 @@ describe("submission page SEO", () => {
 			"failed: Check inconclusive (neutral)",
 			"running: Check in progress (pending)",
 		]);
+	});
+
+	test("a retracted case drops its analysis' verdict for the operator's, and keeps search engines away", () => {
+		const verdictOverride = { verdict: "benign" as const, reason: "dialogpay.net is the real DialogPay's: dialogpay.com links to dialogpay.net/register.", at: "2026-12-01T09:00:00.000Z" };
+		const phishing = { routes: [{ hops: [], siteAssessments: [{ hopIndex: 0, finding: "phishing" }] as never }] };
+		const site = { ...website("retracted", { ...phishing, url: "https://dialogpay.net/register" }, "Phishing confirmed at https://dialogpay.net/register."), verdictOverride };
+		expect(submissionSeo(site)).toEqual({
+			subject: "dialogpay.net",
+			verdict: "Report retracted: legitimate",
+			tone: "safe",
+			title: "dialogpay.net – Report retracted: legitimate",
+			description: "dialogpay.net was wrongly reported as a phishing site; we withdrew every report about it. dialogpay.net is the real DialogPay's: dialogpay.com links to…",
+			indexable: false,
+		});
+		const mail = { ...email("retracted", "Your DialogPay invoice"), verdictOverride };
+		expect(submissionSeo(mail).title).toBe("“Your DialogPay invoice” – Report retracted: legitimate");
+		// Until the operator's verdict is set the case reads as it was reported.
+		expect(submissionSeo(website("reported", phishing)).title).toBe("Is login.x-com.email a scam? Confirmed phishing site");
 	});
 
 	test("an email is named by its subject, cut to fit, and one without a subject still reads", () => {

@@ -25,6 +25,7 @@ function form(answers: Record<string, Record<string, unknown>> = {}) {
 
 const answer = {
 	confirmationId: "19ef5c75-d0c5-43f4-a7cc-4e711b80fa47",
+	reportedUrls: ["https://binanceusa.org/"],
 	body: "Hello Eranet Trust & Safety,\n\nThis is about report 19ef5c75-d0c5-43f4-a7cc-4e711b80fa47 (binanceusa.org).",
 	attachments: [
 		{ filename: "recheck.png", mimeType: "image/png", content: PNG },

@@ -21,6 +21,7 @@ import { AbuseInputError, createIdempotentTrackingToken, createTrackingToken, ha
 import { listArtifacts } from "./artifacts";
 import { insertQueuedJob } from "./jobs";
 import { insertArtifact, now, recordEvent } from "./shared";
+import { RetractedSiteError, retractedSiteGroupIn, targetSiteGroup } from "./retraction";
 import { stableJson } from "../../util/hash";
 import { siteChecks, TAKEN_DOWN_STATES } from "../../liveness/schema";
 import { websiteSite } from "../../website/info/site";
@@ -149,10 +150,11 @@ function joinable(candidate: SubjectReport, at: Date, windowMs: number): boolean
  * The report that stands for a site group, which a host of the group is
  * collected into instead of visited: the oldest open one a later case may
  * join, else the newest one our checks found taken down (the registrar or
- * host acted on the group already). Undefined when the group has none.
+ * host acted on the group already). A canceled report stands for nothing.
+ * Undefined when the group has none.
  */
 export async function siteGroupReport(group: string, at = new Date()): Promise<{ reportId: bigint; submissionId: bigint; takenDown: boolean } | undefined> {
-	const candidates = siteGroupReports(await getDb(), group);
+	const candidates = siteGroupReports(await getDb(), group).filter((candidate) => candidate.status !== "canceled");
 	const chosen = candidates.find((candidate) => joinable(candidate, at, REPORT_JOIN_WINDOW_MS)) ?? candidates.findLast((candidate) => candidate.takenDown);
 	return chosen && { reportId: chosen.id, submissionId: chosen.submissionId!, takenDown: chosen.takenDown };
 }
@@ -205,6 +207,8 @@ export async function createReport(params: {
 	 */
 	campaignId?: bigint;
 }): Promise<CreatedAbuseReport> {
+	// Every kind of report (a case's site, its payload host, data drop or redirector, an email's sender, the public API)
+	// passes here: a site group an operator found legitimate is reported by none of them (RetractedSiteError).
 	const db = await getDb();
 	const { request, reporter } = params;
 	const idempotencyKey = request.idempotencyKey;
@@ -215,6 +219,12 @@ export async function createReport(params: {
 
 	return db.transaction(
 		(tx) => {
+			// Any site or address it names: an email report names the message first and its sender's address after it.
+			for (const target of request.targets) {
+				const siteGroup = targetSiteGroup(target);
+				const blocked = siteGroup ? retractedSiteGroupIn(tx, siteGroup) : undefined;
+				if (blocked) throw new RetractedSiteError(blocked);
+			}
 			// A case's own reports stay idempotent by case and subject, also when a replayed analysis saw its chain
 			// anew (other times, other evidence). Derived reports without a subject carry stable idempotency keys.
 			if (params.submissionId !== undefined && (params.subject || !idempotencyKey)) {

@@ -28,6 +28,13 @@ export async function releaseLock(lockKey: string, owner: string): Promise<void>
 	await db.delete(abuseLocks).where(and(eq(abuseLocks.lockKey, lockKey), eq(abuseLocks.owner, owner)));
 }
 
+/** When the lease of a lock someone holds runs out; undefined when no live lease holds it. */
+export async function lockExpiry(lockKey: string): Promise<Date | undefined> {
+	const db = await getDb();
+	const lock = db.select().from(abuseLocks).where(eq(abuseLocks.lockKey, lockKey)).get();
+	return lock && lock.leaseExpiresAt > now() ? lock.leaseExpiresAt : undefined;
+}
+
 /** Extends a lock only when this route still owns it. */
 
 export async function renewLock(lockKey: string, owner: string, leaseMs: number): Promise<boolean> {

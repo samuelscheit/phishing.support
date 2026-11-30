@@ -213,9 +213,11 @@ export type ProviderDecision = {
 /** Where a provider decision is read from: a message's text, or a review state with its detail. */
 export type ProviderDecisionSource = { text?: string; state?: string; detail?: string };
 
-/** A composed answer to a provider's review decision, with its evidence files. */
+/** A message about a report filed through a provider (an answer to its decision, news about the site, a retraction), with its evidence files. */
 export type DecisionAnswer = {
 	confirmationId: string;
+	/** The URLs the report named, which the message is about. */
+	reportedUrls: readonly string[];
 	body: string;
 	attachments: ReadonlyArray<{ filename: string; mimeType: string; content: Buffer }>;
 	signal?: AbortSignal;
@@ -229,6 +231,8 @@ export type DecisionAnswerChannel =
 		readonly name: string;
 		/** What the form insists on, told to whoever writes the answer. */
 		readonly requirements?: string;
+		/** The form refuses a message without a file: a text-only message cannot go through it. */
+		readonly requiresAttachment?: boolean;
 		/**
 		 * Submit the answer through the provider's form. `markSending` records
 		 * the answer durably and must be awaited right before the one request
@@ -294,16 +298,21 @@ export type ProviderSubmissionProvider = ProviderSubmissionFiling & {
 	reportedUrls?(payload: Record<string, unknown>): readonly string[];
 	readonly inboundMail?: ProviderInboundMail;
 	/**
-	 * How to answer a review decision the provider reports through its API.
-	 * A contested state (for example Cloudflare's `denied`) gets one reply per
-	 * route with a fresh live check and reproduction steps.
+	 * Where the provider takes further messages about a report filed through
+	 * it, named by its receipt: the mailbox its decisions name, or its own
+	 * form. Answers to decisions, escalation notices and retractions go there.
+	 */
+	readonly noticeChannel?: DecisionAnswerChannel;
+	/**
+	 * How to answer a review decision the provider reports through its API,
+	 * through its `noticeChannel`. A contested state (for example Cloudflare's
+	 * `denied`) gets one reply per route with a fresh live check and
+	 * reproduction steps.
 	 */
 	readonly decisionFollowUp?: {
 		readonly contestedStates: readonly string[];
 		/** Whom the answer greets: "Hello <addressee> Trust & Safety". */
 		readonly addressee: string;
-		/** Where the answer goes: the mailbox the provider's decision names, or the provider's own form. */
-		readonly channel: DecisionAnswerChannel;
 		/** Finds identifiers in a kit's pages that belong to an account at this provider, e.g. Turnstile sitekeys. */
 		readonly accountIdentifiers?: AccountIdentifierExtractor;
 	};

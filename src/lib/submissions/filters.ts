@@ -9,7 +9,8 @@ export const SUBMISSION_FILTERS = {
 	running: ["queued", "running"],
 	/** Reported, or a host collected into its domain's report. */
 	reported: ["reported", "collected"],
-	no_threat: ["invalid"],
+	/** Nothing found, or reported in error and retracted. */
+	no_threat: ["invalid", "retracted"],
 	failed: ["failed"],
 } as const satisfies Record<string, readonly SubmissionStatus[]>;
 

@@ -139,7 +139,7 @@ describe("provider decision follow-up agent", () => {
 		]);
 		expect(context.case.accessGate).toEqual({ entryUrl: entry, entryStep: true, ticket: { url: ticket, issuedAt: "2026-11-19T08:47:40.000Z", expiresAt: "2026-11-19T08:49:40.000Z", lifetimeSeconds: 120 } });
 
-		const providerFor = (state: string) => () => ({ decisionFollowUp: { addressee: "Cloudflare", contestedStates: [state], channel: { kind: "email", replyAddress: "abusereply@cloudflare.com", subject: (id: string) => `[${id}]` } } }) as never;
+		const providerFor = (state: string) => () => ({ noticeChannel: { kind: "email", replyAddress: "abusereply@cloudflare.com", subject: (id: string) => `[${id}]` }, decisionFollowUp: { addressee: "Cloudflare", contestedStates: [state] } }) as never;
 		const gateSeen = async (state: string) => {
 			const again = scripted([call("do_not_answer", { reason: "scripted" })]);
 			await followUpProviderDecision({ routeId: route.id, state }, { model: again.model, tools, providerFor: providerFor(state) });
@@ -351,19 +351,19 @@ describe("answering through a provider's form", () => {
 		const calls: Array<{ answer: DecisionAnswer; recordedBefore: boolean }> = [];
 		const provider = {
 			definition: { key: "cloudflare", displayName: "Eranet Fraud & Phishing Report" },
+			noticeChannel: {
+				kind: "form" as const,
+				name: "Eranet's supplement form",
+				requirements: "Requires at least one screenshot.",
+				submit: async (answer: DecisionAnswer, markSending: () => Promise<void>) => {
+					let recorded = false;
+					await behave(async () => { await markSending(); recorded = true; });
+					calls.push({ answer, recordedBefore: recorded });
+				},
+			},
 			decisionFollowUp: {
 				contestedStates: ["supplement required"],
 				addressee: "Eranet",
-				channel: {
-					kind: "form" as const,
-					name: "Eranet's supplement form",
-					requirements: "Requires at least one screenshot.",
-					submit: async (answer: DecisionAnswer, markSending: () => Promise<void>) => {
-						let recorded = false;
-						await behave(async () => { await markSending(); recorded = true; });
-						calls.push({ answer, recordedBefore: recorded });
-					},
-				},
 			},
 		} as unknown as ProviderSubmissionProvider;
 		return { calls, providerFor: () => provider };

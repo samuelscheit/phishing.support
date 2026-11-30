@@ -13,6 +13,7 @@ import type { FunnelExtraction, FunnelParty } from "./extract";
 import { FUNNEL_EVIDENCE_NAME, type FunnelFacts } from "./facts";
 import { platformLabel } from "./platforms";
 import { funnelPartyTarget } from "./target";
+import { unlessRetractedSite } from "../persistence/retraction";
 
 const MAX_OBSERVED_URLS = 100;
 const MAX_SCREENSHOTS = 6;
@@ -241,7 +242,11 @@ export async function reportDeceptiveFunnel(input: FunnelReportInput & { reporte
 	const plan = planFunnelReports({ ...input, popularDomains });
 	const outcomes: FunnelReportOutcome[] = plan.skipped.map(({ site, role, reason }) => ({ kind: "skipped", site, role, reason }));
 	for (const { party, subject, request } of plan.planned) {
-		const report = await AbuseRepository.createReport({ request, reporter: input.reporter, submissionId: input.submissionId, subject });
+		const report = await unlessRetractedSite(AbuseRepository.createReport({ request, reporter: input.reporter, submissionId: input.submissionId, subject }));
+		if (!report) {
+			outcomes.push({ kind: "skipped", site: party.site, role: party.role, reason: "an operator found its site legitimate when retracting an earlier report of it" });
+			continue;
+		}
 		const of = { site: party.site, role: party.role, affiliate: partyAffiliate(party), reportId: report.reportId };
 		outcomes.push(report.joined ? { kind: "joined", ...of, caseId: report.joined.submissionId } : { kind: "reported", ...of, created: report.created });
 	}

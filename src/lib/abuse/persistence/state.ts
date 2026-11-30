@@ -15,6 +15,7 @@ export const IMMUTABLE_ROUTE_STATUSES = new Set<AbuseRouteStatus>([
 	"needs_human",
 	"unknown_external_state",
 	"discarded",
+	"canceled",
 ]);
 
 /** Outcomes that cannot be settled again by a provider-run callback. */
@@ -28,6 +29,7 @@ export const FINAL_OR_BLOCKED_ROUTE_STATUSES = new Set<AbuseRouteStatus>([
 	"failed",
 	"needs_human",
 	"unknown_external_state",
+	"canceled",
 ]);
 
 /** Routes whose report reached the provider (delivered mail awaits a reply). */
@@ -47,9 +49,9 @@ export function aggregateReportStatus(routeStatuses: AbuseRouteStatus[]): AbuseR
 	if (routeStatuses.includes("resolving")) return "resolving";
 
 	// A drafted mail waiting for approval is not a failed delivery, and a
-	// discarded one was never meant to be sent; neither counts against the
-	// routes that were delivered.
-	const actionable = routeStatuses.filter((status) => !["no_route", "discarded", "awaiting_approval"].includes(status));
+	// discarded or canceled one was never meant to be sent; neither counts
+	// against the routes that were delivered.
+	const actionable = routeStatuses.filter((status) => !["no_route", "discarded", "canceled", "awaiting_approval"].includes(status));
 	const delivered = actionable.filter((status) => DELIVERED_ROUTE_STATUSES.has(status));
 	if (delivered.length > 0) {
 		if (delivered.length < actionable.length) return "partially_submitted";

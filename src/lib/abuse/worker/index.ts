@@ -29,6 +29,7 @@ import { SubmissionsEntity } from "../../db/entities/submissions";
 import { ensureWebsiteVisitJobs } from "../../website/visit_queue/run";
 import { backfillSiteGroups } from "../../website/visit_queue/site_group";
 import { ensureMalwareProofChecks } from "../approval/malware_proof";
+import { withdrawnJobReason } from "./withdrawn";
 
 const RETRY_EXHAUSTED: JobGiveUp = { routeStatus: "failed", reason: "retry_exhausted" };
 
@@ -242,6 +243,12 @@ export class AbuseWorker {
 	async processOne(filter?: JobClaimFilter): Promise<boolean> {
 		const job = await AbuseRepository.claimNextJob(this.owner, this.leaseMs, filter);
 		if (!job) return false;
+		// Nothing more goes out for a canceled report or a retracted case, whenever its job was queued.
+		const withdrawn = await withdrawnJobReason(job);
+		if (withdrawn) {
+			await AbuseRepository.skipJob(job.id, this.owner, withdrawn);
+			return true;
+		}
 		const controller = new AbortController();
 		this.activeControllers.add(controller);
 		const heartbeat = setInterval(() => {

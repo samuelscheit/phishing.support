@@ -1,4 +1,5 @@
 import { AnalysisLogs } from "@/components/AnalysisLogs";
+import { caseRetraction } from "@/lib/submissions/retraction";
 import type { SubmissionDetail } from "@/lib/submissions/details";
 import { cn } from "@/lib/util/cn";
 import { formatUtcDateTime } from "@/lib/util/date_time";
@@ -31,8 +32,9 @@ export function QueuedVisit({ queue }: { queue: SubmissionDetail["visitQueue"] }
 }
 
 export function RunsTab({ submission, runs, isRunning }: { submission: SubmissionDetail; runs: SubmissionDetail["analysisRuns"]; isRunning: boolean }) {
+	const retraction = caseRetraction(submission);
 	if (runs.length > 0) {
-		return runs.map((run) => (
+		const logs = runs.map((run) => (
 			<div key={run.id} className={isRunning ? "overflow-hidden" : "overflow-hidden flex flex-col h-[90vh]"}>
 				<div className={cn(isRunning ? "p-0" : "p-0 flex-1 min-h-0", "pt-2")}>
 					<AnalysisLogs
@@ -45,6 +47,15 @@ export function RunsTab({ submission, runs, isRunning }: { submission: Submissio
 				</div>
 			</div>
 		));
+		// The analysis is kept as it ran; its verdict is the one we retracted.
+		return retraction ? (
+			<>
+				<div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+					<span className="font-medium">Retracted.</span> This analysis wrongly found the site malicious; we withdrew its reports. {retraction.reason}
+				</div>
+				{logs}
+			</>
+		) : logs;
 	}
 	if (isRunning) return <AnalysisLogs streamId={submission.id} status={submission.status} progressOnly />;
 	if (submission.status === "queued") return <UnvisitedNote text="No analysis yet: the site waits for its visit." />;

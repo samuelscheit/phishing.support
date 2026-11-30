@@ -122,6 +122,7 @@ describe("the escalation ladder", () => {
 					attachmentArtifactIds: [],
 					decisionReply: false,
 					moveNotice: false,
+					retraction: false,
 					occurredAt: at(0, 1),
 				},
 			],
