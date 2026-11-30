@@ -57,7 +57,7 @@ describe("trylevo.app leaves Cloudflare after Cloudflare restricted it (case 384
 		]);
 		const [host, cloudflare] = sent;
 		expect(host!.body).toBe([
-			"Hello Sollutium-NL Abuse Team,",
+			"Hello Sollutium-NL - Sollutium EU Sp z.o.o., PL Abuse Team,",
 			"",
 			"Further to our report of the malware distribution site trylevo.app: trylevo.app no longer runs behind Cloudflare's proxy: as of 26 Nov 2026 21:30 UTC it resolves directly to 85.137.52.128, in your network AS43641 (Sollutium-NL SOLLUTIUM EU Sp z.o.o.), and that server serves the reported site itself; on 26 Nov 2026 18:50 UTC it still resolved to 188.114.96.2 and 188.114.97.2, in Cloudflare (AS13335).",
 			"",

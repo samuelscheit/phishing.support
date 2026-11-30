@@ -5,7 +5,7 @@ import { getReportsByIds } from "../../submissions/abuse_details";
 import { asRecord } from "../../util/values";
 import { draftMailRoute } from "../approval/drafted_mail";
 import { sendRouteNotice } from "../followup/route_notice";
-import { abuseEmailCaseUrl } from "../mail/draft";
+import { abuseEmailCaseUrl, routeGreeting } from "../mail/draft";
 import type { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
 import { AbuseRepository } from "../repository";
@@ -105,7 +105,7 @@ async function takeStep(step: EscalationStep, context: StepContext): Promise<Rec
 		case "follow_up": {
 			const { route, view } = state!;
 			const addressee = (context.dependencies.providerFor ?? getProviderSubmissionProvider)(route.providerRegistryKey)?.decisionFollowUp?.addressee;
-			const body = followUpNotice({ organisation: view.organisation, ...(addressee ? { addressee } : {}), facts: context.facts, ...(view.confirmationId ? { reference: view.confirmationId } : {}) });
+			const body = followUpNotice({ greeting: routeGreeting(route, addressee), facts: context.facts, ...(view.confirmationId ? { reference: view.confirmationId } : {}) });
 			const outcome = await sendRouteNotice(route, { body, attachments: [], correlationKey: `escalation:${route.id.toString()}:${step.level}` }, {
 				...(context.dependencies.send ? { send: context.dependencies.send } : {}),
 				...(context.dependencies.providerFor ? { providerFor: context.dependencies.providerFor } : {}),

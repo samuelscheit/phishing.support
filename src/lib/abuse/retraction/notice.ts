@@ -1,5 +1,4 @@
 import { SIGNATURE } from "../host_move/notice";
-import { recipientGreeting } from "../mail/shared";
 
 export type RetractionFacts = {
 	/** The first URL the report named. */
@@ -30,13 +29,13 @@ function wrongAbout(facts: Pick<RetractionFacts, "target" | "site">): string {
  * The message that withdraws a report a provider received: short and polite,
  * it says the report was a false positive, why (the operator's reason), and
  * asks the provider to take no action and to reinstate anything it already
- * suspended. `addressee` greets a provider by its trust team's name, else
- * `organisation` its abuse team; `reference` is the provider's receipt.
+ * suspended. `greeting` is the route's (`routeGreeting`); `reference` is the
+ * provider's receipt.
  */
-export function retractionNotice(params: { organisation: string; addressee?: string; reference?: string; facts: RetractionFacts }): string {
+export function retractionNotice(params: { greeting: string; reference?: string; facts: RetractionFacts }): string {
 	const { facts } = params;
 	return [
-		params.addressee ? `Hello ${params.addressee} Trust & Safety,` : recipientGreeting(params.organisation),
+		params.greeting,
 		"",
 		`Please disregard our earlier report about ${facts.url} (case ${facts.tag}${params.reference ? `, your reference ${params.reference}` : ""}): it was a false positive. ${wrongAbout(facts)} ${facts.reason}`,
 		"",

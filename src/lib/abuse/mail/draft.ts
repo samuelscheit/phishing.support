@@ -8,7 +8,7 @@ import { listGroupHostUrls } from "../persistence/reports";
 import { serviceIdentity } from "../../network/service_identity";
 import { defaultResponseModel } from "../../openai/client";
 import type { AbuseProviderRoute, AbuseReport, AbuseTarget } from "../schema";
-import { createOriginHostEmailDraft } from "../origin/draft";
+import { createOriginHostEmailDraft, originHostRecipientLabel } from "../origin/draft";
 import { createFunnelEmailDraft } from "../funnel/draft";
 import type { AbuseMailAttachment } from "./types";
 import { originHostAddress, readOriginHostSnapshot } from "../origin/snapshot";
@@ -124,7 +124,7 @@ function valueAt(record: Record<string, unknown> | undefined, path: string[]): s
  * present. The fallback is used only to make a clear, recipient-specific
  * greeting for an explicit mailbox whose RDAP entity has no organization.
  */
-export function abuseEmailRecipientLabel(params: Pick<DraftInput, "route" | "recipient">): string {
+export function abuseEmailRecipientLabel(params: { route: Pick<AbuseProviderRoute, "providerDisplayName" | "resolverProvenance" | "resolutionSnapshot">; recipient: string }): string {
 	// A fallback contact's own organization (an ASN's holder, an upstream)
 	// outranks the allocation owner the resolution snapshot names.
 	const contactOrganization = valueAt(routeContact(params.route.resolverProvenance), ["organization"]);
@@ -154,6 +154,25 @@ export function abuseEmailRecipientLabel(params: Pick<DraftInput, "route" | "rec
 	// organization display name, and preserving it exactly makes the recipient
 	// boundary obvious in the generated message.
 	return mailboxDomain || "Provider";
+}
+
+/**
+ * The name a route's report greeted its provider by: the operator-approved
+ * mail's own label, an origin host report's provider, else the report
+ * draft's (`abuseEmailRecipientLabel`). Every later mail on the route
+ * (retraction, follow-up, host move) greets the provider the same way, never
+ * by a generic RDAP entity name such as "Abuse".
+ */
+export function routeRecipientLabel(route: Pick<AbuseProviderRoute, "providerDisplayName" | "resolverProvenance" | "resolutionSnapshot" | "verifiedEmail">): string {
+	const approved = approvalDraftOf(route);
+	if (approved) return approved.recipientLabel;
+	const originHost = readOriginHostSnapshot(route.resolutionSnapshot);
+	return originHost ? originHostRecipientLabel(originHost) : abuseEmailRecipientLabel({ route, recipient: route.verifiedEmail ?? "" });
+}
+
+/** The greeting of a mail on a route after its report: the provider's trust and safety team when it names one for follow-ups (`addressee`), else the abuse team its report greeted. */
+export function routeGreeting(route: Parameters<typeof routeRecipientLabel>[0], addressee?: string): string {
+	return addressee ? `Hello ${addressee} Trust & Safety,` : recipientGreeting(routeRecipientLabel(route));
 }
 
 function descriptionExcerpt(description: string): string {

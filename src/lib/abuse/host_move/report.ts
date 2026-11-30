@@ -6,8 +6,7 @@ import { decisionOf } from "../../submissions/report_view";
 import { sha256Hex } from "../../util/hash";
 import { asRecord } from "../../util/values";
 import { sendRouteNotice, type NoticeOutcome } from "../followup/route_notice";
-import { abuseEmailCaseUrl } from "../mail/draft";
-import { recipientGreeting } from "../mail/shared";
+import { abuseEmailCaseUrl, routeGreeting } from "../mail/draft";
 import type { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
 import { readOriginHostSnapshot } from "../origin/snapshot";
@@ -143,7 +142,7 @@ export async function reportHostMove(params: { reportId: bigint; key: string }, 
 			return { status: "throttled" };
 		}
 		const addressee = providerFor(route.providerRegistryKey)?.decisionFollowUp?.addressee;
-		const greeting = addressee ? `Hello ${addressee} Trust & Safety,` : recipientGreeting(routeView?.organisation ?? route.providerDisplayName);
+		const greeting = routeGreeting(route, addressee);
 		let outcome: NoticeOutcome;
 		try {
 			outcome = await sendRouteNotice(route, { body: body(greeting), attachments: screenshots, correlationKey: correlationKey(route) }, { ...(dependencies.send ? { send: dependencies.send } : {}), providerFor });
