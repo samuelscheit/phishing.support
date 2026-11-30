@@ -312,12 +312,37 @@ describe("the operator's upcoming escalation steps", () => {
 	});
 });
 
-describe("POST /api/operator/escalation-plan/[targetId]", () => {
-	const call = async (targetId: string, body: unknown, password = PASSWORD) => {
-		const { POST } = await import("../../../app/api/operator/escalation-plan/[targetId]/route");
-		const request = new Request(`http://localhost/api/operator/escalation-plan/${targetId}`, { method: "POST", headers: { authorization: `Basic ${Buffer.from(`operator:${password}`).toString("base64")}`, "content-type": "application/json" }, body: JSON.stringify(body) });
-		return POST(request, { params: Promise.resolve({ targetId }) });
-	};
+const operatorPost = async (path: string, body: unknown, password = PASSWORD) => {
+	const { POST } = await import(`../../../app/api/operator/${path}/route`) as { POST: (request: Request) => Promise<Response> };
+	return POST(new Request(`http://localhost/api/operator/${path}`, { method: "POST", headers: { authorization: `Basic ${Buffer.from(`operator:${password}`).toString("base64")}`, "content-type": "application/json" }, body: JSON.stringify(body) }));
+};
+
+/** A report made without a case (the public API): the same reported site, its report on no submission. */
+async function caselessOnLadder() {
+	const reported_ = await onLadder();
+	(await getDb()).update(abuseReports).set({ submissionId: null }).where(eq(abuseReports.id, reported_.reportId)).run();
+	return reported_;
+}
+
+describe("the case link of every step the operator sees", () => {
+	test("an upcoming step links its case, or the report's own page for a report without a case", async () => {
+		const withCase = await onLadder();
+		const caseless = await caselessOnLadder();
+		const links = (await upcomingEscalationSteps(day(1))).map((step) => [step.targetId, step.caseHref]);
+		const submissionId = (await AbuseRepository.getReport(withCase.reportId))!.submissionId!;
+		expect(new Set(links.filter(([targetId]) => targetId === withCase.targetId.toString()).map(([, href]) => href))).toEqual(new Set([`/submissions/${submissionId}`]));
+		expect(new Set(links.filter(([targetId]) => targetId === caseless.targetId.toString()).map(([, href]) => href))).toEqual(new Set([`/reports/${caseless.reportId}`]));
+	});
+
+	test("a step only the operator can take links the report's own page for a report without a case", async () => {
+		const { reportId, targetId } = await caselessOnLadder();
+		await AbuseRepository.appendEvent({ reportId, targetId, eventType: ESCALATION_EVENT, data: { level: 5, step: "exhausted", action: "needs_human" } });
+		expect((await openEscalationSteps()).map((step) => [step.kind, step.caseHref])).toEqual([["decision", `/reports/${reportId}`]]);
+	});
+});
+
+describe("POST /api/operator/escalation-plan", () => {
+	const call = (body: unknown, password?: string) => operatorPost("escalation-plan", body, password);
 
 	// The handler acts as of the clock: a day after the report.
 	afterEach(() => { setSystemTime(); });
@@ -325,21 +350,89 @@ describe("POST /api/operator/escalation-plan/[targetId]", () => {
 	test("skips or sends a step for the operator only, and says why it refuses", async () => {
 		const { reportId, targetId, host } = await onLadder();
 		setSystemTime(day(1));
-		expect((await call(targetId.toString(), { step: `route:${host}:1`, action: "skip" }, "wrong-password-0123456789")).status).toBe(401);
-		for (const body of [{ step: "route:1", action: "skip" }, { step: `route:${host}:1`, action: "delete" }, { step: "site:9", action: "skip" }]) {
-			expect((await call(targetId.toString(), body)).status).toBe(400);
+		const one = (step: string, action: string) => ({ action, steps: [{ targetId: targetId.toString(), step }] });
+		expect((await call(one(`route:${host}:1`, "skip"), "wrong-password-0123456789")).status).toBe(401);
+		for (const body of [one("route:1", "skip"), one(`route:${host}:1`, "delete"), one("site:9", "skip"), { action: "skip", steps: [] }, { action: "skip", steps: [{ targetId: "not-an-id", step: "site:4" }] }, { action: "skip", step: `route:${host}:1` }]) {
+			expect((await call(body)).status).toBe(400);
 		}
-		expect((await call("not-an-id", { step: "site:4", action: "skip" })).status).toBe(400);
 
-		const skipped = await call(targetId.toString(), { step: `route:${host}:1`, action: "skip" });
+		const skipped = await call(one(`route:${host}:1`, "skip"));
 		expect(skipped.status).toBe(200);
+		expect(await skipped.json()).toEqual({ done: 1, failures: [] });
 		expect(await taken(reportId)).toEqual([`follow_up@${host}:skipped`]);
-		const again = await call(targetId.toString(), { step: `route:${host}:1`, action: "skip" });
+		const again = await call(one(`route:${host}:1`, "skip"));
 		expect(again.status).toBe(409);
-		expect(await again.json()).toEqual({ error: "This step was taken or skipped already, or is no longer planned; reload the page." });
+		expect(await again.json()).toEqual({
+			error: "This step was taken or skipped already, or is no longer planned; reload the page.",
+			done: 0,
+			failures: [{ id: `${targetId}:route:${host}:1`, error: "This step was taken or skipped already, or is no longer planned; reload the page." }],
+		});
 
-		expect((await call(targetId.toString(), { step: "site:4", action: "send_now" })).status).toBe(200);
+		expect((await call(one("site:4", "send_now"))).status).toBe(200);
 		expect((await view(reportId, day(1))).siteEscalation[0]).toMatchObject({ step: "oversight", at: day(1), advanced: true, due: true });
 		expect(await queued(targetId)).toEqual([day(1)]);
+	});
+
+	test("a group's Send now takes every step it can and names each one it refused, without undoing the others", async () => {
+		const sites = [await onLadder(), await onLadder(), await caselessOnLadder()];
+		const down = await reported();
+		setSystemTime(day(1));
+		const steps = [...sites.map(({ targetId, host }) => ({ targetId: targetId.toString(), step: `route:${host}:1` })), { targetId: down.targetId.toString(), step: `route:${down.host}:1` }];
+		// One of the group was skipped meanwhile in another tab.
+		await skipEscalationStep(sites[1]!.targetId, `route:${sites[1]!.host}:1`, day(1));
+
+		const response = await call({ action: "send_now", steps });
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({
+			done: 2,
+			failures: [
+				{ id: `${sites[1]!.targetId}:route:${sites[1]!.host}:1`, error: "This step was taken or skipped already, or is no longer planned; reload the page." },
+				{ id: `${down.targetId}:route:${down.host}:1`, error: "This site is not on an escalation ladder (it is down, or its ladder ended); reload the page." },
+			],
+		});
+		for (const { reportId, targetId, host } of [sites[0]!, sites[2]!]) {
+			expect((await AbuseRepository.listEvents(reportId)).filter((event) => event.eventType === ESCALATION_ADVANCED_EVENT).map((event) => event.data)).toEqual([{ level: 1, step: "follow_up", at: day(1).toISOString() }]);
+			expect(await queued(targetId)).toEqual([day(1)]);
+			expect((await view(reportId, day(1))).routes.find((route) => route.id === host)!.escalation[0]).toMatchObject({ advanced: true, due: true });
+		}
+		expect(await taken(sites[1]!.reportId)).toEqual([`follow_up@${sites[1]!.host}:skipped`]);
+		expect(await queued(down.targetId)).toEqual([]);
+
+		// Skipping the group then: the two brought forward are skipped too; the one skipped already is refused again.
+		const skipped = await call({ action: "skip", steps: steps.slice(0, 3) });
+		expect(await skipped.json()).toMatchObject({ done: 2, failures: [{ id: `${sites[1]!.targetId}:route:${sites[1]!.host}:1` }] });
+		for (const { reportId, host } of [sites[0]!, sites[2]!]) expect(await taken(reportId)).toEqual([`follow_up@${host}:skipped`]);
+	});
+
+	test("a group refused whole answers 409 with the first reason and every failure", async () => {
+		const a = await reported();
+		const b = await reported();
+		setSystemTime(day(1));
+		const response = await call({ action: "skip", steps: [a, b].map(({ targetId, host }) => ({ targetId: targetId.toString(), step: `route:${host}:1` })) });
+		expect(response.status).toBe(409);
+		const body = await response.json() as { error: string; failures: unknown[] };
+		expect(body.error).toBe("This site is not on an escalation ladder (it is down, or its ladder ended); reload the page.");
+		expect(body.failures).toHaveLength(2);
+	});
+});
+
+describe("POST /api/operator/escalation-steps", () => {
+	test("dismisses a group of decisions, each on its own, naming the one settled already", async () => {
+		const sites = [await onLadder(), await caselessOnLadder()];
+		const eventIds: string[] = [];
+		for (const { reportId, targetId } of sites) {
+			await AbuseRepository.appendEvent({ reportId, targetId, eventType: ESCALATION_EVENT, data: { level: 5, step: "exhausted", action: "needs_human" } });
+			eventIds.push((await AbuseRepository.listEvents(reportId)).findLast((event) => event.eventType === ESCALATION_EVENT)!.id.toString());
+		}
+		expect((await openEscalationSteps()).map((step) => step.eventId)).toEqual(eventIds);
+		expect((await operatorPost("escalation-steps", { resolution: "dismissed", eventIds: [eventIds[0]] })).status).toBe(200);
+
+		const response = await operatorPost("escalation-steps", { resolution: "dismissed", eventIds });
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({ done: 1, failures: [{ id: eventIds[0], error: "This step was settled already; reload the page." }] });
+		expect(await openEscalationSteps()).toEqual([]);
+		for (const body of [{ resolution: "dismissed", eventIds: [] }, { resolution: "ignored", eventIds }, { resolution: "dismissed", eventIds: ["x"] }]) {
+			expect((await operatorPost("escalation-steps", body)).status).toBe(400);
+		}
 	});
 });

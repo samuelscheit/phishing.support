@@ -4,6 +4,7 @@ import Link from "next/link";
 import { ROLE_LABEL, ROLE_TITLE, SITE_STATE_LABEL, VERDICT_BADGE, VERDICT_LABEL } from "@/components/provider_stats/labels";
 import { PageShell, Pagination } from "@/components/provider_stats/PageShell";
 import { providerRoles } from "@/lib/provider_stats/role";
+import { reportHref } from "@/lib/abuse/report_href";
 import { routeVerdicts } from "@/lib/provider_stats/route_outcome";
 import { getReportFeed, pageOf, reportFilterOf, siteStateOf, type ReportFeedEntry, type ReportFilter } from "@/lib/provider_stats/views";
 import { cn } from "@/lib/util/cn";
@@ -42,7 +43,7 @@ function SiteState({ entry }: { entry: ReportFeedEntry }) {
 }
 
 function Entry({ entry }: { entry: ReportFeedEntry }) {
-	const href = entry.submissionId ? `/submissions/${entry.submissionId}` : `/reports/${entry.reportId}`;
+	const href = reportHref(entry);
 	const delivered = entry.routes.filter((route) => route.outcome.verdict !== "not_delivered" && route.outcome.verdict !== "pending");
 	return (
 		<li className="grid gap-2 px-4 py-3 sm:grid-cols-[6.5rem_minmax(0,1fr)_9rem] sm:items-start hover:bg-muted/20">

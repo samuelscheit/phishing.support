@@ -2,6 +2,7 @@ import { serviceIdentity } from "../../network/service_identity";
 import { checkCaseAvailability } from "./case_availability";
 import { readVerifiedEmailDraft, verifiedEmailProviderPayload } from "../mail/draft";
 import { approvalDraftOf, type ApprovalDraft } from "../persistence/approvals";
+import { reportHref } from "../report_href";
 import { AbuseRepository } from "../repository";
 import type { AbuseProviderRoute } from "../schema";
 
@@ -68,7 +69,7 @@ export type DraftedMailView = {
 	/** Why the mail goes to its recipient, when the draft says so (escalations). */
 	reason?: string;
 	/** Where the mail's context is: the case of an escalation, the campaign of a referral (with its attachments). */
-	context?: { href: string; label: "case" | "campaign" };
+	context: { href: string; label: "case" | "campaign" };
 };
 
 /** Every drafted mail waiting for the operator, oldest first. */
@@ -86,7 +87,7 @@ export async function listDraftedMails(): Promise<DraftedMailView[]> {
 		const kind = isEscalation ? snapshot.escalationKind as string : typeof snapshot.referralMailKind === "string" ? snapshot.referralMailKind : "mail";
 		const context = report.campaignId
 			? { href: `/operator/campaigns/${report.campaignId.toString()}`, label: "campaign" as const }
-			: report.submissionId ? { href: `/submissions/${report.submissionId.toString()}`, label: "case" as const } : undefined;
+			: { href: reportHref({ reportId: report.id, submissionId: report.submissionId }), label: "case" as const };
 		views.push({
 			routeId: route.id.toString(),
 			kind,
@@ -97,7 +98,7 @@ export async function listDraftedMails(): Promise<DraftedMailView[]> {
 			target: target?.normalizedTarget ?? "",
 			createdAt: route.createdAt.toISOString(),
 			...(typeof snapshot.escalationReason === "string" ? { reason: snapshot.escalationReason } : {}),
-			...(context ? { context } : {}),
+			context,
 		});
 	}
 	return views;

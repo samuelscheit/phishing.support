@@ -24,6 +24,33 @@ export async function operatorHandler(request: Request, handler: () => Promise<R
 	}
 }
 
+/** An item of an operator batch the action refused or failed on, with the reason the page shows. */
+export type OperatorBatchFailure = { id: string; error: string };
+
+/**
+ * Run an operator action on each item of a batch, one after another. Each
+ * item is taken whole or not at all and stands alone: a refused item (taken
+ * already, its site down) neither undoes nor blocks the others. Answers 200
+ * with the failures when any item was taken, else 409 with the refusal the
+ * page shows (the one reason, or the first of several) and every failure.
+ */
+export async function operatorBatch<T>(items: readonly T[], idOf: (item: T) => string, act: (item: T) => Promise<void>): Promise<Response> {
+	const failures: OperatorBatchFailure[] = [];
+	for (const item of items) {
+		try {
+			await act(item);
+		} catch (error) {
+			if (!(error instanceof OperatorActionError)) console.error("Operator action failed:", error);
+			failures.push({ id: idOf(item), error: errorText(error) });
+		}
+	}
+	const done = items.length - failures.length;
+	if (done > 0 || failures.length === 0) return Response.json({ done, failures });
+	const reasons = [...new Set(failures.map((failure) => failure.error))];
+	const error = reasons.length === 1 ? reasons[0]! : `${reasons[0]} (and ${failures.length - 1} more refused)`;
+	return Response.json({ error, done, failures }, { status: 409 });
+}
+
 export function zipResponse(body: ReadableStream<Uint8Array>, filename: string): Response {
 	return new Response(body, {
 		headers: {

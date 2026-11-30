@@ -43,12 +43,14 @@ export type CreatedAbuseReport = {
 	joined?: { submissionId: bigint };
 };
 
+/** Reports that ended without reaching any provider, or were canceled: they stand for nothing any more. */
+const ENDED_REPORT_STATUSES = new Set<AbuseReportStatus>(["insufficient_evidence", "no_route", "failed", "canceled"]);
 /**
- * Reports a later case does not join: those that ended without reaching any
- * provider, and those an operator must still decide on, which may never be
- * sent. A later case reports their subject anew.
+ * Reports a later case does not join: those that ended, and those an
+ * operator must still decide on, which may never be sent. A later case
+ * reports their subject anew with its own evidence.
  */
-const UNJOINABLE_REPORT_STATUSES = new Set<AbuseReportStatus>(["insufficient_evidence", "no_route", "failed", "canceled", "needs_human"]);
+const UNJOINABLE_REPORT_STATUSES = new Set<AbuseReportStatus>([...ENDED_REPORT_STATUSES, "needs_human"]);
 /**
  * How long a report stays the one report of its site for later cases. A host
  * that ignored it this long, or a site that came back after its takedown, is
@@ -141,9 +143,49 @@ function subjectReports(tx: Transaction, subject: ReportSubject): SubjectReport[
 	return siteGroupReports(tx, subject.group);
 }
 
+/** Whether a report still stands for its subject at `at`: its status is none of `ended`, our checks found no takedown, and it is younger than the window. */
+function standing(candidate: SubjectReport, at: Date, windowMs: number, ended: ReadonlySet<AbuseReportStatus>): boolean {
+	return !ended.has(candidate.status) && !candidate.takenDown && at.getTime() - candidate.createdAt.getTime() < windowMs;
+}
+
 /** Whether a later case may join a report: open, not ended unsent, younger than the window. */
 function joinable(candidate: SubjectReport, at: Date, windowMs: number): boolean {
-	return !UNJOINABLE_REPORT_STATUSES.has(candidate.status) && !candidate.takenDown && at.getTime() - candidate.createdAt.getTime() < windowMs;
+	return standing(candidate, at, windowMs, UNJOINABLE_REPORT_STATUSES);
+}
+
+/** A report that already names a target, as a report without a case would duplicate it. */
+export type OpenTargetReport = { target: string; reportId: bigint; submissionId: bigint | null; status: AbuseReportStatus; createdAt: Date };
+
+/**
+ * The open reports made by `at` that name any of these targets, oldest first,
+ * one row per report and target: reports of a case or without one, not
+ * criminal referrals. A report open for the target means a provider was told
+ * or is being told, so a report without a case (the public API) does not
+ * report the target again. Unlike a joining case, it also counts a report
+ * held for the operator (`needs_human`): that report's provider was mostly
+ * mailed already, and a second report only mails it again. Ended reports,
+ * those our checks found taken down (the site came back) and those older
+ * than the join window stand for nothing.
+ */
+export function openReportsOfTargets(tx: DbExecutor, targets: readonly string[], at: Date): OpenTargetReport[] {
+	if (targets.length === 0) return [];
+	return tx
+		.select({ ...reportColumns(tx), target: abuseTargets.normalizedTarget })
+		.from(abuseReports)
+		.innerJoin(abuseTargets, eq(abuseTargets.reportId, abuseReports.id))
+		.where(and(inArray(abuseTargets.normalizedTarget, [...new Set(targets)]), isNull(abuseReports.campaignId)))
+		.orderBy(asc(abuseReports.createdAt), asc(abuseReports.id))
+		.all()
+		.filter((candidate) => candidate.createdAt.getTime() <= at.getTime() && standing(candidate, at, REPORT_JOIN_WINDOW_MS, ENDED_REPORT_STATUSES))
+		.map(({ target, id, submissionId, status, createdAt }) => ({ target, reportId: id, submissionId, status, createdAt }));
+}
+
+/** A report without a case named targets open reports name already: it is refused, naming those reports. */
+export class OpenReportExistsError extends AbuseInputError {
+	constructor(readonly existing: ReadonlyArray<Pick<OpenTargetReport, "target" | "reportId" | "submissionId">>) {
+		super(`${existing.map((report) => report.target).join(", ")} ${existing.length === 1 ? "is" : "are"} already under an open report.`, 409);
+		this.name = "OpenReportExistsError";
+	}
 }
 
 /**
@@ -206,6 +248,13 @@ export async function createReport(params: {
 	 * operator's approval instead of resolved, so no first job is queued.
 	 */
 	campaignId?: bigint;
+	/**
+	 * A report of the public API: refused (`OpenReportExistsError`) when an
+	 * open report names one of its targets already, as it would mail the same
+	 * providers a second time and run a second escalation ladder beside the
+	 * first. Its own idempotent retry is answered before.
+	 */
+	refuseOpenTargets?: boolean;
 }): Promise<CreatedAbuseReport> {
 	// Every kind of report (a case's site, its payload host, data drop or redirector, an email's sender, the public API)
 	// passes here: a site group an operator found legitimate is reported by none of them (RetractedSiteError).
@@ -246,6 +295,12 @@ export async function createReport(params: {
 					}
 					return { reportId: existing.id, trackingToken, created: false };
 				}
+			}
+			if (params.refuseOpenTargets) {
+				const open = openReportsOfTargets(tx, request.targets.map((target) => target.normalizedTarget), now());
+				// The oldest open report of each target: the one that stands for it.
+				const oldest = open.filter((report, index) => open.findIndex((other) => other.target === report.target) === index);
+				if (oldest.length) throw new OpenReportExistsError(oldest);
 			}
 
 			const reportId = generateId();

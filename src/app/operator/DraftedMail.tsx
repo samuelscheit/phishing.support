@@ -19,23 +19,37 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { postJson } from "@/lib/http/client";
+import type { OperatorBatchFailure } from "@/lib/http/operator_handler";
 
-/** One operator action against an API route: busy while it runs, its refusal shown, the page refreshed after it. */
+/**
+ * One operator action against an API route: busy while it runs, its refusal
+ * shown, the page refreshed after it. A batch (`operatorBatch`) that took
+ * some items refreshes too, and keeps why each of the others was refused
+ * in `failures`, by item id.
+ */
 export function useOperatorAction() {
 	const router = useRouter();
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string>();
+	const [failures, setFailures] = useState<ReadonlyMap<string, string>>(new Map());
 	const run = async (url: string, body: unknown) => {
 		setBusy(true);
 		setError(undefined);
-		const result = await postJson(url, body);
-		const failure = result.ok ? undefined : result.error;
+		setFailures(new Map());
+		const result = await postJson<{ failures?: OperatorBatchFailure[] }>(url, body);
+		const refused = result.ok ? result.data?.failures ?? [] : [];
 		setBusy(false);
-		if (failure) setError(failure);
-		else router.refresh();
-		return !failure;
+		if (!result.ok) setError(result.error);
+		else {
+			if (refused.length) {
+				setFailures(new Map(refused.map((failure) => [failure.id, failure.error])));
+				setError(`${refused.length} of them ${refused.length === 1 ? "was" : "were"} refused; see below.`);
+			}
+			router.refresh();
+		}
+		return result.ok && !refused.length;
 	};
-	return { busy, error, run };
+	return { busy, error, failures, run };
 }
 
 export function ErrorLine({ error }: { error?: string }) {

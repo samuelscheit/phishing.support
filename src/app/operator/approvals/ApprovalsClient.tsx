@@ -11,6 +11,7 @@ import { Textarea } from "@/components/ui/textarea";
 import type { DraftedMailView } from "@/lib/abuse/approval/drafted_mail";
 import type { MalwareProofHoldView } from "@/lib/abuse/approval/malware_proof";
 import type { OpenEscalationStep, UpcomingEscalationStep } from "@/lib/abuse/escalation/manual";
+import { groupOpenSteps } from "@/lib/abuse/escalation/step_groups";
 import { payloadLookupUrl } from "@/lib/malware/payload_evidence";
 import { formatUtcDateTime } from "@/lib/util/date_time";
 import { DraftEditor, ErrorLine, useOperatorAction } from "../DraftedMail";
@@ -43,7 +44,7 @@ function MailCard({ mail }: { mail: DraftedMailView }) {
 				{mail.reason && <CardDescription className="break-words">{mail.reason}</CardDescription>}
 				<CardDescription>
 					Drafted {formatUtcDateTime(mail.createdAt)}
-					{mail.context && <> · <ContextLink href={mail.context.href} label={mail.context.label === "campaign" ? "Open campaign (attachments)" : "Open case"} /></>}
+					{" · "}<ContextLink href={mail.context.href} label={mail.context.label === "campaign" ? "Open campaign (attachments)" : "Open case"} />
 				</CardDescription>
 			</CardHeader>
 			<CardContent>
@@ -58,16 +59,17 @@ function MailCard({ mail }: { mail: DraftedMailView }) {
 	);
 }
 
-/** Settling a step, after the step's own tools (`children`). */
-function StepActions({ step, filed, children }: { step: OpenEscalationStep; filed?: string; children?: ReactNode }) {
-	const { busy, error, run } = useOperatorAction();
-	const url = `/api/operator/escalation-steps/${step.eventId}`;
+/** Settling steps, after the steps' own tools (`children`): one step, or a group of them, each on its own (`operatorBatch`). */
+function StepActions({ steps, filed, scope, action, children }: { steps: OpenEscalationStep[]; filed?: string; scope?: string; action?: ReturnType<typeof useOperatorAction>; children?: ReactNode }) {
+	const own = useOperatorAction();
+	const { busy, error, run } = action ?? own;
+	const settle = (resolution: "filed" | "dismissed") => run("/api/operator/escalation-steps", { resolution, eventIds: steps.map((step) => step.eventId) });
 	return (
 		<div className="space-y-2">
 			<div className="flex flex-wrap items-center gap-2">
 				{children}
-				{filed && <Button size="sm" disabled={busy} onClick={() => run(url, { resolution: "filed" })}><Check />{filed}</Button>}
-				<Button size="sm" variant="ghost" disabled={busy} onClick={() => run(url, { resolution: "dismissed" })}><X />Dismiss</Button>
+				{filed && <Button size="sm" disabled={busy} onClick={() => settle("filed")}><Check />{filed}</Button>}
+				<Button size="sm" variant="ghost" disabled={busy} onClick={() => settle("dismissed")}><X />Dismiss{scope}</Button>
 			</div>
 			<ErrorLine error={error} />
 		</div>
@@ -84,7 +86,7 @@ function IcannCard({ step }: { step: OpenEscalationStep }) {
 					<Badge variant="secondary" className="font-mono">{step.target}</Badge>
 				</CardTitle>
 				<CardDescription>
-					Prepared {formatUtcDateTime(step.at)}{step.caseHref && <> · <ContextLink href={step.caseHref} label="Open case" /></>}
+					Prepared {formatUtcDateTime(step.at)} · <ContextLink href={step.caseHref} label="Open case" />
 				</CardDescription>
 			</CardHeader>
 			<CardContent className="space-y-3">
@@ -97,7 +99,7 @@ function IcannCard({ step }: { step: OpenEscalationStep }) {
 					<span className="text-xs font-medium text-muted-foreground">Complaint text (read-only, copy it into the form)</span>
 					<Textarea readOnly value={step.text ?? ""} className="max-h-[60vh] [field-sizing:content] font-mono text-xs leading-relaxed" />
 				</label>
-				<StepActions step={step} filed="Mark as filed">
+				<StepActions steps={[step]} filed="Mark as filed">
 					<Button size="sm" variant="outline" onClick={() => copy(step.text ?? "")}>{copied ? <Check /> : <Copy />}{copied ? "Copied" : "Copy text"}</Button>
 					{step.formUrl && <Button size="sm" variant="outline" asChild><a href={step.formUrl} target="_blank" rel="noreferrer"><ExternalLink />Open ICANN form</a></Button>}
 				</StepActions>
@@ -116,7 +118,7 @@ function RetractionCard({ step }: { step: OpenEscalationStep }) {
 					<Badge variant="secondary" className="font-mono">{step.target}</Badge>
 				</CardTitle>
 				<CardDescription>
-					The case was retracted as a false positive, and {step.provider ?? "this provider"} takes no message about a filed report. Tell it by hand{step.contact ? <> ({step.contact})</> : null}. Since {formatUtcDateTime(step.at)}{step.caseHref && <> · <ContextLink href={step.caseHref} label="Open case" /></>}
+					The case was retracted as a false positive, and {step.provider ?? "this provider"} takes no message about a filed report. Tell it by hand{step.contact ? <> ({step.contact})</> : null}. Since {formatUtcDateTime(step.at)} · <ContextLink href={step.caseHref} label="Open case" />
 				</CardDescription>
 			</CardHeader>
 			<CardContent className="space-y-3">
@@ -124,7 +126,7 @@ function RetractionCard({ step }: { step: OpenEscalationStep }) {
 					<span className="text-xs font-medium text-muted-foreground">Retraction text (read-only, copy it)</span>
 					<Textarea readOnly value={step.text ?? ""} className="max-h-[60vh] [field-sizing:content] font-mono text-xs leading-relaxed" />
 				</label>
-				<StepActions step={step} filed="Mark as sent">
+				<StepActions steps={[step]} filed="Mark as sent">
 					<Button size="sm" variant="outline" onClick={() => copy(step.text ?? "")}>{copied ? <Check /> : <Copy />}{copied ? "Copied" : "Copy text"}</Button>
 				</StepActions>
 			</CardContent>
@@ -147,9 +149,51 @@ function DecisionCard({ step }: { step: OpenEscalationStep }) {
 				</CardDescription>
 			</CardHeader>
 			<CardContent>
-				<StepActions step={step}>
-					{step.caseHref && <Button size="sm" variant="outline" asChild><a href={step.caseHref}><ExternalLink />Open case</a></Button>}
+				<StepActions steps={[step]}>
+					<Button size="sm" variant="outline" asChild><a href={step.caseHref}><ExternalLink />Open case</a></Button>
 				</StepActions>
+			</CardContent>
+		</Card>
+	);
+}
+
+/** One site of a decision group: its case, since when, and its own Dismiss. */
+function DecisionMember({ step, refusal }: { step: OpenEscalationStep; refusal?: string }) {
+	const action = useOperatorAction();
+	return (
+		<li className="flex flex-col gap-1.5 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+			<div className="min-w-0 space-y-1">
+				<div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+					<Badge variant="secondary" className="max-w-full truncate font-mono">{step.target}</Badge>
+					<ContextLink href={step.caseHref} label="Open case" />
+					<span>since {formatUtcDateTime(step.at)}</span>
+				</div>
+				<ErrorLine error={action.error ?? refusal} />
+			</div>
+			<Button size="sm" variant="ghost" className="self-start sm:self-auto" disabled={action.busy} onClick={() => action.run("/api/operator/escalation-steps", { resolution: "dismissed", eventIds: [step.eventId] })}><X />Dismiss</Button>
+		</li>
+	);
+}
+
+/** Every site still online after its whole ladder, as one decision: each site with its case, Dismiss for all or one. */
+function DecisionGroupCard({ steps }: { steps: OpenEscalationStep[] }) {
+	const action = useOperatorAction();
+	return (
+		<Card>
+			<CardHeader className="gap-1 pb-3">
+				<CardTitle className="flex flex-wrap items-center gap-2 text-base">
+					<Flag className="h-4 w-4" />Still online after every escalation
+					<Badge variant="outline" className="tabular-nums">{steps.length} sites</Badge>
+				</CardTitle>
+				<CardDescription>
+					Two weeks after the first report these sites still serve what was reported, and nothing automatic is left. Consider a criminal referral of their campaigns.
+				</CardDescription>
+			</CardHeader>
+			<CardContent className="space-y-3">
+				<ul className="divide-y rounded-md border bg-muted/30">
+					{steps.map((step) => <DecisionMember key={step.eventId} step={step} refusal={action.failures.get(step.eventId)} />)}
+				</ul>
+				<StepActions steps={steps} scope={` all (${steps.length})`} action={action} />
 			</CardContent>
 		</Card>
 	);
@@ -171,7 +215,7 @@ function MalwareProofCard({ hold }: { hold: MalwareProofHoldView }) {
 					Held {formatUtcDateTime(hold.heldAt)}
 					{hold.lastCheckedAt && <> · Last checked {formatUtcDateTime(hold.lastCheckedAt)} ({hold.checkCount})</>}
 					{hold.nextCheckAt && <> · Next check {formatUtcDateTime(hold.nextCheckAt)}</>}
-					{hold.context && <> · <ContextLink href={hold.context.href} label="Open case" /></>}
+					{" · "}<ContextLink href={hold.caseHref} label="Open case" />
 				</CardDescription>
 			</CardHeader>
 			<CardContent className="space-y-3">
@@ -222,9 +266,11 @@ export function ApprovalsClient({ malwareHolds, mails, steps, upcoming, now }: {
 			{steps.length > 0 && (
 				<section className="space-y-3">
 					<h2 className="text-lg font-semibold">Steps only you can take <span className="text-muted-foreground">({steps.length})</span></h2>
-					{steps.map((step) => {
+					{groupOpenSteps(steps).map(({ key, steps: group }) => {
+						if (group.length > 1) return <DecisionGroupCard key={key} steps={group} />;
+						const [step] = group as [OpenEscalationStep];
 						const StepCard = STEP_CARDS[step.kind];
-						return <StepCard key={step.eventId} step={step} />;
+						return <StepCard key={key} step={step} />;
 					})}
 				</section>
 			)}
