@@ -274,6 +274,13 @@
       "when": 1795775022908,
       "tag": "0038_external_blobs_and_list_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1796025544643,
+      "tag": "0039_submission_verdict_override",
+      "breakpoints": true
     }
   ]
 }

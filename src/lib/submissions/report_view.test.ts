@@ -162,7 +162,7 @@ function message(fields: Partial<SubmissionReportMessage> & { at: string }): Sub
 	const { at, ...rest } = fields;
 	return {
 		id: BigInt(trylevoAt(at).getTime()), direction: "inbound", kind: "provider_api", status: "received", classification: null, fromAddress: null, toAddresses: [], subject: null,
-		text: null, providerState: null, decision: null, messageId: null, replyAddress: null, rawArtifactId: null, attachmentArtifactIds: [], decisionReply: false, moveNotice: false, occurredAt: trylevoAt(at),
+		text: null, providerState: null, decision: null, messageId: null, replyAddress: null, rawArtifactId: null, attachmentArtifactIds: [], decisionReply: false, moveNotice: false, retraction: false, occurredAt: trylevoAt(at),
 		...rest,
 	};
 }

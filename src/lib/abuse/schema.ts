@@ -58,6 +58,8 @@ export const abuseRouteStatuses = [
 	"failed",
 	"needs_human",
 	"unknown_external_state",
+	/** Withdrawn before it reached the provider: its case was retracted as a false positive. Nothing sends it any more. */
+	"canceled",
 ] as const;
 export type AbuseRouteStatus = (typeof abuseRouteStatuses)[number];
 

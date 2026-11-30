@@ -129,6 +129,11 @@ function siteGroupReports(tx: DbExecutor, group: string): SubjectReport[] {
 		.map((candidate) => ({ ...candidate, site: targetSite(candidate) }));
 }
 
+/** The website case reports of a site group (`siteGroupReports`), oldest first. */
+export async function listSiteGroupReports(group: string): Promise<SubjectReport[]> {
+	return siteGroupReports(await getDb(), group);
+}
+
 /** The case reports of a subject, oldest first, each with whether a check of ours confirmed its target's takedown. */
 function subjectReports(tx: Transaction, subject: ReportSubject): SubjectReport[] {
 	if ("key" in subject) {
@@ -149,10 +154,11 @@ function joinable(candidate: SubjectReport, at: Date, windowMs: number): boolean
  * The report that stands for a site group, which a host of the group is
  * collected into instead of visited: the oldest open one a later case may
  * join, else the newest one our checks found taken down (the registrar or
- * host acted on the group already). Undefined when the group has none.
+ * host acted on the group already). A canceled report stands for nothing.
+ * Undefined when the group has none.
  */
 export async function siteGroupReport(group: string, at = new Date()): Promise<{ reportId: bigint; submissionId: bigint; takenDown: boolean } | undefined> {
-	const candidates = siteGroupReports(await getDb(), group);
+	const candidates = siteGroupReports(await getDb(), group).filter((candidate) => candidate.status !== "canceled");
 	const chosen = candidates.find((candidate) => joinable(candidate, at, REPORT_JOIN_WINDOW_MS)) ?? candidates.findLast((candidate) => candidate.takenDown);
 	return chosen && { reportId: chosen.id, submissionId: chosen.submissionId!, takenDown: chosen.takenDown };
 }

@@ -1,0 +1,432 @@
+import { describe, expect, test } from "bun:test";
+import { and, eq } from "drizzle-orm";
+
+import { CampaignRepository } from "@/lib/campaign/repository";
+import { campaignIndicators, campaignMembers, campaignSiteFacts } from "@/lib/campaign/schema";
+import { enqueueCampaignSweep } from "@/lib/campaign/sweep";
+import { confirmedCase } from "@/lib/campaign/test_sites";
+import { submissionStatusLabel } from "@/components/SubmissionStatus";
+import { getDb } from "@/lib/db";
+import { SubmissionsEntity } from "@/lib/db/entities/submissions";
+import { generateId } from "@/lib/db/ids";
+import { useTemporaryDatabase } from "@/lib/db/test_helpers";
+import { submissionSeo } from "@/lib/seo/submission";
+import { submissionFilterOf } from "@/lib/submissions/filters";
+import { getReportsForSubmission } from "@/lib/submissions/abuse_details";
+import { routeTimeline } from "@/lib/submissions/report_view";
+import { getRetryableSubmission, SubmissionRetryError } from "@/lib/submissions/retry";
+import { seedTrylevoReports } from "@/lib/submissions/trylevo_reports.fixtures";
+import { decideSiblingVisit, type WebsiteCase } from "@/lib/website/visit_queue/collect";
+import { siteGroupReport } from "../persistence/reports";
+import { OperatorActionError } from "../approval/drafted_mail";
+import { openEscalationSteps, resolveEscalationStep } from "../escalation/manual";
+import { recordingSend } from "../host_move/report.fixtures";
+import { abuseCaseTag } from "../mail/correlation";
+import type { sendAbuseEmailRoute } from "../mail/send";
+import { getProviderSubmissionProvider } from "../providers";
+import type { DecisionAnswer } from "../providers/submission_contracts";
+import { AbuseRepository } from "../repository";
+import { abuseMailMessages, abuseProviderRoutes, abuseReports, jobs, type AbuseRouteStatus, type Job, type JobType } from "../schema";
+import { useTrackingTokenSecret } from "../security/test_helpers";
+import { AbuseWorker } from "../worker";
+import { RETRACTION_FAILED_EVENT, RETRACTION_MANUAL_EVENT, RETRACTION_SENT_EVENT, REPORT_RETRACTED_EVENT } from "./events";
+import { retractedSiteGroup } from "./guard";
+import { retractSubmission, type RetractionOutcome } from "./retract";
+
+useTemporaryDatabase();
+useTrackingTokenSecret();
+
+const CASE = 382288122546756522n;
+const REASON = "trylevo.app is operated by Levo itself: levo.app links to trylevo.app/register, and both share the dedicated IP 100.25.19.69.";
+const AT = new Date("2026-12-01T09:00:00.000Z");
+
+type Owner = { reportId: bigint; targetId: bigint };
+
+/** A route straight into the store, as the resolver leaves one that never reached its provider. */
+async function insertRoute(owner: Owner, key: string, status: AbuseRouteStatus, job?: { type: JobType; running?: boolean }): Promise<bigint> {
+	const db = await getDb();
+	const id = generateId();
+	db.insert(abuseProviderRoutes).values({
+		id, reportId: owner.reportId, targetId: owner.targetId, routeKey: `${key}:${id}`, providerRegistryKey: key, providerDisplayName: `${key} abuse`,
+		routeType: "email", verifiedEmail: `abuse@${key}.example`, resolverProvenance: {}, resolutionSnapshot: {}, status,
+	}).run();
+	if (job) {
+		db.insert(jobs).values({
+			id: generateId(), jobType: job.type, reportId: owner.reportId, routeId: id, payload: {},
+			status: job.running ? "running" : "queued", leaseOwner: job.running ? "other-worker" : null,
+			leaseExpiresAt: job.running ? new Date(Date.now() + 3_600_000) : null, nextAttemptAt: AT,
+		}).run();
+	}
+	return id;
+}
+
+/**
+ * Case 382288122546756522 with the trylevo reports: of the site's routes,
+ * Cloudflare (its abusereply@ channel), the host (a mail thread), NameSilo
+ * (no follow-up channel) and Netcraft (its issue report) were reached; of
+ * the payload host's, Eranet (a form that needs a screenshot), Cloudflare
+ * (an answer lost, no receipt) and Netcraft. Three of the site's routes
+ * never reached anyone: a mail still queued, a drafted mail, and a mail
+ * whose job is running right now.
+ */
+async function seedCase() {
+	await SubmissionsEntity.create({ id: CASE, kind: "website", data: { kind: "website", website: { url: "https://trylevo.app/" } }, dedupeKey: "website-trylevo.app", status: "reported", siteGroup: "trylevo.app" });
+	const { site, payloadHost } = await seedTrylevoReports(CASE);
+	const queued = await insertRoute(site, "queued-host", "queued", { type: "send_email" });
+	const drafted = await insertRoute(site, "drafted-cert", "awaiting_approval");
+	const busy = await insertRoute(site, "busy-host", "running", { type: "send_email", running: true });
+	await AbuseRepository.enqueueJob({ jobType: "escalate_target", reportId: site.reportId, payload: { targetId: site.targetId.toString() }, dedupeKey: `escalation:${site.targetId}` });
+	return { site, payloadHost, queued, drafted, busy };
+}
+
+/** Netcraft's issue report, recorded instead of posted; every other provider as registered. */
+function providers() {
+	const issues: DecisionAnswer[] = [];
+	const providerFor = ((key: string) => {
+		const provider = getProviderSubmissionProvider(key);
+		if (key !== "netcraft" || !provider) return provider;
+		return {
+			...provider,
+			noticeChannel: {
+				kind: "form" as const,
+				name: "Netcraft's issue report",
+				submit: async (answer: DecisionAnswer, markSending: () => Promise<void>) => {
+					await markSending();
+					issues.push(answer);
+				},
+			},
+		};
+	}) as typeof getProviderSubmissionProvider;
+	return { issues, providerFor };
+}
+
+const byProvider = (outcome: RetractionOutcome) => Object.fromEntries(outcome.routes.map((route) => [`${route.reportId === outcome.reports[0] ? "site" : "payload"}:${route.provider}`, route.action]));
+
+async function outboundMail() {
+	return (await getDb()).select().from(abuseMailMessages).where(eq(abuseMailMessages.direction, "outbound")).all();
+}
+
+async function eventsOfType(type: string) {
+	return AbuseRepository.listEventsOfType(type);
+}
+
+describe("retracting a false positive", () => {
+	test("a dry run says what it would do with every route and its message, and writes and sends nothing", async () => {
+		await seedCase();
+		const { issues, providerFor } = providers();
+		const sent = recordingSend();
+		const before = { mail: (await outboundMail()).length, events: (await getDb()).select().from(jobs).all().length };
+		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON, dryRun: true }, { send: sent.send, providerFor, now: () => AT });
+
+		expect(outcome.dryRun).toBeTrue();
+		expect(byProvider(outcome)).toEqual({
+			"site:Cloudflare Abuse": "would_send",
+			"site:Sollutium-NL - SOLLUTIUM EU Sp z.o.o., PL": "would_send",
+			"site:NameSilo Phishing Report": "manual_step",
+			"site:Netcraft": "would_send",
+			"site:queued-host abuse": "canceled",
+			"site:drafted-cert abuse": "canceled",
+			"site:busy-host abuse": "canceled",
+			"payload:Eranet Fraud & Phishing Report": "manual_step",
+			"payload:Cloudflare Abuse": "manual_step",
+			"payload:Netcraft": "would_send",
+		});
+		const cloudflare = outcome.routes.find((route) => route.provider === "Cloudflare Abuse" && route.action === "would_send")!;
+		expect(cloudflare.to).toBe("abusereply@cloudflare.com");
+		expect(cloudflare.subject).toBe(`[983629f3ca31bae5] [${abuseCaseTag(BigInt(outcome.reports[0]!))}] Retraction: false positive report for trylevo.app, please take no action`);
+		expect(cloudflare.text).toContain("Hello Cloudflare Trust & Safety,");
+		expect(cloudflare.text).toContain("Please disregard our earlier report about https://trylevo.app/");
+		expect(cloudflare.text).toContain("your reference 983629f3ca31bae5");
+		expect(cloudflare.text).toContain(`it was a false positive. trylevo.app belongs to the legitimate brand. ${REASON}`);
+		expect(cloudflare.text).toContain("If you have already suspended, blocked or flagged trylevo.app, please reinstate it.");
+		expect(cloudflare.text).toContain(`Case: https://phishing.support/submissions/${CASE}`);
+		const host = outcome.routes.find((route) => route.provider.startsWith("Sollutium"))!;
+		expect(host.to).toBe("abuse-ams@v-sys.org");
+		expect(host.subject).toStartWith("Re: [Phishing Support] [PS-");
+
+		expect(sent.sent).toHaveLength(0);
+		expect(issues).toHaveLength(0);
+		expect((await outboundMail()).length).toBe(before.mail);
+		expect((await getDb()).select().from(jobs).all().length).toBe(before.events);
+		expect((await SubmissionsEntity.get(CASE))!.status).toBe("reported");
+		expect((await SubmissionsEntity.get(CASE))!.verdictOverride).toBeNull();
+		expect((await AbuseRepository.listReportsForSubmission(CASE)).map((report) => report.status)).toEqual(["waiting_provider", "submitted"]);
+		expect(await eventsOfType(RETRACTION_MANUAL_EVENT)).toHaveLength(0);
+	});
+
+	test("cancels what was never sent, tells every provider the report reached through its own channel, and leaves the operator a step where none exists", async () => {
+		const { site, payloadHost, queued, drafted, busy } = await seedCase();
+		const { issues, providerFor } = providers();
+		const sent = recordingSend();
+		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON }, { send: sent.send, providerFor, now: () => AT });
+
+		expect(byProvider(outcome)).toEqual({
+			"site:Cloudflare Abuse": "retraction_sent",
+			"site:Sollutium-NL - SOLLUTIUM EU Sp z.o.o., PL": "retraction_sent",
+			"site:NameSilo Phishing Report": "manual_step",
+			"site:Netcraft": "retraction_sent",
+			"site:queued-host abuse": "canceled",
+			"site:drafted-cert abuse": "canceled",
+			"site:busy-host abuse": "in_flight",
+			"payload:Eranet Fraud & Phishing Report": "manual_step",
+			"payload:Cloudflare Abuse": "manual_step",
+			"payload:Netcraft": "retraction_sent",
+		});
+
+		// The case shows the operator's verdict.
+		const retracted = (await SubmissionsEntity.get(CASE))!;
+		expect(retracted.status).toBe("retracted");
+		expect(retracted.verdictOverride).toEqual({ verdict: "benign", reason: REASON, at: AT.toISOString() });
+
+		// Its reports are canceled, with the reason on record.
+		expect((await AbuseRepository.listReportsForSubmission(CASE)).map((report) => report.status)).toEqual(["canceled", "canceled"]);
+		expect((await eventsOfType(REPORT_RETRACTED_EVENT)).map((event) => event.data)).toEqual([
+			{ from: "waiting_provider", to: "canceled", reason: REASON },
+			{ from: "submitted", to: "canceled", reason: REASON },
+		]);
+
+		// Unsent routes are canceled; the one whose job runs right now is left for a later run.
+		const statusOf = async (id: bigint) => (await AbuseRepository.getRoute(id))!.status;
+		expect(await statusOf(queued)).toBe("canceled");
+		expect(await statusOf(drafted)).toBe("canceled");
+		expect(await statusOf(busy)).toBe("running");
+
+		// Waiting jobs that would act are dropped; those reading providers' answers stay.
+		const left = (await getDb()).select().from(jobs).where(eq(jobs.status, "queued")).all();
+		expect(left.map((job) => job.jobType).sort()).toEqual(["find_provider_receipt", "poll_provider_correspondence", "poll_provider_correspondence"]);
+
+		// The mail went to Cloudflare's channel by its receipt and into the host's own report thread.
+		expect(sent.sent.map((mail) => ({ to: mail.recipient, key: mail.correlationKey }))).toEqual([
+			{ to: "abusereply@cloudflare.com", key: expect.stringMatching(/^retraction:\d+$/) },
+			{ to: "abuse-ams@v-sys.org", key: expect.stringMatching(/^retraction:\d+$/) },
+		]);
+		expect(sent.sent[0]!.subject).toStartWith("[983629f3ca31bae5] [PS-");
+		expect(sent.sent[1]!.subject).toStartWith("Re: [Phishing Support] [PS-");
+		expect(sent.sent[1]!.body).toContain("Hello Sollutium-NL - SOLLUTIUM EU Sp z.o.o., PL Abuse Team,");
+
+		// Netcraft's issue report names every URL each of its submissions reported.
+		expect(issues.map((issue) => ({ receipt: issue.confirmationId, urls: issue.reportedUrls }))).toEqual([
+			{ receipt: "B7nnhdCJv4yA4vbQKULKY9Uyns6TakMs", urls: ["https://trylevo.app/"] },
+			{ receipt: "bBcsuHcDjgHGckx13NQPQQkvWGAyfzB6", urls: ["https://hostsync.pro/hgp03m/LNcf8Kpm6qWr"] },
+		]);
+		expect(await eventsOfType(RETRACTION_SENT_EVENT)).toHaveLength(4);
+
+		// Providers without a channel are steps for the operator, listed with the escalation steps despite the canceled report.
+		const steps = (await openEscalationSteps()).filter((step) => step.kind === "retraction");
+		expect(steps.map((step) => step.provider).sort()).toEqual(["Cloudflare Abuse", "Eranet Fraud & Phishing Report", "NameSilo Phishing Report"]);
+		expect(steps.every((step) => step.text?.includes("Please take no action on that report.") && step.caseHref === `/submissions/${CASE}`)).toBeTrue();
+		expect(steps.find((step) => step.provider === "NameSilo Phishing Report")!.contact).toBe("abuse@namesilo.com");
+		await resolveEscalationStep(BigInt(steps[0]!.eventId), "filed");
+		expect((await openEscalationSteps()).filter((step) => step.kind === "retraction")).toHaveLength(2);
+		await expect(resolveEscalationStep(BigInt(steps[0]!.eventId), "filed")).rejects.toBeInstanceOf(OperatorActionError);
+
+		// The case page shows each withdrawal on its route's timeline.
+		const [shown] = await getReportsForSubmission(CASE);
+		const cloudflareId = (await AbuseRepository.listRoutes(site.reportId)).find((item) => item.providerRegistryKey === "cloudflare")!.id;
+		const cloudflareView = shown!.routes.find((route) => route.id === cloudflareId)!;
+		expect(routeTimeline(cloudflareView, shown!.routes).flatMap((entry) => entry.kind === "message" && !entry.inbound ? [entry.title] : [])).toEqual(["We withdrew the report: false positive"]);
+		const canceledView = shown!.routes.find((route) => route.id === queued)!;
+		expect(canceledView.status).toBe("canceled");
+
+		// A route already canceled stays so; the site group no longer has a report a new host would be collected into.
+		expect(await siteGroupReport("trylevo.app")).toBeUndefined();
+		expect(site.reportId).not.toBe(payloadHost.reportId);
+	});
+
+	test("running it again sends nothing twice, keeps the first verdict, and retracts a route whose job has settled since", async () => {
+		const { busy } = await seedCase();
+		const { issues, providerFor } = providers();
+		const sent = recordingSend();
+		await retractSubmission({ submissionId: CASE, reason: REASON }, { send: sent.send, providerFor, now: () => AT });
+		// The running job delivered its mail meanwhile.
+		const db = await getDb();
+		db.update(jobs).set({ status: "completed", leaseOwner: null, leaseExpiresAt: null }).where(eq(jobs.routeId, busy)).run();
+		db.update(abuseProviderRoutes).set({ status: "awaiting_provider_reply" }).where(eq(abuseProviderRoutes.id, busy)).run();
+		await AbuseRepository.appendEvent({ reportId: (await AbuseRepository.getRoute(busy))!.reportId, routeId: busy, eventType: "route.status_changed", data: { from: "running", to: "awaiting_provider_reply" } });
+
+		const again = await retractSubmission({ submissionId: CASE, reason: "A different reason." }, { send: sent.send, providerFor, now: () => new Date("2026-12-02T09:00:00.000Z") });
+		expect(byProvider(again)).toEqual({
+			"site:Cloudflare Abuse": "already_retracted",
+			"site:Sollutium-NL - SOLLUTIUM EU Sp z.o.o., PL": "already_retracted",
+			"site:NameSilo Phishing Report": "manual_step",
+			"site:Netcraft": "already_retracted",
+			"site:queued-host abuse": "canceled",
+			"site:drafted-cert abuse": "canceled",
+			// Delivered without a report mail of its own on record: no thread to answer in, a step for the operator.
+			"site:busy-host abuse": "manual_step",
+			"payload:Eranet Fraud & Phishing Report": "manual_step",
+			"payload:Cloudflare Abuse": "manual_step",
+			"payload:Netcraft": "already_retracted",
+		});
+		expect(again.verdict).toEqual({ verdict: "benign", reason: REASON, at: AT.toISOString() });
+		expect((await SubmissionsEntity.get(CASE))!.verdictOverride!.reason).toBe(REASON);
+		expect(sent.sent).toHaveLength(2);
+		expect(issues).toHaveLength(2);
+		expect(await eventsOfType(RETRACTION_SENT_EVENT)).toHaveLength(4);
+		// One step per route, however often it runs.
+		expect((await eventsOfType(RETRACTION_MANUAL_EVENT)).map((event) => event.routeId).sort()).toEqual([...new Set((await eventsOfType(RETRACTION_MANUAL_EVENT)).map((event) => event.routeId))].sort());
+		expect(await eventsOfType(RETRACTION_MANUAL_EVENT)).toHaveLength(4);
+		expect((await eventsOfType(REPORT_RETRACTED_EVENT))).toHaveLength(2);
+	});
+
+	test("a failed send is recorded, the other routes still go, and the next run sends it", async () => {
+		await seedCase();
+		const { issues, providerFor } = providers();
+		const ok = recordingSend();
+		const refusing = recordingSend({ refuse: "550 5.1.1 mailbox unavailable" });
+		let refuse = true;
+		const send = ((params) => (refuse && params.recipient === "abuse-ams@v-sys.org" ? refusing.send : ok.send)(params)) as typeof sendAbuseEmailRoute;
+
+		const first = await retractSubmission({ submissionId: CASE, reason: REASON }, { send, providerFor, now: () => AT });
+		const failed = first.routes.find((route) => route.action === "failed")!;
+		expect(failed.provider).toStartWith("Sollutium");
+		expect(failed.error).toContain("550 5.1.1 mailbox unavailable");
+		expect(first.routes.filter((route) => route.action === "retraction_sent")).toHaveLength(3);
+		expect(ok.sent.map((mail) => mail.recipient)).toEqual(["abusereply@cloudflare.com"]);
+		expect(issues).toHaveLength(2);
+		expect((await eventsOfType(RETRACTION_FAILED_EVENT)).map((event) => [event.routeId?.toString(), String((event.data as { error: string }).error)])).toEqual([[failed.routeId, expect.stringContaining("550 5.1.1")]]);
+
+		refuse = false;
+		const second = await retractSubmission({ submissionId: CASE, reason: REASON }, { send, providerFor, now: () => AT });
+		expect(second.routes.find((route) => route.routeId === failed.routeId)!.action).toBe("retraction_sent");
+		expect(second.routes.filter((route) => route.action === "retraction_sent")).toHaveLength(1);
+		expect(ok.sent.map((mail) => mail.recipient)).toEqual(["abusereply@cloudflare.com", "abuse-ams@v-sys.org"]);
+		expect(refusing.sent).toHaveLength(1);
+	});
+
+	test("the worker drops every job that would act for the retracted case, whenever it was queued, and keeps reading providers' answers", async () => {
+		const { site } = await seedCase();
+		const { providerFor } = providers();
+		await retractSubmission({ submissionId: CASE, reason: REASON }, { send: recordingSend().send, providerFor, now: () => AT });
+		const cloudflare = (await AbuseRepository.listRoutes(site.reportId)).find((route) => route.providerRegistryKey === "cloudflare")!;
+		const later: Array<Parameters<typeof AbuseRepository.enqueueJob>[0]> = [
+			{ jobType: "escalate_target", payload: { targetId: site.targetId.toString() }, dedupeKey: "later-escalation" },
+			{ jobType: "check_site_liveness", payload: { targetId: site.targetId.toString() }, dedupeKey: "later-liveness" },
+			{ jobType: "follow_up_provider_decision", reportId: site.reportId, routeId: cloudflare.id, payload: { state: "denied" }, dedupeKey: "later-follow-up" },
+			{ jobType: "visit_website", payload: { submissionId: CASE.toString(), trigger: "automatic" }, dedupeKey: "later-visit" },
+			{ jobType: "link_campaign", reportId: site.reportId, payload: { submissionId: CASE.toString() }, dedupeKey: "later-link" },
+		];
+		for (const job of later) await AbuseRepository.enqueueJob(job);
+		const ran: Job[] = [];
+		const worker = new AbuseWorker({ owner: "retraction-test", processJob: async (job) => { ran.push(job); } });
+		while (await worker.processOne()) { /* drain every due job */ }
+
+		const settled = (await getDb()).select().from(jobs).all();
+		for (const key of later.map((job) => job.dedupeKey)) expect(settled.find((job) => job.dedupeKey === key)!.status).toBe("completed");
+		expect(ran.map((job) => job.jobType).sort()).toEqual(["find_provider_receipt", "poll_provider_correspondence", "poll_provider_correspondence"]);
+		// A job of a report says why on the report's trail; a target's or a case's job has none.
+		const skipped = await eventsOfType("job.skipped");
+		expect(skipped.map((event) => [event.jobId !== null, (event.data as { reason: string }).reason])).toEqual([[true, "report_canceled"], [true, "report_canceled"]]);
+	});
+
+	test("nothing reports a host of the group again: its new hosts are visited, never collected into the withdrawn report, and never reported", async () => {
+		await seedCase();
+		await retractSubmission({ submissionId: CASE, reason: REASON }, { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT });
+		expect(await retractedSiteGroup("https://www.trylevo.app/login")).toEqual({ submissionId: CASE, siteGroup: "trylevo.app", reason: REASON });
+		expect(await retractedSiteGroup("https://levo-mac.com/")).toBeUndefined();
+		expect(await retractedSiteGroup("not a url")).toBeUndefined();
+
+		const sibling = 382288122546756999n;
+		await SubmissionsEntity.create({ id: sibling, kind: "website", data: { kind: "website", website: { url: "https://www.trylevo.app/" } }, dedupeKey: "website-www.trylevo.app", status: "queued", siteGroup: "trylevo.app" });
+		expect(await decideSiblingVisit((await SubmissionsEntity.get(sibling)) as WebsiteCase)).toEqual({ kind: "visit" });
+		// The retracted case itself is never analyzed again.
+		await expect(getRetryableSubmission(CASE, "website")).rejects.toBeInstanceOf(SubmissionRetryError);
+	});
+
+	test("hosts collected into its report fall with it", async () => {
+		const { site } = await seedCase();
+		const collected = 382288122546757000n;
+		await SubmissionsEntity.create({ id: collected, kind: "website", data: { kind: "website", website: { url: "https://app.trylevo.app/", collected: { reason: "sibling_reported", siteGroup: "trylevo.app", reportId: site.reportId.toString(), intoSubmissionId: CASE.toString(), at: AT.toISOString() } } }, dedupeKey: "website-app.trylevo.app", status: "collected", siteGroup: "trylevo.app" });
+		const { collectCaseIntoReport } = await import("../persistence/reports");
+		await collectCaseIntoReport(site.reportId, collected, "https://app.trylevo.app/");
+		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON }, { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT });
+		expect(outcome.cases).toEqual([CASE.toString(), collected.toString()]);
+		expect((await SubmissionsEntity.get(collected))!.status).toBe("retracted");
+		expect((await SubmissionsEntity.get(collected))!.verdictOverride!.reason).toBe(REASON);
+	});
+
+	test("refuses a case being analyzed, an unknown case, and a retraction without a reason", async () => {
+		await SubmissionsEntity.create({ id: 7n, kind: "website", data: { kind: "website", website: { url: "https://busy.example/" } }, dedupeKey: "website-busy", status: "running" });
+		await SubmissionsEntity.create({ id: 8n, kind: "website", data: { kind: "website", website: { url: "https://done.example/" } }, dedupeKey: "website-done", status: "reported" });
+		await expect(retractSubmission({ submissionId: 7n, reason: REASON })).rejects.toThrow("retract it once its analysis has finished");
+		await expect(retractSubmission({ submissionId: 9n, reason: REASON })).rejects.toThrow("does not exist");
+		await expect(retractSubmission({ submissionId: 8n, reason: "   " })).rejects.toBeInstanceOf(OperatorActionError);
+		await expect(retractSubmission({ submissionId: 8n, reason: "x".repeat(2_001) })).rejects.toThrow("keep it under 2000");
+		expect((await SubmissionsEntity.get(8n))!.status).toBe("reported");
+		// A case that filed nothing yet is retracted all the same.
+		const outcome = await retractSubmission({ submissionId: 8n, reason: REASON });
+		expect(outcome.routes).toEqual([]);
+		expect((await SubmissionsEntity.get(8n))!.status).toBe("retracted");
+	});
+});
+
+describe("a retracted case's campaigns", () => {
+	const collector = (value: string) => ({ kind: "operator_server" as const, value, links: true, evidence: {} });
+
+	test("it leaves its campaign, sites linked only through it part, and no rebuild or link brings it back", async () => {
+		const [retracted] = await confirmedCase(101n, { url: "https://dialogpay-test.net/register" });
+		const [viaCollector] = await confirmedCase(102n, { url: "https://first-kit-test.com/" });
+		const [viaPayment] = await confirmedCase(103n, { url: "https://second-kit-test.com/" });
+		await CampaignRepository.recordIndicators(retracted!, [collector("collector:dialog-pay-test.com"), collector("payment:acct-1")]);
+		await CampaignRepository.recordIndicators(viaCollector!, [collector("collector:dialog-pay-test.com")]);
+		const campaign = (await CampaignRepository.recordIndicators(viaPayment!, [collector("payment:acct-1")]))!;
+		await CampaignRepository.saveSiteFacts(retracted!, { language: "en", thumbnailArtifactId: null, blankCapture: false });
+		expect(await CampaignRepository.memberCount(campaign)).toBe(3);
+
+		const outcome = await retractSubmission({ submissionId: 101n, reason: "dialogpay-test.net is the real DialogPay's registration site." });
+		expect(outcome.campaigns).toEqual([campaign.toString()]);
+		const db = await getDb();
+		expect(db.select().from(campaignMembers).where(eq(campaignMembers.submissionId, 101n)).all()).toEqual([]);
+		expect(db.select().from(campaignIndicators).where(eq(campaignIndicators.submissionId, 101n)).all()).toEqual([]);
+		expect(db.select().from(campaignSiteFacts).where(eq(campaignSiteFacts.submissionId, 101n)).all()).toEqual([]);
+		const collectorCampaign = await CampaignRepository.campaignForMember(viaCollector!);
+		const paymentCampaign = await CampaignRepository.campaignForMember(viaPayment!);
+		expect(collectorCampaign).toBeDefined();
+		expect(paymentCampaign).toBeDefined();
+		expect(collectorCampaign).not.toBe(paymentCampaign);
+		// One of the two keeps the id its referrals were filed under.
+		expect([collectorCampaign, paymentCampaign]).toContain(campaign);
+		expect((await db.select().from(jobs).where(and(eq(jobs.jobType, "describe_campaign"), eq(jobs.dedupeKey, `campaign-describe:${campaign}`))).all())).toHaveLength(1);
+
+		// A rebuild links every confirmed site but the retracted one.
+		await enqueueCampaignSweep("after-retraction");
+		const linked = db.select().from(jobs).where(eq(jobs.jobType, "link_campaign")).all().map((job) => job.payload?.submissionId);
+		expect(linked).not.toContain("101");
+		expect(linked.sort()).toEqual(["102", "103"]);
+		// A link that slipped through records its indicators, which link nothing and make it no member.
+		await CampaignRepository.recordIndicators(retracted!, [collector("collector:dialog-pay-test.com"), collector("payment:acct-1")]);
+		expect(await CampaignRepository.campaignForMember(retracted!)).toBeUndefined();
+		expect(await CampaignRepository.campaignForMember(viaCollector!)).toBe(collectorCampaign);
+		expect(await CampaignRepository.campaignForMember(viaPayment!)).toBe(paymentCampaign);
+	});
+});
+
+describe("how a retracted case is shown", () => {
+	test("its page, card and list say it was retracted and why, and search engines are kept away", async () => {
+		await seedCase();
+		await retractSubmission({ submissionId: CASE, reason: REASON }, { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT });
+		const retracted = (await SubmissionsEntity.get(CASE))!;
+		const seo = submissionSeo(retracted);
+		expect(seo).toEqual({
+			subject: "trylevo.app",
+			verdict: "Report retracted: legitimate",
+			tone: "safe",
+			title: "trylevo.app – Report retracted: legitimate",
+			description: expect.stringMatching(/^trylevo\.app was wrongly reported as a phishing site; we withdrew every report about it\. trylevo\.app is operated by Levo itself/),
+			indexable: false,
+		});
+		expect(seo.title).not.toContain("scam");
+		expect(seo.description.length).toBeLessThanOrEqual(160);
+		expect(submissionStatusLabel(retracted.status, "phishing")).toBe("False positive");
+		expect(submissionFilterOf("retracted")).toBe("no_threat");
+
+		expect((await SubmissionsEntity.listSitemapEntries(100)).map((entry) => entry.id)).not.toContain(CASE);
+		const tiles = await SubmissionsEntity.listTiles({ limit: 10, statuses: ["invalid", "retracted"] });
+		expect(tiles.map((tile) => [tile.id, tile.status])).toEqual([[CASE, "retracted"]]);
+		expect(await SubmissionsEntity.listTiles({ limit: 10, statuses: ["reported", "collected"] })).toEqual([]);
+		// The public report list no longer lists its withdrawn reports.
+		const { loadReportSummaries } = await import("@/lib/provider_stats/repository");
+		expect((await loadReportSummaries()).map((summary) => summary.submissionId)).not.toContain(CASE);
+		expect((await getDb()).select().from(abuseReports).where(eq(abuseReports.submissionId, CASE)).all()).toHaveLength(2);
+	});
+});

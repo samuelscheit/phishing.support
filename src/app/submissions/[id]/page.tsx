@@ -26,7 +26,7 @@ export async function generateMetadata({ params }: { params: Promise<{ id: strin
 		};
 	}
 
-	const { title, description } = submissionSeo(submission);
+	const { title, description, indexable } = submissionSeo(submission);
 	const path = `/submissions/${submission.id.toString()}`;
 	return {
 		title,
@@ -34,7 +34,7 @@ export async function generateMetadata({ params }: { params: Promise<{ id: strin
 		alternates: { canonical: path },
 		openGraph: { type: "article", url: path, title, description, publishedTime: submission.createdAt.toISOString() },
 		// The page shows the phishing URLs it analyzed as text; it links to none of them.
-		robots: { index: true, follow: true },
+		robots: indexable ? { index: true, follow: true } : { index: false, follow: false },
 	};
 }
 

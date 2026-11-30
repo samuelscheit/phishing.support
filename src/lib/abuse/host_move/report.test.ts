@@ -218,10 +218,10 @@ describe("other moves", () => {
 		const providerFor = ((key: string) => key !== "eranet" ? getProviderSubmissionProvider(key) : {
 			...eranet,
 			fetchCorrespondence: async () => ({ messages: [], final: false }),
-			decisionFollowUp: { ...eranet.decisionFollowUp!, channel: { ...eranet.decisionFollowUp!.channel as Extract<NonNullable<typeof eranet.decisionFollowUp>["channel"], { kind: "form" }>, submit: async (answer, markSending) => {
+			noticeChannel: { ...eranet.noticeChannel as Extract<NonNullable<typeof eranet.noticeChannel>, { kind: "form" }>, submit: async (answer, markSending) => {
 				await markSending();
 				filed.push({ confirmationId: answer.confirmationId, body: answer.body, attachments: answer.attachments.map((file) => file.filename) });
-			} } },
+			} },
 		}) as typeof getProviderSubmissionProvider;
 		const [action] = await jobsOfType("report_host_move");
 		await reportHostMove({ reportId, key: String(action!.payload!.key) }, { resolveIp: resolving("abuse-ams@v-sys.org", 43641).resolveIp, send: recordingSend().send, providerFor });

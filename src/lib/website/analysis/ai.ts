@@ -6,6 +6,7 @@ import { closeVisitControl, type VisitControl } from "../../site_visit/control";
 import { started } from "../../util/async";
 import { errorText } from "../../util/error_text";
 import { SubmissionsEntity } from "../../db/entities/submissions";
+import { retractedSiteGroup } from "../../abuse/retraction/guard";
 import { ArtifactsEntity } from "../../db/entities/artifacts";
 import { getInfo } from "../info/info";
 import { runStreamedAnalysisRun } from "../../analysis/run";
@@ -341,9 +342,10 @@ type WalkedRoute = {
 /**
  * Report what one route found: each reportable site, deduplicated across
  * cases (and across this case's own routes: a site another route already
- * reported is that report), and each business of its deceptive funnel.
- * `filed` is false when nothing was reported or joined: every business of
- * its funnel was left out.
+ * reported is that report), and each business of its deceptive funnel. A
+ * site whose group an operator found legitimate (a retracted case's) is left
+ * out. `filed` is false when nothing was reported or joined: every site and
+ * every business of its funnel was left out.
  */
 async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint; reporter: ReporterMetadata; headline: boolean; dependencies: WebsiteAnalysisDependencies }): Promise<{ outcomes: string[]; filed: boolean }> {
 	const { submissionId, reporter, dependencies } = context;
@@ -359,6 +361,11 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 	for (const [position, site] of walked.confirmed.entries()) {
 		const finding = reportableFinding(site.classification);
 		const reportUrls = websiteReportUrls(chain, site.capturedHop);
+		const retracted = await retractedSiteGroup(site.capturedHop.url);
+		if (retracted) {
+			outcomes.push(`Not reported: ${site.capturedHop.url} belongs to ${retracted.siteGroup}, which we found legitimate after an earlier report (case ${retracted.submissionId.toString()}, retracted as a false positive). ${retracted.reason}`.trim());
+			continue;
+		}
 		const accessGate = await reportAccessGate(chain, site.capturedHop.url, site.archive.userAgent, dependencies.bareVisit);
 		// Kept with the case for answers to providers: the gate of the page its verdict rests on.
 		if (accessGate && context.headline && position === 0) await SubmissionsEntity.setWebsiteField(submissionId, "accessGate", accessGate);

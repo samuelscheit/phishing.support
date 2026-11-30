@@ -20,7 +20,7 @@ export async function checkCaseAvailability(
 	if (report.status === "canceled") return { available: false, reason: "report_canceled" };
 	if (report.submissionId !== null) {
 		const submission = await SubmissionsEntity.get(report.submissionId);
-		if (!submission || submission.status === "invalid" || submission.status === "failed") {
+		if (!submission || submission.status === "invalid" || submission.status === "failed" || submission.status === "retracted") {
 			return { available: false, reason: "submission_missing" };
 		}
 	}

@@ -321,6 +321,11 @@ export async function completeJob(jobId: bigint, owner: string): Promise<void> {
 	await settleOwnedJob(jobId, owner, () => ({ status: "completed", unknownExternalState: false }), () => ({ eventType: "job.completed" }));
 }
 
+/** Settle a claimed job without running it: the work it stood for was withdrawn (`reason`). */
+export async function skipJob(jobId: bigint, owner: string, reason: string): Promise<void> {
+	await settleOwnedJob(jobId, owner, () => ({ status: "completed", unknownExternalState: false }), () => ({ eventType: "job.skipped", data: { reason } }));
+}
+
 type RequeueParams = { jobId: bigint; owner: string; error: string; afterMs: number };
 
 /** Queue a failed job again; its failure spends one of its attempts. */

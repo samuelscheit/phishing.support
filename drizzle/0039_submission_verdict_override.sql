@@ -1,0 +1,1 @@
+ALTER TABLE `submissions` ADD `verdict_override` text;

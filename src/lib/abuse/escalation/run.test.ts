@@ -117,9 +117,9 @@ describe("escalating a report nobody acts on", () => {
 		await resolveEscalationStep(BigInt(open[0]!.eventId), "filed");
 		await expect(resolveEscalationStep(BigInt(open[0]!.eventId), "dismissed")).rejects.toThrow("settled already");
 		expect((await openEscalationSteps()).filter((step) => step.reportId === reportId.toString()).map((step) => step.kind)).toEqual(["decision"]);
-		// Only an escalation step can be settled this way.
+		// Only a step waiting for the operator can be settled this way.
 		const followUp = (await AbuseRepository.listEvents(reportId)).find((event) => event.eventType === ESCALATION_EVENT && (event.data as { step: string }).step === "follow_up")!;
-		await expect(resolveEscalationStep(followUp.id, "filed")).rejects.toThrow("not an escalation step waiting for you");
+		await expect(resolveEscalationStep(followUp.id, "filed")).rejects.toThrow("not a step waiting for you");
 	});
 
 	test("a site taken down holds the ladder; a page that cannot be confirmed is looked at again a day later", async () => {

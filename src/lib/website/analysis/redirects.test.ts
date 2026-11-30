@@ -31,6 +31,7 @@ import { readInvestigationJobPayload } from "../../investigation/payload";
 import { runJoinedCaseInvestigation } from "../../investigation/run";
 import { AbuseWorker } from "../../abuse/worker";
 import { useTrackingTokenSecret } from "../../abuse/security/test_helpers";
+import { retractSubmission } from "../../abuse/retraction/retract";
 
 useTemporaryDatabase();
 useTrackingTokenSecret();
@@ -453,6 +454,28 @@ describe("one report per site across cases", () => {
 		await reachKit(third, lure(3));
 		expect((await AbuseRepository.getReportForSubmission(third))?.id).not.toBe(secondReport!.id);
 		expect(await AbuseRepository.listJoinedReportsForSubmission(third)).toEqual([]);
+	});
+
+	test("a site an operator retracted as a false positive is never reported again, from any link or host of its group", async () => {
+		const first = await websiteSubmission(40n, lure(1));
+		await reachKit(first, lure(1));
+		expect((await SubmissionsEntity.get(first))!.status).toBe("reported");
+		await retractSubmission({ submissionId: first, reason: "kit.example.net is the bank's own login." });
+
+		// Another lure reaches the same page; another host of its domain shows the same login.
+		const second = await websiteSubmission(41n, lure(2));
+		await reachKit(second, lure(2));
+		const sibling = await websiteSubmission(42n, "https://www.kit.example.net/login");
+		await analyzeWebsite({ submissionId: sibling, url: "https://www.kit.example.net/login" }, dependencies(archiveOf([hop(0, "https://www.kit.example.net/login", 200)])));
+
+		for (const id of [second, sibling]) {
+			const submission = (await SubmissionsEntity.get(id))!;
+			expect(submission.status).toBe("invalid");
+			expect(submission.info).toContain(`belongs to example.net, which we found legitimate after an earlier report (case ${first}, retracted as a false positive). kit.example.net is the bank's own login.`);
+			expect(submission.info).toEndWith("No report was created.");
+			expect(await AbuseRepository.listReportsForSubmission(id)).toEqual([]);
+			expect(await AbuseRepository.listJoinedReportsForSubmission(id)).toEqual([]);
+		}
 	});
 
 	test("a report an operator must still decide on, or whose site our checks found taken down, is not joined", async () => {
