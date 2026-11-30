@@ -83,7 +83,7 @@ export async function openEscalationSteps(): Promise<OpenEscalationStep[]> {
 			reportId: report.id.toString(),
 			target: target?.normalizedTarget ?? "",
 			at: event.createdAt.toISOString(),
-			caseHref: reportHref({ reportId: report.id, submissionId: report.submissionId }),
+			caseHref: reportHref(report),
 			...step,
 		});
 	}
@@ -126,7 +126,7 @@ export async function upcomingEscalationSteps(now = new Date()): Promise<Upcomin
 			...(step.heldUntil ? { heldUntil: step.heldUntil.toISOString() } : {}),
 			target: step.target,
 			...(provider ? { provider } : {}),
-			caseHref: reportHref({ reportId: report.id, submissionId: report.submissionId }),
+			caseHref: reportHref(report),
 		}));
 	});
 	return upcoming.sort((a, b) => a.at.localeCompare(b.at));

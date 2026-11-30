@@ -120,6 +120,9 @@ export function laneFilter(lane: JobLane, slots = 1): JobClaimFilter {
 /** Jobs that may cross an external provider side-effect boundary. */
 export const isExternalJob = (job: Job): boolean => JOB_POLICY[job.jobType].lane === "external";
 
+/** Jobs that only read what providers say (`JobPolicy.passive`): they keep running for a canceled report. */
+export const PASSIVE_JOB_TYPES = (Object.keys(JOB_POLICY) as JobType[]).filter((type) => JOB_POLICY[type].passive);
+
 export type LaneTimeouts = { control: number; external: number; sweep: number; liveness: number };
 
 /** The execution deadline of a job: its lane's, but never below its own minimum. */

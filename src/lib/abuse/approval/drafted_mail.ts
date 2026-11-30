@@ -87,7 +87,7 @@ export async function listDraftedMails(): Promise<DraftedMailView[]> {
 		const kind = isEscalation ? snapshot.escalationKind as string : typeof snapshot.referralMailKind === "string" ? snapshot.referralMailKind : "mail";
 		const context = report.campaignId
 			? { href: `/operator/campaigns/${report.campaignId.toString()}`, label: "campaign" as const }
-			: { href: reportHref({ reportId: report.id, submissionId: report.submissionId }), label: "case" as const };
+			: { href: reportHref(report), label: "case" as const };
 		views.push({
 			routeId: route.id.toString(),
 			kind,

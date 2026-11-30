@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import type { UpcomingEscalationStep } from "@/lib/abuse/escalation/manual";
-import { groupUpcomingSteps, upcomingWindow } from "@/lib/abuse/escalation/step_groups";
+import { groupUpcomingSteps, groupWindow, upcomingStepId, upcomingWindow } from "@/lib/abuse/escalation/step_groups";
 import { cn } from "@/lib/util/cn";
 import { formatUtcDateTime } from "@/lib/util/date_time";
 import { ErrorLine, useOperatorAction } from "../DraftedMail";
@@ -32,8 +32,6 @@ function what(step: UpcomingEscalationStep): string {
 	}
 }
 
-const stepId = (step: UpcomingEscalationStep) => `${step.targetId}:${step.key}`;
-
 function StepTime({ step, now }: { step: UpcomingEscalationStep; now: string }) {
 	return (
 		<span title={formatUtcDateTime(step.at)} className={cn("inline-flex items-center gap-1 text-xs tabular-nums", step.due ? "text-amber-700" : "text-muted-foreground")}>
@@ -43,14 +41,20 @@ function StepTime({ step, now }: { step: UpcomingEscalationStep; now: string }) 
 	);
 }
 
-/** Send now and Skip for one step or a whole group: each step is taken or refused on its own (`operatorBatch`). */
-function StepActions({ steps, action, scope }: { steps: UpcomingEscalationStep[]; action: ReturnType<typeof useOperatorAction>; scope?: string }) {
-	const body = (kind: "send_now" | "skip") => ({ action: kind, steps: steps.map((step) => ({ targetId: step.targetId, step: step.key })) });
+/**
+ * Send now and Skip for one step or a whole group: each step is taken or
+ * refused on its own (`operatorBatch`). Send now takes only the steps not
+ * due yet: a due one goes out with its escalation's next run already, as the
+ * backend says when asked.
+ */
+function StepActions({ steps, action, grouped = false }: { steps: UpcomingEscalationStep[]; action: ReturnType<typeof useOperatorAction>; grouped?: boolean }) {
+	const pending = steps.filter((step) => !step.due);
+	const post = (kind: "send_now" | "skip", chosen: UpcomingEscalationStep[]) => action.run("/api/operator/escalation-plan", { action: kind, steps: chosen.map((step) => ({ targetId: step.targetId, step: step.key })) });
+	const count = (chosen: UpcomingEscalationStep[]) => (grouped && chosen.length > 0 ? ` (${chosen.length})` : "");
 	return (
 		<span className="flex gap-2">
-			{/* Due: it goes out with the escalation's next run already, as the backend says when asked. */}
-			<Button size="sm" variant="outline" disabled={action.busy || steps.every((step) => step.due)} onClick={() => action.run("/api/operator/escalation-plan", body("send_now"))}><Send />Send now{scope}</Button>
-			<Button size="sm" variant="ghost" disabled={action.busy} onClick={() => action.run("/api/operator/escalation-plan", body("skip"))}><SkipForward />Skip{scope}</Button>
+			<Button size="sm" variant="outline" disabled={action.busy || pending.length === 0} onClick={() => post("send_now", pending)}><Send />Send now{count(pending)}</Button>
+			<Button size="sm" variant="ghost" disabled={action.busy} onClick={() => post("skip", steps)}><SkipForward />Skip{count(steps)}</Button>
 		</span>
 	);
 }
@@ -87,7 +91,7 @@ function StepRow({ step, now }: { step: UpcomingEscalationStep; now: string }) {
 	);
 }
 
-/** A site's row inside a group: the kind, recipient and window are the group's. */
+/** A site's row inside a group: the kind and recipient are the group's; its own time, as the group spans a day. */
 function GroupMember({ step, now, refusal }: { step: UpcomingEscalationStep; now: string; refusal?: string }) {
 	const action = useOperatorAction();
 	return (
@@ -101,7 +105,7 @@ function GroupMember({ step, now, refusal }: { step: UpcomingEscalationStep; now
 				<ErrorLine error={action.error ?? refusal} />
 			</div>
 			<div className="flex shrink-0 flex-wrap items-center gap-2 sm:justify-end">
-				{step.advanced || step.heldUntil ? <StepTime step={step} now={now} /> : null}
+				<StepTime step={step} now={now} />
 				<StepActions steps={[step]} action={action} />
 			</div>
 		</li>
@@ -109,9 +113,9 @@ function GroupMember({ step, now, refusal }: { step: UpcomingEscalationStep; now
 }
 
 /**
- * Steps of one kind to one recipient in one window, as one row: the
+ * Steps of one kind to one recipient on one day (or due), as one row: the
  * follow-ups of many sites at one registrar's mailbox. Send now and Skip act
- * on all of them; the row opens to each site, its case and its own actions.
+ * on all of them (Send now on those not due yet); the row opens to each site, its case and its own actions.
  */
 function GroupRow({ steps, now }: { steps: UpcomingEscalationStep[]; now: string }) {
 	const action = useOperatorAction();
@@ -133,14 +137,17 @@ function GroupRow({ steps, now }: { steps: UpcomingEscalationStep[]; now: string
 					</span>
 				</button>
 				<div className="flex shrink-0 flex-wrap items-center gap-2 pl-6 sm:justify-end sm:pl-0">
-					<StepTime step={{ ...first, advanced: false }} now={now} />
-					<StepActions steps={steps} action={action} scope={` (${steps.length})`} />
+					<span title={`${formatUtcDateTime(first.at)} – ${formatUtcDateTime(steps.at(-1)!.at)}`} className={cn("inline-flex items-center gap-1 text-xs tabular-nums", first.due ? "text-amber-700" : "text-muted-foreground")}>
+						<Clock className="h-3 w-3" aria-hidden />
+						{groupWindow(steps, now)}
+					</span>
+					<StepActions steps={steps} action={action} grouped />
 				</div>
 			</div>
 			{action.error ? <div className="px-4 pb-2 pl-10"><ErrorLine error={action.error} /></div> : null}
 			{expanded ? (
 				<ul className="divide-y border-t bg-muted/30">
-					{steps.map((step) => <GroupMember key={stepId(step)} step={step} now={now} refusal={action.failures.get(stepId(step))} />)}
+					{steps.map((step) => <GroupMember key={upcomingStepId(step)} step={step} now={now} refusal={action.failures.get(upcomingStepId(step))} />)}
 				</ul>
 			) : null}
 		</li>
@@ -149,13 +156,13 @@ function GroupRow({ steps, now }: { steps: UpcomingEscalationStep[]; now: string
 
 /**
  * The next escalation step of every route and site still on a ladder,
- * soonest first, the steps of one kind to one recipient in one window
- * grouped (`groupUpcomingSteps`). Send now takes them right away (after the
+ * soonest first, the steps of one kind to one recipient on one day grouped
+ * (`groupUpcomingSteps`). Send now takes them right away (after the
  * check that the site still serves the reported content); Skip leaves them
  * out and moves on.
  */
 export function UpcomingSteps({ steps, now }: { steps: UpcomingEscalationStep[]; now: string }) {
-	const groups = groupUpcomingSteps(steps, now);
+	const groups = groupUpcomingSteps(steps);
 	return (
 		<section className="space-y-3">
 			<div className="space-y-1">

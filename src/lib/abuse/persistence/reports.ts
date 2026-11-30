@@ -16,6 +16,7 @@ import {
 	type AbuseProviderRoute,
 	type AbuseReport,
 	type AbuseReportStatus,
+	type AbuseTargetType,
 } from "../schema";
 import { AbuseInputError, createIdempotentTrackingToken, createTrackingToken, hashTrackingToken } from "../security/security";
 import { listArtifacts } from "./artifacts";
@@ -24,7 +25,7 @@ import { insertArtifact, now, recordEvent } from "./shared";
 import { RetractedSiteError, retractedSiteGroupIn, targetSiteGroup } from "./retraction";
 import { stableJson } from "../../util/hash";
 import { siteChecks, TAKEN_DOWN_STATES } from "../../liveness/schema";
-import { websiteSite } from "../../website/info/site";
+import { hasPathTenants, websiteSite } from "../../website/info/site";
 import { DAY_MS } from "../../util/date_time";
 
 function selectExistingIdempotentReport(tx: Transaction, idempotencyKey: string) {
@@ -153,31 +154,70 @@ function joinable(candidate: SubjectReport, at: Date, windowMs: number): boolean
 	return standing(candidate, at, windowMs, UNJOINABLE_REPORT_STATUSES);
 }
 
-/** A report that already names a target, as a report without a case would duplicate it. */
-export type OpenTargetReport = { target: string; reportId: bigint; submissionId: bigint | null; status: AbuseReportStatus; createdAt: Date };
+/**
+ * The site group a target is compared by when a report without a case would
+ * duplicate another (`targetSiteGroup`): kit.pages.dev and other.pages.dev
+ * apart, two forms of docs.google.com apart, two pages of one registrable
+ * domain together. None for a mailbox, an account or a campaign, and none
+ * for a host whose tenants are paths (docs.google.com, sites.google.com)
+ * named without a URL: which tenant it means is unknown.
+ */
+export function targetDedupeGroup(target: { targetType: AbuseTargetType; normalizedTarget: string; observedUrls: readonly string[] }): string | undefined {
+	if (target.observedUrls.length === 0 && hasPathTenants(target.normalizedTarget)) return undefined;
+	return targetSiteGroup(target);
+}
+
+/** A report that already names a site group, as a report without a case would duplicate it. */
+export type OpenTargetReport = {
+	/** The site group both name (`targetDedupeGroup`). */
+	group: string;
+	target: string;
+	reportId: bigint;
+	submissionId: bigint | null;
+	status: AbuseReportStatus;
+	createdAt: Date;
+	/** Its target names a URL: liveness checks it, so a takedown ends it. */
+	checkable: boolean;
+	/** A provider run of it was delivered or completed: a provider was told. */
+	reached: boolean;
+};
 
 /**
- * The open reports made by `at` that name any of these targets, oldest first,
- * one row per report and target: reports of a case or without one, not
- * criminal referrals. A report open for the target means a provider was told
- * or is being told, so a report without a case (the public API) does not
- * report the target again. Unlike a joining case, it also counts a report
- * held for the operator (`needs_human`): that report's provider was mostly
- * mailed already, and a second report only mails it again. Ended reports,
+ * The open reports made by `at` with a target in one of these site groups
+ * (`targetDedupeGroup`), oldest first, one row per report and target:
+ * reports of a case or without one, not criminal referrals. Ended reports,
  * those our checks found taken down (the site came back) and those older
  * than the join window stand for nothing.
  */
-export function openReportsOfTargets(tx: DbExecutor, targets: readonly string[], at: Date): OpenTargetReport[] {
-	if (targets.length === 0) return [];
+export function openReportsOfGroups(tx: DbExecutor, groups: readonly string[], at: Date): OpenTargetReport[] {
+	const wanted = new Set(groups);
+	if (wanted.size === 0) return [];
+	const hosts = [...new Set([...wanted].map((group) => group.split("/")[0]!))];
+	const reached = tx.select({ id: abuseProviderRuns.id }).from(abuseProviderRuns)
+		.where(and(eq(abuseProviderRuns.reportId, abuseReports.id), inArray(abuseProviderRuns.executionStatus, ["delivered", "completed"])));
 	return tx
-		.select({ ...reportColumns(tx), target: abuseTargets.normalizedTarget })
+		.select({ ...reportColumns(tx), reached: exists(reached).mapWith(Boolean), target: abuseTargets.normalizedTarget, targetType: abuseTargets.targetType, observedUrls: abuseTargets.observedUrls })
 		.from(abuseReports)
 		.innerJoin(abuseTargets, eq(abuseTargets.reportId, abuseReports.id))
-		.where(and(inArray(abuseTargets.normalizedTarget, [...new Set(targets)]), isNull(abuseReports.campaignId)))
+		.where(and(or(...hosts.flatMap((host) => [eq(abuseTargets.normalizedTarget, host), like(abuseTargets.normalizedTarget, `%.${host}`)])), isNull(abuseReports.campaignId)))
 		.orderBy(asc(abuseReports.createdAt), asc(abuseReports.id))
 		.all()
-		.filter((candidate) => candidate.createdAt.getTime() <= at.getTime() && standing(candidate, at, REPORT_JOIN_WINDOW_MS, ENDED_REPORT_STATUSES))
-		.map(({ target, id, submissionId, status, createdAt }) => ({ target, reportId: id, submissionId, status, createdAt }));
+		.flatMap((candidate) => {
+			const group = targetDedupeGroup({ ...candidate, normalizedTarget: candidate.target });
+			if (!group || !wanted.has(group) || candidate.createdAt.getTime() > at.getTime() || !standing(candidate, at, REPORT_JOIN_WINDOW_MS, ENDED_REPORT_STATUSES)) return [];
+			return [{ group, target: candidate.target, reportId: candidate.id, submissionId: candidate.submissionId, status: candidate.status, createdAt: candidate.createdAt, checkable: candidate.observedUrls.length > 0, reached: candidate.reached }];
+		});
+}
+
+/**
+ * Whether an open report refuses a new public report of its site group: one
+ * our checks can find taken down (it names a URL; else a site that came back
+ * stays refused for the whole window), and, when it waits for the operator
+ * (`needs_human`), one that reached a provider (else no provider was told
+ * yet, and the new report may be the one that tells it).
+ */
+function refuses(report: OpenTargetReport): boolean {
+	return report.checkable && (report.status !== "needs_human" || report.reached);
 }
 
 /** A report without a case named targets open reports name already: it is refused, naming those reports. */
@@ -297,10 +337,14 @@ export async function createReport(params: {
 				}
 			}
 			if (params.refuseOpenTargets) {
-				const open = openReportsOfTargets(tx, request.targets.map((target) => target.normalizedTarget), now());
-				// The oldest open report of each target: the one that stands for it.
-				const oldest = open.filter((report, index) => open.findIndex((other) => other.target === report.target) === index);
-				if (oldest.length) throw new OpenReportExistsError(oldest);
+				const groups = new Map(request.targets.flatMap((target) => {
+					const group = targetDedupeGroup(target);
+					return group ? [[group, target.normalizedTarget] as const] : [];
+				}));
+				const open = openReportsOfGroups(tx, [...groups.keys()], now()).filter(refuses);
+				// The oldest open report of each group stands for it; the refusal names the target the request gave.
+				const oldest = open.filter((report, index) => open.findIndex((other) => other.group === report.group) === index);
+				if (oldest.length) throw new OpenReportExistsError(oldest.map((report) => ({ ...report, target: groups.get(report.group)! })));
 			}
 
 			const reportId = generateId();

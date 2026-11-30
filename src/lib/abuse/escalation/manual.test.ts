@@ -352,7 +352,7 @@ describe("POST /api/operator/escalation-plan", () => {
 		setSystemTime(day(1));
 		const one = (step: string, action: string) => ({ action, steps: [{ targetId: targetId.toString(), step }] });
 		expect((await call(one(`route:${host}:1`, "skip"), "wrong-password-0123456789")).status).toBe(401);
-		for (const body of [one("route:1", "skip"), one(`route:${host}:1`, "delete"), one("site:9", "skip"), { action: "skip", steps: [] }, { action: "skip", steps: [{ targetId: "not-an-id", step: "site:4" }] }, { action: "skip", step: `route:${host}:1` }]) {
+		for (const body of [one("route:1", "skip"), one(`route:${host}:1`, "delete"), one("site:9", "skip"), { action: "skip", steps: [] }, { action: "skip", steps: [{ targetId: "not-an-id", step: "site:4" }] }, { action: "skip", steps: [{ targetId: "9223372036854775808", step: "site:4" }] }, { action: "skip", step: `route:${host}:1` }]) {
 			expect((await call(body)).status).toBe(400);
 		}
 

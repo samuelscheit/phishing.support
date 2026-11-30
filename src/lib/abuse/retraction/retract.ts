@@ -17,7 +17,7 @@ import { listHeldJobs, listOpenReportsInGroups, targetSiteGroup, withdrawRetract
 import { getProviderSubmissionProvider } from "../providers";
 import { AbuseRepository } from "../repository";
 import type { AbuseEvent, AbuseMailMessage, AbuseProviderRoute, AbuseProviderRun, AbuseReport, AbuseRunStatus, AbuseTarget, JobType } from "../schema";
-import { JOB_POLICY } from "../worker/jobs";
+import { JOB_POLICY, PASSIVE_JOB_TYPES } from "../worker/jobs";
 import { RETRACTION_FAILED_EVENT, RETRACTION_MANUAL_EVENT, RETRACTION_SENT_EVENT, retractionKey } from "./events";
 import { retractionNotice, retractionSubject } from "./notice";
 
@@ -33,8 +33,6 @@ const BUSY: ReadonlySet<Submission["status"]> = new Set(["queued", "running"]);
  * most one lease.
  */
 const RETRACTION_CLAIM = { leaseMs: 2 * 60_000, heartbeatMs: 30_000 };
-/** Jobs that only read what providers say: they keep running for a canceled report. */
-const PASSIVE_JOB_TYPES = (Object.keys(JOB_POLICY) as JobType[]).filter((type) => JOB_POLICY[type].passive);
 
 /**
  * What a retraction did, or would do in a dry run, on one route:
