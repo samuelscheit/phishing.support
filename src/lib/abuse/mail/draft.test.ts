@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { useTemporaryDatabase } from "../../db/test_helpers";
 import {
 	abuseEmailRecipientLabel,
 	createAbuseEmailDraft,
@@ -7,6 +8,9 @@ import {
 	readVerifiedEmailDraft,
 	verifiedEmailProviderPayload,
 } from "./draft";
+
+// Registrar drafts look up the domain's other reported hosts.
+useTemporaryDatabase();
 
 const longAnalysis = `## Verdict: Likely phishing / fraudulent impersonation
 

@@ -162,6 +162,9 @@ export async function searchCampaignKits(params: { job: Job; signal?: AbortSigna
 	}
 	throwIfAborted(signal);
 
+	// Every site found is on record as this seed's find, also one another campaign's search found first: its verdict is judged against each seed's brand.
+	await CampaignRepository.recordKitSiblingFinds(job.reportId, found.candidates.map(({ url, matchingHashes }) => ({ site: websiteSubmissionDedupeKey(url), hashes: matchingHashes })), now);
+
 	// A site with a case already, or whose analysis is already queued, is never opened twice.
 	const fresh: typeof found.candidates = [];
 	for (const candidate of found.candidates) {
