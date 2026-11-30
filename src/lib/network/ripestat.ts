@@ -8,12 +8,12 @@ const SOURCE_APP = "phishing-support";
 
 const envelopeSchema = z.object({ status: z.string(), data: z.unknown() }).passthrough();
 
-export type RipeStatDependencies = { fetch?: FetchLike };
+export type RipeStatDependencies = { fetch?: FetchLike; signal?: AbortSignal };
 
 /** One RIPEstat data call; throws unless RIPEstat answers `ok`. */
 export async function ripeStatData(endpoint: string, parameters: Record<string, string>, dependencies: RipeStatDependencies = {}): Promise<unknown> {
 	const query = new URLSearchParams({ ...parameters, sourceapp: SOURCE_APP });
-	const response = await fetchJson<unknown>(`${RIPESTAT}/${endpoint}/data.json?${query}`, { method: "GET", headers: { Accept: "application/json" } }, {
+	const response = await fetchJson<unknown>(`${RIPESTAT}/${endpoint}/data.json?${query}`, { method: "GET", headers: { Accept: "application/json" }, ...(dependencies.signal ? { signal: dependencies.signal } : {}) }, {
 		fetch: dependencies.fetch,
 		timeoutMs: 12_000,
 		attempts: 2,

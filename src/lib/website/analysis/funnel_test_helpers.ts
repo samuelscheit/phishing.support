@@ -136,6 +136,7 @@ export function funnelDependencies(load: Parameters<typeof scriptedSiteVisit>[0]
 		getInfo: async () => ({ ip_rdaps: [] }),
 		analysisClient: funnelModel(calls, options),
 		domainRegistration: async () => undefined,
+		brandAffiliation: async () => undefined,
 		timestampEvidence: async () => undefined,
 		browserBackoffMs: [1],
 		downloadLookups: async () => [],

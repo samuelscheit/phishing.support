@@ -30,7 +30,10 @@ const dossier: Dossier = {
 		firstSeenAt: "2026-11-10T08:00:00.000Z",
 		impersonates: ["www.dhl.de"],
 		dns: { a: ["203.0.113.7"], aaaa: [], cname: [], ns: [] },
-		dataDestinations: [{ url: "https://dhl-a.com/api/send", method: "POST", fields: ["email", "password"], sameSite: true }],
+		dataDestinations: [
+			{ url: "https://dhl-a.com/api/send", method: "POST", fields: ["email", "password"], sameSite: true },
+			{ url: "https://api-eu.dhl.com/track", method: "GET", fields: ["phone"], sameSite: false, brandOwned: "DHL's own server: it is on dhl.com, the brand's own domain" },
+		],
 		verdict: { finding: "phishing", basis: "credential_theft", quote: "Bitte bestätigen Sie Ihr Paket", impersonates: { name: "DHL", officialUrl: "https://www.dhl.de/" }, fields: ["E-Mail", "Passwort"], pageUrl: "https://dhl-a.com/" },
 		visit: { outcome: "completed", actions: [{ kind: "input_text", text: "Typed into \"E-Mail\"" }, { kind: "click", text: "Clicked \"Weiter\"" }], accessSteps: [] },
 		reportText: "The page impersonates DHL and asks for a password.",
@@ -98,6 +101,8 @@ describe("dossier archive", () => {
 			"The page's own words: \"Bitte bestätigen Sie Ihr Paket\"",
 			"Fields it asks for: E-Mail, Passwort.",
 			"POST https://dhl-a.com/api/send received the synthetic email address, password (the site's own server).",
+			// A kit relaying to the brand's own API names it as the brand's, never as the operator's.
+			"GET https://api-eu.dhl.com/track received the synthetic phone number (DHL's own server: it is on dhl.com, the brand's own domain; not the operator's).",
 			"1. input_text: Typed into \"E-Mail\"",
 			"This visit predates the full visit record",
 			"Hostinger International Ltd. <abuse@hostinger.com>: reported 2026-11-10 09:00 UTC, confirmed by the provider",

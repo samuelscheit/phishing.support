@@ -1,6 +1,6 @@
 import { isSameWebsite, websiteSite } from "./site";
 import { classifiedEvidenceSource, normalizedEvidence, QUOTE_GAP, verbatimEvidenceQuote, type WebsiteEvidenceArchive } from "../analysis/classification";
-import type { ReportableWebsiteFinding, WebsiteNavigationHop, WebsiteSiteAssessment, WebsiteSiteClassification } from "../types";
+import { brandOwnSiteReason, type ReportableWebsiteFinding, type WebsiteNavigationHop, type WebsiteSiteAssessment, type WebsiteSiteClassification } from "../types";
 
 /** A site's verdict: the classification of the page it rests on. */
 export type SiteVerdict = { judgedHopIndex: number; classification: WebsiteSiteClassification };
@@ -28,8 +28,9 @@ export function websiteReportUrls(hops: readonly WebsiteNavigationHop[], capture
 
 
 /** The case's verdict when the analyzed page shows nothing reportable. */
-export function unreportedVerdict({ finding, rejectedClaim }: WebsiteSiteClassification, url: string): string {
+export function unreportedVerdict({ finding, rejectedClaim, brandOwnSite }: WebsiteSiteClassification, url: string): string {
 	if (finding === "prank_or_troll") return `The captured destination ${url} was classified as a prank or troll page, not phishing or malware; no report was created.`;
+	if (brandOwnSite) return `The classifier took ${url} for phishing that imitates ${brandOwnSite.brand}, but ${brandOwnSiteReason(brandOwnSite, new URL(url).hostname)}. A page of the brand's own sends what visitors enter where the brand chose: no host it sent data to is a data drop. No report was created.`;
 	if (rejectedClaim) return `The classifier's finding for ${url} was not corroborated by the captured page: ${rejectedClaim}. No report was created.`;
 	return `No reportable phishing or malware evidence was found at the captured destination ${url}; no report was created.`;
 }

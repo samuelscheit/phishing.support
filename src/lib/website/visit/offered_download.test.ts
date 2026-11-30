@@ -86,6 +86,7 @@ function scenario(params: { classification: Answer; visit?: ScriptedVisit }) {
 		getInfo: async () => ({ ip_rdaps: [] }),
 		analysisClient: model(params.classification, prompts),
 		domainRegistration: async () => undefined,
+		brandAffiliation: async () => undefined,
 		timestampEvidence: async () => undefined,
 		browserBackoffMs: [1],
 		visitSite: scriptedSiteVisit(() => capture(walk), { calls: visits }),

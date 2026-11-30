@@ -43,7 +43,14 @@ export type DossierMail = {
 };
 
 /** Where the page sent the synthetic values our visit entered. */
-type DossierDataDestination = { url: string; method: string; fields: string[]; sameSite: boolean };
+type DossierDataDestination = {
+	url: string;
+	method: string;
+	fields: string[];
+	sameSite: boolean;
+	/** Set when the host is the imitated brand's own (its real API a kit relays to), never the operator's: why. */
+	brandOwned?: string;
+};
 
 /** Why the site was judged phishing or malware: the classifier's finding on the reported page. */
 type DossierVerdict = {
@@ -174,7 +181,7 @@ function dataDestinations(route: WebsiteRoute | undefined): DossierDataDestinati
 	const unique = new Map<string, DossierDataDestination>();
 	for (const request of route?.visit?.dataSent ?? []) {
 		const key = `${request.method} ${request.url}`;
-		const entry = unique.get(key) ?? { url: request.url, method: request.method, fields: [], sameSite: request.sameSite };
+		const entry = unique.get(key) ?? { url: request.url, method: request.method, fields: [], sameSite: request.sameSite, ...(request.brandOwned ? { brandOwned: `${request.brandOwned.brand}'s own server: ${request.brandOwned.evidence}` } : {}) };
 		entry.fields = [...new Set([...entry.fields, ...request.fields])];
 		unique.set(key, entry);
 	}

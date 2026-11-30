@@ -146,7 +146,8 @@ async function fetchDecoded<T>(url: string, init: RequestInit, options: BoundedR
 	for (let attempt = 1; attempt <= config.attempts; attempt++) {
 		try {
 			return await withAttemptDeadline(async (signal) => {
-				const response = await fetchImplementation(url, { ...init, signal });
+				// The caller's own signal (a whole check's deadline) ends the attempt too.
+				const response = await fetchImplementation(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, signal]) : signal });
 				if (response.status === 404) return undefined;
 				if (!response.ok) throw new RequestStatusError(response.status, url, retryAfterMs(response.headers));
 				return decode(await readResponseBody(response, config.maxResponseBytes));

@@ -132,7 +132,7 @@ export function siteAnalysisText(site: DossierSite): string {
 		: "  Our browser walked the site as a victim would, entering only synthetic values generated for that visit; they belong to no person.");
 	if (site.dataDestinations.length) {
 		for (const destination of site.dataDestinations) {
-			lines.push(`  ${destination.method} ${destination.url} received the synthetic ${destination.fields.map(fieldLabel).join(", ")}${destination.sameSite ? " (the site's own server)" : " (a server outside the site)"}.`);
+			lines.push(`  ${destination.method} ${destination.url} received the synthetic ${destination.fields.map(fieldLabel).join(", ")}${destination.sameSite ? " (the site's own server)" : destination.brandOwned ? ` (${destination.brandOwned}; not the operator's)` : " (a server outside the site)"}.`);
 		}
 	} else {
 		lines.push("  No request carried a synthetic value while the visit was recorded.");
