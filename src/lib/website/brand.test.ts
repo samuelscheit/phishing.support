@@ -6,6 +6,11 @@ describe("brand identity", () => {
 	test("one brand by its official registrable domain, whatever it is called", () => {
 		expect(isSameBrand({ name: "AWS", officialUrl: "https://aws.amazon.com/" }, { name: "Amazon", officialUrl: "https://www.amazon.com/" })).toBe(true);
 		expect(isSameBrand({ name: "Gov", officialUrl: "https://www.gov.uk/" }, { name: "HMRC", officialUrl: "https://hmrc.gov.uk/" })).toBe(false);
+		// Two tenants of one platform are two sites, never one brand.
+		expect(isSameBrand({ name: "Acme", officialUrl: "https://acme.vercel.app/" }, { name: "Beta", officialUrl: "https://beta.vercel.app/" })).toBe(false);
+		expect(isSameBrand({ name: "Acme", officialUrl: "https://acme.github.io/" }, { name: "Beta", officialUrl: "https://beta.github.io/docs" })).toBe(false);
+		expect(isSameBrand({ name: "Acme", officialUrl: "https://acme.blogspot.com/" }, { name: "Acme Blog", officialUrl: "https://www.acme.blogspot.com/" })).toBe(true);
+		expect(isSameBrand({ name: "Google", officialUrl: "https://www.google.com/" }, { name: "Gmail", officialUrl: "https://mail.google.com/" })).toBe(true);
 		// A public suffix alone is no brand's domain.
 		expect(isSameBrand({ name: "A Corp", officialUrl: "https://co.uk/" }, { name: "B Corp", officialUrl: "https://co.uk/" })).toBe(false);
 	});
