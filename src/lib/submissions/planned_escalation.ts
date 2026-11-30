@@ -2,7 +2,7 @@ import { contactForStep, escalates, escalationJobKey, firstSentAt, targetLadder,
 import { followUpNotice, plannedFacts, type PlannedFacts } from "@/lib/abuse/escalation/notice";
 import { pendingEscalationSteps, type EscalationStep, type EscalationStepName } from "@/lib/abuse/escalation/policy";
 import { noticeRecipient } from "@/lib/abuse/followup/route_notice";
-import { abuseEmailCaseUrl } from "@/lib/abuse/mail/draft";
+import { abuseEmailCaseUrl, routeGreeting } from "@/lib/abuse/mail/draft";
 import { getProviderSubmissionProvider } from "@/lib/abuse/providers/submission_registry_default";
 import { remainingContacts } from "@/lib/abuse/resolver/contact_chain";
 import type { AbuseEvent, AbuseProviderRoute, AbuseReport, AbuseTarget, Job } from "@/lib/abuse/schema";
@@ -53,7 +53,7 @@ function reach(step: EscalationStep, state: State, reached: ReadonlyArray<string
 		const addressee = getProviderSubmissionProvider(route.providerRegistryKey)?.decisionFollowUp?.addressee;
 		return {
 			to: { name: view.organisation, address },
-			...(facts ? { draft: followUpNotice({ organisation: view.organisation, ...(addressee ? { addressee } : {}), facts, ...(view.confirmationId ? { reference: view.confirmationId } : {}) }) } : {}),
+			...(facts ? { draft: followUpNotice({ greeting: routeGreeting(route, addressee), facts, ...(view.confirmationId ? { reference: view.confirmationId } : {}) }) } : {}),
 		};
 	}
 	if (step.step !== "next_contact" && step.step !== "upstream") return {};

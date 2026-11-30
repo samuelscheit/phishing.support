@@ -214,7 +214,8 @@ describe("retracting a false positive", () => {
 		]);
 		expect(sent.sent[0]!.subject).toStartWith("[983629f3ca31bae5] [PS-");
 		expect(sent.sent[1]!.subject).toStartWith("Re: [Phishing Support] [PS-");
-		expect(sent.sent[1]!.body).toContain("Hello Sollutium-NL - SOLLUTIUM EU Sp z.o.o., PL Abuse Team,");
+		// Greeted as its report was (`abuseEmailRecipientLabel`).
+		expect(sent.sent[1]!.body).toContain("Hello Sollutium-NL - Sollutium EU Sp z.o.o., PL Abuse Team,");
 
 		// Netcraft's issue report names every URL each of its submissions reported.
 		expect(issues.map((issue) => ({ receipt: issue.confirmationId, urls: issue.reportedUrls }))).toEqual([

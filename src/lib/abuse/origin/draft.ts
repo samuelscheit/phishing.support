@@ -20,6 +20,11 @@ function line(value: string): string {
 	return value.normalize("NFKC").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
 }
 
+/** The name an origin host report greets its provider by. */
+export function originHostRecipientLabel(snapshot: OriginHostSnapshot): string {
+	return humanizeOrganization(line(snapshot.providerLabel));
+}
+
 function issuerName(issuer: string): string {
 	return line(issuer.match(/(?:^|,\s*)O=([^,]+)/)?.[1] ?? issuer.match(/(?:^|,\s*)CN=([^,]+)/)?.[1] ?? issuer);
 }
@@ -185,7 +190,7 @@ export function createOriginHostEmailDraft(input: {
 }): AbuseEmailDraft | undefined {
 	const snapshot = readOriginHostSnapshot(input.route.resolutionSnapshot);
 	if (!snapshot) return undefined;
-	const providerLabel = humanizeOrganization(line(snapshot.providerLabel));
+	const providerLabel = originHostRecipientLabel(snapshot);
 	const caseUrl = input.report.submissionId ? `${serviceIdentity.url}/submissions/${input.report.submissionId.toString()}` : undefined;
 	const attachmentNames = [...new Set((input.attachmentNames ?? []).map(line).filter(Boolean))].slice(0, 15);
 	const domains = [snapshot.originalDomain, ...snapshot.siblings.map(({ domain }) => domain)];
