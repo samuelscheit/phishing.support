@@ -130,7 +130,7 @@ const LIBRARY_SIGNATURES: ReadonlyArray<{ library: string; test: RegExp }> = [
 	{ library: "buffer", test: /Attempt to allocate Buffer larger than maximum|The "buf1", "buf2" arguments must be one of type Buffer or Uint8Array/ },
 	{ library: "highlight.js", test: /One of your code blocks includes unescaped HTML|Falling back to no-highlight mode for this block/ },
 	// A language module (`highlight.js/lib/languages/*`) is a grammar whose keywords name browser APIs (`document`, `fetch`): matched by the keys of its modes.
-	{ library: "highlight.js", test: /^(?=[\s\S]*\billegal:)(?=[\s\S]*\brelevance:\s*\d)(?=[\s\S]*\bcontains:\s*\[)(?=[\s\S]*\bbegin:\s*\/)/ },
+	{ library: "highlight.js", test: /^(?=[\s\S]*\b(?:illegal:|aliases:\s*\[))(?=[\s\S]*\brelevance:\s*\d)(?=[\s\S]*\bcontains:\s*\[)(?=[\s\S]*\bbegin:\s*\/)/ },
 	{ library: "jszip", test: /This method has been removed in JSZip 3\.0/ },
 ];
 
@@ -141,14 +141,19 @@ const APP_CALLS = new RegExp(`${EXFILTRATION.source}|\\bFormData\\b|\\.submit\\s
 /**
  * And whatever else code needs to show a page or reach a visitor: rendering
  * markup (React, Vue, Angular), any document, address, history or navigator
- * access, event handlers, messages, any reference to `fetch`, and code that
- * hides which of these it does (evaluated or built at run time, a global
- * reached by a computed name, javascript-obfuscator's `_0x` names). Code
- * holding none of these cannot phish; a runtime holds some (it loads chunks
- * with script elements) and is recognized by `RUNTIMES` instead. Not
- * `window` alone: libraries test for it (`typeof window`).
+ * access, event handlers, messages, any reference to `fetch`, a call an
+ * imported HTTP client or jQuery makes under any alias (`r.Z.post(…)`,
+ * `r.ajax(…)`), loading code (`import()`, `importScripts`, a worker, an
+ * image beacon), and code that hides which of these it does (evaluated or
+ * built at run time, a global or property reached by a computed or
+ * concatenated name, javascript-obfuscator's `_0x` names). Code holding
+ * none of these cannot phish; a runtime holds some (it loads chunks with
+ * script elements) and is recognized by `RUNTIMES` instead. Not `window`
+ * alone: libraries test for it (`typeof window`). When in doubt a pattern
+ * belongs here: a miss makes a kit file third-party, a false hit only lets
+ * an inert file link as before.
  */
-const PAGE_ACCESS = new RegExp(`${APP_CALLS.source}|\\bfetch\\b|\\bdocument\\b|\\blocation\\b|\\bnavigator\\b|\\bhistory\\s*\\.|addEventListener|\\bon(?:Submit|Change|Click|Input|KeyDown|KeyUp)\\b|postMessage|createElement|\\.jsxs?\\b|\\bjsxDEV\\b|createVNode|createElementVNode|createElementBlock|ɵɵelement|\\beval\\s*\\(|\\bnew\\s+Function\\b|\\bFunction\\s*\\(\\s*[^"')\\s]|\\b(?:window|self|globalThis|top|parent)\\s*\\[|\\b_0x[0-9a-f]{4,}\\b`);
+const PAGE_ACCESS = new RegExp(`${APP_CALLS.source}|\\bfetch\\b|\\bdocument\\b|\\blocation\\b|\\bnavigator\\b|\\bhistory\\s*\\.|addEventListener|\\bon(?:Submit|Change|Click|Input|KeyDown|KeyUp)\\b|\\.on\\s*\\(\\s*["'\`]|postMessage|createElement|\\.jsxs?\\b|\\bjsxDEV\\b|createVNode|createElementVNode|createElementBlock|ɵɵelement|\\.(?:post|put|patch|ajax|getJSON|request)\\s*\\(|\\bimport\\s*\\(|\\bimportScripts\\b|\\bWorker\\b|\\bImage\\s*\\(|\\beval\\b|\\bnew\\s+Function\\b|\\bFunction\\s*\\(\\s*[^"')\\s]|\\.constructor\\s*\\.\\s*constructor\\b|\\b(?:window|self|globalThis|top|parent)\\s*\\[|\\[\\s*(["'\`])[\\w$]*\\1\\s*\\+|_0x[0-9a-f]{4,}\\b`);
 /** The verdict on a bundle whose own code has no page access. */
 export const NO_PAGE_ACCESS = "code without page or network access";
 
