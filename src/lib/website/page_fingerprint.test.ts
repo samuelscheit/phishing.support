@@ -45,6 +45,23 @@ describe("page structure fingerprint", () => {
 		expect(randomized?.sha256).toBe(fingerprints[0]!.structure!.sha256);
 	});
 
+	test("only drawn elements count: a template keeps its structure whatever scripts a deployment adds, and a framework's shell or default 404 page has none", () => {
+		const plain = structure("a.example.com", { body: templatePage(8, () => "a") });
+		const scripted = structure("b.example.com", { body: `<script src="/_next/static/chunks/webpack-1.js"></script>${templatePage(8, () => "a")}<noscript></noscript><style>.card{}</style><link rel="preload" href="/x.js"><script>self.__next_f.push([1,"{}"])</script>` });
+		expect(scripted?.sha256).toBe(plain!.sha256);
+		expect(scripted?.tags).toBe(plain!.tags);
+		// Next.js's default 404 page under 40 chunk and RSC payload scripts, as two unrelated apps render it.
+		const scripts = Array.from({ length: 40 }, (_, index) => `<script src="/_next/static/chunks/${index}.js" async=""></script><script>self.__next_f.push([1,"${index}"])</script>`).join("");
+		const notFound = `<div style="font-family:system-ui"><div><h1 class="next-error-h1">404</h1><div><h2>This page could not be found.</h2></div></div></div>${scripts}<next-route-announcer></next-route-announcer>`;
+		expect(structure("unrelated-one.example", { body: notFound })).toBeUndefined();
+		// What a <template> or <noscript> holds is markup of the page's template: only their own tags drop out, also when nested.
+		const card = (index: number) => `<li><h2>${index}</h2><p>x</p><a href="#">a</a></li>`;
+		const held = structure("c.example.com", { body: `<main><h1>a</h1><ul>${card(0)}<template><template>${card(1)}</template>${card(2)}</template><noscript>${card(3)}</noscript>${card(4)}${card(5)}${card(6)}${card(7)}</ul></main>` });
+		expect(held?.sha256).toBe(plain!.sha256);
+		// An empty Vite or Next.js shell whose app never drew.
+		expect(structure("unrelated-two.example", { body: `<div id="root"></div><script type="module" src="/assets/index-BxT3a9Qz.js"></script>${scripts}` })).toBeUndefined();
+	});
+
 	test("another template, a page with too few elements, or a provider's browser check has no structure in common", () => {
 		const eight = structure("a.example.com", { body: templatePage(8, () => "a") });
 		expect(structure("b.example.com", { body: templatePage(9, () => "a") })?.sha256).not.toBe(eight?.sha256);

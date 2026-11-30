@@ -2,6 +2,7 @@
 import type { ObservedHop, ObservedResponse } from "../../browser/tab_traffic";
 import type { WebsiteKitResource, WebsiteNavigationHop } from "../types";
 import { sha256Hex } from "../../util/hash";
+import { thirdPartyBundle } from "../../abuse/origin/third_party_code";
 import type { DocumentAnswer } from "./document_bodies";
 
 /**
@@ -58,7 +59,10 @@ function navigationDocument(response: ObservedResponse): NavigationDocument {
  * host, exactly as received. These are the bytes urlscan.io hashes; the MHTML
  * snapshot cannot provide them because it omits scripts and rewrites CSS.
  * A loader kit serves its real code from a separate backend host, so those
- * files are kept too; sibling discovery judges each one by its rarity.
+ * files are kept too; sibling discovery judges each one by its rarity. A
+ * script made only of third-party code (a framework or runtime chunk) is
+ * marked as such while its bytes are at hand, and a bundler's file holding
+ * the app's own code as that (`thirdPartyBundle`).
  */
 function recordKitResources(): { observe: (response: ObservedResponse) => void; settled: () => Promise<WebsiteKitResource[]> } {
 	const pending: Array<Promise<WebsiteKitResource | undefined>> = [];
@@ -69,11 +73,13 @@ function recordKitResources(): { observe: (response: ObservedResponse) => void; 
 			pending.push((async () => {
 				const body = await response.body();
 				if (body.byteLength === 0 || body.byteLength > MAX_KIT_RESOURCE_BYTES) return undefined;
+				const thirdParty = response.resourceType === "script" ? thirdPartyBundle(body) : undefined;
 				return {
 					url: response.url,
 					mimeType: (response.headers["content-type"] ?? "").split(";", 1)[0]!.trim().toLowerCase() || response.resourceType,
 					size: body.byteLength,
 					sha256: sha256Hex(body),
+					...(thirdParty !== undefined ? { thirdParty } : {}),
 				};
 			})().catch(() => undefined));
 		},

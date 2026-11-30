@@ -13,7 +13,7 @@ import { CampaignRepository } from "./repository";
  * Bump when what a site's indicators are, or where they come from, changes:
  * on the next start every confirmed site is linked again, once.
  */
-export const CAMPAIGN_RULES_VERSION = 9;
+export const CAMPAIGN_RULES_VERSION = 10;
 /** Sites of a sweep are linked this far apart: each may ask urlscan for its kit files. */
 const SWEEP_SPACING_MS = 20_000;
 /** Sites of one campaign arrive in bursts: it is described once the burst settles. */
@@ -50,7 +50,10 @@ export async function enqueueRulesSweep(): Promise<number> {
  * report: fill in kit files the case's capture did not record when the
  * site is the case's headline site (the files are its page's), record what
  * the site shows into its campaign, have the campaign described, and keep
- * the campaign's kit search running. The site is always linked by what it
+ * the campaign's kit search running: started again only when the site
+ * joined the campaign or brought kit files it is searched by, so a rules
+ * sweep relinking every site unchanged starts no search (urlscan's 1,000
+ * searches a day are every campaign's). The site is always linked by what it
  * has: urlscan being busy only puts the backfill off, to a link job of its
  * own once urlscan may answer again. A report that is no site of the case
  * (a data drop's) links nothing.
@@ -75,6 +78,7 @@ export async function linkSiteToCampaign(params: CampaignMember, dependencies: L
 			}
 		}
 	}
+	const searchedBefore = await CampaignRepository.searchState(params);
 	const campaignId = await linkSiteMember(member, dependencies);
 	if (campaignId === undefined) return undefined;
 	await AbuseRepository.enqueueJob({
@@ -84,6 +88,6 @@ export async function linkSiteToCampaign(params: CampaignMember, dependencies: L
 		dedupeKey: `campaign-describe:${campaignId.toString()}`,
 		nextAttemptAt: new Date(Date.now() + DESCRIBE_AFTER_MS),
 	});
-	await armCampaignKitSearch(campaignId);
+	if (await CampaignRepository.searchState(params) !== searchedBefore) await armCampaignKitSearch(campaignId);
 	return campaignId;
 }

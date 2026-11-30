@@ -3,6 +3,7 @@ import { getDomain } from "tldts";
 
 import { isPopularSite, loadPopularDomains, type PopularDomains } from "../abuse/origin/popular_domains";
 import { kitFingerprints, type KitCapture, type KitFingerprint, type KitFingerprintKind } from "../abuse/origin/siblings";
+import { libraryFileName } from "../abuse/origin/third_party_code";
 import { normalizeDomain } from "../abuse/security/security";
 import { CampaignRepository } from "../campaign/repository";
 import { SubmissionsEntity } from "../db/entities/submissions";
@@ -17,13 +18,6 @@ const FILE_TIMEOUT_MS = 15_000;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 /** Captured files compared per check: each is one request to the site. */
 const MAX_PROOF_FILES = 5;
-
-/**
- * Files any site may serve: public libraries and frameworks, CMS cores, the
- * scripts of analytics, consent and captcha services. Serving one proves
- * nothing about which site it is.
- */
-const LIBRARY_PATH = /(?:^|[/._-])(?:jquery|bootstrap|popper|lodash|underscore|react(?:-dom)?|vue|angular|moment|axios|modernizr|polyfills?|core-js|swiper|slick|owl\.carousel|select2|gsap|three|chart|d3|font-?awesome|fontawesome|aos|wow|lazysizes|recaptcha|hcaptcha|turnstile|gtag|analytics|gtm|fbevents|cookieconsent|wp-emoji|wp-embed)(?:[/._-]|$)|\/(?:wp-includes|wp-content\/plugins|node_modules|vendor|libs?|cdn-cgi)\//i;
 
 /**
  * Well-known public, CDN, analytics, widget and platform domains whose scripts
@@ -98,13 +92,14 @@ export function isPublicKitHost(hostname: string, popular?: PopularDomains): boo
 
 /**
  * Whether a captured fingerprint can plausibly be the kit's own code: a script
- * or hidden frame (never a stylesheet), not a library by its path, and not
- * served from a public/popular/CDN host.
+ * or hidden frame (never a stylesheet), not third-party code (a framework or
+ * bundler chunk, `thirdPartyScript`), not named like a public library any
+ * page may load (`libraryFileName`), and not served from a public/popular/CDN
+ * host.
  */
 export function isDistinctiveKitCandidate(fingerprint: KitFingerprint, popular?: PopularDomains): boolean {
-	if (fingerprint.kind === "stylesheet") return false;
-	const url = new URL(fingerprint.url);
-	return !LIBRARY_PATH.test(url.pathname) && !isPublicKitHost(url.hostname, popular);
+	if (fingerprint.kind === "stylesheet" || fingerprint.thirdParty || libraryFileName(fingerprint.url)) return false;
+	return !isPublicKitHost(new URL(fingerprint.url).hostname, popular);
 }
 
 /** Load the Tranco top list, falling back to undefined (built-in public domains only) when unavailable. */

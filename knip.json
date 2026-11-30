@@ -3,7 +3,9 @@
 	"ignore": [".claude/**", ".pi/**"],
 	"ignoreBinaries": ["openssl"],
 	"workspaces": {
-		".": {},
+		".": {
+			"entry": ["scripts/*.ts"]
+		},
 		"tools/cloudflare-origin-probe": {
 			"entry": ["worker.js", "probe.mjs", "cloudflare.config.ts", "*.test.js"],
 			"ignoreBinaries": ["cf"],

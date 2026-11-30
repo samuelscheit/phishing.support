@@ -73,7 +73,7 @@ export function describeIndicatorEnglish(indicator: DossierIndicator): string {
 		return `Identical command visitors are made to paste and run (server, path and decoy name differ; template ${JSON.stringify(defangCommand(text(evidence.template) ?? ""))}; SHA-256 ${indicator.value}) ${reach}.`;
 	}
 	if (indicator.kind === "kit_fingerprint") {
-		const library = text(evidence.library) ? `; a published library file (${evidence.library}), so it links nothing` : "";
+		const library = text(evidence.library) ? `; third-party code (${evidence.library}), so it links nothing` : "";
 		if (evidence.fileKind === "page_structure") return `Identical page template (the same ${evidence.tags ?? "?"} HTML elements in the same order, text and attributes left out; SHA-256 ${indicator.value}) ${reach}.`;
 		if (evidence.fileKind === "page_document") return `Identical page body (HTML, ${evidence.size ?? "?"} bytes; the page's own address masked; SHA-256 ${indicator.value}) ${reach}.`;
 		return `Identical kit file (${evidence.fileKind === "hidden_frame" ? "hidden frame document" : "script"}, ${evidence.size ?? "?"} bytes, SHA-256 ${indicator.value}) ${reach}${library}.`;

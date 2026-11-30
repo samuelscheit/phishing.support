@@ -110,7 +110,7 @@ export function TechnicalRecord({ campaign, locale }: { campaign: PublicCampaign
 			{technical.kitFiles.length > 0 && (
 				<div className="space-y-2">
 					<h3 className="font-semibold">Kit files shared by the sites</h3>
-					<p className="text-sm text-muted-foreground">Identical bytes on several sites. None of them is a published library (checked against jsDelivr).</p>
+					<p className="text-sm text-muted-foreground">Identical bytes on several sites. None of them is third-party code: no published library (checked against jsDelivr) and no framework, bundler or vendor chunk.</p>
 					<TableShell head={["SHA-256", "Size", "File", "Sites"]}>
 						{technical.kitFiles.map((file) => (
 							<tr key={file.sha256}><td><Hash value={file.sha256} /></td><td className="whitespace-nowrap">{kb(file.size)}</td><td className="break-all font-mono text-xs">{file.path}</td><td>{file.siteCount} / {campaign.sites.length}</td></tr>
