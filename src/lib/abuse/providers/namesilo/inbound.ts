@@ -1,5 +1,4 @@
 import type { ProviderDecision, ProviderDecisionSource, ProviderInboundMail } from "../submission_contracts";
-import { notificationVerdict } from "../kit/notification_verdict";
 import { normalizeDomain } from "../../security/security";
 import { sentenceContaining } from "../../../util/text";
 
@@ -46,5 +45,4 @@ export function nameSiloDecision({ text }: ProviderDecisionSource): ProviderDeci
 export const NAMESILO_INBOUND_MAIL = {
 	senderDomains: ["namesilo.com"],
 	targetsNamed: nameSiloReportedDomains,
-	verdictOf: notificationVerdict(nameSiloDecision),
 } satisfies Omit<ProviderInboundMail, "confirmationIds">;

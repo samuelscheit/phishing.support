@@ -35,7 +35,6 @@ export const cloudflareProvider = defineProvider({
 	// correspondence; its notification mails are not attached a second time.
 	inbound: { senderDomains: ["cloudflare.com"], confirmationIds: null },
 	fetchCorrespondence: fetchCloudflareCorrespondence,
-	reviewVerdicts: { accepted: "acknowledged", denied: "rejected" },
 	decisionOf: cloudflareDecision,
 	channel: "dashboard API",
 });

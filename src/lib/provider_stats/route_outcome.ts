@@ -4,8 +4,10 @@ import { asRecord } from "../util/values";
 /**
  * How a provider answered one report, as far as the record shows:
  *
- * - `acknowledged`: it confirmed receipt, is investigating, or said it acted
- *   (the reply classifier's meaning). Whether it acted is the takedown record's.
+ * - `action_taken`: it said it acted: suspended the domain, blocklisted or
+ *   restricted the site. Whether the site went down is the takedown record's.
+ * - `acknowledged`: it confirmed receipt or is investigating, and said no
+ *   action.
  * - `rejected`: it declined to act.
  * - `not_monitored`: its abuse mailbox answered that nobody reads it.
  * - `needs_more_information`: it asked for more before deciding.
@@ -18,11 +20,11 @@ import { asRecord } from "../util/values";
  *   measured on it.
  * - `pending`: delivery is still in progress.
  */
-export const routeVerdicts = ["acknowledged", "rejected", "not_monitored", "needs_more_information", "no_decision", "no_reply", "bounced", "not_delivered", "pending"] as const;
+export const routeVerdicts = ["action_taken", "acknowledged", "rejected", "not_monitored", "needs_more_information", "no_decision", "no_reply", "bounced", "not_delivered", "pending"] as const;
 export type RouteVerdict = (typeof routeVerdicts)[number];
 
 /** Verdicts that are the provider's own answer, and so count for or against it. */
-export const PROVIDER_VERDICTS: readonly RouteVerdict[] = ["acknowledged", "rejected", "not_monitored", "needs_more_information", "no_decision", "no_reply", "bounced"];
+export const PROVIDER_VERDICTS: readonly RouteVerdict[] = ["action_taken", "acknowledged", "rejected", "not_monitored", "needs_more_information", "no_decision", "no_reply", "bounced"];
 
 export type RouteMessageFact = {
 	direction: "outbound" | "inbound";
@@ -98,8 +100,10 @@ const UNDELIVERED_AS: Record<AbuseRouteStatus, "not_delivered" | "pending" | "de
 	awaiting_provider_reply: "delivered",
 	acknowledged: "delivered",
 };
-const DECISIVE: ReadonlySet<AbuseMailClassification> = new Set(["acknowledged", "rejected", "not_monitored", "needs_more_information"]);
+const DECISIVE: ReadonlySet<AbuseMailClassification> = new Set(["action_taken", "acknowledged", "rejected", "not_monitored", "needs_more_information"]);
 const CONTESTED: ReadonlySet<RouteVerdict> = new Set(["rejected", "needs_more_information", "not_monitored"]);
+/** Verdicts that take the report on. */
+const ACCEPTED: ReadonlySet<RouteVerdict> = new Set(["action_taken", "acknowledged"]);
 /** An acknowledgement this soon after a follow-up is the provider's automatic receipt of it, not a change of mind. */
 const RECEIPT_WINDOW_MS = 15 * 60_000;
 /** A provider's review state as our poll records it; it is an answer only when its state is a verdict. */
@@ -120,7 +124,8 @@ const isBounce = (message: RouteMessageFact) => message.kind === "bounce";
  * which a later escalation or retry may have changed. The latest decisive
  * answer wins, so a refusal that a follow-up turned around counts as
  * acknowledged (and as overturned); the automatic receipt of a follow-up
- * does not turn anything around.
+ * does not turn anything around, and a receipt after an action (Cloudflare's
+ * `accepted` after it restricted access) does not undo the action.
  */
 export function routeOutcomeOf(facts: RouteFacts): RouteOutcome {
 	const messages = [...facts.messages].sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
@@ -159,13 +164,13 @@ export function routeOutcomeOf(facts: RouteFacts): RouteOutcome {
 	const sentAt = deliveredAt ?? facts.createdAt;
 
 	// Contested answers stand until a real acknowledgement: one outside the receipt window of a follow-up.
-	const decisive = replies.filter((message) => message.classification && DECISIVE.has(message.classification)).filter((message, index, all) => {
-		if (message.classification !== "acknowledged") return true;
-		const previous = all.slice(0, index).at(-1)?.classification as RouteVerdict | undefined;
-		if (!previous || !CONTESTED.has(previous)) return true;
+	const decisive = replies.filter((message) => message.classification && DECISIVE.has(message.classification)).reduce<RouteMessageFact[]>((kept, message) => {
+		const previous = kept.at(-1)?.classification as RouteVerdict | undefined;
+		if (message.classification !== "acknowledged" || !previous) return [...kept, message];
+		if (previous === "action_taken") return kept;
 		const at = message.occurredAt.getTime();
-		return !followUpTimes.some((time) => at >= time && at - time <= RECEIPT_WINDOW_MS);
-	});
+		return CONTESTED.has(previous) && followUpTimes.some((time) => at >= time && at - time <= RECEIPT_WINDOW_MS) ? kept : [...kept, message];
+	}, []);
 	const latestDecision = decisive.at(-1)?.classification as RouteVerdict | undefined;
 
 	let verdict: RouteVerdict;
@@ -182,7 +187,7 @@ export function routeOutcomeOf(facts: RouteFacts): RouteOutcome {
 		?? (verdict === "rejected" || verdict === "acknowledged" ? changedTo(verdict === "rejected" ? ["provider_rejected"] : ["acknowledged"]) : undefined);
 	const firstFollowUp = followUpTimes[0];
 	const before = firstFollowUp === undefined ? undefined : decisive.filter((message) => message.occurredAt.getTime() < firstFollowUp).at(-1)?.classification as RouteVerdict | undefined;
-	const overturnedByFollowUp = Boolean(before && CONTESTED.has(before) && verdict === "acknowledged");
+	const overturnedByFollowUp = Boolean(before && CONTESTED.has(before) && ACCEPTED.has(verdict));
 
 	return {
 		...base,

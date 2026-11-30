@@ -3,7 +3,7 @@ import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { serviceIdentity } from "../../network/service_identity";
 import { getDb, type Transaction } from "../../db";
 import { generateId } from "../../db/ids";
-import { abuseCaseTag, subjectRepeats } from "../mail/correlation";
+import { abuseCaseTag, providerApiCorrelationKey, subjectRepeats } from "../mail/correlation";
 import { jobs, abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReports, type AbuseMailClassification, type AbuseProviderRoute } from "../schema";
 import { registrableDomain } from "../security/security";
 import { insertQueuedJob } from "./jobs";
@@ -351,7 +351,7 @@ export async function recordProviderCorrespondence(params: {
 	return db.transaction((tx) => {
 		const created: Array<{ id: bigint; providerMessageId: string }> = [];
 		for (const message of params.messages) {
-			const correlationKey = `provider-api:${params.route.providerRegistryKey}:${message.id}`;
+			const correlationKey = providerApiCorrelationKey(params.route.providerRegistryKey, message.id);
 			const existing = tx.select({ id: abuseMailMessages.id }).from(abuseMailMessages).where(eq(abuseMailMessages.correlationKey, correlationKey)).get();
 			if (existing) continue;
 			const timestamp = now();

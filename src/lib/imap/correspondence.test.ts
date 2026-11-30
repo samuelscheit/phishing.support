@@ -26,8 +26,8 @@ import { mkdtemp, mkdir, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { inboundMail, noIntake } from "./test_helpers";
-import { readProviderMessage } from "../abuse/providers/message_decision";
-import { NAMESILO_INBOUND_MAIL, nameSiloDecision, nameSiloReportedDomains } from "../abuse/providers/namesilo/inbound";
+import { readProviderMessage, verdictOfDecision } from "../abuse/providers/message_decision";
+import { nameSiloDecision, nameSiloReportedDomains } from "../abuse/providers/namesilo/inbound";
 
 useTemporaryDatabase();
 
@@ -859,7 +859,7 @@ describe("provider notifications", () => {
 		expect((await AbuseRepository.listMailForReport(other.reportId)).filter((message) => message.direction === "inbound")).toEqual([]);
 		await classifyReply(result!.id);
 		const stored = await AbuseRepository.getMailMessage(result!.id);
-		expect(stored).toMatchObject({ classification: "acknowledged", disposition: "provider_notification" });
+		expect(stored).toMatchObject({ classification: "action_taken", disposition: "provider_notification" });
 		expect(await AbuseRepository.getRoute(nameSilo.route.id)).toMatchObject({ status: "submitted" });
 		expect(readProviderMessage(nameSilo.route, stored!).decision).toEqual({
 			outcome: "action_taken",
@@ -887,13 +887,13 @@ describe("provider notifications", () => {
 		expect(nameSiloReportedDomains("Phishing Report: #492125 [TryLevo.app]\nHello, Thank you for reporting domain: trylevo.app We have placed the domain on ClientHold status")).toEqual(["trylevo.app"]);
 		expect(nameSiloReportedDomains("Re: your ticket\nThank you for reporting domain: robloxcopier.com.")).toEqual(["robloxcopier.com"]);
 		expect(nameSiloReportedDomains("Hello, we received your message.")).toEqual([]);
-		expect(NAMESILO_INBOUND_MAIL.verdictOf("Hello, Thank you for reporting domain: trylevo.app We have placed the domain on ClientHold status pending review.")).toBe("acknowledged");
+		expect(verdictOfDecision(nameSiloDecision({ text: "Hello, Thank you for reporting domain: trylevo.app We have placed the domain on ClientHold status pending review." }))).toBe("action_taken");
 		expect(nameSiloDecision({ text: "The domain has been suspended." })).toEqual({ outcome: "action_taken", label: "Domain suspended", sentence: "The domain has been suspended." });
 		expect(nameSiloDecision({ text: "Hi, thanks for reporting domain: x.top we suspended the domain today" })).toMatchObject({ excerpt: "We suspended the domain." });
 		expect(nameSiloDecision({ text: "Thank you for reporting domain: x.top. We have placed the domain on clientHold." })).toEqual({ outcome: "action_taken", label: "Domain suspended", sentence: "We have placed the domain on clientHold." });
 		expect(nameSiloDecision({ text: "Thank you for reporting domain: trylevo.app. We are reviewing it." })).toBeUndefined();
 		expect(nameSiloDecision({ text: "The domain was not suspended." })).toBeUndefined();
-		expect(NAMESILO_INBOUND_MAIL.verdictOf("Thank you for reporting domain: trylevo.app. We are reviewing it.")).toBeUndefined();
+		expect(verdictOfDecision(nameSiloDecision({ text: "Thank you for reporting domain: trylevo.app. We are reviewing it." }))).toBeUndefined();
 	});
 
 	test("Netcraft's analysis update attaches to the route whose receipt it links", async () => {
@@ -913,7 +913,7 @@ describe("provider notifications", () => {
 		expect(update).toMatchObject({ kind: "notification" });
 		await classifyReply(update!.id);
 		expect(await AbuseRepository.getRoute(netcraft.route.id)).toMatchObject({ status: "submitted" });
-		expect(await AbuseRepository.getMailMessage(update!.id)).toMatchObject({ classification: "acknowledged" });
+		expect(await AbuseRepository.getMailMessage(update!.id)).toMatchObject({ classification: "action_taken" });
 	});
 
 	test("Netcraft's finding of no threats is recorded as its rejection, without changing the route", async () => {

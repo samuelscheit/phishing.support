@@ -86,7 +86,7 @@ describe("registry", () => {
 		expect(goDaddyProvider.inboundMail).toMatchObject({ senderDomains: ["godaddy.com"], messageKind: "reply" });
 		expect(goDaddyConfirmationIds("Case dcu12345678 received. Reference: PS-8FC84CC01019-R7 and DCU12345678 again, DCU1 no.")).toEqual(["PS-8fc84cc01019-R7", "DCU12345678"]);
 		expect(goDaddyConfirmationIds("nothing")).toEqual([]);
-		expect(goDaddyProvider.reviewVerdicts).toEqual({ actioned: "acknowledged", closed: "acknowledged" });
+		expect(goDaddyProvider.reviewVerdicts).toEqual({ actioned: "action_taken", closed: "acknowledged" });
 	});
 
 	test("the preview leads like a draft", () => {
@@ -383,7 +383,7 @@ describe("correspondence", () => {
 		expect(open).toEqual({ messages: [], status: { state: "open" }, final: false });
 		const closed = await fetchGoDaddyCorrespondence({ confirmationId: "DCU12345678" }, { environment: ENV, fetch: apiFetch({ status: 200, body: { closed: true, closeReason: "Actioned" } }).fetch });
 		expect(closed).toEqual({ messages: [], status: { state: "actioned", detail: "GoDaddy closed the ticket: Actioned" }, final: true });
-		expect(goDaddyProvider.reviewVerdicts![closed.status!.state]).toBe("acknowledged");
+		expect(goDaddyProvider.reviewVerdicts![closed.status!.state]).toBe("action_taken");
 	});
 
 	test("a ticket the API does not know (portal filing, no key) goes through the public case lookup", async () => {

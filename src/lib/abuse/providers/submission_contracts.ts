@@ -173,9 +173,10 @@ export type ProviderInboundMail = {
 	/** Registrable domains of the authenticated notification senders. */
 	readonly senderDomains: readonly string[];
 	/**
-	 * What a matched message is: a machine "notification" (a receipt, the
-	 * default) or a human "reply" that the regular reply classifier reads,
-	 * because it can ask for more information.
+	 * What a matched message is: a machine "notification" (the default), whose
+	 * classification is the decision the provider's `decisionOf` reads in it
+	 * (its known receipts included, as `received`) and otherwise the regular
+	 * reply classifier's; or a human "reply", which can also move the route.
 	 */
 	readonly messageKind?: "notification" | "reply";
 	/**
@@ -192,11 +193,6 @@ export type ProviderInboundMail = {
 	 * make it ambiguous.
 	 */
 	targetsNamed?(text: string): string[];
-	/**
-	 * The decision a notification states, when it states one ("no threats
-	 * were found"). A notification without one is a receipt: acknowledged.
-	 */
-	verdictOf?(text: string): AbuseMailClassification | undefined;
 };
 
 /**

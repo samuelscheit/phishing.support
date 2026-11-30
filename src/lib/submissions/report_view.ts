@@ -42,6 +42,7 @@ type Decided = { decision: ProviderDecision; at: Date };
 
 const GENERIC: Partial<Record<AbuseMailClassification, ProviderDecision>> = {
 	acknowledged: { outcome: "received", label: "Received" },
+	action_taken: { outcome: "action_taken", label: "Action taken" },
 	rejected: { outcome: "declined", label: "Declined" },
 	needs_more_information: { outcome: "received", label: "Asked for more information" },
 	not_monitored: { outcome: "declined", label: "Mailbox not monitored" },
@@ -50,6 +51,7 @@ const GENERIC: Partial<Record<AbuseMailClassification, ProviderDecision>> = {
 /** Whether a classified answer says what a decision already read says: an acknowledgement after an action, a rejection after "no threat". */
 function agrees(decision: ProviderDecision, classification: AbuseMailClassification): boolean {
 	if (classification === "acknowledged") return decision.outcome === "action_taken" || decision.outcome === "received";
+	if (classification === "action_taken") return decision.outcome === "action_taken";
 	if (classification === "rejected") return decision.outcome === "declined" || decision.outcome === "no_threat";
 	return false;
 }

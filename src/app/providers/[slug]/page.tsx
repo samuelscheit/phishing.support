@@ -47,8 +47,9 @@ function RoleBlock({ stats }: { stats: ProviderStats }) {
 				</div>
 				{low ? <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs text-amber-800">Few reports: rates say little</span> : null}
 			</div>
-			<div className="grid grid-cols-2 gap-6 sm:grid-cols-4">
+			<div className="grid grid-cols-2 gap-6 sm:grid-cols-3 lg:grid-cols-5">
 				<Figure value={stats.delivered} label="reports received" hint={stats.notDelivered ? `${stats.notDelivered} more were never filed: our delivery failed or the provider's form refused them` : undefined} />
+				<Figure value={formatPercent(percent(stats.verdicts.action_taken, stats.delivered))} label="acted" />
 				<Figure value={formatPercent(percent(stats.verdicts.acknowledged, stats.delivered))} label="acknowledged" />
 				<Figure value={formatPercent(percent(stats.takenDown, stats.checked))} label={`taken down (${stats.takenDown} of ${stats.checked})`} />
 				<Figure value={stats.followUps} label={stats.overturned ? `follow-ups · ${stats.overturned} turned around` : "follow-ups sent"} hint={stats.unansweredDecisions ? `${stats.unansweredDecisions} decisions were looked at and left unanswered` : undefined} />

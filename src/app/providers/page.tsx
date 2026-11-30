@@ -21,6 +21,7 @@ export const metadata: Metadata = {
 const SORTS = {
 	reports: { label: "Reports", value: (stats: ProviderStats) => stats.delivered },
 	takedown: { label: "Takedown rate", value: (stats: ProviderStats) => percent(stats.takenDown, stats.checked) ?? -1 },
+	acted: { label: "Acted", value: (stats: ProviderStats) => percent(stats.verdicts.action_taken, stats.delivered) ?? -1 },
 	acknowledged: { label: "Acknowledged", value: (stats: ProviderStats) => percent(stats.verdicts.acknowledged, stats.delivered) ?? -1 },
 	reply: { label: "Fastest reply", value: (stats: ProviderStats) => -(stats.replyMinutes.median ?? Number.MAX_SAFE_INTEGER) },
 } as const;
@@ -42,13 +43,14 @@ function Rate({ part, whole, title }: { part: number; whole: number; title?: str
 function ProviderTable({ providers, icons }: { providers: readonly ProviderStats[]; icons: Record<string, string> }) {
 	return (
 		<div className="overflow-x-auto rounded-xl border">
-			<table className="w-full min-w-[60rem] text-sm">
+			<table className="w-full min-w-[64rem] text-sm">
 				<thead className="bg-muted/40 text-left text-xs uppercase tracking-wide text-muted-foreground [&_th]:whitespace-nowrap">
 					<tr>
 						<th className="w-64 min-w-48 px-4 py-2.5 font-medium">Provider</th>
 						<th className="px-3 py-2.5 text-right font-medium" title="Reports the provider received">Reports</th>
 						<th className="w-48 px-3 py-2.5 font-medium">Answers</th>
-						<th className="px-3 py-2.5 text-right font-medium" title="Confirmed receipt, is investigating, or said it acted">Acknowledged</th>
+						<th className="px-3 py-2.5 text-right font-medium" title="Said it acted: suspended the domain, blocklisted or restricted the site">Acted</th>
+						<th className="px-3 py-2.5 text-right font-medium" title="Confirmed receipt or is investigating, without saying it acted">Acknowledged</th>
 						<th className="px-3 py-2.5 text-right font-medium" title="Declined, or its abuse mailbox is not monitored">Rejected</th>
 						<th className="px-3 py-2.5 text-right font-medium" title="Sites taken down through this provider's layer, of the sites checked">Taken down</th>
 						<th className="px-3 py-2.5 text-right font-medium" title="Median time from report to takedown">To takedown</th>
@@ -70,6 +72,7 @@ function ProviderTable({ providers, icons }: { providers: readonly ProviderStats
 							</td>
 							<td className="px-3 py-2.5 text-right tabular-nums">{stats.delivered}</td>
 							<td className="px-3 py-2.5"><OutcomeBar stats={stats} /></td>
+							<td className="px-3 py-2.5 text-right"><Rate part={stats.verdicts.action_taken} whole={stats.delivered} /></td>
 							<td className="px-3 py-2.5 text-right"><Rate part={stats.verdicts.acknowledged} whole={stats.delivered} /></td>
 							<td className="px-3 py-2.5 text-right"><Rate part={stats.verdicts.rejected + stats.verdicts.not_monitored} whole={stats.delivered} title={`${stats.verdicts.rejected} rejected, ${stats.verdicts.not_monitored} unmonitored mailbox`} /></td>
 							<td className="px-3 py-2.5 text-right"><Rate part={stats.takenDown} whole={stats.checked} title={`${stats.takenDown} of ${stats.checked} checked sites`} /></td>
@@ -95,7 +98,7 @@ function RoleSection({ entry, sort, icons }: { entry: RoleOverview; sort: Sort; 
 				<h2 className="text-xl font-semibold tracking-tight">{ROLE_TITLE[entry.role]}</h2>
 				<p className="text-pretty text-sm text-muted-foreground">{ROLE_MEASURE[entry.role]}</p>
 				<p className="pt-1 text-sm">
-					{total.delivered} reports · <Rate part={total.verdicts.acknowledged} whole={total.delivered} /> acknowledged · <Rate part={total.takenDown} whole={total.checked} /> taken down · median reply {formatMinutes(total.replyMinutes.median)}
+					{total.delivered} reports · <Rate part={total.verdicts.action_taken} whole={total.delivered} /> acted · <Rate part={total.verdicts.acknowledged} whole={total.delivered} /> acknowledged · <Rate part={total.takenDown} whole={total.checked} /> taken down · median reply {formatMinutes(total.replyMinutes.median)}
 				</p>
 			</div>
 			{main.length ? <ProviderTable providers={main} icons={icons} /> : null}
@@ -157,7 +160,7 @@ function Methodology() {
 			<h2 className="text-base font-semibold text-foreground">How this is measured</h2>
 			<ul className="list-disc space-y-1.5 pl-5">
 				<li><span className="text-foreground">Reports</span> count every report a provider received. Reports our side failed to deliver are shown apart and count neither for nor against it.</li>
-				<li><span className="text-foreground">How they answered</span> is the provider&apos;s latest decisive answer: a classified reply mail, a notification stating a verdict, or the review state its portal or API reports. <span className="text-foreground">Acknowledged</span> means it confirmed receipt, is investigating, or said it acted; whether it acted shows in <span className="text-foreground">taken down</span>. A refusal a follow-up turned around counts as acknowledged and is marked ↺.</li>
+				<li><span className="text-foreground">How they answered</span> is the provider&apos;s latest decisive answer: a classified reply mail, a notification stating a verdict, or the review state its portal or API reports. <span className="text-foreground">Acted</span> means it said it acted: suspended the domain, blocklisted or restricted the site. <span className="text-foreground">Acknowledged</span> means it confirmed receipt or is investigating without saying it acted. Whether the site went down shows in <span className="text-foreground">taken down</span>. A refusal a follow-up turned around counts as acknowledged or acted and is marked ↺.</li>
 				<li>A submission the provider&apos;s form refused before filing it (a duplicate, a failed captcha, a missing field) was never delivered and counts like our own delivery failures.</li>
 				<li><span className="text-foreground">First reply</span> runs from delivery to the first answer of any kind, automatic receipts included. A review state read from a provider&apos;s portal or API is dated when it was first read: within the hour for current reports, but for reports filed before these reads began, only when they began.</li>
 				<li><span className="text-foreground">Taken down</span>: each reported site is checked 1 h, 6 h, 24 h, 3 d, 7 d, 14 d and 30 d after the report (DNS, the domain&apos;s registry status, and the page itself). A takedown counts for a provider only when it happened after the provider got the report and through the layer it controls; a site that only stopped answering must fail two checks in a row.</li>

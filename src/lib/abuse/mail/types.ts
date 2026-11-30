@@ -2,11 +2,17 @@ import { z } from "zod";
 
 export const abuseReplyClassifications = [
 	"acknowledged",
+	"action_taken",
 	"not_monitored",
 	"needs_more_information",
 	"rejected",
 	"ambiguous",
 ] as const;
+
+/** Whether a classified answer takes the report on: a receipt, or a stated action. */
+export function acceptsReport(classification: string | null | undefined): boolean {
+	return classification === "acknowledged" || classification === "action_taken";
+}
 
 export const abuseReplyClassificationSchema = z
 	.object({

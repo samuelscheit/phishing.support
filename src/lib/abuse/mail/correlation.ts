@@ -4,6 +4,11 @@ import { flattenAddresses } from "../../imap/rfc";
 import { registrableDomain } from "../security/security";
 import { normalizeMailbox } from "./shared";
 
+/** The correlation key of a message or review-state record (`status:…` ids) a provider returned from its own API. */
+export function providerApiCorrelationKey(providerRegistryKey: string, providerMessageId: string): string {
+	return `provider-api:${providerRegistryKey}:${providerMessageId}`;
+}
+
 const CASE_TAG_PREFIX = "PS-";
 /** Twelve hex characters: unique per report in practice, short enough for ticket subjects. */
 const CASE_TAG_LENGTH = 12;

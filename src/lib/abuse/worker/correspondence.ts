@@ -3,6 +3,8 @@ import { CORRESPONDENCE_POLL_WINDOW_MS, nextCorrespondencePollDelayMs, queueCorr
 import { AbuseRepository } from "../repository";
 import { enqueueOriginHostDisclosures } from "../origin/disclosure";
 import { recheckAfterProviderAction } from "./provider_action";
+import { providerApiCorrelationKey } from "../mail/correlation";
+import { providerVerdict } from "../providers/message_decision";
 
 /**
  * Read a submitted report's correspondence from its provider's API, record
@@ -19,11 +21,10 @@ export async function pollProviderCorrespondence(params: { routeId: bigint; jobI
 
 	const correspondence = await provider.fetchCorrespondence({ confirmationId: run.confirmationId, ...(signal ? { signal } : {}) });
 	const status = correspondence.status;
-	const verdict = status && provider.reviewVerdicts?.[status.state];
 	// Every change of review state is one record, a return to an earlier state too:
 	// the latest record is the verdict in effect.
 	const records = (await AbuseRepository.listMailForReport(route.reportId))
-		.filter((message) => message.routeId === route.id && message.correlationKey?.startsWith(`provider-api:${route.providerRegistryKey}:status:`))
+		.filter((message) => message.routeId === route.id && message.correlationKey?.startsWith(providerApiCorrelationKey(route.providerRegistryKey, "status:")))
 		.sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
 	const subject = status && `Report status: ${status.state}`;
 	const changed = status && records.at(-1)?.subject !== subject;
@@ -39,10 +40,13 @@ export async function pollProviderCorrespondence(params: { routeId: bigint; jobI
 					body: status.detail ?? "",
 					sentAt: new Date(),
 					from: provider.definition.displayName,
-					...(verdict ? { classification: verdict } : {}),
 				}]
 				: []),
-		],
+		].map((message) => {
+			// The decision the provider's own rules read in it: Cloudflare's "we have restricted access" mail, Netcraft's `malicious` state.
+			const classification = providerVerdict(route, { direction: "inbound", correlationKey: providerApiCorrelationKey(route.providerRegistryKey, message.id), subject: message.subject, textBody: message.body });
+			return { ...message, ...(classification ? { classification } : {}) };
+		}),
 	});
 	const storedMessages = (await Promise.all(stored.map(({ id }) => AbuseRepository.getMailMessage(id))))
 		.filter((message) => message !== undefined);
