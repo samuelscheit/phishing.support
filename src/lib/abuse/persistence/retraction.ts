@@ -1,28 +1,97 @@
-import { and, eq, gt, inArray, ne, notInArray } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, ne, notInArray } from "drizzle-orm";
 
-import { getDb } from "../../db";
+import { getDb, type DbExecutor } from "../../db";
 import { submissions, type SubmissionVerdictOverride } from "../../db/schema";
-import { abuseProviderRoutes, abuseReports, jobs, type AbuseRouteStatus, type JobType } from "../schema";
+import { siteGroupOf } from "../../network/registered_domain";
 import { REPORT_RETRACTED_EVENT } from "../retraction/events";
+import { abuseProviderRoutes, abuseReports, jobs, retractedSiteGroups, type AbuseRouteStatus, type AbuseTargetType, type JobType, type RetractedSiteGroup } from "../schema";
+import { AbuseInputError } from "../security/security";
 import { now, recordEvent } from "./shared";
+
+/**
+ * A report refused because its first target lies in a site group an operator
+ * found legitimate (`retracted_site_groups`). Nothing can change that but the
+ * operator lifting the block, so it is never retried; a caller that reports
+ * several things leaves this one out and goes on.
+ */
+export class RetractedSiteError extends AbuseInputError {
+	readonly retryable = false;
+
+	constructor(readonly block: RetractedSiteGroup) {
+		super(`${block.siteGroup} was found legitimate when case ${block.submissionId.toString()} was retracted as a false positive; it is not reported. ${block.reason}`.trim());
+		this.name = "RetractedSiteError";
+	}
+}
+
+/** `work`'s result, or undefined when it reported a site an operator found legitimate. */
+export async function unlessRetractedSite<T>(work: Promise<T>): Promise<T | undefined> {
+	try {
+		return await work;
+	} catch (error) {
+		if (error instanceof RetractedSiteError) return undefined;
+		throw error;
+	}
+}
+
+/** The site group a website or address target stands for; none for a mailbox, an account or a campaign. */
+export function targetSiteGroup(target: { targetType: AbuseTargetType; normalizedTarget: string; observedUrls: readonly string[] }): string | undefined {
+	if (target.targetType !== "domain" && target.targetType !== "ip") return undefined;
+	try {
+		return siteGroupOf(target.observedUrls[0] ?? `https://${target.normalizedTarget}/`).key;
+	} catch {
+		return undefined;
+	}
+}
+
+/** The block on a site group, when an operator found it legitimate. */
+export function retractedSiteGroupIn(executor: DbExecutor, siteGroup: string): RetractedSiteGroup | undefined {
+	return executor.select().from(retractedSiteGroups).where(eq(retractedSiteGroups.siteGroup, siteGroup)).get();
+}
+
+export async function getRetractedSiteGroup(siteGroup: string): Promise<RetractedSiteGroup | undefined> {
+	return retractedSiteGroupIn(await getDb(), siteGroup);
+}
+
+/** Every blocked site group, oldest first. */
+export async function listRetractedSiteGroups(): Promise<RetractedSiteGroup[]> {
+	const db = await getDb();
+	return db.select().from(retractedSiteGroups).orderBy(asc(retractedSiteGroups.createdAt)).all();
+}
+
+/** Lift a block: the group may be reported again. Its retracted case stays retracted. Returns whether a block was lifted. */
+export async function liftRetractedSiteGroup(siteGroup: string): Promise<boolean> {
+	const db = await getDb();
+	return db.delete(retractedSiteGroups).where(eq(retractedSiteGroups.siteGroup, siteGroup)).returning({ siteGroup: retractedSiteGroups.siteGroup }).all().length > 0;
+}
+
+/** The jobs of these reports that a worker holds right now (running under a live lease): they may be acting this very moment. */
+export async function listHeldJobs(reportIds: readonly bigint[]): Promise<Array<{ reportId: bigint | null; routeId: bigint | null; jobType: JobType }>> {
+	if (!reportIds.length) return [];
+	const db = await getDb();
+	return db.select({ reportId: jobs.reportId, routeId: jobs.routeId, jobType: jobs.jobType }).from(jobs)
+		.where(and(inArray(jobs.reportId, [...reportIds]), eq(jobs.status, "running"), gt(jobs.leaseExpiresAt, now())))
+		.all();
+}
 
 /**
  * Withdraw retracted cases in one transaction: each case takes the
  * operator's verdict (a case retracted before keeps its first one), each of
- * their reports is canceled (which no route transition reopens), the jobs
- * still waiting for those reports are dropped but those of `keepJobTypes`
- * (reading the providers' answers), and each route that never
- * reached its provider is canceled. A route is canceled only as it was
- * planned (`from`) and while no job holds it: one whose job is running may
- * be reaching its provider right now and is returned as in flight, for a
- * later run to retract once its job has settled.
+ * their reports is canceled (which no route transition reopens), the sites
+ * they reported are blocked (`siteGroups`), the jobs still waiting for those
+ * reports are dropped but those of `keepJobTypes` (reading the providers'
+ * answers), and each route that never reached its provider is canceled. A
+ * route is canceled only as it was planned (`from`) and while no job holds
+ * it: one whose job is running may be reaching its provider right now and is
+ * returned as in flight, for a later run to retract once its job has settled.
  */
 export async function withdrawRetractedCases(params: {
 	submissionIds: readonly bigint[];
 	reportIds: readonly bigint[];
 	routes: ReadonlyArray<{ id: bigint; from: AbuseRouteStatus }>;
+	siteGroups: readonly string[];
 	keepJobTypes: readonly JobType[];
 	override: SubmissionVerdictOverride;
+	submissionId: bigint;
 	at: Date;
 }): Promise<{ canceled: bigint[]; inFlight: bigint[] }> {
 	const db = await getDb();
@@ -32,6 +101,9 @@ export async function withdrawRetractedCases(params: {
 				.set({ status: "retracted", verdictOverride: params.override, updatedAt: params.at })
 				.where(and(inArray(submissions.id, [...params.submissionIds]), ne(submissions.status, "retracted")))
 				.run();
+		}
+		for (const siteGroup of params.siteGroups) {
+			tx.insert(retractedSiteGroups).values({ siteGroup, submissionId: params.submissionId, reason: params.override.reason, createdAt: params.at }).onConflictDoNothing().run();
 		}
 		for (const reportId of params.reportIds) {
 			const report = tx.select({ status: abuseReports.status }).from(abuseReports).where(eq(abuseReports.id, reportId)).get();

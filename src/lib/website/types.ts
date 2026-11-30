@@ -450,6 +450,8 @@ export type WebsiteSiteAssessment = WebsiteSiteClassification & {
 	hopIndex: number;
 	/** The page of the site whose classification is the site's verdict; absent for a site that showed no page. */
 	judgedHopIndex?: number;
+	/** What the analysis found before an operator retracted the case as a false positive; its `finding` is then the operator's. Set only when a retracted case is shown. */
+	retractedFinding?: "phishing" | "malware";
 };
 
 /** The two findings that are reported to providers. */

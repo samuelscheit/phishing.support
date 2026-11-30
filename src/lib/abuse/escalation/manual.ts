@@ -7,12 +7,9 @@ import { OperatorActionError } from "../approval/drafted_mail";
 import { AbuseRepository } from "../repository";
 import type { AbuseEvent } from "../schema";
 import { RETRACTION_MANUAL_EVENT } from "../retraction/events";
-import { ESCALATION_ADVANCED_EVENT, ESCALATION_EVENT, escalates, escalationJobKey, isSkipped } from "./ladder";
+import { ESCALATION_ADVANCED_EVENT, ESCALATION_EVENT, ESCALATION_STEP_RESOLVED_EVENT, escalates, escalationJobKey, isSkipped } from "./ladder";
 import { pendingEscalationSteps } from "./policy";
 import { escalationState, scheduleEscalation } from "./run";
-
-/** The operator settled a step only a person can take: filed the ICANN complaint, or decided what to do after the ladder. */
-const ESCALATION_STEP_RESOLVED_EVENT = "escalation.step_resolved";
 
 /**
  * A step waiting for the operator:

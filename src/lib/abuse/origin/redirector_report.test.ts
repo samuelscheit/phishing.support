@@ -8,7 +8,8 @@ import { runReportInvestigation, type InvestigationDependencies } from "../../in
 import { readInvestigationJobPayload } from "../../investigation/payload";
 import type { WebsiteNavigationHop, WebsiteSiteAssessment } from "../../website/types";
 import { AbuseRepository } from "../repository";
-import { jobs } from "../schema";
+import { jobs, retractedSiteGroups } from "../schema";
+import { siteGroupOf } from "../../network/registered_domain";
 import { reportConfirmedWebsiteAbuse } from "../submission_reports";
 import { buildRedirectorRequest, reportRedirector, type RedirectorReportDependencies } from "./redirector_report";
 import { redirectorOf, type RedirectorCheck, type RedirectorOf } from "./redirector_watch";
@@ -252,5 +253,17 @@ describe("reporting a confirmed page's redirector", () => {
 		// A retried investigation finds the same report.
 		await runReportInvestigation({ reportId: page.reportId, payload: readInvestigationJobPayload(job.payload), reporter: {} }, deps);
 		expect(await reportsOn(440000000000000032n)).toHaveLength(2);
+	});
+
+	test("a redirector of a site group an operator found legitimate is left out, and the page's report is released all the same", async () => {
+		const page = await confirmedThrough(440000000000000033n, ROTATOR_HOPS);
+		(await getDb()).insert(retractedSiteGroups).values({ siteGroup: siteGroupOf(ROTATOR).key, submissionId: 440000000000000033n, reason: "The rotator is the brand's own link shortener." }).run();
+		const job = (await getDb()).select().from(jobs).where(eq(jobs.reportId, page.reportId)).all().find(({ jobType }) => jobType === "investigate_report")!;
+		const net = offline();
+		await runReportInvestigation({ reportId: page.reportId, payload: readInvestigationJobPayload(job.payload), reporter: {} }, { reportRedirector: (params) => reportRedirector(params, net.dependencies), now: () => new Date(CHECKED_AT) });
+
+		expect((await AbuseRepository.getReport(page.reportId))?.status).toBe("accepted");
+		expect(await reportsOn(440000000000000033n)).toHaveLength(1);
+		expect((await AbuseRepository.listEvents(page.reportId)).filter(({ eventType }) => eventType.startsWith("redirector."))).toEqual([]);
 	});
 });
