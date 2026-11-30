@@ -8,7 +8,6 @@ import type { ClipboardWrite } from "../../browser/clipboard";
 import { defangCommand } from "../../malware/defang";
 import { hasExploitSignals } from "../../malware/exploit_loader";
 import { normalizePublicHttpUrl } from "../../abuse/security/security";
-import { isSameWebsite } from "../info/site";
 import type { DomainRegistration } from "../info/domain_registration";
 import { accessGateStatements, type WebsiteAccessGate } from "../visit/access_gate";
 import { accessStepsText, hasAccessSteps } from "../visit/access_steps_text";
@@ -33,7 +32,7 @@ import {
 } from "../types";
 import { squash } from "../../util/text";
 import { sha256Hex } from "../../util/hash";
-import { bareHost } from "../../network/url";
+import { isSameOwnedSite } from "../../network/registered_domain";
 import { reporterNote } from "./reporter_note";
 
 /**
@@ -622,29 +621,25 @@ export function validateWebsiteSiteClassification(value: unknown, page: Classifi
 
 const MAX_BRAND_NAME_LENGTH = 80;
 
-/** The "official" site is the reported site, or a host the reported page sits under (a kit's own parent domain). */
-function isOwnSite(officialUrl: string, capturedPageUrl: string): boolean {
-	if (isSameWebsite(officialUrl, capturedPageUrl)) return true;
-	const official = bareHost(officialUrl);
-	const captured = new URL(capturedPageUrl).hostname;
-	return captured === official || captured.endsWith(`.${official}`);
-}
-
 /**
  * The brand a phishing page imitates and its own official site, for the
  * report (providers want the real brand named and linked). The brand is
  * kept only with a public https site that is not the reported site itself:
- * a kit's own domain is never passed off as the official one. A missing or
- * unusable brand only drops the brand, never the finding.
+ * a kit's own domain is never passed off as the official one. Only the
+ * site's origin is kept: a path (github.com/<attacker>, linktr.ee/<x>) would
+ * pass someone's page off as the brand's. A missing or unusable brand only
+ * drops the brand, never the finding.
  */
 function impersonatedBrand(result: { impersonatedBrand?: unknown; brandOfficialUrl?: unknown }, capturedPageUrl: string | undefined): { impersonatedBrand?: { name: string; officialUrl: string } } {
 	const name = typeof result.impersonatedBrand === "string" ? squash(result.impersonatedBrand) : "";
 	const raw = typeof result.brandOfficialUrl === "string" ? result.brandOfficialUrl.trim() : "";
 	if (!name || name.length > MAX_BRAND_NAME_LENGTH || !raw) return {};
-	const officialUrl = normalizePublicHttpUrl(raw, { domainOnly: true });
-	if (!officialUrl || !officialUrl.startsWith("https://")) return {};
-	if (capturedPageUrl && isOwnSite(officialUrl, capturedPageUrl)) return {};
-	return { impersonatedBrand: { name, officialUrl } };
+	const normalized = normalizePublicHttpUrl(raw, { domainOnly: true });
+	if (!normalized || !normalized.startsWith("https://")) return {};
+	const official = new URL(normalized);
+	// The "official" site is the reported site itself, or the kit's own parent domain.
+	if (capturedPageUrl && isSameOwnedSite(official.hostname, new URL(capturedPageUrl).hostname)) return {};
+	return { impersonatedBrand: { name, officialUrl: `${official.origin}/` } };
 }
 
 /** Whether the classifier found that the page turns desktops away to a phone. */

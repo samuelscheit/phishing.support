@@ -10,11 +10,13 @@ import ipaddr from "ipaddr.js";
  * - `shared_hosting`: site builders and shared web hosts that serve their
  *   customers' sites from common addresses; the address is the host's, and two
  *   sites on it need not have anything else in common.
+ * - `cloud`: virtual servers and app platforms whose addresses are often
+ *   shared behind one customer's or the provider's own proxy.
  * Amazon CloudFront shares AS16509 with EC2 and is told apart by its answer
  * instead (`platformOfResponse`), as are Vercel, Netlify and Webflow, which
  * serve from such shared networks too.
  */
-type SharedNetworkKind = "cdn" | "cloud_edge" | "shared_hosting";
+type SharedNetworkKind = "cdn" | "cloud_edge" | "shared_hosting" | "cloud";
 
 const SHARED_NETWORKS: ReadonlyArray<{ name: string; asns: readonly number[]; kind: SharedNetworkKind }> = [
 	{ name: "Cloudflare", asns: [13335, 209242], kind: "cdn" },
@@ -42,6 +44,12 @@ const SHARED_NETWORKS: ReadonlyArray<{ name: string; asns: readonly number[]; ki
 	{ name: "IONOS", asns: [8560], kind: "shared_hosting" },
 	{ name: "DreamHost", asns: [26347], kind: "shared_hosting" },
 	{ name: "A2 Hosting", asns: [55293], kind: "shared_hosting" },
+	{ name: "OVHcloud", asns: [16276], kind: "cloud" },
+	{ name: "Hetzner", asns: [24940, 213230, 212317], kind: "cloud" },
+	{ name: "DigitalOcean", asns: [14061], kind: "cloud" },
+	{ name: "Linode", asns: [63949], kind: "cloud" },
+	{ name: "Contabo", asns: [51167, 40021, 141995], kind: "cloud" },
+	{ name: "Fly.io", asns: [40509], kind: "cloud" },
 ];
 
 const NETWORK_BY_ASN: ReadonlyMap<number, { name: string; kind: SharedNetworkKind }> = new Map(SHARED_NETWORKS.flatMap(({ name, asns, kind }) => asns.map((asn) => [asn, { name, kind }] as const)));
@@ -55,7 +63,7 @@ export function cdnOfAsn(asn: number | undefined): string | undefined {
 /** The edge network a site is served through, by name: a CDN, or a cloud's front ends that also host. */
 export function edgeOfAsn(asn: number | undefined): string | undefined {
 	const network = asn === undefined ? undefined : NETWORK_BY_ASN.get(asn);
-	return network && network.kind !== "shared_hosting" ? network.name : undefined;
+	return network && (network.kind === "cdn" || network.kind === "cloud_edge") ? network.name : undefined;
 }
 
 /**
@@ -107,6 +115,12 @@ const PLATFORM_HEADERS: ReadonlyArray<[string, string]> = [
 	["x-shopid", "Shopify"],
 	["x-github-request-id", "GitHub Pages"],
 	["x-amz-cf-id", "Amazon CloudFront"],
+	["fly-request-id", "Fly.io"],
+];
+
+/** Headers whose value names the platform that routed the request. */
+const PLATFORM_HEADER_VALUES: ReadonlyArray<[string, RegExp, string]> = [
+	["via", /\bvegur\b/i, "Heroku"],
 ];
 
 /** Platforms that answer with a `Server` header of their own beyond those CDNs. */
@@ -115,6 +129,8 @@ const PLATFORM_SERVERS: ReadonlyArray<[RegExp, string]> = [
 	[/^github\.com$/i, "GitHub Pages"],
 	[/^pepyaka/i, "Wix"],
 	[/^cloudflare$/i, "Cloudflare"],
+	[/^fly\//i, "Fly.io"],
+	[/^heroku/i, "Heroku"],
 ];
 
 /** The hosting platform or CDN that answered a request for a site, by the headers it set; undefined for a site's own server. */
@@ -122,5 +138,6 @@ export function platformOfResponse(headers: Headers): string | undefined {
 	const server = headers.get("server")?.trim();
 	return cdnOfServer(server)
 		?? (server ? PLATFORM_SERVERS.find(([pattern]) => pattern.test(server))?.[1] : undefined)
-		?? PLATFORM_HEADERS.find(([name]) => headers.has(name))?.[1];
+		?? PLATFORM_HEADERS.find(([name]) => headers.has(name))?.[1]
+		?? PLATFORM_HEADER_VALUES.find(([name, pattern]) => pattern.test(headers.get(name) ?? ""))?.[2];
 }

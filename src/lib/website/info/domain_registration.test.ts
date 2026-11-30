@@ -87,7 +87,7 @@ describe("domain registration evidence for the website classifier", () => {
 	});
 
 	test("privacy placeholders never pass for a registrant", async () => {
-		for (const placeholder of ["REDACTED FOR PRIVACY", "Privacy service provided by Withheld for Privacy ehf", "Domains By Proxy, LLC", "Data Protected", "GDPR Masked", "Registrant of kit.example", "Not Disclosed"]) {
+		for (const placeholder of ["REDACTED FOR PRIVACY", "Privacy service provided by Withheld for Privacy ehf", "Domains By Proxy, LLC", "Data Protected", "GDPR Masked", "Registrant of kit.example", "Not Disclosed", "Domain Protection Services, Inc.", "Anonymize, Inc.", "1337 Services LLC", "DialogPay c/o whoisproxy.com", "Statutory Masking Enabled", "Contact Privacy Inc. Customer 0158"]) {
 			const registration = await domainRegistration("kit.example", rdapFixtures({
 				"https://rdap.test/domain/kit.example": registry("kit.example", { registrarId: 1068, registrar: "NameCheap, Inc.", registered: "2026-11-01T00:00:00Z", nameservers: ["dns1.registrar-servers.com"] }),
 				[`${REGISTRAR_RDAP}kit.example`]: registrarRecord([["org", placeholder]]),

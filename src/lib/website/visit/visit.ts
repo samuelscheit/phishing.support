@@ -71,7 +71,7 @@ export async function classifyCapturedPage(submissionId: bigint, hop: WebsiteNav
 		...(archive.clipboardWrites ? { clipboardWrites: archive.clipboardWrites } : {}),
 	});
 	return {
-		classification: await brandOwnSiteVerdict(classification, hop.url, dependencies.brandAffiliation ?? checkBrandAffiliation),
+		classification: await brandOwnSiteVerdict(classification, hop.url, archive.dataSent ?? [], dependencies.brandAffiliation ?? checkBrandAffiliation),
 		mobileHandoff: websiteMobileHandoff(result.output_parsed),
 	};
 }

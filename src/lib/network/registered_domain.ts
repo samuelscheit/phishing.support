@@ -57,6 +57,24 @@ export function siteOf(hostname: string): { site: string; platform?: string } {
  */
 export type HostRegistration = { domain: string } | { platformTenant: string };
 
+/** A host whose sites belong to many owners: a platform's tenant (kit.github.io) or a host whose tenants sit under a path (sites.google.com). */
+export function isMultiTenantHost(hostname: string): boolean {
+	const host = canonicalHost(hostname);
+	return hasPathTenants(host) || siteOf(host).platform !== undefined;
+}
+
+/**
+ * Two hosts are one owner's site: the same registrable site (a platform's
+ * tenant with its own subdomains), and neither a host whose tenants sit
+ * under a path: a form someone made on docs.google.com is not Google's own
+ * site, though both are under google.com.
+ */
+export function isSameOwnedSite(a: string, b: string): boolean {
+	const [first, second] = [canonicalHost(a), canonicalHost(b)];
+	if (first === second) return true;
+	return !hasPathTenants(first) && !hasPathTenants(second) && siteOf(first).site === siteOf(second).site;
+}
+
 /** Undefined for an IP or a name under no public suffix. */
 export function hostRegistration(hostname: string): HostRegistration | undefined {
 	const host = canonicalHost(hostname);

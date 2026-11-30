@@ -17,14 +17,22 @@ type SafeRequest = {
 	maxBytes: number;
 	/** Who the request says it is: the service for APIs, a browser for a site's own pages. */
 	userAgent?: string;
+	/** Ends the request, whichever hop or attempt it is in. */
+	signal?: AbortSignal;
 };
 
-/** A document an SSRF-safe request received: where it ended after redirects, and what that server answered. */
-export type SafeResponse = { url: string; status: number; headers: Headers; body: Buffer };
+/**
+ * A document an SSRF-safe request received: where it ended after redirects,
+ * every address requested on the way there (the first is the one asked
+ * for), and what the last server answered.
+ */
+export type SafeResponse = { url: string; hops: string[]; status: number; headers: Headers; body: Buffer };
+
+type ServerAnswer = Omit<SafeResponse, "hops">;
 
 type RequestResult =
 	| { kind: "redirect"; location: string }
-	| { kind: "result"; response: SafeResponse };
+	| { kind: "result"; response: ServerAnswer };
 
 function timeoutMs(dependencies: ResolverDependencies): number {
 	const configured = dependencies.httpTimeoutMs;
@@ -48,7 +56,7 @@ async function requestOnce(url: URL, request: SafeRequest, dependencies: Resolve
 					method: "GET",
 					redirect: "manual",
 					headers: { Accept: request.accept },
-					signal: controller.signal,
+					signal: request.signal ? AbortSignal.any([request.signal, controller.signal]) : controller.signal,
 				});
 				if (response.status >= 300 && response.status < 400) {
 					const location = response.headers.get("location");
@@ -76,11 +84,14 @@ async function requestOnce(url: URL, request: SafeRequest, dependencies: Resolve
 export async function safeFetch(urlValue: string, request: SafeRequest, dependencies: ResolverDependencies): Promise<SafeResponse> {
 	const assertHost = dependencies.assertPublicHost ?? assertPublicDnsHost;
 	let url = new URL(urlValue);
+	const hops: string[] = [];
 	for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount++) {
 		if (url.protocol !== "https:" || url.username || url.password || url.port) {
 			throw new AbuseInputError(`Refused to request an unsafe endpoint (${url.protocol}//${url.host}).`);
 		}
+		request.signal?.throwIfAborted();
 		await assertHost(url.hostname);
+		hops.push(url.toString());
 		const result = await retryWithTimeout(
 			() => requestOnce(url, request, dependencies),
 			{
@@ -88,14 +99,14 @@ export async function safeFetch(urlValue: string, request: SafeRequest, dependen
 				timeoutMs: timeoutMs(dependencies),
 				attempts: dependencies.httpRetryAttempts ?? DEFAULT_HTTP_RETRY_ATTEMPTS,
 				retryDelayMs: 250,
-				shouldRetry: (error) => !(error instanceof Error && /size limit|redirect without a location/i.test(error.message)),
+				shouldRetry: (error) => !request.signal?.aborted && !(error instanceof Error && /size limit|redirect without a location/i.test(error.message)),
 			},
 		);
 		if (result.kind === "redirect") {
 			url = new URL(result.location, url);
 			continue;
 		}
-		return result.response;
+		return { ...result.response, hops };
 	}
 	throw new Error("HTTP request exceeded its redirect limit.");
 }
