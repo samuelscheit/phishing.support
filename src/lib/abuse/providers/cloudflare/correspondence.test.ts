@@ -70,6 +70,28 @@ describe("Cloudflare submitted-report correspondence", () => {
 		expect(result.status).toEqual({ state: "denied", detail: "Not phishing" });
 	});
 
+	test("a report Cloudflare no longer has is final and removed, without reading its emails", async () => {
+		const requests: string[] = [];
+		const result = await fetchCloudflareCorrespondence({ confirmationId: "ddfb9a8d1137a9e7" }, {
+			environment,
+			getSession: async () => session,
+			fetch: async (url) => {
+				requests.push(String(url));
+				return jsonResponse({ result: null, success: false, errors: [{ code: 10000, message: "failed to get submitted abuse report" }] }, 404);
+			},
+		});
+		expect(requests).toEqual([base]);
+		expect(result).toEqual({ messages: [], status: { state: "removed", detail: "Cloudflare no longer lists this report (HTTP 404: failed to get submitted abuse report)." }, final: true });
+	});
+
+	test("other failed reads stay retryable errors", async () => {
+		await expect(fetchCloudflareCorrespondence({ confirmationId: "ddfb9a8d1137a9e7" }, {
+			environment,
+			getSession: async () => session,
+			fetch: async () => jsonResponse({ success: false, errors: [{ message: "internal" }] }, 500),
+		})).rejects.toThrow("HTTP 500: internal");
+	});
+
 	test("rejects a receipt that is not a submitted-report ID before any request", async () => {
 		await expect(fetchCloudflareCorrespondence({ confirmationId: "../../user" }, {
 			environment,
