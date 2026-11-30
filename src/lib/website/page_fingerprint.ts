@@ -35,12 +35,13 @@ const UNDRAWN_TAGS = new Set(["script", "style", "noscript", "template", "link",
 /**
  * The drawn tags of a body in order, by name only: what a kit's template
  * builds, whatever words it fills in (generated SEO text, another brand
- * name) and whatever class names it randomizes on each render. Scripts,
- * styles and other tags that draw nothing (`UNDRAWN_TAGS`), their contents
- * and comments do not count.
+ * name) and whatever class names it randomizes on each render. Tags that
+ * draw nothing (`UNDRAWN_TAGS`) and comments do not count, nor does what a
+ * script or style holds; the markup a `<template>` or `<noscript>` holds is
+ * the template's, so its tags count.
  */
 function bodyStructure(body: string): string[] {
-	const markup = body.replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style|noscript|template)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+	const markup = body.replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
 	return [...markup.matchAll(/<(\/?)([a-z][a-z0-9-]*)\b[^>]*>/gi)]
 		.filter((match) => !UNDRAWN_TAGS.has(match[2]!.toLowerCase()))
 		.map((match) => `${match[1]}${match[2]!.toLowerCase()}`);

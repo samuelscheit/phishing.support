@@ -93,8 +93,17 @@ describe("distinctiveKitFiles", () => {
 		const runtime = script("https://kit-test.com/_next/static/chunks/turbopack-80da49f704d6686a.js", "runtime");
 		const renamed = { ...script("https://kit-test.com/static/app-shell.js", "react"), thirdParty: "react, react-dom, scheduler" };
 		const own = script("https://kit-test.com/_next/static/chunks/pages/index-5964dacf692a3075.js", "own");
-		const files = await distinctiveKitFiles({ kitResources: [framework, runtime, renamed, own] }, 1n, { isShared: noShared, loadPopularDomains: noPopular });
+		const jquery = script("https://kit-test.com/js/jquery-3.7.1.min.js", "jquery");
+		const files = await distinctiveKitFiles({ kitResources: [framework, runtime, renamed, jquery, own] }, 1n, { isShared: noShared, loadPopularDomains: noPopular });
 		expect(files.map((file) => file.url)).toEqual([own.url]);
+	});
+
+	test("keeps a page chunk whose content the capture judged the app's own, and a kit file merely named after a library word", async () => {
+		// Next.js's `pages/_app` holds the app's code (a Telegram call is common there); its content verdict is final.
+		const app = { ...script("https://kit-test.com/_next/static/chunks/pages/_app-b110beaf8232503c.js", "app"), thirdParty: null };
+		const named = script("https://kit-test.com/js/react-login.js", "login");
+		const files = await distinctiveKitFiles({ kitResources: [app, named] }, 1n, { isShared: noShared, loadPopularDomains: noPopular });
+		expect(files.map((file) => file.url).sort()).toEqual([app.url, named.url].sort());
 	});
 
 	test("isPublicKitHost and isDistinctiveKitCandidate agree on stylesheets, library paths and hosts", () => {
@@ -104,7 +113,7 @@ describe("distinctiveKitFiles", () => {
 		expect(isPublicKitHost("cdn.brand-example.com", new Set(["brand-example.com"]))).toBe(true);
 
 		expect(isDistinctiveKitCandidate({ sha256: "a".repeat(64), kind: "stylesheet", url: "https://evil.example/a.css", size: 2_000 })).toBe(false);
-		expect(isDistinctiveKitCandidate({ sha256: "a".repeat(64), kind: "script", url: "https://evil.example/js/jquery.min.js", size: 2_000 })).toBe(false);
+		expect(isDistinctiveKitCandidate({ sha256: "a".repeat(64), kind: "script", url: "https://evil.example/js/jquery.min.js", size: 2_000, thirdParty: "jquery library file" })).toBe(false);
 		expect(isDistinctiveKitCandidate({ sha256: "a".repeat(64), kind: "script", url: "https://www.gstatic.com/og/_/js/foo", size: 2_000 })).toBe(false);
 		expect(isDistinctiveKitCandidate({ sha256: "a".repeat(64), kind: "script", url: "https://evil.example/js/kit.js", size: 2_000 })).toBe(true);
 	});

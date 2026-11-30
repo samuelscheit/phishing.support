@@ -53,6 +53,8 @@ try {
 	} else {
 		console.log(`${preview.sites} confirmed sites linked again; campaigns with two or more sites: ${preview.groupedBefore} before, ${preview.groupedAfter} after.`);
 		console.log(`${preview.changed.length} campaigns would change.`);
+		const lost = Object.entries(preview.lostLinks);
+		console.log(`Indicators that tied two or more sites and no longer do: ${lost.length ? lost.map(([kind, count]) => `${count} ${kind}`).join(", ") : "none"}.`);
 		for (const change of preview.changed) {
 			console.log(`\nCampaign ${change.campaignId} (${change.sites.length} sites: ${change.sites.join(", ")})`);
 			for (const part of change.becomes) console.log(`  → ${part.campaignId}: ${part.sites.join(", ")}`);

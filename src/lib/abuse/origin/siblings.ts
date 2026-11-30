@@ -14,7 +14,7 @@ import { errorSummary } from "../../util/error_text";
 import { isWebPage } from "../../network/web_page";
 import { isUrlscanBusy, searchUrlscan, type UrlscanDependencies } from "./urlscan";
 import { sha256Hex } from "../../util/hash";
-import { thirdPartyBuildFile } from "./third_party_code";
+import { thirdPartyScript } from "./third_party_code";
 
 const MAX_CANDIDATES = 100;
 /** Below this, a file is too generic (a tracking snippet, a one-line loader) to identify a kit. */
@@ -52,9 +52,10 @@ export type KitFingerprint = {
 	 */
 	scope?: string;
 	/**
-	 * The third-party code a script is (a framework, runtime or vendor chunk,
-	 * by its bytes when the capture read them, else by its build file name):
-	 * the same bytes in unrelated apps, so it is never the kit's.
+	 * The third-party code a script is (`thirdPartyScript`: a framework,
+	 * runtime or vendor chunk, by its build file name or the content its
+	 * capture read): the same bytes in
+	 * unrelated apps, so it is never the kit's.
 	 */
 	thirdParty?: string;
 };
@@ -161,7 +162,7 @@ export function kitFingerprints(capture: KitCapture): KitFingerprint[] {
 		const url = normalizePublicHttpUrl(resource.url);
 		if (!url || !KIT_MIME_TYPES.has(resource.mimeType) || isCdnInjectedFile(url)) continue;
 		const script = SCRIPT_MIME_TYPES.has(resource.mimeType);
-		const thirdParty = script ? resource.thirdParty ?? thirdPartyBuildFile(url) : undefined;
+		const thirdParty = script ? thirdPartyScript(url, resource.thirdParty) : undefined;
 		add({ sha256: resource.sha256, kind: script ? "script" : "stylesheet", url, size: resource.size, ...(thirdParty ? { thirdParty } : {}) });
 	}
 	for (const frame of capture.hiddenFrames ?? []) {

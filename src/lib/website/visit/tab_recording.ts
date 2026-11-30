@@ -61,7 +61,8 @@ function navigationDocument(response: ObservedResponse): NavigationDocument {
  * A loader kit serves its real code from a separate backend host, so those
  * files are kept too; sibling discovery judges each one by its rarity. A
  * script made only of third-party code (a framework or runtime chunk) is
- * marked as such while its bytes are at hand.
+ * marked as such while its bytes are at hand, and a bundler's file holding
+ * the app's own code as that (`thirdPartyBundle`).
  */
 function recordKitResources(): { observe: (response: ObservedResponse) => void; settled: () => Promise<WebsiteKitResource[]> } {
 	const pending: Array<Promise<WebsiteKitResource | undefined>> = [];
@@ -78,7 +79,7 @@ function recordKitResources(): { observe: (response: ObservedResponse) => void; 
 					mimeType: (response.headers["content-type"] ?? "").split(";", 1)[0]!.trim().toLowerCase() || response.resourceType,
 					size: body.byteLength,
 					sha256: sha256Hex(body),
-					...(thirdParty ? { thirdParty } : {}),
+					...(thirdParty !== undefined ? { thirdParty } : {}),
 				};
 			})().catch(() => undefined));
 		},

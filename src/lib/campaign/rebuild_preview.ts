@@ -1,4 +1,4 @@
-import { extractIndicators, type IndicatorDependencies } from "./indicators";
+import { linkSiteMember, type LinkDependencies } from "./link";
 import { memberKey } from "./members";
 import { CampaignRepository } from "./repository";
 
@@ -18,6 +18,8 @@ export type RebuildPreview = {
 	groupedBefore: number;
 	groupedAfter: number;
 	changed: CampaignRegrouping[];
+	/** Indicators that tied two or more sites before and no longer do, counted by kind (`kit_fingerprint:page_structure` for a page template). */
+	lostLinks: Record<string, number>;
 	failed: Array<{ member: string; site: string; error: string }>;
 };
 
@@ -29,18 +31,32 @@ function byCampaign(snapshot: Snapshot): Map<bigint, Array<Snapshot["members"][n
 	return campaigns;
 }
 
+/** Each linking indicator with the sites it ties: `kind[:fileKind]` → `kind:value` → members. */
+function ties(snapshot: Snapshot): Map<string, { kind: string; members: Set<string> }> {
+	const tied = new Map<string, { kind: string; members: Set<string> }>();
+	for (const indicator of snapshot.indicators) {
+		if (!indicator.links) continue;
+		const key = `${indicator.kind}:${indicator.value}`;
+		const kind = indicator.kind === "kit_fingerprint" && typeof indicator.evidence.fileKind === "string" ? `${indicator.kind}:${indicator.evidence.fileKind}` : indicator.kind;
+		const entry = tied.get(key) ?? { kind, members: new Set<string>() };
+		entry.members.add(memberKey(indicator));
+		tied.set(key, entry);
+	}
+	return tied;
+}
+
 const linking = (snapshot: Snapshot) => new Set(snapshot.indicators.filter((indicator) => indicator.links).map((indicator) => `${memberKey(indicator)}|${indicator.kind}:${indicator.value}`));
 
 /**
- * Link every confirmed site again with the current rules, exactly as the
- * rules sweep's link jobs do (each site's indicators replaced, then all
+ * Link every confirmed site again with the current rules through the link
+ * jobs' own `linkSiteMember` (each site's indicators replaced, then all
  * sites regrouped), and report every campaign whose sites end up grouped
  * differently. It writes to the database it runs on: run it on a copy
  * (`scripts/campaign_rebuild_dry_run.ts`). The sweep's urlscan backfill of
- * missing kit files and the sites' previews and languages are left out:
- * they change no grouping.
+ * missing kit files and the sites' previews and languages are left out
+ * (`groupingOnly`): they change no grouping.
  */
-export async function previewRebuild(dependencies: IndicatorDependencies = {}): Promise<RebuildPreview> {
+export async function previewRebuild(dependencies: Omit<LinkDependencies, "groupingOnly"> = {}): Promise<RebuildPreview> {
 	const before = await CampaignRepository.snapshot();
 	const failed: RebuildPreview["failed"] = [];
 	const confirmed = await CampaignRepository.listConfirmedSites();
@@ -48,7 +64,7 @@ export async function previewRebuild(dependencies: IndicatorDependencies = {}): 
 		const site = await CampaignRepository.siteOf(member);
 		if (site === undefined) continue;
 		try {
-			await CampaignRepository.recordIndicators(member, await extractIndicators({ ...member, site }, dependencies));
+			await linkSiteMember({ ...member, site }, { ...dependencies, groupingOnly: true });
 		} catch (error) {
 			failed.push({ member: memberKey(member), site, error: error instanceof Error ? error.message : String(error) });
 		}
@@ -87,5 +103,10 @@ export async function previewRebuild(dependencies: IndicatorDependencies = {}): 
 		});
 	}
 	const grouped = (snapshot: Snapshot) => [...byCampaign(snapshot).values()].filter((members) => members.length > 1).length;
-	return { sites: confirmed.length, groupedBefore: grouped(before), groupedAfter: grouped(after), changed, failed };
+	const tiedAfter = ties(after);
+	const lostLinks: Record<string, number> = {};
+	for (const [key, { kind, members }] of ties(before)) {
+		if (members.size > 1 && (tiedAfter.get(key)?.members.size ?? 0) < 2) lostLinks[kind] = (lostLinks[kind] ?? 0) + 1;
+	}
+	return { sites: confirmed.length, groupedBefore: grouped(before), groupedAfter: grouped(after), changed, lostLinks, failed };
 }
