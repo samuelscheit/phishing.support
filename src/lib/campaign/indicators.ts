@@ -164,9 +164,12 @@ async function cachedPlatformHost(host: string): Promise<boolean> {
  * or a host that is not a public platform anyone can put files or forms on.
  * Payment receivers always link sites. A kit file links them
  * only when it is the kit's own code: a script or hidden frame of at least
- * 1 KiB, not served from a top-ranked site (a CDN, the copied brand), not a
- * published library file, and not served by a platform the site was built
- * on (a site builder's scripts are on every site built with it). A platform
+ * 1 KiB, not served from a top-ranked site (a CDN, the copied brand), not
+ * third-party code (a published library file, or a framework's, bundler's
+ * or vendor chunk a build tool emits the same for unrelated apps: Next.js's
+ * React chunk, a webpack or Turbopack runtime), and not served by a platform
+ * the site was built on (a site builder's scripts are on every site built
+ * with it). A platform
  * file names the site's registrable domain as the scope its kit search keeps
  * to. The server address is recorded for the dossier but never links.
  *
@@ -254,7 +257,8 @@ export async function extractIndicators(member: CampaignSite, dependencies: Indi
 		for (const fingerprint of fingerprints) {
 			const servedFrom = new URL(fingerprint.url).hostname;
 			if (isPopularSite(servedFrom, popular)) continue;
-			const library = await (dependencies.libraryFor ?? cachedLibraryFor)(fingerprint.sha256);
+			// The published package a file is names it best; otherwise what third-party code it is, if any.
+			const library = await (dependencies.libraryFor ?? cachedLibraryFor)(fingerprint.sha256) ?? fingerprint.thirdParty;
 			const platform = library === undefined && servedFrom !== siteHost && await (dependencies.isPlatformHost ?? cachedPlatformHost)(servedFrom);
 			add({
 				kind: "kit_fingerprint",

@@ -243,6 +243,23 @@ export const CampaignRepository = {
 		return current?.id;
 	},
 
+	/**
+	 * A member's campaign and the kit files its campaign's search may look up
+	 * for it (linking ones, and a platform's scoped to the site's domain): what
+	 * a new search depends on.
+	 */
+	async searchState(member: CampaignMember): Promise<string> {
+		const db = await getDb();
+		const campaignId = db.select().from(campaignMembers).where(isMember(member)).get()?.campaignId;
+		const files = db.select({ value: campaignIndicators.value, links: campaignIndicators.links, evidence: campaignIndicators.evidence }).from(campaignIndicators)
+			.where(and(eq(campaignIndicators.submissionId, member.submissionId), eq(campaignIndicators.reportId, member.reportId), eq(campaignIndicators.kind, "kit_fingerprint")))
+			.all()
+			.filter((file) => file.links || file.evidence.scope)
+			.map((file) => file.value)
+			.sort();
+		return `${campaignId?.toString() ?? "none"}:${files.join(",")}`;
+	},
+
 	async campaignForMember(member: CampaignMember): Promise<bigint | undefined> {
 		const db = await getDb();
 		return db.select().from(campaignMembers).where(isMember(member)).get()?.campaignId;
@@ -350,6 +367,24 @@ export const CampaignRepository = {
 	/** Drop a member whose case no longer stands in the report (a collected host visited on its own after all). */
 	async removeMember(member: CampaignMember): Promise<void> {
 		(await getDb()).delete(campaignMembers).where(isMember(member)).run();
+	},
+
+	/**
+	 * Every member's campaign and its indicators, with each member's site:
+	 * the whole grouping as it stands, for comparing one rebuild with another.
+	 */
+	async snapshot(): Promise<{
+		members: Array<CampaignMember & { campaignId: bigint; site: string }>;
+		indicators: Array<CampaignMember & Pick<CampaignIndicator, "kind" | "value" | "links" | "evidence">>;
+	}> {
+		const db = await getDb();
+		const rows = db.select({ submissionId: campaignMembers.submissionId, reportId: campaignMembers.reportId, campaignId: campaignMembers.campaignId }).from(campaignMembers).all();
+		const sites = reportSites(db, rows.map((row) => row.reportId));
+		const indicators = db
+			.select({ submissionId: campaignIndicators.submissionId, reportId: campaignIndicators.reportId, kind: campaignIndicators.kind, value: campaignIndicators.value, links: campaignIndicators.links, evidence: campaignIndicators.evidence })
+			.from(campaignIndicators)
+			.all();
+		return { members: rows.map((row) => ({ ...row, site: sites.get(row.reportId)?.site ?? "" })), indicators };
 	},
 
 	async memberCount(campaignId: bigint): Promise<number> {

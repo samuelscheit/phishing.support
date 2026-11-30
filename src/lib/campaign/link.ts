@@ -17,6 +17,8 @@ type SitePreview = { artifactId: bigint; blank: boolean };
 export type LinkDependencies = IndicatorDependencies & {
 	/** Store the trimmed screenshot of the site's judged page; tests skip it. */
 	saveThumbnail?: (submissionId: bigint, page: SitePage) => Promise<SitePreview | undefined>;
+	/** Only record what groups the site (a rebuild preview): leave its language and preview alone. */
+	groupingOnly?: boolean;
 };
 
 /**
@@ -44,7 +46,7 @@ export async function linkSiteMember(member: CampaignSite, dependencies: LinkDep
 	const pageTexts = website ? await sitePageTexts(member, website, dependencies) : [];
 	const indicators = await extractIndicators(member, { ...dependencies, loadPageTexts: async () => pageTexts });
 	const campaignId = await CampaignRepository.recordIndicators(member, indicators);
-	if (campaignId !== undefined) {
+	if (campaignId !== undefined && !dependencies.groupingOnly) {
 		const siteText = pageTexts.map((page) => page.text).sort((a, b) => b.length - a.length)[0] ?? "";
 		const page = website && judgedSitePage(website, member.site);
 		const preview = page ? await (dependencies.saveThumbnail ?? judgedPagePreview)(member.submissionId, page).catch(() => undefined) : undefined;

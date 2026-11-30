@@ -85,6 +85,25 @@ describe("the campaign sweep", () => {
 		expect(linkJobKey(first)).toBe(`campaign-link:1:${first.reportId.toString()}`);
 	});
 
+	test("relinking a site unchanged starts no kit search again; joining a campaign or bringing a new kit file does (urlscan's quota is every campaign's)", async () => {
+		const file = (sha256: string): WebsiteKitResource => ({ url: `https://quiet-sweep-test.com/${sha256.slice(0, 8)}.js`, mimeType: "application/javascript", size: 40_000, sha256 });
+		const reportId = (await site(21n, "quiet-sweep-test.com", { kitResources: [file(KIT)] }))!;
+		const member = { submissionId: 21n, reportId };
+		const searches = async () => (await jobsOfType("search_campaign_kits")).map((job) => job.status);
+		await linkSiteToCampaign(member, linking);
+		expect(await searches()).toEqual(["queued"]);
+		// The search ran its course (two quiet months) and ended.
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.jobType, "search_campaign_kits")).run();
+		await linkSiteToCampaign(member, linking);
+		await linkSiteToCampaign(member, linking);
+		expect(await searches()).toEqual(["completed"]);
+		// The capture's backfill found another of the kit's files: the campaign is searched by it.
+		const stored = (await SubmissionsEntity.get(21n))!;
+		const withFile = { ...stored, data: { kind: "website" as const, website: { ...(stored.data.kind === "website" ? stored.data.website : { url: "" }), kitResources: [file(KIT), file("d".repeat(64))] } } };
+		await linkSiteToCampaign(member, { ...linking, loadSubmission: async () => withFile });
+		expect((await searches()).sort()).toEqual(["completed", "queued"]);
+	});
+
 	test("a site is linked, described and searched; urlscan failing is recorded and leaves it linked, urlscan busy puts the backfill off", async () => {
 		const reportId = (await site(11n, "kit-sweep-test.com", { kitResources: [{ url: "https://kit-sweep-test.com/app.js", mimeType: "application/javascript", size: 40_000, sha256: KIT }] }))!;
 		const campaignId = await linkSiteToCampaign({ submissionId: 11n, reportId }, { ...linking, fetch: async () => { throw new Error("no urlscan call expected"); } });

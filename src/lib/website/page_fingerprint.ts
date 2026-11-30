@@ -25,14 +25,26 @@ export type PageFingerprints = {
 };
 
 /**
- * The tags of a body in order, by name only: what a kit's template builds,
- * whatever words it fills in (generated SEO text, another brand name) and
- * whatever class names it randomizes on each render. Scripts and styles
- * count as tags; their contents and comments do not.
+ * Tags that draw nothing. A framework fills a body with them on every app
+ * alike (Next.js's chunk `<script>`s and RSC payload pushes, preload
+ * `<link>`s), so its empty shell or default 404 page would reach the tag
+ * count of a template with only a handful of drawn elements.
+ */
+const UNDRAWN_TAGS = new Set(["script", "style", "noscript", "template", "link", "meta", "base"]);
+
+/**
+ * The drawn tags of a body in order, by name only: what a kit's template
+ * builds, whatever words it fills in (generated SEO text, another brand
+ * name) and whatever class names it randomizes on each render. Tags that
+ * draw nothing (`UNDRAWN_TAGS`) and comments do not count, nor does what a
+ * script or style holds; the markup a `<template>` or `<noscript>` holds is
+ * the template's, so its tags count.
  */
 function bodyStructure(body: string): string[] {
-	const markup = body.replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "<$1></$1>");
-	return [...markup.matchAll(/<(\/?)([a-z][a-z0-9-]*)\b[^>]*>/gi)].map((match) => `${match[1]}${match[2]!.toLowerCase()}`);
+	const markup = body.replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
+	return [...markup.matchAll(/<(\/?)([a-z][a-z0-9-]*)\b[^>]*>/gi)]
+		.filter((match) => !UNDRAWN_TAGS.has(match[2]!.toLowerCase()))
+		.map((match) => `${match[1]}${match[2]!.toLowerCase()}`);
 }
 
 /**
@@ -43,7 +55,7 @@ function bodyStructure(body: string): string[] {
  * - `body`: the body with the site's host name and registrable domain masked
  *   and MHTML's random part ids (`cid:…`) removed. It ties the 161 domains of
  *   one Vietnamese "TikTok coin" kit together.
- * - `structure`: the body's tags alone. It ties pages built from one template
+ * - `structure`: the body's drawn tags alone. It ties pages built from one template
  *   whose text differs: gambling SEO pages on hijacked domains, each naming
  *   another brand, or a USPS kit that randomizes its class names.
  *
