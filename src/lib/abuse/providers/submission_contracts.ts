@@ -185,6 +185,14 @@ export type ProviderInboundMail = {
 	 */
 	confirmationIds?(text: string): string[];
 	/**
+	 * The reported targets (domains, as submitted) a notification names, for
+	 * a provider whose form gives no receipt (NameSilo mails its result naming
+	 * the domain). A message naming no receipt of ours belongs to the
+	 * provider's one submitted route for such a target; several such routes
+	 * make it ambiguous.
+	 */
+	targetsNamed?(text: string): string[];
+	/**
 	 * The decision a notification states, when it states one ("no threats
 	 * were found"). A notification without one is a receipt: acknowledged.
 	 */

@@ -1,6 +1,6 @@
 import { netcraftSubmissionIdsFromText } from "./api";
-import type { AbuseMailClassification } from "../../schema";
 import type { ProviderDecision, ProviderDecisionSource, ProviderInboundMail } from "../submission_contracts";
+import { notificationVerdict } from "../kit/notification_verdict";
 import { sentenceContaining } from "../../../util/text";
 
 const BLOCKED = /\bclassified as (?:malicious|suspicious|phishing|malware)\b/i;
@@ -29,10 +29,7 @@ export function netcraftDecision({ text, state }: ProviderDecisionSource): Provi
 }
 
 /** The verdict a Netcraft notification states, in the reply classifier's terms. */
-export function netcraftNotificationVerdict(text: string): AbuseMailClassification | undefined {
-	const decision = netcraftDecision({ text });
-	return decision?.outcome === "action_taken" ? "acknowledged" : decision?.outcome === "no_threat" ? "rejected" : undefined;
-}
+export const netcraftNotificationVerdict = notificationVerdict(netcraftDecision);
 
 /** Netcraft's report-update emails name the submission they are about in their result links. */
 export const NETCRAFT_INBOUND_MAIL: ProviderInboundMail = {
