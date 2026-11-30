@@ -89,7 +89,8 @@ function dialogPayNetwork(home: () => Response | Promise<Response>, requested: s
 		},
 		resolveAddresses: async (host) => ({ "dialogpay.com": ["100.25.19.69"], "dialogpay.net": ["100.25.19.69"], "dialog-pay.com": ["52.44.50.162"], "dialogpay-verify.com": ["104.21.80.1"] })[host] ?? [],
 		ipNetwork: async (ip) => ({ asns: ip.startsWith("104.21.") ? [13335] : [14618] }),
-		certificateNames: async (_ip, host) => [host, `www.${host}`],
+		// Each site's own certificate; the shared EC2 address answers a client naming no site with dialogpay.com's.
+		certificateNames: async (ip, host) => (host ? [host, `www.${host}`] : ip === "100.25.19.69" ? ["*.dialogpay.com", "dialogpay.com"] : undefined),
 		// dialogpay.com has been DialogPay's since 2022, behind a privacy service.
 		domainRegistration: async (host) => (host === "dialogpay.com" ? { domain: "dialogpay.com", registrar: "NameCheap, Inc.", brandProtectionRegistrar: false, registered: "2022-06-20" } : undefined),
 		now: () => Date.parse("2026-11-30T09:00:00Z"),
@@ -181,6 +182,23 @@ describe("a page the classifier took for phishing on the imitated brand's own do
 		const job = (await getDb()).select().from(jobs).where(eq(jobs.reportId, report!.id)).get()!;
 		expect(readInvestigationJobPayload(job.payload).dataDrops?.map((drop) => drop.hostname)).toEqual(["api.telegram.org"]);
 		expect(narratives[0]).toContain("host_belongs_to_brand: \\\"DialogPay: it is on dialogpay.com, the brand's own domain\\\"");
+	});
+
+	test("a page DialogPay links to that hands sign-ins to a collector stays phishing: the brand's own page does not send them to strangers", async () => {
+		const id = await websiteSubmission(382288122546756525n, OWN_SIGN_IN);
+		const collector = "https://collector.kit.example/p.php";
+		const page = signInPage(OWN_SIGN_IN, OWN_SIGN_IN, {
+			requests: (canaries) => [{ timestamp: "", url: collector, method: "POST", postData: `u=${encodeURIComponent(canaries.email)}&p=${encodeURIComponent(canaries.password)}` }],
+		});
+
+		await analyzeWebsite({ submissionId: id, url: OWN_SIGN_IN }, dependencies(page, [], dialogPayNetwork(() => html(DIALOGPAY_HOME))));
+
+		const { submission, website: data } = await website(id);
+		expect(submission?.status).toBe("reported");
+		expect(data?.routes![0]!.siteAssessments?.[0]).toMatchObject({ finding: "phishing", impersonatedBrand: { name: "DialogPay", officialUrl: OFFICIAL } });
+		const report = await AbuseRepository.getReportForSubmission(id);
+		const job = (await getDb()).select().from(jobs).where(eq(jobs.reportId, report!.id)).get()!;
+		expect(readInvestigationJobPayload(job.payload).dataDrops?.map((drop) => drop.hostname)).toEqual(["collector.kit.example"]);
 	});
 
 	test("an official site that cannot be read leaves the classifier's phishing verdict standing", async () => {

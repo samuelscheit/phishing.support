@@ -41,7 +41,7 @@ export type OriginSweepPlan = {
 	truncated: boolean;
 };
 
-export type TlsProbe = (ip: string, serverName: string, timeoutMs: number) => Promise<PresentedCertificate | undefined>;
+export type TlsProbe = (ip: string, serverName: string, timeoutMs: number, options?: TlsHandshakeOptions) => Promise<PresentedCertificate | undefined>;
 export type OriginVerificationTarget = { path: string; sha256: string };
 export type OriginVerifier = (
 	ip: string,
@@ -156,16 +156,20 @@ function certificateNames(certificate: X509Certificate): string[] {
  * would, and read what it presented; undefined when it fails, times out, or
  * presents nothing `read` accepts. It never sends an HTTP request.
  */
-function tlsHandshake<T>(ip: string, serverName: string, timeoutMs: number, read: (certificate: X509Certificate, socket: tls.TLSSocket) => T | undefined): Promise<T | undefined> {
+function tlsHandshake<T>(ip: string, serverName: string | undefined, timeoutMs: number, options: TlsHandshakeOptions, read: (certificate: X509Certificate, socket: tls.TLSSocket) => T | undefined): Promise<T | undefined> {
 	return new Promise((resolve) => {
 		let settled = false;
 		const finish = (value: T | undefined) => {
 			if (settled) return;
 			settled = true;
+			options.signal?.removeEventListener("abort", abort);
 			socket.destroy();
 			resolve(value);
 		};
-		const socket = tls.connect({ host: ip, port: 443, servername: serverName, rejectUnauthorized: false, timeout: timeoutMs }, () => {
+		const abort = () => finish(undefined);
+		// Without a server name the address answers with its default certificate, as it does for a client that sends no SNI.
+		// The name is never checked here: `authorized` then says only whether a publicly trusted authority issued the chain.
+		const socket = tls.connect({ host: ip, port: options.port ?? 443, ...(serverName ? { servername: serverName } : {}), rejectUnauthorized: false, checkServerIdentity: () => undefined, timeout: timeoutMs }, () => {
 			const raw = socket.getPeerX509Certificate();
 			if (!raw) return finish(undefined);
 			try {
@@ -176,11 +180,16 @@ function tlsHandshake<T>(ip: string, serverName: string, timeoutMs: number, read
 		});
 		socket.once("timeout", () => finish(undefined));
 		socket.once("error", () => finish(undefined));
+		if (options.signal?.aborted) finish(undefined);
+		else options.signal?.addEventListener("abort", abort, { once: true });
 	});
 }
 
+/** Where a handshake goes beyond the address (another port in tests), and what cancels it. */
+type TlsHandshakeOptions = { port?: number; signal?: AbortSignal };
+
 /** Ask one address for a domain's certificate, whoever issued it. */
-export const presentedCertificate: TlsProbe = (ip, serverName, timeoutMs) => tlsHandshake(ip, serverName, timeoutMs, (raw) => ({
+export const presentedCertificate: TlsProbe = (ip, serverName, timeoutMs, options = {}) => tlsHandshake(ip, serverName, timeoutMs, options, (raw) => ({
 	names: certificateNames(raw),
 	notBefore: new Date(raw.validFrom).toISOString(),
 	notAfter: new Date(raw.validTo).toISOString(),
@@ -188,11 +197,16 @@ export const presentedCertificate: TlsProbe = (ip, serverName, timeoutMs) => tls
 	fingerprint256: raw.fingerprint256,
 }));
 
-/** The names a certificate covers, only when a publicly trusted authority issued it: who holds it proved control of every one. */
-export type TrustedCertificateProbe = (ip: string, serverName: string, timeoutMs: number) => Promise<string[] | undefined>;
+/**
+ * The names a certificate covers, only when a publicly trusted authority
+ * issued it: who holds it proved control of every one. Without
+ * `serverName`, the certificate the address serves to a client that names
+ * no site.
+ */
+export type TrustedCertificateProbe = (ip: string, serverName: string | undefined, timeoutMs: number, options?: TlsHandshakeOptions) => Promise<string[] | undefined>;
 
-/** Ask one address for a domain's certificate and keep its names only when its chain is publicly trusted (a self-signed one can name anything). */
-export const trustedCertificateNames: TrustedCertificateProbe = (ip, serverName, timeoutMs) => tlsHandshake(ip, serverName, timeoutMs, (raw, socket) => (socket.authorized ? certificateNames(raw) : undefined));
+/** Ask one address for a certificate and keep its names only when its chain is publicly trusted (a self-signed one can name anything). */
+export const trustedCertificateNames: TrustedCertificateProbe = (ip, serverName, timeoutMs, options = {}) => tlsHandshake(ip, serverName, timeoutMs, options, (raw, socket) => (socket.authorized ? certificateNames(raw) : undefined));
 
 const ipv4Integer = (address: ipaddr.IPv4) => address.toByteArray().reduce((value, byte) => value * 256 + byte, 0);
 

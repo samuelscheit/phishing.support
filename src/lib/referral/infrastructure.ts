@@ -1,6 +1,4 @@
-import dns from "node:dns/promises";
-
-import { retryWithTimeout } from "../network/bounded_fetch";
+import { resolveHostAddresses } from "../network/host_addresses";
 import { cdnOfAsn } from "../network/cdn";
 import { locatedCountry, originAsns, registeredCountry } from "../network/ripestat";
 import { registrableDomain } from "../abuse/security/security";
@@ -167,7 +165,7 @@ function cached<T>(key: string, lookup: () => Promise<T>, fallback: T): Promise<
 const PUBLIC_NETWORK_LOOKUP: NetworkLookup = {
 	registered: (resource) => cached(`registered:${resource}`, () => registeredCountry(resource), undefined),
 	located: (ip) => cached(`located:${ip}`, () => locatedCountry(ip), undefined),
-	resolve: (host) => cached(`resolve:${host}`, () => retryWithTimeout(() => dns.resolve4(host), { label: `DNS lookup for ${host}`, timeoutMs: 5_000, attempts: 2, retryDelayMs: 200 }), []),
+	resolve: (host) => cached(`resolve:${host}`, () => resolveHostAddresses(host, { families: [4] }), []),
 	asns: (ip) => cached(`asns:${ip}`, () => originAsns(ip), []),
 };
 
