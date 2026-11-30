@@ -14,6 +14,7 @@ import { errorSummary } from "../../util/error_text";
 import { isWebPage } from "../../network/web_page";
 import { isUrlscanBusy, searchUrlscan, type UrlscanDependencies } from "./urlscan";
 import { sha256Hex } from "../../util/hash";
+import { thirdPartyBuildFile } from "./third_party_code";
 
 const MAX_CANDIDATES = 100;
 /** Below this, a file is too generic (a tracking snippet, a one-line loader) to identify a kit. */
@@ -50,6 +51,12 @@ export type KitFingerprint = {
 	 * other tenant sites the operator set up, elsewhere only its customers.
 	 */
 	scope?: string;
+	/**
+	 * The third-party code a script is (a framework, runtime or vendor chunk,
+	 * by its bytes when the capture read them, else by its build file name):
+	 * the same bytes in unrelated apps, so it is never the kit's.
+	 */
+	thirdParty?: string;
 };
 
 /**
@@ -153,7 +160,9 @@ export function kitFingerprints(capture: KitCapture): KitFingerprint[] {
 	for (const resource of [...capture.kitResources ?? [], ...capture.urlscanKit?.resources ?? []]) {
 		const url = normalizePublicHttpUrl(resource.url);
 		if (!url || !KIT_MIME_TYPES.has(resource.mimeType) || isCdnInjectedFile(url)) continue;
-		add({ sha256: resource.sha256, kind: SCRIPT_MIME_TYPES.has(resource.mimeType) ? "script" : "stylesheet", url, size: resource.size });
+		const script = SCRIPT_MIME_TYPES.has(resource.mimeType);
+		const thirdParty = script ? resource.thirdParty ?? thirdPartyBuildFile(url) : undefined;
+		add({ sha256: resource.sha256, kind: script ? "script" : "stylesheet", url, size: resource.size, ...(thirdParty ? { thirdParty } : {}) });
 	}
 	for (const frame of capture.hiddenFrames ?? []) {
 		const url = normalizePublicHttpUrl(frame.url);
@@ -180,7 +189,8 @@ export async function findKitSiblingCandidates(params: {
 	signal?: AbortSignal;
 }, dependencies: SiblingDiscoveryDependencies = {}): Promise<KitSiblingSearchResult> {
 	const capture = await (dependencies.loadKitCapture ?? loadSubmissionKitCapture)(params.submissionId);
-	const fingerprints = capture ? kitFingerprints(capture) : [];
+	// A framework's or bundler's chunk is on every site built with it: searching it finds strangers.
+	const fingerprints = capture ? kitFingerprints(capture).filter((fingerprint) => !fingerprint.thirdParty) : [];
 	if (!fingerprints.length) return { fingerprints, candidates: [], errors: ["The capture recorded no scripts, stylesheets, or hidden frames."] };
 	const found = await searchKitHashes({ fingerprints, knownDomains: [params.originalDomain], signal: params.signal }, dependencies);
 	return { fingerprints, ...found };

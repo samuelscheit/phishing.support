@@ -352,6 +352,24 @@ export const CampaignRepository = {
 		(await getDb()).delete(campaignMembers).where(isMember(member)).run();
 	},
 
+	/**
+	 * Every member's campaign and its indicators, with each member's site:
+	 * the whole grouping as it stands, for comparing one rebuild with another.
+	 */
+	async snapshot(): Promise<{
+		members: Array<CampaignMember & { campaignId: bigint; site: string }>;
+		indicators: Array<CampaignMember & Pick<CampaignIndicator, "kind" | "value" | "links" | "evidence">>;
+	}> {
+		const db = await getDb();
+		const rows = db.select({ submissionId: campaignMembers.submissionId, reportId: campaignMembers.reportId, campaignId: campaignMembers.campaignId }).from(campaignMembers).all();
+		const sites = reportSites(db, rows.map((row) => row.reportId));
+		const indicators = db
+			.select({ submissionId: campaignIndicators.submissionId, reportId: campaignIndicators.reportId, kind: campaignIndicators.kind, value: campaignIndicators.value, links: campaignIndicators.links, evidence: campaignIndicators.evidence })
+			.from(campaignIndicators)
+			.all();
+		return { members: rows.map((row) => ({ ...row, site: sites.get(row.reportId)?.site ?? "" })), indicators };
+	},
+
 	async memberCount(campaignId: bigint): Promise<number> {
 		const db = await getDb();
 		const row = db.select({ count: sql<number>`count(*)` }).from(campaignMembers).where(eq(campaignMembers.campaignId, campaignId)).get();
