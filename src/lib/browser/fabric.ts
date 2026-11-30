@@ -655,7 +655,9 @@ export async function acquireFabricPuppeteerBrowser(
 	const lease = await leaseFabricSession(config, metadata, options, async (sessionId, signal) => {
 		const module = await import("rebrowser-puppeteer-core");
 		const browser = await connectThroughRelay(
-			() => module.connect({ browserWSEndpoint: fabricRelayEndpoint(sessionId), acceptInsecureCerts: true }),
+			// No viewport of puppeteer's own: its 800×600 default, emulated on the page's session, overrides the screen
+			// the visit presents (`presentScreen`) and comes back whenever puppeteer re-attaches the page.
+			() => module.connect({ browserWSEndpoint: fabricRelayEndpoint(sessionId), acceptInsecureCerts: true, defaultViewport: null }),
 			() => sessionAction(config, sessionId, "heartbeat"),
 			{ signal },
 		);
