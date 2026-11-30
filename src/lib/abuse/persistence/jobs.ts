@@ -162,14 +162,13 @@ export async function discardQueuedJobs(prefix: string, keep: string): Promise<n
 		.all().length;
 }
 
-/** The address of every kit-sibling analysis a kit file's search queued, in any state. */
-export async function listKitSiblingAnalysisUrls(sha256: string): Promise<string[]> {
+/** Every kit-sibling analysis a kit file's search queued, in any state: the found site's address and the report of the case whose kit was searched. */
+export async function listKitSiblingAnalyses(sha256: string): Promise<Array<{ url: string; reportId: bigint | null }>> {
 	const db = await getDb();
-	return db.select({ url: sql<string>`json_extract(${jobs.payload}, '$.url')` })
+	return db.select({ url: sql<string>`json_extract(${jobs.payload}, '$.url')`, reportId: jobs.reportId })
 		.from(jobs)
 		.where(and(eq(jobs.jobType, "analyze_kit_sibling"), sql`exists (select 1 from json_each(${jobs.payload}, '$.hashes') where value = ${sha256})`))
-		.all()
-		.map(({ url }) => url);
+		.all();
 }
 
 /** Whether any job, in any state, was ever queued under this dedupe key. */
