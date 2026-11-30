@@ -9,6 +9,7 @@ import { observedPuppeteerResponse, observeSessionResponses } from "../../browse
 import { targetIdOf, type TabSetup, type VisitorTab } from "../../browser/visitor_tabs";
 import { errorText } from "../../util/error_text";
 import { startSiteRecording, type SiteRecording, type SiteVisitRecording } from "../../site_visit/visit";
+import { documentAddress, tabDocument } from "../../site_visit/tab_document";
 import type { VisitControl } from "../../site_visit/control";
 import { hiddenFrames, recordFrameTraffic, type FrameTrafficRecorder } from "../visit/hidden_frames";
 import { passProviderWarning } from "../analysis/provider_warning";
@@ -24,20 +25,6 @@ import type { SiteVisitDependencies, SiteVisitOptions, SiteWalk, WebsiteArchiveR
 import { passVerificationGate } from "./verification";
 
 const WEBSITE_NAVIGATION_TIMEOUT_MS = 30_000;
-
-/**
- * The http(s) address a captured main-frame document belongs to. Kits that
- * fetch their real page and swap it in through `location.replace(blob:...)`
- * leave a blob: document of their own origin in the main frame; it is still the
- * page the visitor loaded. Anything else that is not http(s), such as
- * Chromium's own chrome-error:// page, belongs to no site.
- */
-function documentAddress(pageUrl: string, loadedUrl: string): string | undefined {
-	const page = new URL(pageUrl);
-	if (/^https?:$/i.test(page.protocol)) return page.toString();
-	if (page.protocol === "blob:" && page.origin === new URL(loadedUrl).origin) return loadedUrl;
-	return undefined;
-}
 
 /** A tab of a live page: what was recorded of it, and where the step before it ended. */
 type RecordedTab = {
@@ -204,7 +191,7 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 		// (chrome-error://) in the main frame. That is not a site: the
 		// destination was unreachable.
 		const loadedUrl = visitorTab.loadedUrl = (scripted ?? navigationResponse)?.url() ?? url;
-		if (!documentAddress(page.url(), loadedUrl)) {
+		if (!documentAddress(await tabDocument(page), loadedUrl)) {
 			const failure = latestDocumentResponse !== navigationResponse ? latestDocumentResponse : null;
 			throw new WebsiteUnreachableError(egress, failure
 				? `the page sent the visitor to ${failure.request().redirectChain()[0]?.url() ?? failure.url()}, which ended in HTTP ${failure.status()} at ${failure.url()}`
@@ -223,13 +210,13 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 		/** A tab's page as it stands: screenshot, MHTML, and the hops that led to it. */
 		const snapshot = async (shown: Page, tab: RecordedTab, chainTo: (capturedDocumentUrl: string) => CapturedChain): Promise<WebsiteArchiveResult> => {
 			const documentUrl = tab.recording.documents.at(-1)?.url ?? tab.loadedUrl ?? shown.url();
-			const screenshotUrl = documentAddress(shown.url(), documentUrl);
+			const shownAddress = documentAddress(await tabDocument(shown), documentUrl);
 			const screenshotBytes = await capturePaintedScreenshot(shown, dependencies.screenshotTimeoutMs);
 			const cdp = await shown.target().createCDPSession();
 			const resolvedMhtml = Buffer.from((await cdp.send("Page.captureSnapshot", { format: "mhtml" })).data, "utf-8");
 			await cdp.detach().catch(() => undefined);
 			const documentHtml = await shown.evaluate(() => document.documentElement.outerHTML).catch(() => undefined);
-			const capturedDocumentUrl = getMhtmlArchiveLocation(resolvedMhtml) ?? documentAddress(shown.url(), documentUrl) ?? shown.url();
+			const capturedDocumentUrl = getMhtmlArchiveLocation(resolvedMhtml) ?? shownAddress ?? shown.url();
 			tab.recording.settleAnswers();
 			const chain = chainTo(capturedDocumentUrl);
 			const capturedDocument = await parseMhtmlSnapshot({ url, archivedUrl: capturedDocumentUrl, navigationHops: chain.hops, mhtmlSnapshot: resolvedMhtml });
@@ -239,7 +226,7 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 				...(chain.bodies.length ? { hopBodies: chain.bodies } : {}),
 				route,
 				egress,
-				screenshotPng: screenshotBytes && screenshotUrl === capturedDocumentUrl ? Buffer.from(screenshotBytes) : undefined,
+				screenshotPng: screenshotBytes && shownAddress === capturedDocumentUrl ? Buffer.from(screenshotBytes) : undefined,
 				...(documentHtml ? { documentHtml } : {}),
 				kitResources: await tab.recording.kitResources(),
 				...(frames.length ? { hiddenFrames: frames } : {}),
@@ -265,7 +252,7 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 			signal?.throwIfAborted();
 			await control?.follow();
 			const nextLoadedUrl = visitorTab.loadedUrl = (followed ?? latestDocumentResponse)?.url() ?? loadedUrl;
-			if (!documentAddress(page.url(), nextLoadedUrl)) {
+			if (!documentAddress(await tabDocument(page), nextLoadedUrl)) {
 				throw new WebsiteUnreachableError(egress, "the page's own navigation failed before reaching a site");
 			}
 			initial = await captureInitial();
@@ -273,9 +260,14 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 		const walk: LivePage["walk"] = (params) => {
 			// Each step of a walk holds the documents its tab received since that tab's step before.
 			visitorTab.stepFrom = visitorTab.recording.documents.length;
+			// The last page the site served the tab that loading again repeats no submission of.
+			const siteUrl = visitorTab.recording.documents.findLast((document) => {
+				const status = document.hops.at(-1)?.status;
+				return document.method === "GET" && status != null && status >= 200 && status < 300;
+			})?.url;
 			return recording!.walk({
 				agentAddress: agentAddressOf(browser) ?? browser.wsEndpoint(),
-				url: page.url(),
+				...(siteUrl ? { siteUrl } : {}),
 				touch: identity.screen !== "desktop",
 				...params,
 				snapshot: (tab: VisitorTab) => {

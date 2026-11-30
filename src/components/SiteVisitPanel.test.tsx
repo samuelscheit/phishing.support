@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { SiteVisitBrowser, SiteVisitTimeline } from "./SiteVisitPanel";
 import type { LiveControl } from "./live_visit/live_state";
 import type { LiveFrame, LiveVisit } from "./live_visit/useLiveVisit";
+import type { WebsiteVisitRecord } from "@/lib/website/types";
 
 const FRAME: LiveFrame = { src: "blob:frame", url: "https://kit.example/login", width: 1280, height: 800 };
 
@@ -51,6 +52,13 @@ describe("the case's browser while the site loads", () => {
 		expect(walking).toContain("take over the browser or message the agent");
 		expect(walking).not.toContain("Loading the site…");
 		expect(walking).not.toContain("animate-spin");
+	});
+
+	test("a finished visit says when it loaded the site again because the page had left it before the walk", () => {
+		const visit = { outcome: "completed", actions: [], accessSteps: [], dataSent: [], downloadFailures: [] } satisfies WebsiteVisitRecord;
+		const finished = (record: WebsiteVisitRecord) => renderToStaticMarkup(<SiteVisitTimeline running={false} visit={record} live={liveVisit(undefined)} pageCount={1} />);
+		expect(finished({ ...visit, reloadedFrom: "https://kit.example/wp-blog.html" })).toContain("The page had left the site before the walk; the visit loaded <span class=\"break-all font-mono\">https://kit.example/wp-blog.html</span> again and walked from there.");
+		expect(finished(visit)).not.toContain("loaded");
 	});
 
 	test("the timeline says what happens until the agent's first step", () => {

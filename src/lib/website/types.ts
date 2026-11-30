@@ -174,6 +174,8 @@ export type WebsiteVisitRecord = {
 	/** `completed`: the agent finished; `failed`: it failed or could not start; `timed_out`: the visit's budget ended it. */
 	outcome: "completed" | "failed" | "timed_out";
 	failure?: string;
+	/** The page had left the site for a document the agent cannot act on: the walk loaded this address again and started there. */
+	reloadedFrom?: string;
 	report?: { asksForPhone: boolean; blockedByChallenge: boolean; stoppedReason: string };
 	actions: Array<{ kind: string; text: string; actor: WebsiteAccessStep["actor"] }>;
 	/** What was done in the pages, in order: the steps a provider's reviewer repeats to get where the visit got. */

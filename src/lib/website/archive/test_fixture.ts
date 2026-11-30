@@ -48,6 +48,7 @@ export function responseForNavigation(
 			response: () => hopResponse,
 			redirectChain: () => redirects,
 			isNavigationRequest: () => true,
+			method: () => "GET",
 			resourceType: () => "document",
 			frame: () => mainFrame,
 		} as unknown as HTTPRequest;
@@ -95,6 +96,7 @@ export function subresource(url: string, resourceType: string, body: string | Er
 	const request = {
 		url: () => url,
 		isNavigationRequest: () => false,
+		method: () => "GET",
 		resourceType: () => resourceType,
 		frame: () => mainFrame,
 		redirectChain: () => [],
@@ -258,6 +260,9 @@ export function archiveBrowserFixture(options: {
 						}
 						if (method === "Fetch.disable") { holding.delete(interceptor); return {}; }
 						if (method.startsWith("Fetch.") || method.startsWith("IO.")) return emulateFetch(interceptor, method, params as FetchParams);
+						// The visit reads the tab's document in an isolated world of its own.
+						if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+						if (method === "Runtime.evaluate") return { result: { value: { url: currentUrl, origin: new URL(currentUrl).origin } } };
 						if (method !== "Page.captureSnapshot") throw new Error(`Unexpected CDP command ${method}`);
 						captureSnapshotCount++;
 						return {

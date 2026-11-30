@@ -1,5 +1,6 @@
 import type { BrowserTask } from "../browser/task/agent";
 import type { ExfiltrationCanaries } from "../exfiltration/types";
+import { unvisitableDocument, type TabDocument } from "./tab_document";
 
 /** Wall-clock budget of one site visit: the agent's walk through the site, from its first page to where the flow ends. */
 export const VISIT_BUDGET_MS = 20 * 60_000;
@@ -73,22 +74,21 @@ export function syntheticVisitValues(canaries: ExfiltrationCanaries): Record<Syn
  * distorted-text or arithmetic image, which it reads from the screenshot.
  */
 export function buildSiteVisitTask(
-	pageUrl: string,
+	start: TabDocument,
 	canaries: ExfiltrationCanaries,
 	maxSteps: number = VISIT_MAX_STEPS,
 	/** What whoever asked for this visit wants done or looked at, on top of the walk itself. */
 	instructions?: string,
 ): SiteVisitTask {
-	const url = new URL(pageUrl);
-	// A kit that smuggles its page in as a blob (`blob:https://site/<uuid>`) is still on the site's own web origin.
-	const origin = url.protocol === "blob:" ? new URL(url.pathname) : url;
-	if (!["http:", "https:"].includes(origin.protocol) || origin.username || origin.password || url.username || url.password) throw new Error("A site visit needs a credential-free HTTP URL.");
+	const refused = unvisitableDocument(start);
+	if (refused) throw new Error(`A site visit cannot start on ${refused}.`);
+	const page = /^https?:/.test(start.url) ? start.url : `${start.url}, a document of ${start.origin}`;
 	const values = syntheticVisitValues(canaries);
 	const secrets = Object.fromEntries(SECRET_FIELDS.map((field) => [field, values[field]]));
 	const syntheticValues = { ...values, ...Object.fromEntries(SECRET_FIELDS.map((field) => [field, `{{secret:${field}}}`])) };
 	return {
 		goal: [
-			`This is a controlled defensive investigation of a website someone reported as phishing or malware. The browser is already on its page (${url.toString()}). Go through the site the way a person it targets would, so that every step it shows is recorded.`,
+			`This is a controlled defensive investigation of a website someone reported as phishing or malware. The browser is already on its page (${page}). Go through the site the way a person it targets would, so that every step it shows is recorded.`,
 			`Use only these synthetic values: ${JSON.stringify(syntheticValues)}. Type the {{secret:…}} placeholders exactly as written; the browser fills in their values. Never enter, request, or retrieve real personal data, credentials, messages, account content, or payment data.`,
 			"Move past whatever stands before the site's main step, as a visitor would: a browser or hosting provider's warning page (for example Cloudflare's \"Suspected Phishing\" page: choose \"Ignore & Proceed\"), a cookie or consent banner, an age or region question, a \"continue\", \"verify\", or \"I'm not a robot\" button drawn by the page itself, or a dialog that hides the page.",
 			`When the site asks for an email address, username, phone number, password, code, card, or personal details, fill every field with the semantically matching synthetic value and submit it. Continue through the site's own flow, including a repeated-password, one-time-code, or card stage. A field with no matching listed value (a date of birth split into day, month and year, a page or company name, a free-text reason) gets a plausible made-up value of the same kind; never stop because a value is missing. Tick a terms or consent checkbox the form requires. Kits often reject the first password or code as wrong: enter it again, up to three times, before treating the flow as blocked. Make at most ${MAX_FORM_SUBMISSIONS} form submissions in total.`,
