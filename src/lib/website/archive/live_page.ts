@@ -8,8 +8,8 @@ import { presentIdentityToNewTab, presentIdentityToPage } from "../../browser/pa
 import { observedPuppeteerResponse, observeSessionResponses } from "../../browser/tab_traffic";
 import { targetIdOf, type TabSetup, type VisitorTab } from "../../browser/visitor_tabs";
 import { errorText } from "../../util/error_text";
-import { startSiteRecording, tabDocument, type SiteRecording, type SiteVisitRecording } from "../../site_visit/visit";
-import type { TabDocument } from "../../site_visit/visit_task";
+import { startSiteRecording, type SiteRecording, type SiteVisitRecording } from "../../site_visit/visit";
+import { documentAddress, tabDocument } from "../../site_visit/tab_document";
 import type { VisitControl } from "../../site_visit/control";
 import { hiddenFrames, recordFrameTraffic, type FrameTrafficRecorder } from "../visit/hidden_frames";
 import { passProviderWarning } from "../analysis/provider_warning";
@@ -25,20 +25,6 @@ import type { SiteVisitDependencies, SiteVisitOptions, SiteWalk, WebsiteArchiveR
 import { passVerificationGate } from "./verification";
 
 const WEBSITE_NAVIGATION_TIMEOUT_MS = 30_000;
-
-/**
- * The http(s) address a captured main-frame document belongs to. Kits that
- * build their real page in the browser and swap it in (`location.replace(blob:...)`,
- * or writing it into an `about:blank` they navigated to) leave a document that
- * runs in the loaded site's origin in the main frame; it is still the page the
- * visitor loaded. Anything else that is not http(s), such as Chromium's own
- * chrome-error:// page or an opaque `data:` document, belongs to no site.
- */
-function documentAddress(shown: TabDocument, loadedUrl: string): string | undefined {
-	if (/^https?:$/i.test(new URL(shown.url).protocol)) return shown.url;
-	if (shown.origin === new URL(loadedUrl).origin) return loadedUrl;
-	return undefined;
-}
 
 /** A tab of a live page: what was recorded of it, and where the step before it ended. */
 type RecordedTab = {
@@ -224,13 +210,13 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 		/** A tab's page as it stands: screenshot, MHTML, and the hops that led to it. */
 		const snapshot = async (shown: Page, tab: RecordedTab, chainTo: (capturedDocumentUrl: string) => CapturedChain): Promise<WebsiteArchiveResult> => {
 			const documentUrl = tab.recording.documents.at(-1)?.url ?? tab.loadedUrl ?? shown.url();
-			const screenshotUrl = documentAddress(await tabDocument(shown), documentUrl);
+			const shownAddress = documentAddress(await tabDocument(shown), documentUrl);
 			const screenshotBytes = await capturePaintedScreenshot(shown, dependencies.screenshotTimeoutMs);
 			const cdp = await shown.target().createCDPSession();
 			const resolvedMhtml = Buffer.from((await cdp.send("Page.captureSnapshot", { format: "mhtml" })).data, "utf-8");
 			await cdp.detach().catch(() => undefined);
 			const documentHtml = await shown.evaluate(() => document.documentElement.outerHTML).catch(() => undefined);
-			const capturedDocumentUrl = getMhtmlArchiveLocation(resolvedMhtml) ?? documentAddress(await tabDocument(shown), documentUrl) ?? shown.url();
+			const capturedDocumentUrl = getMhtmlArchiveLocation(resolvedMhtml) ?? shownAddress ?? shown.url();
 			tab.recording.settleAnswers();
 			const chain = chainTo(capturedDocumentUrl);
 			const capturedDocument = await parseMhtmlSnapshot({ url, archivedUrl: capturedDocumentUrl, navigationHops: chain.hops, mhtmlSnapshot: resolvedMhtml });
@@ -240,7 +226,7 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 				...(chain.bodies.length ? { hopBodies: chain.bodies } : {}),
 				route,
 				egress,
-				screenshotPng: screenshotBytes && screenshotUrl === capturedDocumentUrl ? Buffer.from(screenshotBytes) : undefined,
+				screenshotPng: screenshotBytes && shownAddress === capturedDocumentUrl ? Buffer.from(screenshotBytes) : undefined,
 				...(documentHtml ? { documentHtml } : {}),
 				kitResources: await tab.recording.kitResources(),
 				...(frames.length ? { hiddenFrames: frames } : {}),
@@ -274,9 +260,14 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 		const walk: LivePage["walk"] = (params) => {
 			// Each step of a walk holds the documents its tab received since that tab's step before.
 			visitorTab.stepFrom = visitorTab.recording.documents.length;
+			// The last page the site served the tab that loading again repeats no submission of.
+			const siteUrl = visitorTab.recording.documents.findLast((document) => {
+				const status = document.hops.at(-1)?.status;
+				return document.method === "GET" && status != null && status >= 200 && status < 300;
+			})?.url;
 			return recording!.walk({
 				agentAddress: agentAddressOf(browser) ?? browser.wsEndpoint(),
-				siteUrl: visitorTab.recording.documents.at(-1)?.url ?? visitorTab.loadedUrl ?? url,
+				...(siteUrl ? { siteUrl } : {}),
 				touch: identity.screen !== "desktop",
 				...params,
 				snapshot: (tab: VisitorTab) => {

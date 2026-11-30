@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { ExfiltrationCanaries } from "../exfiltration/types";
-import { buildSiteVisitTask, MAX_FORM_SUBMISSIONS, unvisitableDocument, visitAgentReport, VISIT_MAX_STEPS } from "./visit_task";
+import { buildSiteVisitTask, MAX_FORM_SUBMISSIONS, visitAgentReport, VISIT_MAX_STEPS } from "./visit_task";
 
 const site = { url: "https://phish.example/", origin: "https://phish.example" };
 
@@ -65,37 +65,13 @@ describe("the site visit task", () => {
 		expect(goal).toContain("The visit has a time limit of about 20 minutes.");
 	});
 
-	test("starts on a document of the site: served from its http(s) address, or made in the browser on its http(s) origin", () => {
-		expect(unvisitableDocument(site)).toBeUndefined();
-		expect(unvisitableDocument({ url: "http://phish.example:8080/a?b#c", origin: "http://phish.example:8080" })).toBeUndefined();
-		// A CSP `sandbox` header makes the origin opaque, but the site served the page from its own address.
-		expect(unvisitableDocument({ url: "https://phish.example/", origin: "null" })).toBeUndefined();
-		// Kits that build their page in the browser (production case 381783517136165791 smuggled it in as a blob).
-		expect(unvisitableDocument({ url: "blob:https://solatclock.com/d23bb6f3-711d-487f-a2bb-308e4305ce77#", origin: "https://solatclock.com" })).toBeUndefined();
-		expect(unvisitableDocument({ url: "about:blank", origin: "https://phish.example" })).toBeUndefined();
-		expect(unvisitableDocument({ url: "about:srcdoc", origin: "https://phish.example" })).toBeUndefined();
+	test("names the page it starts on, with the origin of a document the page made in the browser; refuses one the agent cannot act on", () => {
+		expect(goal).toContain("The browser is already on its page (https://phish.example/).");
 		expect(buildSiteVisitTask({ url: "blob:https://solatclock.com/d23bb6f3-711d-487f-a2bb-308e4305ce77#", origin: "https://solatclock.com" }, canaries, 80).goal)
 			.toContain("The browser is already on its page (blob:https://solatclock.com/d23bb6f3-711d-487f-a2bb-308e4305ce77#, a document of https://solatclock.com).");
 		expect(buildSiteVisitTask({ url: "about:blank", origin: "https://phish.example" }, canaries, 80).goal)
 			.toContain("The browser is already on its page (about:blank, a document of https://phish.example).");
-		expect(goal).toContain("The browser is already on its page (https://phish.example/).");
-	});
-
-	test("refuses credentials, a local file, an opaque origin and Chromium's error page, naming what the tab holds", () => {
-		expect(unvisitableDocument({ url: "https://user:pass@phish.example/", origin: "https://phish.example" })).toBe("an address with credentials");
-		expect(unvisitableDocument({ url: "file:///etc/passwd", origin: "file://" })).toBe("a local file");
-		expect(unvisitableDocument({ url: "file:///etc/passwd", origin: "null" })).toBe("a local file");
-		expect(unvisitableDocument({ url: "data:text/html,<h1>Sign in</h1>", origin: "null" })).toBe("an opaque data: document");
-		expect(unvisitableDocument({ url: "blob:null/2f1d", origin: "null" })).toBe("an opaque blob: document");
-		expect(unvisitableDocument({ url: "blob:file:///2f1d", origin: "file://" })).toBe("an opaque blob: document");
-		expect(unvisitableDocument({ url: "about:blank#kit", origin: "null" })).toBe("an opaque about:blank document");
-		expect(unvisitableDocument({ url: "about:srcdoc", origin: "null" })).toBe("an opaque about:srcdoc document");
-		expect(unvisitableDocument({ url: "chrome-error://chromewebdata/", origin: "null" })).toBe("Chromium's error page (its navigation failed)");
-		// Only an origin's exact serialization counts: no path, credentials or other scheme sneaks through.
-		expect(unvisitableDocument({ url: "about:blank", origin: "https://phish.example/" })).toBe("an opaque about:blank document");
-		expect(unvisitableDocument({ url: "about:blank", origin: "https://user:pass@phish.example" })).toBe("an opaque about:blank document");
-		expect(unvisitableDocument({ url: "about:blank", origin: "ftp://phish.example" })).toBe("an opaque about:blank document");
-		expect(() => buildSiteVisitTask({ url: "data:text/html,<h1>Sign in</h1>", origin: "null" }, canaries, 80)).toThrow("A site visit cannot start on an opaque data: document.");
+		expect(() => buildSiteVisitTask({ url: "data:text/html,<h1>Sign in</h1>", origin: "https://phish.example" }, canaries, 80)).toThrow("A site visit cannot start on an opaque data: document.");
 		expect(() => buildSiteVisitTask({ url: "https://user:pass@phish.example/", origin: "https://phish.example" }, canaries, 80)).toThrow("A site visit cannot start on an address with credentials.");
 	});
 

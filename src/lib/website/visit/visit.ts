@@ -76,6 +76,7 @@ function visitRecord(recording: SiteVisitRecording<unknown>, pages: ReadonlyArra
 	return {
 		outcome: agent.outcome,
 		...(agent.failure ? { failure: agent.failure } : {}),
+		...(agent.reloadedFrom ? { reloadedFrom: agent.reloadedFrom } : {}),
 		...(agent.report ? { report: agent.report } : {}),
 		actions: agent.actions.slice(0, MAX_RECORDED_ACTIONS).map(({ kind, text, actor }) => ({ kind, text, actor })),
 		accessSteps: visitAccessSteps(agent.actions, pages.map((page) => ({ url: page.archive.url, shownFrom: page.shownFrom }))).slice(0, MAX_RECORDED_ACCESS_STEPS),
