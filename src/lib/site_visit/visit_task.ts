@@ -1,5 +1,6 @@
 import type { BrowserTask } from "../browser/task/agent";
 import type { ExfiltrationCanaries } from "../exfiltration/types";
+import { unvisitableDocument, type TabDocument } from "./tab_document";
 
 /** Wall-clock budget of one site visit: the agent's walk through the site, from its first page to where the flow ends. */
 export const VISIT_BUDGET_MS = 20 * 60_000;
@@ -62,35 +63,6 @@ export function syntheticVisitValues(canaries: ExfiltrationCanaries): Record<Syn
 		dateOfBirth: "1990-04-17",
 		companyOrPageName: "Testville Studio",
 	};
-}
-
-/** A tab's document: its address, and the web origin it runs in (`self.origin`; "null" when opaque). */
-export type TabDocument = { url: string; origin: string };
-
-/** The credential-free http(s) web origin `origin` serializes, or undefined (opaque "null", another scheme). */
-function webOrigin(origin: string): string | undefined {
-	if (!URL.canParse(origin)) return undefined;
-	const parsed = new URL(origin);
-	return /^https?:$/.test(parsed.protocol) && parsed.origin === origin ? origin : undefined;
-}
-
-/**
- * What keeps the agent from starting on a tab's document, or undefined when
- * the document is the site's own. That is a page the site served from a
- * credential-free http(s) address (a CSP sandbox makes its origin opaque, but
- * the site still served it), or a document the page made in the browser that
- * runs in the site's http(s) origin: a kit that smuggles its page in as
- * `blob:https://site/<uuid>`, or writes it into an `about:blank` it navigated
- * to. A document on an opaque origin (`data:`, `blob:null`, an `about:blank`
- * a sandboxed page opened), Chromium's error page, and a local file are not.
- */
-export function unvisitableDocument({ url, origin }: TabDocument): string | undefined {
-	const address = new URL(url);
-	if (address.username || address.password) return "an address with credentials";
-	if (/^https?:$/.test(address.protocol) || webOrigin(origin)) return undefined;
-	if (address.protocol === "file:") return "a local file";
-	if (address.protocol === "chrome-error:") return "Chromium's error page (its navigation failed)";
-	return `an opaque ${address.protocol === "about:" ? `about:${address.pathname}` : address.protocol} document`;
 }
 
 /**

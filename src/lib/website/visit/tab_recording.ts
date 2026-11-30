@@ -17,7 +17,13 @@ import type { DocumentAnswer } from "./document_bodies";
 type RecordedHop = ObservedHop & { receivedAt?: string };
 
 /** A main-frame document the tab showed: the redirects that led to it, then its own answer, with the body the network delivered. */
-export type NavigationDocument = { url: string; hops: RecordedHop[]; body?: Buffer };
+export type NavigationDocument = {
+	url: string;
+	/** The method of the request the document's own answer is for. */
+	method: string;
+	hops: RecordedHop[];
+	body?: Buffer;
+};
 
 /** The raw body of one hop of a capture's navigation, by the hop's index there. */
 export type HopBody = { hopIndex: number; body: Buffer };
@@ -50,7 +56,7 @@ export function isDocumentAnswer(response: Pick<ObservedResponse, "mainFrameNavi
 }
 
 function navigationDocument(response: ObservedResponse): NavigationDocument {
-	return { url: response.url, hops: [...response.redirects, { url: response.url, status: response.status, headers: response.headers }] };
+	return { url: response.url, method: response.method, hops: [...response.redirects, { url: response.url, status: response.status, headers: response.headers }] };
 }
 
 /**

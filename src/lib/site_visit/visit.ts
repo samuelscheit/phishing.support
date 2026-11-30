@@ -7,8 +7,10 @@ import { ExfiltrationNetworkRecorder } from "../exfiltration/recorder";
 import type { CapturedNetworkRequest, ExfiltrationCanaries } from "../exfiltration/types";
 import { interceptDownloads, type DownloadedFile, type DownloadInterceptor, type FailedDownload } from "../website/visit/download";
 import { revealSyntheticSecret, type VisitAgent, type VisitAgentAction, type VisitAgentState } from "./agent";
-import { buildSiteVisitTask, syntheticVisitValues, unvisitableDocument, visitAgentReport, VISIT_BUDGET_MS, type TabDocument, type VisitAgentReport } from "./visit_task";
+import { buildSiteVisitTask, syntheticVisitValues, visitAgentReport, VISIT_BUDGET_MS, type VisitAgentReport } from "./visit_task";
+import { documentSite, tabDocument, unvisitableDocument, type TabDocument } from "./tab_document";
 import { sleep } from "../util/sleep";
+import { abortable } from "../util/abort";
 import { pausableTimeout } from "../util/pausable_timeout";
 import type { VisitControl, VisitControlEvent } from "./control";
 
@@ -52,6 +54,8 @@ type SiteVisitAgentOutcome = {
 	outcome: "completed" | "failed" | "timed_out";
 	report?: VisitAgentReport;
 	failure?: string;
+	/** The page had left the site before the walk: the walk loaded this address again and started there. */
+	reloadedFrom?: string;
 	actions: VisitAgentAction[];
 };
 
@@ -88,10 +92,11 @@ export type SiteWalkParams<Step> = {
 	/** Where the agent attaches to the same browser. */
 	agentAddress: string;
 	/**
-	 * The last http(s) document the visitor's tab loaded. When the tab's page
-	 * left the site for a document the agent cannot act on (an opaque `data:`
-	 * or `about:blank` document, Chromium's error page), the walk loads it again
-	 * and starts there.
+	 * The last page the site served the visitor's tab (a 2xx answer to a GET:
+	 * loading it again repeats no form submission). When the tab's page left
+	 * the site for a document the agent cannot act on (an opaque `blob:` or
+	 * `about:blank` document, Chromium's error page), the walk loads it again
+	 * and starts there; undefined, the walk ends there.
 	 */
 	siteUrl?: string;
 	canaries: ExfiltrationCanaries;
@@ -112,39 +117,44 @@ export type SiteWalkParams<Step> = {
 	stepQuietMs?: number;
 };
 
-/** The page's address and a fingerprint of what it shows, to tell one step from the next. */
-/**
- * The document a tab shows, read from the page itself (its address and
- * `self.origin`), since a document the page made in the browser (`about:blank`,
- * `blob:`) carries its origin nowhere else. A page that cannot answer (it is
- * navigating) is judged by its address alone.
- */
-export async function tabDocument(page: Page): Promise<TabDocument> {
-	return page.evaluate(() => ({ url: location.href, origin: self.origin }))
-		.catch(() => ({ url: page.url(), origin: new URL(page.url()).origin }));
-}
-
 /** How long loading the site again may take when the tab's page left it before the walk. */
 const SITE_RELOAD_TIMEOUT_MS = 30_000;
 
 /**
- * The tab's document the agent starts on, or why it cannot start: a page that
+ * The tab's document the agent starts on, or why it cannot start. A page that
  * left the site for a document the agent cannot act on is loaded again from
- * `siteUrl`, the last document the site served the tab.
+ * `siteUrl`, the last page the site served the tab; it must land on a
+ * document of that same site. Never throws; a stop ends the reload at once.
  */
-async function walkStart(page: Page, siteUrl: string | undefined): Promise<{ start: TabDocument } | { failure: string }> {
+async function walkStart(page: Page, siteUrl: string | undefined, signal: AbortSignal): Promise<{ start: TabDocument; reloadedFrom?: string } | { failure: string }> {
 	const shown = await tabDocument(page);
 	const refused = unvisitableDocument(shown);
 	if (!refused) return { start: shown };
 	const left = `The page replaced itself with ${refused}; the agent cannot act on it`;
-	if (!siteUrl) return { failure: `${left}.` };
-	const reload = await page.goto(siteUrl, { waitUntil: "domcontentloaded", timeout: SITE_RELOAD_TIMEOUT_MS }).then(() => undefined, (error: unknown) => errorText(error).slice(0, 200));
+	if (!siteUrl || signal.aborted) return { failure: `${left}.` };
+	// Puppeteer's navigation does not end on the signal: a stop cancels the load in the tab itself, or a page
+	// that never answers would hold the end of the walk (its last step is read from that tab).
+	const stop = () => void stopLoading(page);
+	signal.addEventListener("abort", stop, { once: true });
+	const reload = await abortable(page.goto(siteUrl, { waitUntil: "domcontentloaded", timeout: SITE_RELOAD_TIMEOUT_MS }), signal)
+		.then(() => undefined, (error: unknown) => errorText(error).slice(0, 200))
+		.finally(() => signal.removeEventListener("abort", stop));
+	if (signal.aborted) return { failure: `${left}.` };
 	const reloaded = await tabDocument(page);
 	const stillRefused = unvisitableDocument(reloaded);
-	if (!stillRefused) return { start: reloaded };
-	return { failure: `${left}; loading ${siteUrl} again ended on ${stillRefused}${reload ? `: ${reload}` : ""}.` };
+	if (stillRefused) return { failure: `${left}; loading ${siteUrl} again ended on ${stillRefused}${reload ? `: ${reload}` : ""}.` };
+	if (documentSite(reloaded) !== new URL(siteUrl).origin) return { failure: `${left}; loading ${siteUrl} again led to ${reloaded.url}, another site.` };
+	return { start: reloaded, reloadedFrom: siteUrl };
 }
 
+/** Cancel the tab's pending navigation; a tab already gone has none. */
+async function stopLoading(page: Page): Promise<void> {
+	const cdp = await page.target().createCDPSession().catch(() => undefined);
+	await cdp?.send("Page.stopLoading").catch(() => undefined);
+	await cdp?.detach().catch(() => undefined);
+}
+
+/** The page's address and a fingerprint of what it shows, to tell one step from the next. */
 async function pageState(page: Page): Promise<{ url: string; text: string; title: string } | undefined> {
 	return page.evaluate(() => ({ url: location.href, text: (document.body?.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 20_000), title: document.title }))
 		.catch(() => undefined);
@@ -228,9 +238,12 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 	const steps: SiteVisitRecording<Step>["steps"] = [];
 	const actions: VisitAgentAction[] = [];
 	const agentOutcome: SiteVisitAgentOutcome = { outcome: "failed", actions };
+	const stoppedReason = () => budget.aborted ? `The visit's ${Math.round((params.budgetMs ?? VISIT_BUDGET_MS) / 60_000)}-minute budget ended the walk.` : "The visit was canceled.";
 	let walk: Promise<VisitAgentState> | undefined;
 	try {
 		let recorded = await pageState(page);
+		// Where the agent starts, before anyone may drive: a reload must not race a person's input.
+		const start = await walkStart(page, params.siteUrl, stopped);
 		let pending: { url: string; text: string; since: number } | undefined;
 		let announcedDownloads = 0;
 		/** Record the visitor's tab once its page has changed and then stayed the same for the quiet period. */
@@ -276,11 +289,15 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 			announcedDownloads = downloads.files().length;
 		};
 
-		const start = await walkStart(page, params.siteUrl);
-		if ("failure" in start) {
+		if (stopped.aborted) {
+			agentOutcome.outcome = "timed_out";
+			agentOutcome.failure = stoppedReason();
+			control?.agentEnded();
+		} else if ("failure" in start) {
 			agentOutcome.failure = start.failure;
 			control?.agentEnded();
 		} else try {
+			if (start.reloadedFrom) agentOutcome.reloadedFrom = start.reloadedFrom;
 			const task = buildSiteVisitTask(start.start, params.canaries, undefined, params.instructions);
 			walk = agent({
 				task,
@@ -312,7 +329,7 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 			const state = ended ?? await walk;
 			if (stopped.aborted && state.state !== "completed") {
 				agentOutcome.outcome = "timed_out";
-				agentOutcome.failure = budget.aborted ? `The visit's ${Math.round((params.budgetMs ?? VISIT_BUDGET_MS) / 60_000)}-minute budget ended the walk.` : "The visit was canceled.";
+				agentOutcome.failure = stoppedReason();
 			} else if (state.state === "completed") {
 				agentOutcome.outcome = "completed";
 				const report = visitAgentReport(state.output);

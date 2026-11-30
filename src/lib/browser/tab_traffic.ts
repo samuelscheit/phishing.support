@@ -11,6 +11,8 @@ export type ObservedHop = { url: string; status: number | null; headers: Record<
  * once that load is already under way.
  */
 export type ObservedResponse = ObservedHop & {
+	/** The method of the request this answers ("" when the browser did not say). */
+	method: string;
 	/** Puppeteer's lowercase resource type: "document", "script", "stylesheet", … */
 	resourceType: string;
 	/** A navigation of the tab's main frame. */
@@ -34,6 +36,7 @@ export function observedPuppeteerResponse(page: Page, response: HTTPResponse): O
 		url: response.url(),
 		status: response.status(),
 		headers: response.headers(),
+		method: request.method(),
 		resourceType: request.resourceType(),
 		mainFrameNavigation: request.isNavigationRequest() && request.frame() === page.mainFrame(),
 		redirects: request.redirectChain().map((hop) => {
@@ -54,7 +57,7 @@ const BODY_TIMEOUT_MS = 15_000;
  * the Network domain enabled. The tab's main frame has the tab's target id.
  */
 export function observeSessionResponses(session: CDPSession, mainFrameId: string, observe: ResponseObserver): void {
-	type Pending = { redirects: ObservedHop[]; loaded: PromiseWithResolvers<void> };
+	type Pending = { method: string; redirects: ObservedHop[]; loaded: PromiseWithResolvers<void> };
 	const requests = new Map<string, Pending>();
 	const pending = (requestId: string): Pending => {
 		let request = requests.get(requestId);
@@ -62,13 +65,15 @@ export function observeSessionResponses(session: CDPSession, mainFrameId: string
 			const loaded = Promise.withResolvers<void>();
 			// A body nobody asks for must not surface as an unhandled rejection.
 			loaded.promise.catch(() => undefined);
-			requests.set(requestId, request = { redirects: [], loaded });
+			requests.set(requestId, request = { method: "", redirects: [], loaded });
 		}
 		return request;
 	};
 	const hop = (response: CdpResponse): ObservedHop => ({ url: response.url, status: response.status, headers: lowercaseHeaders(response.headers) });
-	session.on("Network.requestWillBeSent", (event: { requestId: string; redirectResponse?: CdpResponse }) => {
+	session.on("Network.requestWillBeSent", (event: { requestId: string; request: { method: string }; redirectResponse?: CdpResponse }) => {
 		const request = pending(event.requestId);
+		// A redirect may change the method (a 303 after a POST): the latest request is the one answered next.
+		request.method = event.request.method;
 		// A redirect reuses the request id: the earlier request got this answer.
 		if (event.redirectResponse) request.redirects.push(hop(event.redirectResponse));
 	});
@@ -77,6 +82,7 @@ export function observeSessionResponses(session: CDPSession, mainFrameId: string
 		const type = (event.type ?? "other").toLowerCase();
 		observe({
 			...hop(event.response),
+			method: request.method,
 			resourceType: type,
 			mainFrameNavigation: type === "document" && event.frameId === mainFrameId,
 			redirects: [...request.redirects],

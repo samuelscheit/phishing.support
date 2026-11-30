@@ -272,14 +272,17 @@ function serveSandboxedFrameKit() {
 
 /**
  * A kit served under a CSP `sandbox` (an opaque origin) that leaves for an
- * opaque `about:blank` once `leave()` is called, after the capture. Loaded
- * again, it serves `revisit`: the sandboxed sign-in form, or a redirect to
- * a port nothing listens on (Chromium's error page).
+ * opaque `about:blank` once `leave()` is called, after the capture. (A
+ * sandboxed page cannot leave for a `blob:null` page it built: Chromium drops
+ * that navigation.) Loaded again, it serves `revisit`: the sandboxed sign-in
+ * form, a redirect to a port nothing listens on (Chromium's error page), a
+ * redirect to a decoy on another origin (`localhost`), or no answer at all.
  */
-function serveOpaqueKit(revisit: "form" | "unreachable") {
+function serveOpaqueKit(revisit: "form" | "unreachable" | "decoy" | "hang") {
 	const posts: string[] = [];
 	let pages = 0;
 	const { promise: left, resolve: leave } = Promise.withResolvers<void>();
+	const { promise: revisited, resolve: revisiting } = Promise.withResolvers<void>();
 	const closed = Bun.serve({ port: 0, fetch: () => new Response() });
 	const closedPort = closed.port;
 	closed.stop(true);
@@ -290,7 +293,7 @@ function serveOpaqueKit(revisit: "form" | "unreachable") {
 	};
 	const server = Bun.serve({
 		port: 0,
-		fetch: async (request) => {
+		fetch: async (request): Promise<Response> => {
 			const { pathname, origin } = new URL(request.url);
 			if (pathname === "/collect" && request.method === "POST") {
 				posts.push(await request.text());
@@ -300,13 +303,18 @@ function serveOpaqueKit(revisit: "form" | "unreachable") {
 				await left;
 				return new Response("go", { headers: { "access-control-allow-origin": "*" } });
 			}
+			if (pathname === "/decoy") return html(signInForm(origin), "Sign in - Google Accounts");
 			if (pathname !== "/") return new Response(null, { status: 404 });
 			pages++;
 			if (pages === 1) return sandboxed(`${signInForm(origin)}<script>fetch("/leave").then(() => { location.href = "about:blank"; });</script>`);
-			return revisit === "form" ? sandboxed(signInForm(origin)) : Response.redirect(`http://127.0.0.1:${closedPort}/`, 302);
+			revisiting();
+			if (revisit === "form") return sandboxed(signInForm(origin));
+			if (revisit === "decoy") return Response.redirect(`http://localhost:${server.port}/decoy`, 302);
+			if (revisit === "hang") return new Promise<Response>(() => undefined);
+			return Response.redirect(`http://127.0.0.1:${closedPort}/`, 302);
 		},
 	});
-	return { server, posts, url: `http://127.0.0.1:${server.port}/`, leave, pages: () => pages };
+	return { server, posts, url: `http://127.0.0.1:${server.port}/`, leave, revisited, pages: () => pages };
 }
 
 /** Whether the newest observation of a request came with a screenshot of the page. */
@@ -738,10 +746,11 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 	}, 60_000);
 
 	/** A visit whose walk starts once the kit left for its opaque about:blank, after the capture. */
-	const walkAfterLeaving = async (kit: ReturnType<typeof serveOpaqueKit>, walk: SiteWalk) => {
+	const walkAfterLeaving = async (kit: ReturnType<typeof serveOpaqueKit>, walk: SiteWalk, signal?: AbortSignal) => {
 		const { initial, recording } = await visitSite(
 			{
 				url: kit.url,
+				...(signal ? { signal } : {}),
 				walk: async () => {
 					kit.leave();
 					await Bun.sleep(1_000);
@@ -761,7 +770,7 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 			const { initial, recording } = await walkAfterLeaving(kit, { canaries, agent: taskAgentVisit(() => model) });
 			expect(initial.navigationHops.at(-1)?.url).toBe(kit.url);
 			expect(kit.pages()).toBe(2);
-			expect(recording.agent).toMatchObject({ outcome: "completed", report: { stoppedReason: "The kit rejected the email." } });
+			expect(recording.agent).toMatchObject({ outcome: "completed", reloadedFrom: kit.url, report: { stoppedReason: "The kit rejected the email." } });
 			expect(model.seen()).toContain(`The browser is already on its page (${kit.url}).`);
 			expect(kit.posts.map((body) => new URLSearchParams(body).get("email"))).toEqual([canaries.email]);
 		} finally {
@@ -791,6 +800,53 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 		}
 	}, 60_000);
 
+	/** An agent the walk must never start, and whether it did. */
+	const forbiddenAgent = () => {
+		const state = { started: false };
+		const agent: VisitAgent = async () => {
+			state.started = true;
+			throw new Error("must not start");
+		};
+		return { state, agent };
+	};
+
+	test("a reload that lands on another site's decoy is not walked", async () => {
+		const kit = serveOpaqueKit("decoy");
+		const { state, agent } = forbiddenAgent();
+		try {
+			const { recording } = await walkAfterLeaving(kit, { canaries: createExfiltrationCanaries(), agent });
+			expect(state.started).toBeFalse();
+			expect(recording.agent).toEqual({
+				outcome: "failed",
+				actions: [],
+				failure: `The page replaced itself with an opaque about:blank document; the agent cannot act on it; loading ${kit.url} again led to ${kit.url.replace("127.0.0.1", "localhost")}decoy, another site.`,
+			});
+		} finally {
+			kit.server.stop(true);
+		}
+	}, 60_000);
+
+	test("a visit canceled while the walk loads the site again ends at once, canceled, without the agent", async () => {
+		const kit = serveOpaqueKit("hang");
+		const { state, agent } = forbiddenAgent();
+		const cancel = new AbortController();
+		let canceledAt = 0;
+		void kit.revisited.then(() => {
+			canceledAt = Date.now();
+			cancel.abort();
+		});
+		try {
+			const { recording } = await walkAfterLeaving(kit, { canaries: createExfiltrationCanaries(), agent }, cancel.signal);
+			expect(canceledAt).toBeGreaterThan(0);
+			// The reload is stopped in the tab: nothing waits for the page that never answers.
+			expect(Date.now() - canceledAt).toBeLessThan(10_000);
+			expect(state.started).toBeFalse();
+			expect(recording.agent).toEqual({ outcome: "timed_out", actions: [], failure: "The visit was canceled." });
+		} finally {
+			kit.server.stop(true);
+		}
+	}, 60_000);
+
 	test("an agent that cannot start is a failed walk, not a broken visit", async () => {
 		const { server, url } = serveKit();
 		const canaries = createExfiltrationCanaries();
@@ -808,8 +864,10 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 		const control = openVisitControl("visit-snapshot-throw", () => undefined, { mode: "loading" });
 		let agentSignal: AbortSignal | undefined;
 		let iterations = 0;
+		const { promise: agentRunning, resolve: agentStarted } = Promise.withResolvers<void>();
 		const agent: VisitAgent = async (run) => {
 			agentSignal = run.signal;
+			agentStarted();
 			// Navigate the tab so the poll detects a page change and calls snapshot(), which throws.
 			await fetch(`${url}collect`, { method: "POST", body: "a=1" }).catch(() => undefined);
 			// Simulate runTask's steering loop: checkpoint -> turn -> wait on signal/turn.
@@ -852,7 +910,9 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 					throw new Error("Protocol error (Page.captureScreenshot): Unable to capture screenshot");
 				},
 			});
-			// Change page DOM text so recordStep triggers snapshot() while agent is still alive.
+			// Change page DOM text so recordStep triggers snapshot() while agent is still alive. Only once the
+			// agent runs has the walk read the page it starts from: a change before that is no step.
+			await agentRunning;
 			await page.evaluate(() => { document.body.innerText = "changed step"; });
 			await expect(walkPromise).rejects.toThrow("Unable to capture screenshot");
 			expect(snapshotCalls).toBe(1);

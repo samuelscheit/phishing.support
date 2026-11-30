@@ -7,11 +7,12 @@ import { MAX_TAB_BODY_BYTES, MAX_UNCLAIMED_ANSWERS, recordTab } from "./tab_reco
 const MB = 1024 * 1024;
 
 /** A main-frame document the tab showed, after `redirects`. */
-function shown(url: string, redirects: Array<{ url: string; status: number }> = [], status = 200): ObservedResponse {
+function shown(url: string, redirects: Array<{ url: string; status: number }> = [], status = 200, method = "GET"): ObservedResponse {
 	return {
 		url,
 		status,
 		headers: { "content-type": "text/html" },
+		method,
 		resourceType: "document",
 		mainFrameNavigation: true,
 		redirects: redirects.map(({ url: from, status }) => ({ url: from, status, headers: {} })),
@@ -51,6 +52,14 @@ describe("recording a tab's answers", () => {
 		expect(recording.documents.map(({ hops }) => hops[0]!.receivedAt)).toEqual(Array.from({ length: fits + 15 }, (_, load) => answer("", load).receivedAt));
 		expect(recording.documents.slice(0, fits).every(({ body }, load) => body?.equals(Buffer.alloc(MB, load % 256)))).toBe(true);
 		expect(recording.documents.slice(fits).some(({ body }) => body)).toBe(false);
+	});
+
+	test("a document keeps the method of the request its own answer is for", () => {
+		const recording = recordTab();
+		recording.observe(shown("https://kit.example/"));
+		recording.observe(shown("https://kit.example/collect", [], 200, "POST"));
+		recording.observe(shown("https://kit.example/done", [{ url: "https://kit.example/collect", status: 303 }]));
+		expect(recording.documents.map(({ url, method }) => [url, method])).toEqual([["https://kit.example/", "GET"], ["https://kit.example/collect", "POST"], ["https://kit.example/done", "GET"]]);
 	});
 
 	test("a page of any status is a document of the tab, with its redirects and its body", () => {
