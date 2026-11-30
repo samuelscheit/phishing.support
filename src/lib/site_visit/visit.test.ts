@@ -194,6 +194,121 @@ function serveBlobKit() {
 	return { server, posts, url: `http://127.0.0.1:${server.port}/wp-blog.html` };
 }
 
+/** A sign-in form that posts to the kit's collector at `origin`. */
+const signInForm = (origin: string) => `<h1>Sign in</h1><form method="POST" action="${origin}/collect"><input name="email" placeholder="Email or phone"><button>Next</button></form>`;
+
+/**
+ * A kit whose sign-in page the browser builds: `/` opens a helper window,
+ * which navigates the visitor's tab to `about:blank` (a document that
+ * inherits the helper's, so the site's, origin), puts the form into it and
+ * closes itself. `document.write` (through `document.open()`) gives the tab
+ * the helper's own address, as the HTML standard has it; filling the body
+ * leaves it on `about:blank`.
+ */
+function serveAboutBlankKit(fill: "document.write" | "body") {
+	const posts: string[] = [];
+	const server = Bun.serve({
+		port: 0,
+		fetch: async (request) => {
+			const { pathname, origin } = new URL(request.url);
+			if (pathname === "/collect" && request.method === "POST") {
+				posts.push(await request.text());
+				return html("<h1>Wrong password</h1>", "Google");
+			}
+			if (pathname === "/writer") return html(`<script>
+opener.location.href = "about:blank";
+const wait = setInterval(() => {
+	if (opener.location.href !== "about:blank" || opener.document.readyState !== "complete") return;
+	clearInterval(wait);
+	${fill === "document.write"
+		? `opener.document.open();
+	opener.document.write(${JSON.stringify(`<title>Sign in - Google Accounts</title>${signInForm(origin)}`)});
+	opener.document.close();`
+		: `opener.document.title = "Sign in - Google Accounts";
+	opener.document.body.innerHTML = ${JSON.stringify(signInForm(origin))};`}
+	window.close();
+}, 20);
+</script>`, "Helper");
+			return html(`<script>window.open("/writer");</script>`, "Loading");
+		},
+	});
+	return { server, posts, url: `http://127.0.0.1:${server.port}/` };
+}
+
+/** A kit whose sign-in page tries to replace itself with a `data:` document, which Chromium refuses for a top-level page. */
+function serveDataKit() {
+	const posts: string[] = [];
+	const server = Bun.serve({
+		port: 0,
+		fetch: async (request) => {
+			const { pathname, origin } = new URL(request.url);
+			if (pathname === "/collect" && request.method === "POST") {
+				posts.push(await request.text());
+				return html("<h1>Wrong password</h1>", "Google");
+			}
+			return html(`${signInForm(origin)}<script>location.href = ${JSON.stringify(`data:text/html,<h1>Opaque copy</h1>`)};</script>`, "Sign in - Google Accounts");
+		},
+	});
+	return { server, posts, url: `http://127.0.0.1:${server.port}/` };
+}
+
+/** A page whose sign-in form is in a sandboxed `srcdoc` frame: a document on an opaque origin inside the site's page. */
+function serveSandboxedFrameKit() {
+	const posts: string[] = [];
+	const server = Bun.serve({
+		port: 0,
+		fetch: async (request) => {
+			const { pathname, origin } = new URL(request.url);
+			if (pathname === "/collect" && request.method === "POST") {
+				posts.push(await request.text());
+				return html("<h1>Wrong password</h1>", "Google");
+			}
+			const frame = `<p id="origin"></p>${signInForm(origin)}<script>document.getElementById("origin").textContent = "Frame origin " + self.origin;</script>`;
+			return html(`<h1>Google</h1><iframe sandbox="allow-forms allow-scripts" style="width:600px;height:300px" srcdoc="${frame.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}"></iframe>`, "Sign in - Google Accounts");
+		},
+	});
+	return { server, posts, url: `http://127.0.0.1:${server.port}/` };
+}
+
+/**
+ * A kit served under a CSP `sandbox` (an opaque origin) that leaves for an
+ * opaque `about:blank` once `leave()` is called, after the capture. Loaded
+ * again, it serves `revisit`: the sandboxed sign-in form, or a redirect to
+ * a port nothing listens on (Chromium's error page).
+ */
+function serveOpaqueKit(revisit: "form" | "unreachable") {
+	const posts: string[] = [];
+	let pages = 0;
+	const { promise: left, resolve: leave } = Promise.withResolvers<void>();
+	const closed = Bun.serve({ port: 0, fetch: () => new Response() });
+	const closedPort = closed.port;
+	closed.stop(true);
+	const sandboxed = (body: string) => {
+		const response = html(body, "Sign in - Google Accounts");
+		response.headers.set("content-security-policy", "sandbox allow-forms allow-scripts");
+		return response;
+	};
+	const server = Bun.serve({
+		port: 0,
+		fetch: async (request) => {
+			const { pathname, origin } = new URL(request.url);
+			if (pathname === "/collect" && request.method === "POST") {
+				posts.push(await request.text());
+				return html("<h1>Wrong password</h1>", "Google");
+			}
+			if (pathname === "/leave") {
+				await left;
+				return new Response("go", { headers: { "access-control-allow-origin": "*" } });
+			}
+			if (pathname !== "/") return new Response(null, { status: 404 });
+			pages++;
+			if (pages === 1) return sandboxed(`${signInForm(origin)}<script>fetch("/leave").then(() => { location.href = "about:blank"; });</script>`);
+			return revisit === "form" ? sandboxed(signInForm(origin)) : Response.redirect(`http://127.0.0.1:${closedPort}/`, 302);
+		},
+	});
+	return { server, posts, url: `http://127.0.0.1:${server.port}/`, leave, pages: () => pages };
+}
+
 /** Whether the newest observation of a request came with a screenshot of the page. */
 const sawScreenshot = (request: ChatRequest) => {
 	const last = request.messages.at(-1);
@@ -562,6 +677,120 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 		}
 	}, 60_000);
 
+	/** The agent's turns on a sign-in form: enter the synthetic email, submit it, and report that the kit rejected it. */
+	const signInTurns = (canaries: ExfiltrationCanaries, check: (page: string) => void = () => undefined): ScriptedTurn[] => [
+		(page) => {
+			check(page);
+			return {
+				calls: [
+					{ name: "type", arguments: { ref: refIn(page, 'textbox "Email or phone"'), text: canaries.email } },
+					{ name: "click", arguments: { ref: refIn(page, 'button "Next"') } },
+				],
+			};
+		},
+		() => ({ calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "The kit rejected the email." }, summary: "Done." } }] }),
+	];
+
+	test.each([
+		["fills the body of", "body", (url: string) => `about:blank, a document of ${new URL(url).origin}`],
+		["document.writes into", "document.write", (url: string) => `${url}writer`],
+	] as const)("walks a kit that %s an about:blank document of its own origin, and records what that page sent", async (_, fill, startsOn) => {
+		const { server, posts, url } = serveAboutBlankKit(fill);
+		const canaries = createExfiltrationCanaries();
+		const model = new ScriptedModel(signInTurns(canaries, (page) => expect(page).toContain("Email or phone")));
+		try {
+			const { initial, recording } = await walkSite(url, { canaries, agent: taskAgentVisit(() => model) });
+			expect(initial.screenshotPng).toBeDefined();
+			expect(recording.agent).toMatchObject({ outcome: "completed", report: { stoppedReason: "The kit rejected the email." } });
+			expect(model.seen()).toContain(`The browser is already on its page (${startsOn(url)}).`);
+			expect(posts.map((body) => new URLSearchParams(body).get("email"))).toEqual([canaries.email]);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("a kit's top-level data: navigation is refused by Chromium: the agent walks the site's own page it stayed on", async () => {
+		const { server, posts, url } = serveDataKit();
+		const canaries = createExfiltrationCanaries();
+		const model = new ScriptedModel(signInTurns(canaries, (page) => expect(page).not.toContain("Opaque copy")));
+		try {
+			const { recording } = await walkSite(url, { canaries, agent: taskAgentVisit(() => model) });
+			expect(recording.agent).toMatchObject({ outcome: "completed" });
+			expect(model.seen()).toContain(`The browser is already on its page (${url}).`);
+			expect(posts.map((body) => new URLSearchParams(body).get("email"))).toEqual([canaries.email]);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("walks a sign-in form in a sandboxed frame on an opaque origin inside the site's page", async () => {
+		const { server, posts, url } = serveSandboxedFrameKit();
+		const canaries = createExfiltrationCanaries();
+		const model = new ScriptedModel(signInTurns(canaries, (page) => expect(page).toContain("Frame origin null")));
+		try {
+			const { recording } = await walkSite(url, { canaries, agent: taskAgentVisit(() => model) });
+			expect(recording.agent).toMatchObject({ outcome: "completed" });
+			expect(model.seen()).toContain(`The browser is already on its page (${url}).`);
+			expect(posts.map((body) => new URLSearchParams(body).get("email"))).toEqual([canaries.email]);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	/** A visit whose walk starts once the kit left for its opaque about:blank, after the capture. */
+	const walkAfterLeaving = async (kit: ReturnType<typeof serveOpaqueKit>, walk: SiteWalk) => {
+		const { initial, recording } = await visitSite(
+			{
+				url: kit.url,
+				walk: async () => {
+					kit.leave();
+					await Bun.sleep(1_000);
+					return walk;
+				},
+			},
+			{ ...fast, getBrowser: () => launchTestChromium() },
+		);
+		return { initial, recording: recording! };
+	};
+
+	test("a page that left for an opaque about:blank before the walk is loaded again: the agent walks the site's page, sandboxed by CSP", async () => {
+		const kit = serveOpaqueKit("form");
+		const canaries = createExfiltrationCanaries();
+		const model = new ScriptedModel(signInTurns(canaries));
+		try {
+			const { initial, recording } = await walkAfterLeaving(kit, { canaries, agent: taskAgentVisit(() => model) });
+			expect(initial.navigationHops.at(-1)?.url).toBe(kit.url);
+			expect(kit.pages()).toBe(2);
+			expect(recording.agent).toMatchObject({ outcome: "completed", report: { stoppedReason: "The kit rejected the email." } });
+			expect(model.seen()).toContain(`The browser is already on its page (${kit.url}).`);
+			expect(kit.posts.map((body) => new URLSearchParams(body).get("email"))).toEqual([canaries.email]);
+		} finally {
+			kit.server.stop(true);
+		}
+	}, 60_000);
+
+	test("a page that left for an opaque about:blank and cannot be loaded again ends the walk with what the tab holds, without the agent", async () => {
+		const kit = serveOpaqueKit("unreachable");
+		const canaries = createExfiltrationCanaries();
+		let started = false;
+		const agent: VisitAgent = async () => {
+			started = true;
+			throw new Error("must not start");
+		};
+		try {
+			const { recording } = await walkAfterLeaving(kit, { canaries, agent });
+			expect(started).toBeFalse();
+			expect(recording.agent).toEqual({
+				outcome: "failed",
+				actions: [],
+				failure: `The page replaced itself with an opaque about:blank document; the agent cannot act on it; loading ${kit.url} again ended on Chromium's error page (its navigation failed): net::ERR_CONNECTION_REFUSED at ${kit.url}.`,
+			});
+			expect(kit.posts).toEqual([]);
+		} finally {
+			kit.server.stop(true);
+		}
+	}, 60_000);
+
 	test("an agent that cannot start is a failed walk, not a broken visit", async () => {
 		const { server, url } = serveKit();
 		const canaries = createExfiltrationCanaries();
@@ -612,7 +841,7 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 			let snapshotCalls = 0;
 			const walkPromise = recording.walk({
 				agentAddress: browser.wsEndpoint(),
-				url,
+				siteUrl: url,
 				canaries,
 				agent,
 				control,

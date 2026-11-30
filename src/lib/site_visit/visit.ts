@@ -7,7 +7,7 @@ import { ExfiltrationNetworkRecorder } from "../exfiltration/recorder";
 import type { CapturedNetworkRequest, ExfiltrationCanaries } from "../exfiltration/types";
 import { interceptDownloads, type DownloadedFile, type DownloadInterceptor, type FailedDownload } from "../website/visit/download";
 import { revealSyntheticSecret, type VisitAgent, type VisitAgentAction, type VisitAgentState } from "./agent";
-import { buildSiteVisitTask, syntheticVisitValues, visitAgentReport, VISIT_BUDGET_MS, type VisitAgentReport } from "./visit_task";
+import { buildSiteVisitTask, syntheticVisitValues, unvisitableDocument, visitAgentReport, VISIT_BUDGET_MS, type TabDocument, type VisitAgentReport } from "./visit_task";
 import { sleep } from "../util/sleep";
 import { pausableTimeout } from "../util/pausable_timeout";
 import type { VisitControl, VisitControlEvent } from "./control";
@@ -87,7 +87,13 @@ export type SiteRecordingParams = {
 export type SiteWalkParams<Step> = {
 	/** Where the agent attaches to the same browser. */
 	agentAddress: string;
-	url: string;
+	/**
+	 * The last http(s) document the visitor's tab loaded. When the tab's page
+	 * left the site for a document the agent cannot act on (an opaque `data:`
+	 * or `about:blank` document, Chromium's error page), the walk loads it again
+	 * and starts there.
+	 */
+	siteUrl?: string;
 	canaries: ExfiltrationCanaries;
 	agent: VisitAgent;
 	/** Extra instructions for the visiting agent, on top of the walk itself. */
@@ -107,6 +113,38 @@ export type SiteWalkParams<Step> = {
 };
 
 /** The page's address and a fingerprint of what it shows, to tell one step from the next. */
+/**
+ * The document a tab shows, read from the page itself (its address and
+ * `self.origin`), since a document the page made in the browser (`about:blank`,
+ * `blob:`) carries its origin nowhere else. A page that cannot answer (it is
+ * navigating) is judged by its address alone.
+ */
+export async function tabDocument(page: Page): Promise<TabDocument> {
+	return page.evaluate(() => ({ url: location.href, origin: self.origin }))
+		.catch(() => ({ url: page.url(), origin: new URL(page.url()).origin }));
+}
+
+/** How long loading the site again may take when the tab's page left it before the walk. */
+const SITE_RELOAD_TIMEOUT_MS = 30_000;
+
+/**
+ * The tab's document the agent starts on, or why it cannot start: a page that
+ * left the site for a document the agent cannot act on is loaded again from
+ * `siteUrl`, the last document the site served the tab.
+ */
+async function walkStart(page: Page, siteUrl: string | undefined): Promise<{ start: TabDocument } | { failure: string }> {
+	const shown = await tabDocument(page);
+	const refused = unvisitableDocument(shown);
+	if (!refused) return { start: shown };
+	const left = `The page replaced itself with ${refused}; the agent cannot act on it`;
+	if (!siteUrl) return { failure: `${left}.` };
+	const reload = await page.goto(siteUrl, { waitUntil: "domcontentloaded", timeout: SITE_RELOAD_TIMEOUT_MS }).then(() => undefined, (error: unknown) => errorText(error).slice(0, 200));
+	const reloaded = await tabDocument(page);
+	const stillRefused = unvisitableDocument(reloaded);
+	if (!stillRefused) return { start: reloaded };
+	return { failure: `${left}; loading ${siteUrl} again ended on ${stillRefused}${reload ? `: ${reload}` : ""}.` };
+}
+
 async function pageState(page: Page): Promise<{ url: string; text: string; title: string } | undefined> {
 	return page.evaluate(() => ({ url: location.href, text: (document.body?.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 20_000), title: document.title }))
 		.catch(() => undefined);
@@ -238,8 +276,12 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 			announcedDownloads = downloads.files().length;
 		};
 
-		try {
-			const task = buildSiteVisitTask(params.url, params.canaries, undefined, params.instructions);
+		const start = await walkStart(page, params.siteUrl);
+		if ("failure" in start) {
+			agentOutcome.failure = start.failure;
+			control?.agentEnded();
+		} else try {
+			const task = buildSiteVisitTask(start.start, params.canaries, undefined, params.instructions);
 			walk = agent({
 				task,
 				cdpEndpoint: params.agentAddress,
