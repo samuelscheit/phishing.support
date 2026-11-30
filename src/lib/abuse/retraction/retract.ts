@@ -11,7 +11,7 @@ import { OperatorActionError } from "../approval/drafted_mail";
 import { ESCALATION_STEP_RESOLVED_EVENT } from "../escalation/ladder";
 import { planRouteNotice, sendRouteNotice, type RouteNotice } from "../followup/route_notice";
 import { abuseCaseTag } from "../mail/correlation";
-import { abuseEmailCaseUrl } from "../mail/draft";
+import { abuseEmailCaseUrl, routeGreeting } from "../mail/draft";
 import type { sendAbuseEmailRoute } from "../mail/send";
 import { listHeldJobs, listOpenReportsInGroups, targetSiteGroup, withdrawRetractedCases } from "../persistence/retraction";
 import { getProviderSubmissionProvider } from "../providers";
@@ -162,7 +162,7 @@ function retractionNoticeOf(context: RouteContext, reason: string, providerFor: 
 	const addressee = route.routeType === "provider_submission" ? providerFor(route.providerRegistryKey)?.decisionFollowUp?.addressee : undefined;
 	const reference = runs.find((run) => run.routeId === route.id && run.confirmationId)?.confirmationId ?? undefined;
 	return {
-		body: retractionNotice({ organisation: route.providerDisplayName, ...(addressee ? { addressee } : {}), ...(reference ? { reference } : {}), facts }),
+		body: retractionNotice({ greeting: routeGreeting(route, addressee), ...(reference ? { reference } : {}), facts }),
 		attachments: [],
 		correlationKey: retractionKey(route.id),
 		subject: (receipt) => retractionSubject(facts, receipt),

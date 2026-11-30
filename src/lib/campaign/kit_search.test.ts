@@ -105,6 +105,8 @@ describe("a campaign's kit search", () => {
 			{ payload: { url: "https://new-two-test.com/login", hashes: [KIT] }, reportId: original.reportId },
 		]);
 		expect(analyses[1]!.nextAttemptAt.getTime() - analyses[0]!.nextAttemptAt.getTime()).toBe(30_000);
+		// Every site found is this seed's find, also the one with a case already: retirement judges it against this seed's brand.
+		expect(await CampaignRepository.listKitSiblingFinds(KIT)).toEqual(["website-known-test.com", "website-new-one-test.com", "website-new-two-test.com"].map((site) => ({ site, reportId: original.reportId })));
 		expect(await searchEvents(original.reportId)).toEqual([{
 			campaignId: original.campaignId.toString(),
 			fingerprints: [{ sha256: KIT, url: "https://kit-one-test.com/app.js", size: 40_000 }],
@@ -160,7 +162,7 @@ describe("a campaign's kit search", () => {
 		const found = async (index: number, status: "invalid" | "reported" | "failed") => {
 			const url = `https://found-${index}-retire-test.net/`;
 			await SubmissionsEntity.create({ id: BigInt(9_000 + index), kind: "website", data: { kind: "website", website: { url } }, dedupeKey: websiteSubmissionDedupeKey(url), status });
-			await AbuseRepository.enqueueJobOnce({ jobType: "analyze_kit_sibling", reportId: original.reportId, payload: { url, hashes: [KIT] }, dedupeKey: `analyze-kit-sibling:${index}` });
+			await CampaignRepository.recordKitSiblingFinds(original.reportId, [{ site: websiteSubmissionDedupeKey(url), hashes: [KIT] }]);
 		};
 		const members = () => CampaignRepository.listMembers(original.campaignId);
 		// Sites that could not be opened say nothing about the file.

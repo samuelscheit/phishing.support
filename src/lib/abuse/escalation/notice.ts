@@ -2,7 +2,6 @@ import type { ContentMatch, ContentVerification } from "../../liveness/content";
 import type { SiteHosting } from "../../liveness/hosting";
 import { serviceIdentity } from "../../network/service_identity";
 import { SIGNATURE, utc } from "../host_move/notice";
-import { recipientGreeting } from "../mail/shared";
 import { brandRecipient, type Recipient } from "./recipients";
 
 /** What the escalation texts say about the reported site and our report of it. */
@@ -90,13 +89,12 @@ function caseLines(facts: PlannedFacts): string[] {
 
 /**
  * To a provider that has not acted on our report: the same ticket, with
- * proof the site still serves it. Greets the provider's trust and safety
- * team when it names one for follow-ups (`addressee`), else its abuse team.
+ * proof the site still serves it, under the route's `greeting` (`routeGreeting`).
  */
-export function followUpNotice(params: { organisation: string; addressee?: string; facts: PlannedFacts; reference?: string }): string {
+export function followUpNotice(params: { greeting: string; facts: PlannedFacts; reference?: string }): string {
 	const { facts } = params;
 	return [
-		params.addressee ? `Hello ${params.addressee} Trust & Safety,` : recipientGreeting(params.organisation),
+		params.greeting,
 		"",
 		`On ${utc(facts.reportedAt.toISOString())} we reported the ${siteKind(facts.allegation)} at ${facts.url}${params.reference ? ` (your reference ${params.reference})` : ""}. We have not seen any action on it, and it is still online and still serving what we reported.`,
 		"",
