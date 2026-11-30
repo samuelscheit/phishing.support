@@ -17,9 +17,22 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 const memoryBlobs = new Map<string, Buffer>();
 
+/** Set by `readBlobsOnlyFrom`: the blob directory of another database, read and never written. */
+let readOnlyDirectory: string | undefined;
+
 /** Forget the in-memory blobs; `resetDatabaseForTesting` calls it with the database it closes. */
 export function resetBlobStoreForTesting(): void {
 	memoryBlobs.clear();
+	readOnlyDirectory = undefined;
+}
+
+/**
+ * Read every blob from `directory` and refuse to write any: a process that
+ * works on a copy of a database (a rebuild dry run) reads the original's
+ * blobs, where its rows point, and must leave them as they are.
+ */
+export function readBlobsOnlyFrom(directory: string): void {
+	readOnlyDirectory = directory;
 }
 
 /** The directory the blobs of the database `fileName` live in; undefined for an in-memory database. */
@@ -79,6 +92,7 @@ function writeAtomically(path: string, buffer: Buffer): void {
  * the hash is written, so no row ever names a blob that is not there.
  */
 export function writeBlob(buffer: Buffer, fileName: string = databaseFileName()): { sha256: string; size: number } {
+	if (readOnlyDirectory) throw new Error(`The blob store ${readOnlyDirectory} is read-only in this process.`);
 	const sha256 = sha256Hex(buffer);
 	const size = buffer.byteLength;
 	const directory = blobDirectory(fileName);
@@ -108,7 +122,7 @@ export function writeBlob(buffer: Buffer, fileName: string = databaseFileName())
  */
 export function readBlob(sha256: string, fileName: string = databaseFileName()): Buffer {
 	checkedHash(sha256);
-	const directory = blobDirectory(fileName);
+	const directory = readOnlyDirectory ?? blobDirectory(fileName);
 	if (!directory) {
 		const stored = memoryBlobs.get(sha256);
 		if (!stored) throw new Error(`Blob ${sha256} is missing from the in-memory blob store.`);
