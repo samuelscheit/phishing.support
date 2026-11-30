@@ -63,6 +63,10 @@ function payloadSources(payload: InvestigationJobPayload): Array<{ url: string; 
 			url,
 			delivery: { kind: "paste_command" as const, command: command.shown, interpreters: command.interpreters },
 		}))),
+		...(payload.exploitLoader && /^https?:\/\//i.test(payload.exploitLoader.frameUrl) && !isSameWebsite(payload.exploitLoader.frameUrl, payload.pageUrl) ? [{
+			url: payload.exploitLoader.frameUrl,
+			delivery: { kind: "exploit_loader" as const, userAgent: payload.exploitLoader.userAgent },
+		}] : []),
 		...(payload.exploitLoader?.stageUrls ?? []).map((url) => ({
 			url,
 			delivery: { kind: "exploit_stage" as const, frameUrl: payload.exploitLoader!.frameUrl, userAgent: payload.exploitLoader!.userAgent },
@@ -82,6 +86,9 @@ function deliveryPhrase(delivery: PayloadDelivery, url: string): { refused: stri
 	}
 	if (delivery.kind === "offered_download") {
 		return { refused: `The host of the file the page offers, ${url},`, fetched: "the file the page offers, {url}, as the browser that got it" };
+	}
+	if (delivery.kind === "exploit_loader") {
+		return { refused: `The host of the hidden exploit loader ${url}`, fetched: "the hidden exploit loader {url} as the browser it attacks would" };
 	}
 	return { refused: `The host of the exploit loader's file ${url}`, fetched: "the exploit loader's file {url} as the browser it attacks would" };
 }
