@@ -1,7 +1,7 @@
 import { AbuseRepository } from "../abuse/repository";
 import type { Job } from "../abuse/schema";
 import { DAY_MS, HOUR_MS } from "../util/date_time";
-import { checkSiteAndBackends } from "./backends";
+import { checkReportedSite } from "./reported_site";
 import type { SiteCheckDependencies } from "./check";
 import { attributeCheck, observeHostMove, type HostMoveDependencies } from "./host_move";
 import { listLivenessTargets, listSiteChecksForTargets, livenessJobKey, recordSiteCheck, type LivenessTarget } from "./repository";
@@ -104,7 +104,7 @@ export async function runLivenessCheck(params: { jobId: bigint; targetId: bigint
 	if (!target) return;
 	const dependencies = params.dependencies ?? {};
 	const checks = await listSiteChecksForTargets([target.targetId]);
-	const result = await attributeCheck(await checkSiteAndBackends(target, dependencies), checks.at(-1), dependencies);
+	const result = await attributeCheck(await checkReportedSite(target, dependencies), checks.at(-1), dependencies);
 	const { move, recheck } = await observeHostMove({ target, result, checks, jobId: params.jobId }, dependencies);
 	await recordSiteCheck(target, result);
 	await queueLivenessCheck({ ...target, lastCheckedAt: result.checkedAt }, {

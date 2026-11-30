@@ -9,7 +9,7 @@ import { SubmissionsEntity } from "../db/entities/submissions";
 import { generateId } from "../db/ids";
 import { useTemporaryDatabase } from "../db/test_helpers";
 import { HOUR_MS } from "../util/date_time";
-import { checkSiteAndBackends } from "./backends";
+import { checkReportedSite } from "./reported_site";
 import type { SiteCheckDependencies } from "./check";
 import { verifyReportedContent } from "./content";
 import { listSiteChecksForTargets, livenessJobKey, recordSiteCheck } from "./repository";
@@ -77,15 +77,63 @@ function visit(state: "up" | "unreachable" | "gone" | "cdn"): SiteCheckDependenc
 	};
 }
 
-const stateOf = async (owner: Owner, state: Parameters<typeof visit>[0] = "up") => (await checkSiteAndBackends(owner, visit(state))).state;
+const stateOf = async (owner: Owner, state: Parameters<typeof visit>[0] = "up") => (await checkReportedSite(owner, visit(state))).state;
+
+describe("a reported site that stops answering", () => {
+	/** The case's site, its earlier checks recorded, as a visit at hour 100 finds it. */
+	const after = async (state: Parameters<typeof visit>[0], ...earlier: Array<[number, SiteCheckState]>) => {
+		const { site } = await kitCase([]);
+		await checked(site, ...earlier);
+		return checkReportedSite(site, visit(state));
+	};
+
+	test("is unreachable until three checks in a row span 72 hours, then persistently_unreachable, a takedown", async () => {
+		expect((await after("unreachable")).state).toBe("unreachable");
+		// Two checks, days apart.
+		expect((await after("unreachable", [10, "unreachable"])).state).toBe("unreachable");
+		// Three checks within 72 hours.
+		expect((await after("unreachable", [40, "unreachable"], [70, "unreachable"])).state).toBe("unreachable");
+		expect((await after("unreachable", [28.1, "unreachable"], [70, "unreachable"])).state).toBe("unreachable");
+		const lasting = await after("unreachable", [1, "online"], [28, "unreachable"], [70, "unreachable"]);
+		expect(lasting.state).toBe("persistently_unreachable");
+		expect(lasting.detail).toEndWith(`Not answering on every check since ${hour(28).toISOString()}.`);
+		expect(TAKEN_DOWN_STATES).toContain(lasting.state);
+		// A run already recorded as lasting goes on.
+		expect((await after("unreachable", [1, "unreachable"], [80, "persistently_unreachable"])).state).toBe("persistently_unreachable");
+	});
+
+	test("an answer in between starts over, and checks before the report do not count", async () => {
+		expect((await after("unreachable", [1, "unreachable"], [20, "unreachable"], [50, "online"], [70, "unreachable"])).state).toBe("unreachable");
+		expect((await after("unreachable", [1, "unreachable"], [20, "unreachable"], [50, "removed"], [70, "unreachable"])).state).toBe("unreachable");
+		expect((await after("unreachable", [-30, "unreachable"], [-10, "unreachable"], [50, "unreachable"])).state).toBe("unreachable");
+	});
+
+	test("any other visit keeps its own state, whatever came before", async () => {
+		expect((await after("up", [1, "unreachable"], [20, "unreachable"])).state).toBe("online");
+		expect((await after("gone", [1, "unreachable"], [20, "unreachable"])).state).toBe("domain_gone");
+		expect((await after("cdn", [1, "unreachable"], [20, "unreachable"])).state).toBe("cdn_blocked");
+	});
+
+	test("liveness records it and escalation verification calls it gone at the check", async () => {
+		const { site } = await kitCase([]);
+		await checked(site, [1, "unreachable"], [24, "unreachable"]);
+		await scheduleLivenessChecks(site.targetId);
+		const job = (await getDb()).select().from(jobs).where(eq(jobs.dedupeKey, livenessJobKey(site.targetId))).get()!;
+		await runLivenessCheck({ jobId: job.id, targetId: site.targetId, dependencies: visit("unreachable") });
+		expect((await listSiteChecksForTargets([site.targetId])).map((check) => check.state)).toEqual(["unreachable", "unreachable", "persistently_unreachable"]);
+
+		const verification = await verifyReportedContent(site, {}, { site: visit("unreachable"), visitSite: async () => { throw new Error("The browser was not expected."); } });
+		expect(verification).toMatchObject({ verdict: "gone", tier: "check", state: "persistently_unreachable" });
+	});
+});
 
 describe("a reported site whose data drops are down", () => {
 	test("answers, but every backend is down by its own checks: backend_down, a takedown naming the dead hosts", async () => {
 		const { site, backends } = await kitCase([{ host: "electrofringe.net", kind: "data-drop" }, { host: "drop.example.org" }, { host: "8.8.4.4" }]);
-		await checked(backends[0]!, [1, "online"], [6, "unreachable"], [24, "unreachable"], [72, "unreachable"]);
+		await checked(backends[0]!, [1, "online"], [6, "unreachable"], [24, "unreachable"], [80, "unreachable"]);
 		await checked(backends[1]!, [1, "host_suspended"]);
 		await checked(backends[2]!, [1, "online"], [6, "removed"]);
-		const result = await checkSiteAndBackends(site, visit("up"));
+		const result = await checkReportedSite(site, visit("up"));
 		expect(result.state).toBe("backend_down");
 		expect(result.detail).toBe("HTTP 200. Every host the site sends stolen data to is down: electrofringe.net, drop.example.org, 8.8.4.4.");
 		expect(result.httpStatus).toBe(200);
@@ -99,12 +147,18 @@ describe("a reported site whose data drops are down", () => {
 		expect(await stateOf(site)).toBe("online");
 	});
 
-	test("a single unreachable is a hiccup, not a takedown; the next check that finds it not up makes it one", async () => {
+	test("a backend not answering is down only once it lasts three checks over 72 hours; answering in between starts over", async () => {
 		const { site, backends } = await kitCase([{ host: "electrofringe.net" }]);
-		await checked(backends[0]!, [1, "online"], [6, "unreachable"]);
+		await checked(backends[0]!, [1, "online"], [6, "unreachable"], [24, "unreachable"]);
 		expect(await stateOf(site)).toBe("online");
-		await checked(backends[0]!, [24, "unreachable"]);
+		await checked(backends[0]!, [30, "online"], [48, "unreachable"], [72, "unreachable"], [119, "unreachable"]);
+		expect(await stateOf(site)).toBe("online");
+		await checked(backends[0]!, [120, "unreachable"]);
 		expect(await stateOf(site)).toBe("backend_down");
+		// As its own liveness records it once the rule is met.
+		const recorded = await kitCase([{ host: "electrofringe.net" }]);
+		await checked(recorded.backends[0]!, [1, "unreachable"], [24, "unreachable"], [80, "persistently_unreachable"]);
+		expect(await stateOf(recorded.site)).toBe("backend_down");
 	});
 
 	test("a backend back online makes the site online again", async () => {
@@ -152,7 +206,7 @@ describe("a reported site whose data drops are down", () => {
 
 	test("liveness records backend_down and escalation verification calls it gone at the check", async () => {
 		const { site, backends } = await kitCase([{ host: "electrofringe.net", kind: "data-drop" }]);
-		await checked(backends[0]!, [1, "unreachable"], [6, "unreachable"]);
+		await checked(backends[0]!, [1, "unreachable"], [6, "unreachable"], [90, "unreachable"]);
 		await scheduleLivenessChecks(site.targetId);
 		const job = (await getDb()).select().from(jobs).where(eq(jobs.dedupeKey, livenessJobKey(site.targetId))).get()!;
 		await runLivenessCheck({ jobId: job.id, targetId: site.targetId, dependencies: visit("up") });

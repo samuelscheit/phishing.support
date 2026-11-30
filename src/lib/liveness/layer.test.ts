@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { isDown, isUp, siteCheckLayer, takedownOf } from "./layer";
+import { isDown, isUp, PERSISTENT_UNREACHABLE_CHECKS, PERSISTENT_UNREACHABLE_MS, persistentlyUnreachable, siteCheckLayer, takedownOf } from "./layer";
 import { siteCheckStates, type SiteCheck, type SiteCheckState } from "./schema";
 
 const HOUR = 60 * 60_000;
@@ -36,6 +36,7 @@ describe("layers", () => {
 			online: undefined,
 			redirected: undefined,
 			unreachable: "host",
+			persistently_unreachable: "host",
 			removed: "host",
 			host_suspended: "host",
 			cdn_blocked: "cdn",
@@ -86,9 +87,33 @@ describe("takedownOf", () => {
 		expect(takedownOf(checks([1, "unreachable"]), reportedAt).downAt).toBeUndefined();
 	});
 
-	test("unreachable twice in a row is a takedown from the first", () => {
-		expect(takedownOf(checks([1, "online"], [6, "unreachable"], [24, "unreachable"]), reportedAt))
+	test("not answering is a takedown from its first check once it lasts three checks over 72 hours", () => {
+		expect(PERSISTENT_UNREACHABLE_CHECKS).toBe(3);
+		expect(PERSISTENT_UNREACHABLE_MS).toBe(72 * HOUR);
+		// Twice, even days apart: a server still failing.
+		expect(takedownOf(checks([1, "online"], [6, "unreachable"], [24, "unreachable"]), reportedAt).downAt).toBeUndefined();
+		expect(takedownOf(checks([1, "online"], [6, "unreachable"], [168, "unreachable"]), reportedAt).downAt).toBeUndefined();
+		// Three times within less than 72 hours: still failing.
+		expect(takedownOf(checks([1, "online"], [6, "unreachable"], [24, "unreachable"], [77.9, "unreachable"]), reportedAt).downAt).toBeUndefined();
+		expect(takedownOf(checks([1, "online"], [6, "unreachable"], [24, "unreachable"], [78, "unreachable"]), reportedAt))
 			.toEqual({ downAt: at(6), lastOnlineAt: at(1), layer: "host", state: "unreachable", stillOnline: false, exactTime: true });
+		// Answering once in between starts it over.
+		expect(takedownOf(checks([1, "unreachable"], [24, "unreachable"], [30, "online"], [72, "unreachable"], [168, "unreachable"]), reportedAt).downAt).toBeUndefined();
+		// The recorded state of a lasting outage is a takedown by itself, a run that continues one too.
+		expect(takedownOf(checks([1, "online"], [100, "persistently_unreachable"]), reportedAt)).toMatchObject({ downAt: at(100), layer: "host" });
+		expect(takedownOf(checks([1, "online"], [6, "unreachable"], [24, "unreachable"], [78, "persistently_unreachable"], [168, "unreachable"]), reportedAt)).toMatchObject({ downAt: at(6), state: "unreachable", stillOnline: false });
+	});
+
+	test("persistentlyUnreachable reads only the latest unbroken run", () => {
+		expect(persistentlyUnreachable([])).toBe(false);
+		expect(persistentlyUnreachable(checks([0, "unreachable"], [72, "unreachable"]))).toBe(false);
+		expect(persistentlyUnreachable(checks([0, "unreachable"], [1, "unreachable"], [71.9, "unreachable"]))).toBe(false);
+		expect(persistentlyUnreachable(checks([0, "unreachable"], [1, "unreachable"], [72, "unreachable"]))).toBe(true);
+		expect(persistentlyUnreachable(checks([0, "unreachable"], [24, "persistently_unreachable"], [72, "unreachable"]))).toBe(true);
+		// Any other state ends a run: an earlier one says nothing about now.
+		expect(persistentlyUnreachable(checks([0, "unreachable"], [24, "unreachable"], [72, "unreachable"], [80, "online"]))).toBe(false);
+		expect(persistentlyUnreachable(checks([0, "unreachable"], [24, "unreachable"], [72, "unreachable"], [80, "removed"], [90, "unreachable"]))).toBe(false);
+		expect(persistentlyUnreachable(checks([0, "domain_gone"], [1, "unreachable"], [24, "unreachable"], [73, "unreachable"]))).toBe(true);
 	});
 
 	test("an unreachable takedown takes its layer from the state that follows it", () => {

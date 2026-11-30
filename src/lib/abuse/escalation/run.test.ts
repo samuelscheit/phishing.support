@@ -8,13 +8,13 @@ import { approveDraftedMail } from "../approval/drafted_mail";
 import { approvalDraftOf } from "../persistence/approvals";
 import { AbuseRepository } from "../repository";
 import { routeContact } from "../resolver/contact_chain";
-import { abuseEvents, jobs, abuseMailMessages, type AbuseProviderRoute } from "../schema";
+import { abuseEvents, abuseReports, jobs, abuseMailMessages, type AbuseProviderRoute } from "../schema";
 import type { sendAbuseEmailRoute } from "../mail/send";
 import { ESCALATION_EVENT, ESCALATION_HELD_EVENT, escalationJobKey } from "./ladder";
 import type { EscalationDependencies } from "./run";
 import { scriptedSiteVisit } from "../../site_visit/test_helpers";
-import { day, DOMAIN, relay, reported, SENT, site, URL_, work } from "./run.fixtures";
-import { livenessJobKey } from "../../liveness/repository";
+import { day, DOMAIN, relay, reported, SENT, site, unconfirmed, URL_, work } from "./run.fixtures";
+import { listSiteChecksForTargets, livenessJobKey } from "../../liveness/repository";
 import { runLivenessCheck, scheduleLivenessChecks } from "../../liveness/schedule";
 
 useTemporaryDatabase();
@@ -28,6 +28,13 @@ afterAll(() => {
 
 const steps = async (reportId: bigint) => (await AbuseRepository.listEvents(reportId)).filter((event) => event.eventType === ESCALATION_EVENT).map((event) => `${(event.data as { step: string }).step}${event.routeId ? `@${event.routeId}` : ""}:${(event.data as { action: string }).action}`);
 const queued = async (targetId: bigint) => (await getDb()).select().from(jobs).where(eq(jobs.dedupeKey, escalationJobKey(targetId))).all().filter((job) => job.status === "queued").map((job) => job.nextAttemptAt);
+/** Run the target's next liveness check as the worker does, finding the site in `state` at `at`. */
+async function live(targetId: bigint, state: Parameters<typeof site>[0], at: Date) {
+	await scheduleLivenessChecks(targetId);
+	const job = (await getDb()).select().from(jobs).where(eq(jobs.dedupeKey, livenessJobKey(targetId))).all().find((candidate) => candidate.status === "queued")!;
+	await runLivenessCheck({ jobId: job.id, targetId, dependencies: { ...site(state), now: () => at } });
+	(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, job.id)).run();
+}
 const routes = async (reportId: bigint): Promise<AbuseProviderRoute[]> => AbuseRepository.listRoutes(reportId);
 
 describe("escalating a report nobody acts on", () => {
@@ -124,6 +131,37 @@ describe("escalating a report nobody acts on", () => {
 		await expect(resolveEscalationStep(followUp.id, "filed")).rejects.toThrow("not a step waiting for you");
 	});
 
+	test("a site not answering is looked at again daily until it has not answered three checks over 72 hours: then it is gone and its job dropped until it answers again", async () => {
+		const { reportId, targetId } = await reported();
+		(await getDb()).update(abuseReports).set({ createdAt: SENT }).where(eq(abuseReports.id, reportId)).run();
+		const { sent, send } = relay();
+		const down = (at: Date) => ({ verify: { ...unconfirmed(), site: { ...site("down"), now: () => at } }, send, now: () => at });
+		const heldVerdicts = async () => (await AbuseRepository.listEvents(reportId)).filter((event) => event.eventType === ESCALATION_HELD_EVENT).map((event) => (event.data as { verdict: string }).verdict);
+
+		// Liveness finds it not answering twice after it answered at day 1.
+		await live(targetId, "down", day(1.5));
+		await live(targetId, "down", day(2.5));
+		expect((await listSiteChecksForTargets([targetId])).map((check) => check.state)).toEqual(["online", "unreachable", "unreachable"]);
+		// A third time, but within 72 hours of the first: a server still failing, looked at again a day later.
+		await work(targetId, down(day(3)));
+		expect(await heldVerdicts()).toEqual(["unverified"]);
+		expect(await queued(targetId)).toEqual([day(4)]);
+		// 3.1 days after the run began: taken down. The escalation reads the liveness history itself.
+		await work(targetId, down(day(4.6)));
+		expect(await heldVerdicts()).toEqual(["unverified", "gone"]);
+		const gone = (await AbuseRepository.listEvents(reportId)).findLast((event) => event.eventType === ESCALATION_HELD_EVENT)!;
+		expect(gone.data).toMatchObject({ verdict: "gone", tier: "check" });
+		expect(await queued(targetId)).toEqual([]);
+		expect(sent).toEqual([]);
+		// Liveness agrees and records the lasting outage; it does not put the site back on the ladder.
+		await live(targetId, "down", day(4.8));
+		expect((await listSiteChecksForTargets([targetId])).at(-1)!.state).toBe("persistently_unreachable");
+		expect(await queued(targetId)).toEqual([]);
+		// Answering again: back on the ladder after the hold's day.
+		await live(targetId, "kit", day(5));
+		expect(await queued(targetId)).toEqual([day(5.6)]);
+	});
+
 	test("a site taken down holds the ladder and drops its job until liveness finds it back up; a page that cannot be confirmed is looked at again a day later", async () => {
 		const { reportId, targetId } = await reported();
 		const { sent, send } = relay();
@@ -136,16 +174,10 @@ describe("escalating a report nobody acts on", () => {
 		expect(await queued(targetId)).toEqual([]);
 
 		// Liveness finds it still down: the ladder stays without a job.
-		const live = async (state: "kit" | "gone", at: Date) => {
-			await scheduleLivenessChecks(targetId);
-			const job = (await getDb()).select().from(jobs).where(eq(jobs.dedupeKey, livenessJobKey(targetId))).all().find((candidate) => candidate.status === "queued")!;
-			await runLivenessCheck({ jobId: job.id, targetId, dependencies: { ...site(state), now: () => at } });
-			(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, job.id)).run();
-		};
-		await live("gone", day(2.2));
+		await live(targetId, "gone", day(2.2));
 		expect(await queued(targetId)).toEqual([]);
 		// Back up: liveness puts it back on the ladder, once the hold's day is over.
-		await live("kit", day(2.5));
+		await live(targetId, "kit", day(2.5));
 		expect(await queued(targetId)).toEqual([day(3)]);
 
 		// A job that runs during the hold neither checks nor takes anything: the hold is part of the plan.
