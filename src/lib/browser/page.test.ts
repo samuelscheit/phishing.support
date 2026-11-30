@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Browser, BrowserContext, Page } from "rebrowser-puppeteer-core";
 
-import { chromeBrands, getBrowserPage, IPHONE_SCREEN, IPHONE_USER_AGENT, windowsDesktopIdentity } from "./page";
+import { chromeBrands, getBrowserPage, IPHONE_SCREEN, IPHONE_USER_AGENT, presentIdentityToNewTab, windowsDesktopIdentity } from "./page";
 import { reporterBrowserIdentity } from "./reporter_identity";
 
 function fakePage() {
@@ -137,4 +137,37 @@ test("Chrome's brand list matches what real Chrome releases send, including its 
 	expect(header(124)).toBe('"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"');
 	expect(header(131)).toBe('"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"');
 	expect(header(156)).toBe('"Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156"');
+});
+
+test("presentIdentityToNewTab still applies desktop viewport metrics if Browser.getWindowForTarget fails", async () => {
+	// Production case 385908436119851012: macorax.com opened in a new tab and blanked
+	// itself via `outerWidth - innerWidth > 160` when Emulation.setDeviceMetricsOverride was skipped.
+	const cdpCalls: Array<{ method: string; params: unknown }> = [];
+	const session = {
+		send: async (method: string, params: unknown) => {
+			cdpCalls.push({ method, params });
+			if (method === "Browser.getWindowForTarget") throw new Error("No window found for target");
+			return {};
+		},
+	} as unknown as Parameters<typeof presentIdentityToNewTab>[0]["session"];
+	const beforeFirstPage: Promise<unknown>[] = [];
+	const identity = { override: windowsDesktopIdentity("Chrome/158.0.0.0"), screen: "desktop" as const };
+
+	await presentIdentityToNewTab({ session, beforeFirstPage }, identity);
+	await Promise.all(beforeFirstPage);
+
+	expect(cdpCalls.map(({ method }) => method)).toEqual([
+		"Network.setUserAgentOverride",
+		"Emulation.setUserAgentOverride",
+		"Browser.getWindowForTarget",
+		"Emulation.setDeviceMetricsOverride",
+	]);
+	expect(cdpCalls.at(-1)?.params).toEqual({
+		width: 1920,
+		height: 963,
+		deviceScaleFactor: 1,
+		mobile: false,
+		screenWidth: 1920,
+		screenHeight: 1080,
+	});
 });

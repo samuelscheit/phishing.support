@@ -129,9 +129,17 @@ function presentScreen(cdp: CDPSession, identity: BrowserIdentity, send: PageCom
 }
 
 async function useDesktopWindow(cdp: CDPSession, send: PageCommand): Promise<void> {
-	// The window is the browser's own: it answers for a held tab too.
-	const { windowId } = await cdp.send("Browser.getWindowForTarget");
-	await cdp.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal", ...DESKTOP_WINDOW } });
+	// The window is the browser's own: it answers for a held tab too, except when a
+	// brand-new tab is not yet attached to a window. Never let a window-bounds error
+	// skip the viewport override, or the new tab falls back to the raw Xvfb viewport
+	// inside the 1920×1050 window and trips outerWidth - innerWidth DevTools checks
+	// (production case 385908436119851012: macorax.com blanked itself).
+	try {
+		const { windowId } = await cdp.send("Browser.getWindowForTarget");
+		await cdp.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal", ...DESKTOP_WINDOW } });
+	} catch {
+		// The opener tab already sized the browser window; still apply the viewport override.
+	}
 	await send("Emulation.setDeviceMetricsOverride", {
 		width: DESKTOP_WINDOW.width,
 		height: DESKTOP_WINDOW.height - BROWSER_TOOLBAR_HEIGHT,
