@@ -406,7 +406,9 @@ export type WebsiteKitResource = {
 	/**
 	 * The capture's verdict on a script's bytes (`thirdPartyBundle`): the
 	 * third-party code it is and nothing else, e.g. "react, react-dom,
-	 * scheduler"; null for a bundler's file holding the app's own code; absent
+	 * scheduler", or a bundle whose own code has no page access
+	 * (`NO_PAGE_ACCESS`); null for a bundler's file holding the app's own
+	 * code that reaches the page; absent
 	 * when its content could not be judged or was not read (older captures).
 	 */
 	thirdParty?: string | null;

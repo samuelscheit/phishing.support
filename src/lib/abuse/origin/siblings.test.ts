@@ -92,6 +92,18 @@ describe("kit sibling discovery", () => {
 		] }).map(({ sha256 }) => sha256)).toEqual([SCRIPT]);
 	});
 
+	test("never fingerprints a path-tenant platform's own files, also on a page of that platform (production: Apps Script's runtime linked 9 unrelated apps)", () => {
+		const runtime = "b68a82e5a9ac428256fd3e2291995951ee9035d69e537b28b2f527e2974659b8";
+		const capture = { kitResources: [
+			{ url: "https://script.google.com/static/macros/client/js/2047141887-warden_bin_i18n_warden.js", mimeType: "text/javascript", size: 286_586, sha256: runtime },
+			{ url: "https://script.google.com/static/macros/client/css/2208734863-mae_html_css_ltr.css", mimeType: "text/css", size: 40_000, sha256: hash("9") },
+			// A tenant's own file on the same host, and a bucket's file, stay the kit's.
+			{ url: "https://script.google.com/macros/s/AKfy/exec/kit.js", mimeType: "text/javascript", size: 9_000, sha256: hash("b") },
+			{ url: "https://storage.googleapis.com/static/kit.js", mimeType: "text/javascript", size: 8_000, sha256: SCRIPT },
+		] };
+		expect(kitFingerprints(capture).map(({ sha256 }) => sha256)).toEqual([hash("b"), SCRIPT]);
+	});
+
 	test("fingerprints every host's scripts and stylesheets, scripts first", () => {
 		expect(kitFingerprints({ kitResources: RESOURCES })).toEqual([
 			{ sha256: LIBRARY, kind: "script", url: "https://cdn.example.net/jquery.min.js", size: 90_000 },
