@@ -237,7 +237,8 @@ export type RouteNotice = {
 	subject?: (receipt: string) => string;
 };
 
-export type NoticeOutcome = { status: "sent"; to: string; messageId: string | null } | { status: "already_sent" } | { status: "no_channel" };
+/** `in_flight`: another sender holds the notice's claim right now; whether it goes out is not known yet. */
+export type NoticeOutcome = { status: "sent"; to: string; messageId: string | null } | { status: "already_sent" } | { status: "in_flight" } | { status: "no_channel" };
 
 /** What sending a notice would do, without sending it: where it goes and under which subject. */
 export type NoticePlan = { status: "would_send"; to: string; subject: string; channel: "email" | "form" } | { status: "already_sent" } | { status: "no_channel" };
@@ -264,12 +265,13 @@ export async function planRouteNotice(route: AbuseProviderRoute, notice: RouteNo
  * flight is never sent again; one that definitely failed may be sent again.
  * The key is claimed (`abuse_locks`) from the check to the record, so two
  * senders at once (a double click, the script beside the API) send it once:
- * the one that finds it claimed takes it as sent.
+ * the one that finds it claimed is told it is in flight, since the holder may
+ * still fail.
  */
 export async function sendRouteNotice(route: AbuseProviderRoute, notice: RouteNotice, dependencies: NoticeDependencies = {}): Promise<NoticeOutcome> {
 	const claim = `notice:${notice.correlationKey}`;
 	const owner = randomUUID();
-	if (!(await AbuseRepository.tryAcquireLock(claim, owner, NOTICE_CLAIM_MS))) return { status: "already_sent" };
+	if (!(await AbuseRepository.tryAcquireLock(claim, owner, NOTICE_CLAIM_MS))) return { status: "in_flight" };
 	try {
 		const channel = await pendingNotice(route, notice, dependencies.providerFor);
 		if (typeof channel === "string") return { status: channel };
