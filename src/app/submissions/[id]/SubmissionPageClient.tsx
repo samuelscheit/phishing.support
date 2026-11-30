@@ -29,6 +29,7 @@ import { RotationNote } from "./_components/RotationNote";
 import { RouteSelector } from "./_components/RouteSelector";
 import { OutcomePanel, ReporterInstructionsPanel, VerdictPanel } from "./_components/StatusPanels";
 import { caseReportedAs } from "@/lib/submissions/finding";
+import { caseRetraction } from "@/lib/submissions/retraction";
 import { canAnalyzeAgain, deceptiveFunnels, reportedSites, retryCountLabel, routeLabel } from "./_components/helpers";
 import { useArchivedHtml } from "./_components/useArchivedHtml";
 import { useSubmissionDetail } from "./_components/useSubmissionDetail";
@@ -135,8 +136,15 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 		: "Analyzes the original email again; it will not create a duplicate report.";
 	const analyzeAgain = { offered: canRetryAnalysis, running: retrying, error: retryError, hint: retryHint, ...(website ? { instructions: website.instructions ?? {} } : {}), onStart: retryAnalysis };
 	const retried = retryCountLabel(submission.retries.count);
-	// The case's outcome: its verdict, or why it was not reported with the way to analyze it again.
-	const outcome = isReported ? (
+	const retraction = caseRetraction(submission);
+	// The case's outcome: the operator's retraction, its verdict, or why it was not reported with the way to analyze it again.
+	const outcome = retraction ? (
+		<OutcomePanel
+			title="Report retracted: false positive"
+			info={submission.info ?? retraction.reason}
+			analyzeAgain={{ ...analyzeAgain, offered: false }}
+		/>
+	) : isReported ? (
 		<VerdictPanel sites={confirmedSites} funnels={funnels} routeCount={routes.length} onShowRoute={setChosenRoute} reports={reports} caseId={id} submittedSite={targetName ?? null} reportCount={reportCount} joinedCases={reports.every((report) => report.submissionId !== null && String(report.submissionId) !== id) ? [...new Set(reports.map((report) => String(report.submissionId)))] : []} info={submission.info} onShowReports={() => setTab("reports")} />
 	) : isInvalid ? (
 		<OutcomePanel

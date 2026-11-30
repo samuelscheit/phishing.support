@@ -2,7 +2,7 @@
 
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/util/cn";
-import { CheckCircle2, Clock, Link2, Loader2, ShieldAlert, XCircle } from "lucide-react";
+import { CheckCircle2, Clock, Link2, Loader2, ShieldAlert, Undo2, XCircle } from "lucide-react";
 import type { ReportedAs } from "@/lib/submissions/finding";
 import type { VisitQueueState } from "@/lib/website/visit_queue/position";
 
@@ -17,13 +17,14 @@ const REPORTED_AS_LABELS: Record<ReportedAs, string> = {
  * The badge text of a status: a reported case by what it was reported for
  * (`reportedAs`), "Reported" when that is unknown; a case that found nothing
  * reportable "No threat found", since its verdict covers malware as well as
- * phishing.
+ * phishing; a case an operator retracted "False positive".
  */
 export function submissionStatusLabel(status: string | null | undefined, reportedAs?: ReportedAs, queue?: VisitQueueState): string {
 	const raw = (status || "").trim();
 	const key = raw.toLowerCase();
 	if (key === "reported") return reportedAs ? REPORTED_AS_LABELS[reportedAs] : "Reported";
 	if (key === "invalid") return "No threat found";
+	if (key === "retracted") return "False positive";
 	if (key === "collected") return "Collected";
 	if (key === "queued") return queue?.kind === "queued" ? `Queued · #${queue.position}` : queue?.kind === "waiting" ? "Waiting" : "Queued";
 	return raw || "Unknown";
@@ -49,6 +50,16 @@ export function SubmissionStatus({ status, reportedAs, queue, className }: { sta
 				<Link2 className="h-3.5 w-3.5" aria-hidden />
 				{submissionStatusLabel(status)}
 				<span className="sr-only">: not visited, added to the report of its domain</span>
+			</Badge>
+		);
+	}
+
+	if (key === "retracted") {
+		return (
+			<Badge variant="outline" className={cn("gap-1 border-emerald-200 bg-emerald-50 text-emerald-700", className)}>
+				<Undo2 className="h-3.5 w-3.5" aria-hidden />
+				{submissionStatusLabel(status)}
+				<span className="sr-only">: the report was retracted, the site is legitimate</span>
 			</Badge>
 		);
 	}

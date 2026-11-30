@@ -28,6 +28,7 @@ import { approveDraftedRoute, getCampaignReport, listRoutesAwaitingApproval, sav
 import {
 	claimNextJob,
 	completeJob,
+	skipJob,
 	discardQueuedJob,
 	discardQueuedJobs,
 	enqueueJob,
@@ -44,7 +45,7 @@ import {
 	retryJob,
 	deferJob,
 } from "./persistence/jobs";
-import { releaseLock, renewLock, tryAcquireLock } from "./persistence/locks";
+import { lockExpiry, releaseLock, renewLock, tryAcquireLock } from "./persistence/locks";
 import {
 	createOutboundMail,
 	createOutboundProviderMessage,
@@ -189,6 +190,7 @@ export const AbuseRepository = {
 	claimNextJob,
 	renewJobLease,
 	completeJob,
+	skipJob,
 	retryJob,
 	deferJob,
 	markJobUnknownExternalState,
@@ -197,6 +199,7 @@ export const AbuseRepository = {
 	tryAcquireLock,
 	releaseLock,
 	renewLock,
+	lockExpiry,
 	createOutboundMail,
 	createOutboundProviderMessage,
 	ensureInboundReplyClassification,

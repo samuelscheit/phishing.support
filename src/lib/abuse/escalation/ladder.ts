@@ -14,6 +14,12 @@ export const escalationJobKey = (targetId: bigint) => `escalation:${targetId.toS
 export const ESCALATION_EVENT = "route.escalated";
 /** The ladder waited: the site no longer serves the reported content, or that could not be confirmed. */
 export const ESCALATION_HELD_EVENT = "escalation.held";
+/**
+ * A step only a person can take was settled: the operator filed the ICANN
+ * complaint, decided what to do after the ladder, or sent a retraction by
+ * hand, or a later retraction run sent it itself (`data.eventId`, `data.resolution`).
+ */
+export const ESCALATION_STEP_RESOLVED_EVENT = "escalation.step_resolved";
 /** The operator brought a step forward: it is due from then on, and a hold before it is lifted. */
 export const ESCALATION_ADVANCED_EVENT = "escalation.advanced";
 /** A site whose content could not be confirmed is looked at again this much later. */

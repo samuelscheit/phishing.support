@@ -6,34 +6,46 @@ import { checkCaseAvailability } from "../approval/case_availability";
 import { OperatorActionError } from "../approval/drafted_mail";
 import { AbuseRepository } from "../repository";
 import type { AbuseEvent } from "../schema";
-import { ESCALATION_ADVANCED_EVENT, ESCALATION_EVENT, escalates, escalationJobKey, isSkipped } from "./ladder";
+import { RETRACTION_MANUAL_EVENT } from "../retraction/events";
+import { ESCALATION_ADVANCED_EVENT, ESCALATION_EVENT, ESCALATION_STEP_RESOLVED_EVENT, escalates, escalationJobKey, isSkipped } from "./ladder";
 import { pendingEscalationSteps } from "./policy";
 import { escalationState, scheduleEscalation } from "./run";
 
-/** The operator settled a step only a person can take: filed the ICANN complaint, or decided what to do after the ladder. */
-const ESCALATION_STEP_RESOLVED_EVENT = "escalation.step_resolved";
-
 /**
- * A step of the ladder waiting for the operator:
+ * A step waiting for the operator:
  * - `icann_complaint`: the complaint against a gTLD registrar, filed by hand
  *   through ICANN's web form with the prepared text.
  * - `decision`: the ladder is done and the site is still up.
+ * - `retraction`: a retracted case's report reached a provider that takes no
+ *   message about a filed report; the operator withdraws it by hand with the
+ *   prepared text (abuse/retraction).
  */
 export type OpenEscalationStep = {
 	eventId: string;
-	kind: "icann_complaint" | "decision";
+	kind: "icann_complaint" | "decision" | "retraction";
 	reportId: string;
 	target: string;
 	at: string;
 	caseHref?: string;
 	formUrl?: string;
 	registrar?: string;
+	/** The provider a retraction goes to, and its address on record. */
+	provider?: string;
+	contact?: string;
 	text?: string;
 };
 
 function stepOf(event: AbuseEvent): Omit<OpenEscalationStep, "eventId" | "reportId" | "target" | "at" | "caseHref"> | undefined {
-	if (isSkipped(event)) return undefined;
 	const data = asRecord(event.data);
+	if (event.eventType === RETRACTION_MANUAL_EVENT) {
+		return {
+			kind: "retraction",
+			...(typeof data?.provider === "string" ? { provider: data.provider } : {}),
+			...(typeof data?.contact === "string" ? { contact: data.contact } : {}),
+			...(typeof data?.text === "string" ? { text: data.text } : {}),
+		};
+	}
+	if (event.eventType !== ESCALATION_EVENT || isSkipped(event)) return undefined;
 	if (data?.step === "exhausted") return { kind: "decision" };
 	const [icann] = Array.isArray(data?.manual) ? data.manual.map(asRecord) : [];
 	if (data?.step !== "oversight" || icann?.kind !== "icann_complaint") return undefined;
@@ -45,18 +57,25 @@ function stepOf(event: AbuseEvent): Omit<OpenEscalationStep, "eventId" | "report
 	};
 }
 
-/** Every step only a person can take that no one settled yet, oldest first. */
+/**
+ * Every step only a person can take that no one settled yet, oldest first.
+ * An escalation step of a case no longer available (canceled, retracted,
+ * taken down) is gone; a retraction step is for exactly such a case.
+ */
 export async function openEscalationSteps(): Promise<OpenEscalationStep[]> {
-	const [steps, resolved] = await Promise.all([AbuseRepository.listEventsOfType(ESCALATION_EVENT), AbuseRepository.listEventsOfType(ESCALATION_STEP_RESOLVED_EVENT)]);
+	const [escalations, retractions, resolved] = await Promise.all([
+		AbuseRepository.listEventsOfType(ESCALATION_EVENT),
+		AbuseRepository.listEventsOfType(RETRACTION_MANUAL_EVENT),
+		AbuseRepository.listEventsOfType(ESCALATION_STEP_RESOLVED_EVENT),
+	]);
 	const settled = new Set(resolved.map((event) => String(asRecord(event.data)?.eventId)));
 	const open: OpenEscalationStep[] = [];
-	for (const event of steps) {
+	for (const event of [...escalations, ...retractions].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())) {
 		const step = stepOf(event);
 		if (!step || settled.has(event.id.toString())) continue;
 		const [report, target] = await Promise.all([AbuseRepository.getReport(event.reportId), event.targetId === null ? undefined : AbuseRepository.getTarget(event.targetId)]);
 		if (!report) continue;
-		const availability = await checkCaseAvailability(report, { targetId: event.targetId, requireSiteAvailable: true });
-		if (!availability.available) continue;
+		if (step.kind !== "retraction" && !(await checkCaseAvailability(report, { targetId: event.targetId, requireSiteAvailable: true })).available) continue;
 		open.push({
 			eventId: event.id.toString(),
 			reportId: report.id.toString(),
@@ -155,7 +174,7 @@ export async function skipEscalationStep(targetId: bigint, key: string, now = ne
 /** Settle a step only a person can take, once. */
 export async function resolveEscalationStep(eventId: bigint, resolution: "filed" | "dismissed"): Promise<void> {
 	const event = await AbuseRepository.getEvent(eventId);
-	if (!event || event.eventType !== ESCALATION_EVENT || !stepOf(event)) throw new OperatorActionError("This is not an escalation step waiting for you.");
+	if (!event || !stepOf(event)) throw new OperatorActionError("This is not a step waiting for you.");
 	if ((await AbuseRepository.listEvents(event.reportId)).some((candidate) => candidate.eventType === ESCALATION_STEP_RESOLVED_EVENT && asRecord(candidate.data)?.eventId === eventId.toString())) {
 		throw new OperatorActionError("This step was settled already; reload the page.");
 	}

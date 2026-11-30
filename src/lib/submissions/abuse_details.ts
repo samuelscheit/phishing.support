@@ -50,6 +50,8 @@ export type SubmissionReportMessage = {
 	decisionReply: boolean;
 	/** An outbound message telling the provider that the reported site moved (abuse/host_move). */
 	moveNotice: boolean;
+	/** An outbound message withdrawing the report: the case was retracted as a false positive (abuse/retraction). */
+	retraction: boolean;
 	occurredAt: Date;
 };
 
@@ -260,6 +262,7 @@ async function hydrateSubmissionReport(report: AbuseReport, now: Date): Promise<
 			attachmentArtifactIds: message.attachmentArtifactIds,
 			decisionReply: message.direction === "outbound" && Boolean(message.correlationKey?.startsWith("decision-follow-up:")),
 			moveNotice: message.direction === "outbound" && Boolean(message.correlationKey?.startsWith("host-move:")),
+			retraction: message.direction === "outbound" && Boolean(message.correlationKey?.startsWith("retraction:")),
 			occurredAt: message.occurredAt,
 		};
 	};

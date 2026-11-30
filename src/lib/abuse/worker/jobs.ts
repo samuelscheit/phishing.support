@@ -59,16 +59,23 @@ export type JobPolicy = {
 	readonly supplementary: boolean;
 	/** The deadline is at least this long, whatever the lane's. */
 	readonly minTimeoutMs?: number;
+	/**
+	 * It only reads and records what providers say, or tends a campaign as a
+	 * whole: it still runs for a canceled report or a retracted case, so a
+	 * provider's answer to a retraction is kept. Every other job of such a
+	 * report or case is dropped when claimed (`withdrawnJobReason`).
+	 */
+	readonly passive?: boolean;
 };
 
 const MINUTE = 60_000;
 
 export const JOB_POLICY: Readonly<Record<JobType, JobPolicy>> = {
 	resolve_report: { lane: "control", supplementary: false },
-	monitor_provider_reply: { lane: "control", supplementary: false },
-	classify_provider_reply: { lane: "control", supplementary: false },
-	poll_provider_correspondence: { lane: "control", supplementary: false },
-	find_provider_receipt: { lane: "control", supplementary: false },
+	monitor_provider_reply: { lane: "control", supplementary: false, passive: true },
+	classify_provider_reply: { lane: "control", supplementary: false, passive: true },
+	poll_provider_correspondence: { lane: "control", supplementary: false, passive: true },
+	find_provider_receipt: { lane: "control", supplementary: false, passive: true },
 	send_email: { lane: "external", supplementary: false },
 	run_portal: { lane: "external", supplementary: false },
 	submit_provider: { lane: "external", supplementary: false },
@@ -85,7 +92,7 @@ export const JOB_POLICY: Readonly<Record<JobType, JobPolicy>> = {
 	// Verifies the site (up to a browser capture and a classification), then mails providers or drafts mails.
 	escalate_target: { lane: "external", supplementary: true, minTimeoutMs: 30 * MINUTE },
 	// Writes a campaign's public title and summary with the model.
-	describe_campaign: { lane: "external", supplementary: true },
+	describe_campaign: { lane: "external", supplementary: true, passive: true },
 	report_origin_host: { lane: "sweep", supplementary: true },
 	link_campaign: { lane: "link", supplementary: true },
 	search_campaign_kits: { lane: "discovery", supplementary: true },

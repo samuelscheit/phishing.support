@@ -8,6 +8,8 @@ import { withoutBackendSecrets } from "@/lib/exfiltration/secrets";
 import { publicReporterHeaders } from "@/lib/http/reporter_headers";
 import { getReportsForSubmission, type SubmissionReport } from "./abuse_details";
 import { websiteVisitQueueState, type VisitQueueState } from "@/lib/website/visit_queue/position";
+import { formatUtcDateTime } from "@/lib/util/date_time";
+import { presentedCase } from "./retraction";
 
 export type { SubmissionReport, SubmissionReportArtifact, SubmissionReportMessage, SubmissionReportRoute } from "./abuse_details";
 
@@ -44,8 +46,9 @@ async function campaignsOf(submissionId: bigint): Promise<SubmissionDetail["camp
 
 /**
  * A case as its public page and API show it: data-drop credentials redacted,
- * the reporter's IP dropped and their headers cut to the device ones. The
- * stored case keeps them all.
+ * the reporter's IP dropped and their headers cut to the device ones, and a
+ * retracted case with the operator's verdict in place of its analysis'
+ * (`presentedCase`). The stored case keeps them all.
  */
 export async function getSubmissionDetails(id: string): Promise<SubmissionDetail | undefined> {
 	let submissionId: bigint;
@@ -57,7 +60,7 @@ export async function getSubmissionDetails(id: string): Promise<SubmissionDetail
 
 	const stored = await SubmissionsEntity.get(submissionId);
 	if (!stored) return undefined;
-	const { reporterIp: _reporterIp, ...submission } = stored;
+	const { reporterIp: _reporterIp, ...submission } = presentedCase(stored, (at) => formatUtcDateTime(at) ?? at);
 
 	const [analysisRuns, reports, artifacts, campaigns, retries, visitQueue] = await Promise.all([
 		AnalysisRunsEntity.listForSubmission(submissionId),

@@ -308,7 +308,7 @@ export type TimelineEntry =
 
 /** Who answered: the provider by name; a bounce or our own relay is not the provider. */
 function messageTitle(route: SubmissionReportRoute, message: SubmissionReportMessage): string {
-	if (message.direction === "outbound") return message.decisionReply ? "We answered the decision" : message.moveNotice ? "We reported that the site moved" : "We wrote";
+	if (message.direction === "outbound") return message.decisionReply ? "We answered the decision" : message.moveNotice ? "We reported that the site moved" : message.retraction ? "We withdrew the report: false positive" : "We wrote";
 	if (message.classification === "relay_refused") return "Our mail relay refused the report";
 	if (message.kind === "bounce" || message.classification === "bounce") return "Delivery failed";
 	return `${route.organisation} replied`;
@@ -323,7 +323,7 @@ function messageTitle(route: SubmissionReportRoute, message: SubmissionReportMes
  */
 export function routeTimeline(route: SubmissionReportRoute, siblings: readonly SubmissionReportRoute[]): TimelineEntry[] {
 	const messages = [...route.messages].sort(bySent);
-	const report = route.routeType === "email" ? messages.find((message) => message.direction === "outbound" && !message.decisionReply && !message.moveNotice) : undefined;
+	const report = route.routeType === "email" ? messages.find((message) => message.direction === "outbound" && !message.decisionReply && !message.moveNotice && !message.retraction) : undefined;
 	const reportedAt = report ? new Date(report.occurredAt) : route.outcome.sentAt ? new Date(route.outcome.sentAt) : new Date(route.createdAt);
 	// A route stopped before anything left shows the draft it would have sent, never as sent.
 	const entries: TimelineEntry[] = [route.outcome.verdict === "not_delivered" && !report ? {

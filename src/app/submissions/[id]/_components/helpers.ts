@@ -120,6 +120,7 @@ export function visitorLabel(visitor: WebsiteRouteVisitor): string {
 /** What a page's assessment found, in one line: the verdict headline and each hop of the navigation tab. */
 export function findingLabel(assessment: SiteAssessment | undefined): string | undefined {
 	if (!assessment) return undefined;
+	if (assessment.retractedFinding) return "Retracted: legitimate site";
 	switch (assessment.finding) {
 		case "phishing": return assessment.phishingBasis ? `Phishing — ${PHISHING_BASIS_LABELS[assessment.phishingBasis]}` : WEBSITE_FINDING_LABELS.phishing;
 		case "malware": return assessment.hiddenFrame ? "Malware — drive-by exploit in a hidden frame" : assessment.offeredDownload ? "Malware — the file it offers" : assessment.clipboardWrite ? "Malware — the command its copy button hands out" : WEBSITE_FINDING_LABELS.malware;

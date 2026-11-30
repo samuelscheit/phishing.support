@@ -14,6 +14,7 @@ import type { PasteCommand } from "../malware/paste_commands";
 import type { InvestigationJobPayload } from "../investigation/payload";
 import type { CapturedNetworkRequest, ExfiltrationBackend, ExfiltrationCanaries } from "../exfiltration/types";
 import { hashStableJson, sha256Hex, stableJson } from "../util/hash";
+import { RetractedSiteError } from "./persistence/retraction";
 
 const MAX_REPORT_DESCRIPTION_LENGTH = 30_000;
 /** Netcraft's documented raw-message limit, which is also the strictest mail-evidence consumer. */
@@ -266,6 +267,19 @@ export async function reportConfirmedWebsiteAbuse(params: ConfirmedWebsiteAbuse)
 	return created;
 }
 
+/**
+ * Report a confirmed phishing email: the message to the mail providers and
+ * its sending address to that network's abuse contact. A sending address in a
+ * site group an operator found legitimate is left out; the message is
+ * reported all the same.
+ */
 export async function reportConfirmedEmailPhishing(params: ConfirmedEmailPhishing): Promise<CreatedAbuseReport> {
-	return AbuseRepository.createReport({ request: await buildEmailPhishingRequest(params), reporter: params.reporter, submissionId: params.submissionId });
+	const report = async (confirmed: ConfirmedEmailPhishing) => AbuseRepository.createReport({ request: await buildEmailPhishingRequest(confirmed), reporter: confirmed.reporter, submissionId: confirmed.submissionId });
+	try {
+		return await report(params);
+	} catch (error) {
+		if (!(error instanceof RetractedSiteError) || !params.sendingIp) throw error;
+		const { sendingIp: _blocked, ...withoutSender } = params;
+		return report(withoutSender);
+	}
 }
