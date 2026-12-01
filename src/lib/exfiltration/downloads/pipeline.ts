@@ -1,5 +1,6 @@
-import { lookupMalwareBazaar } from "./malwarebazaar";
+import { lookupMalwareBazaar, uploadToMalwareBazaar, type MalwareBazaarDeliveryMethod } from "./malwarebazaar";
 import { lookupTriage, triageApiKey, uploadToTriage } from "./triage";
+import { urlhausAuthKey } from "./urlhaus";
 import { lookupVirusTotal } from "./virustotal";
 import { uploadToVirusTotal } from "./virustotal_upload";
 import { signatureStateOf } from "./pe_signature";
@@ -17,10 +18,13 @@ import { virusTotalApiKey } from "../../network/virustotal";
 export type DownloadPipelineConfig = {
 	storeRoot: string | undefined;
 	malwareBazaarAuthKey: string | undefined;
+	urlhausAuthKey?: string | undefined;
 	virusTotalApiKey: string | undefined;
 	triageApiKey?: string | undefined;
-	/** Providers the operator explicitly permits to receive a public upload. */
+	/** Hash-scanner / sample-corpus providers the operator explicitly permits to receive a public upload. */
 	uploadPermitted: ReadonlySet<VerdictProvider>;
+	/** Whether the operator explicitly permits submitting active confirmed malware URLs to URLhaus. */
+	urlhausUploadPermitted?: boolean;
 	retentionMs: number;
 };
 
@@ -28,8 +32,13 @@ export function downloadPipelineConfigFromEnvironment(environment: Readonly<Reco
 	const storeRoot = environment.EXFILTRATION_SAMPLE_STORE_DIR?.trim() || undefined;
 	if (storeRoot !== undefined && !storeRoot.startsWith("/")) throw new Error("EXFILTRATION_SAMPLE_STORE_DIR must be an absolute path.");
 	const uploadPermitted = new Set<VerdictProvider>();
+	let urlhausUploadPermitted = false;
 	// Upload is opt-in per provider. No provider is enabled by default, and ANY.RUN is not a provider.
 	for (const provider of (environment.EXFILTRATION_PUBLIC_UPLOAD_PROVIDERS ?? "").split(",").map((value) => value.trim()).filter(Boolean)) {
+		if (provider === "urlhaus") {
+			urlhausUploadPermitted = true;
+			continue;
+		}
 		if (provider !== "malwarebazaar" && provider !== "virustotal" && provider !== "triage") {
 			throw new Error("EXFILTRATION_PUBLIC_UPLOAD_PROVIDERS names an unknown provider.");
 		}
@@ -38,12 +47,27 @@ export function downloadPipelineConfigFromEnvironment(environment: Readonly<Reco
 	return {
 		storeRoot,
 		malwareBazaarAuthKey: environment.MALWAREBAZAAR_AUTH_KEY?.trim() || undefined,
+		urlhausAuthKey: urlhausAuthKey(environment),
 		virusTotalApiKey: virusTotalApiKey(environment),
 		triageApiKey: triageApiKey(environment),
 		uploadPermitted,
+		urlhausUploadPermitted,
 		retentionMs: sampleRetentionMs(environment.SAMPLE_RETENTION_DAYS),
 	};
 }
+
+export type SampleInput = {
+	bytes: Buffer;
+	remoteName: string | undefined;
+	/** Whether this sample may be uploaded to vetted malware corpora (MalwareBazaar). */
+	corpusUploadAllowed?: boolean;
+	/** Optional allowlisted extension hint (e.g. `sh` or `ps1`). */
+	extensionHint?: string;
+	deliveryMethod?: MalwareBazaarDeliveryMethod;
+	tags?: readonly string[];
+	comment?: string;
+	references?: Record<string, string[]>;
+};
 
 type SampleDependencies = {
 	lookups?: (sha256: string) => Promise<LookupResult[]>;
@@ -58,7 +82,7 @@ type SampleDependencies = {
  * goes only to a provider the operator permitted.
  */
 export async function investigateSample(
-	sample: { bytes: Buffer; remoteName: string | undefined },
+	sample: SampleInput,
 	config: DownloadPipelineConfig,
 	dependencies: SampleDependencies = {},
 ): Promise<InvestigationOutcome> {
@@ -67,13 +91,31 @@ export async function investigateSample(
 		await lookupVirusTotal({ sha256, apiKey: config.virusTotalApiKey }),
 		await lookupTriage({ sha256, apiKey: config.triageApiKey }),
 	]);
-	const submit = dependencies.submit ?? (async (provider: VerdictProvider, upload: { bytes: Buffer; fileName: string }) => {
+	const submit = dependencies.submit ?? (async (provider: VerdictProvider, upload: { bytes: Buffer; sha256: string; fileName: string }) => {
 		if (provider === "virustotal") return uploadToVirusTotal({ bytes: upload.bytes, apiKey: config.virusTotalApiKey, fileName: upload.fileName });
 		if (provider === "triage") return uploadToTriage({ bytes: upload.bytes, apiKey: config.triageApiKey, fileName: upload.fileName });
+		if (provider === "malwarebazaar") {
+			return uploadToMalwareBazaar({
+				bytes: upload.bytes,
+				sha256: upload.sha256,
+				authKey: config.malwareBazaarAuthKey,
+				fileName: upload.fileName,
+				...(sample.deliveryMethod ? { deliveryMethod: sample.deliveryMethod } : {}),
+				...(sample.tags ? { tags: sample.tags } : {}),
+				...(sample.comment ? { comment: sample.comment } : {}),
+				...(sample.references ? { references: sample.references } : {}),
+			});
+		}
 		return { state: "not_attempted" as const, reason: "no upload transport for this provider" };
 	});
 	return investigateDownload(
-		{ bytes: sample.bytes, remoteName: sample.remoteName, signature: signatureStateOf(sample.bytes) },
+		{
+			bytes: sample.bytes,
+			remoteName: sample.remoteName,
+			signature: signatureStateOf(sample.bytes),
+			...(sample.corpusUploadAllowed !== undefined ? { corpusUploadAllowed: sample.corpusUploadAllowed } : {}),
+			...(sample.extensionHint ? { extensionHint: sample.extensionHint } : {}),
+		},
 		{
 			storeRoot: config.storeRoot,
 			now: dependencies.now ?? (() => new Date()),
