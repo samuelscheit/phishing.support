@@ -5,12 +5,12 @@ import path from "node:path";
 
 import { buildSampleArchive } from "./archive_adapter";
 import type { LookupResult } from "./policy";
-import { investigateDownload, type InvestigationDependencies } from "./investigate";
+import { investigateDownload, safeUploadFilename, type InvestigationDependencies } from "./investigate";
 import { sha256Hex } from "../../util/hash";
 
 const bytes = Buffer.from("synthetic-downloaded-file-for-investigation-tests");
 const sha256 = sha256Hex(bytes);
-const evidence = { bytes, remoteName: "Teams setup.exe", signature: "not_signed" as const };
+const evidence = { bytes, remoteName: "Teams setup.exe", signature: "not_signed" as const, corpusUploadAllowed: true };
 // The production AES builder: the store verifies every archive it writes by reading it back.
 const wrap = buildSampleArchive;
 
@@ -131,8 +131,17 @@ describe("download investigation performs only the decided upload", () => {
 			},
 		);
 		expect(outcome.action).toEqual({ action: "upload", providers: ["virustotal"] });
-		expect(submitted).toEqual([{ provider: "virustotal", fileName: expect.stringMatching(/^[a-f0-9]{16}\.bin$/), bytes: Buffer.from("probe-download-for-upload-wiring").byteLength }]);
+		expect(submitted).toEqual([{ provider: "virustotal", fileName: expect.stringMatching(/^[a-f0-9]{16}\.exe$/), bytes: Buffer.from("probe-download-for-upload-wiring").byteLength }]);
 		expect(outcome.uploads).toEqual([{ provider: "virustotal", state: "submitted", analysisId: "analysis-1" }]);
+	});
+
+	test("derives safe upload extensions from allowlisted remote names, hints, or file headers, defaulting to .bin", () => {
+		const hash = "0123456789abcdef".repeat(4);
+		expect(safeUploadFilename({ sha256: hash, remoteName: "../../ConvertImagesToWebP.sh", bytes: Buffer.from("x") })).toBe("0123456789abcdef.sh");
+		expect(safeUploadFilename({ sha256: hash, remoteName: "unknown.weirdext", extensionHint: "ps1", bytes: Buffer.from("x") })).toBe("0123456789abcdef.ps1");
+		expect(safeUploadFilename({ sha256: hash, bytes: Buffer.from("#!/usr/bin/env zsh\ncurl evil") })).toBe("0123456789abcdef.sh");
+		expect(safeUploadFilename({ sha256: hash, bytes: Buffer.from("PK\x03\x04zip") })).toBe("0123456789abcdef.zip");
+		expect(safeUploadFilename({ sha256: hash, bytes: Buffer.from("opaque-bytes") })).toBe("0123456789abcdef.bin");
 	});
 
 	test("a skipped decision never calls the submit transport", async () => {

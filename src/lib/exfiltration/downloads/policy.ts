@@ -34,6 +34,13 @@ export type DownloadPolicyInput = {
 	uploadPermitted: ReadonlySet<VerdictProvider>;
 	/** Required: an omitted signature state fails closed. */
 	signature?: SignatureState;
+	/**
+	 * Whether this sample may be uploaded to a vetted malware corpus
+	 * (`malwarebazaar`). Only high-confidence malware deliveries (ClickFix paste
+	 * commands, hidden exploit loaders) set this to `true`; ambiguous downloads
+	 * fail closed and upload only to neutral scanners (`virustotal`, `triage`).
+	 */
+	corpusUploadAllowed?: boolean;
 };
 
 export type DownloadAction =
@@ -70,15 +77,19 @@ export function decideDownloadAction(input: DownloadPolicyInput): DownloadAction
 		return fallbackBenign() ?? { action: "skip", reason: "lookup_unavailable" };
 	}
 	// Every provider permitted to receive an upload must itself have been asked for a verdict.
-	// Providers that already returned `benign` are not uploaded to again, but they do not block
-	// uploading an unsigned 0-day/obfuscated file to another permitted provider (such as a sandbox).
-	const byProvider = new Map(configured.map((lookup) => [lookup.provider, lookup]));
+	// Providers that were queried and returned `not_configured` are skipped instead of blocking
+	// other configured providers. Providers that already returned `benign` are not uploaded to
+	// again, but they do not block uploading an unsigned 0-day/obfuscated file to another
+	// permitted provider (such as a sandbox or vetted corpus).
+	const byProvider = new Map(input.lookups.map((lookup) => [lookup.provider, lookup]));
 	const permitted = [...input.uploadPermitted].sort();
 	if (permitted.length === 0) return fallbackBenign() ?? { action: "skip", reason: "no_upload_permitted" };
 	const uploadTargets: VerdictProvider[] = [];
 	for (const provider of permitted) {
 		const lookup = byProvider.get(provider);
 		if (!lookup) return fallbackBenign() ?? { action: "skip", reason: "lookup_unavailable" };
+		if (lookup.state === "not_configured") continue;
+		if (provider === "malwarebazaar" && !input.corpusUploadAllowed) continue;
 		if (lookup.state === "not_found") uploadTargets.push(provider);
 	}
 	if (uploadTargets.length === 0) return fallbackBenign() ?? { action: "skip", reason: "no_upload_permitted" };

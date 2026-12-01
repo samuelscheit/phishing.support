@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { serviceUserAgent } from "../../network/service_identity";
 
 import { decideDownloadAction, type LookupResult } from "./policy";
-import { lookupMalwareBazaar } from "./malwarebazaar";
+import { lookupMalwareBazaar, MALWAREBAZAAR_DIRECT_UPLOAD_LIMIT_BYTES, sanitizeAbuseChTags, uploadToMalwareBazaar } from "./malwarebazaar";
 
 const notFound: LookupResult = { provider: "malwarebazaar", state: "not_found" };
 const unconfigured: LookupResult = { provider: "virustotal", state: "not_configured" };
@@ -65,14 +65,43 @@ describe("download policy: known verdicts short-circuit", () => {
 
 describe("download policy: uploads are gated", () => {
 	test("uploads only when a malware basis and every configured provider reported not_found", () => {
-		expect(decideDownloadAction({ lookups: [notFound, unconfigured], uploadPermitted: permitted, signature: "not_signed" }))
+		expect(decideDownloadAction({ lookups: [notFound, unconfigured], uploadPermitted: permitted, signature: "not_signed", corpusUploadAllowed: true }))
 			.toEqual({ action: "upload", providers: ["malwarebazaar"] });
+	});
+
+	test("blocks MalwareBazaar corpus upload unless corpusUploadAllowed is true, while still uploading to neutral scanners", () => {
+		const action = decideDownloadAction({
+			lookups: [
+				{ provider: "virustotal", state: "known", verdict: "benign" },
+				{ provider: "triage", state: "not_found" },
+				{ provider: "malwarebazaar", state: "not_found" },
+			],
+			uploadPermitted: new Set(["virustotal" as const, "triage" as const, "malwarebazaar" as const]),
+			signature: "not_signed",
+			corpusUploadAllowed: false,
+		});
+		expect(action).toEqual({ action: "upload", providers: ["triage"] });
+	});
+
+	test("a permitted provider that returned not_configured does not block uploads to other configured providers", () => {
+		const action = decideDownloadAction({
+			lookups: [
+				{ provider: "virustotal", state: "known", verdict: "benign" },
+				{ provider: "triage", state: "not_configured" },
+				{ provider: "malwarebazaar", state: "not_found" },
+			],
+			uploadPermitted: new Set(["virustotal" as const, "triage" as const, "malwarebazaar" as const]),
+			signature: "not_signed",
+			corpusUploadAllowed: true,
+		});
+		expect(action).toEqual({ action: "upload", providers: ["malwarebazaar"] });
 	});
 
 	test("an unavailable lookup means unknown, and unknown never uploads", () => {
 		const action = decideDownloadAction({
 			lookups: [{ provider: "virustotal", state: "unavailable", reason: "timeout" }, notFound],
 			uploadPermitted: permitted,
+			corpusUploadAllowed: true,
 		});
 		expect(action).toEqual({ action: "skip", reason: "lookup_unavailable" });
 	});
@@ -81,17 +110,18 @@ describe("download policy: uploads are gated", () => {
 		const action = decideDownloadAction({
 			lookups: [{ provider: "virustotal", state: "not_configured" }, { provider: "malwarebazaar", state: "unavailable", reason: "x" }],
 			uploadPermitted: permitted,
+			corpusUploadAllowed: true,
 		});
 		expect(action).toEqual({ action: "skip", reason: "lookup_unavailable" });
 	});
 
 	test("no upload happens without an explicit operator permission", () => {
-		expect(decideDownloadAction({ lookups: [notFound], uploadPermitted: new Set() }))
+		expect(decideDownloadAction({ lookups: [notFound], uploadPermitted: new Set(), corpusUploadAllowed: true }))
 			.toEqual({ action: "skip", reason: "no_upload_permitted" });
 	});
 
 	test("with no provider configured at all, the file is skipped cleanly and no key is required", () => {
-		expect(decideDownloadAction({ lookups: [unconfigured], uploadPermitted: permitted }))
+		expect(decideDownloadAction({ lookups: [unconfigured], uploadPermitted: permitted, corpusUploadAllowed: true }))
 			.toEqual({ action: "skip", reason: "no_provider_configured" });
 	});
 
@@ -100,6 +130,7 @@ describe("download policy: uploads are gated", () => {
 			lookups: [notFound, { provider: "virustotal", state: "not_found" }],
 			uploadPermitted: new Set(["virustotal" as const, "malwarebazaar" as const]),
 			signature: "not_signed",
+			corpusUploadAllowed: true,
 		});
 		expect(action).toEqual({ action: "upload", providers: ["malwarebazaar", "virustotal"] });
 	});
@@ -138,11 +169,25 @@ describe("MalwareBazaar hash lookup", () => {
 		expect(calls).toBe(0);
 	});
 
-	test("a documented sample record is a known malicious verdict only when it echoes the queried hash", async () => {
-		const hit = await lookupMalwareBazaar({ sha256, authKey: "k", fetch: async () => Response.json({ query_status: "ok", sha256_hash: sha256 }) });
+	test("a live get_info data array hit is a known malicious verdict only when it echoes the queried hash", async () => {
+		const hit = await lookupMalwareBazaar({
+			sha256,
+			authKey: "k",
+			fetch: async () => Response.json({ query_status: "ok", data: [{ sha256_hash: sha256.toUpperCase() }] }),
+		});
 		expect(hit).toEqual({ provider: "malwarebazaar", state: "known", verdict: "malicious" });
-		const other = await lookupMalwareBazaar({ sha256, authKey: "k", fetch: async () => Response.json({ query_status: "ok", sha256_hash: "b".repeat(64) }) });
+		const other = await lookupMalwareBazaar({
+			sha256,
+			authKey: "k",
+			fetch: async () => Response.json({ query_status: "ok", data: [{ sha256_hash: "b".repeat(64) }] }),
+		});
 		expect(other.state).toBe("unavailable");
+		const empty = await lookupMalwareBazaar({
+			sha256,
+			authKey: "k",
+			fetch: async () => Response.json({ query_status: "ok", data: [] }),
+		});
+		expect(empty.state).toBe("unavailable");
 	});
 
 	test("every non-documented outcome is unavailable, never not_found", async () => {
@@ -163,12 +208,71 @@ describe("MalwareBazaar hash lookup", () => {
 	});
 });
 
+describe("MalwareBazaar sample upload", () => {
+	const sha256 = "c".repeat(64);
+
+	test("uploads multipart file and json_data metadata with Auth-Key and handles inserted and file_already_known", async () => {
+		let capturedForm: FormData | undefined;
+		let capturedHeaders: Record<string, string> | undefined;
+		const inserted = await uploadToMalwareBazaar({
+			bytes: Buffer.from("#!/bin/bash\ncurl bad"),
+			sha256,
+			authKey: " mb-key ",
+			fileName: "cccccccccccccccc.sh",
+			deliveryMethod: "web_download",
+			tags: ["ClickFix", "sh", "clickfix", "bad/tag!"],
+			comment: "ClickFix payload from https://macorax.com/",
+			fetch: async (_url, init) => {
+				capturedForm = init?.body as FormData;
+				capturedHeaders = init?.headers as Record<string, string>;
+				return Response.json({ query_status: "inserted" });
+			},
+		});
+		expect(inserted).toEqual({ state: "submitted", analysisId: sha256, alreadyKnown: false });
+		expect(capturedHeaders?.["Auth-Key"]).toBe("mb-key");
+		expect((capturedForm?.get("file") as File | null)?.name).toBe("cccccccccccccccc.sh");
+		expect(JSON.parse(String(capturedForm?.get("json_data")))).toEqual({
+			anonymous: 0,
+			delivery_method: "web_download",
+			tags: ["ClickFix", "sh", "badtag"],
+			context: { comment: "ClickFix payload from https://macorax.com/" },
+		});
+
+		const known = await uploadToMalwareBazaar({
+			bytes: Buffer.from("x"),
+			sha256,
+			authKey: "mb-key",
+			fileName: "cccccccccccccccc.sh",
+			fetch: async () => Response.json({ query_status: "file_already_known" }),
+		});
+		expect(known).toEqual({ state: "submitted", analysisId: sha256, alreadyKnown: true });
+	});
+
+	test("fails closed on missing key, oversize file, API error, and transport failure", async () => {
+		let calls = 0;
+		const noop = async () => { calls++; return Response.json({ query_status: "inserted" }); };
+		expect(await uploadToMalwareBazaar({ bytes: Buffer.from("x"), sha256, authKey: undefined, fileName: "a.sh", fetch: noop }))
+			.toEqual({ state: "not_attempted", reason: "not_configured" });
+		const big = { byteLength: MALWAREBAZAAR_DIRECT_UPLOAD_LIMIT_BYTES + 1 } as Buffer;
+		expect(await uploadToMalwareBazaar({ bytes: big, sha256, authKey: "k", fileName: "a.sh", fetch: noop }))
+			.toEqual({ state: "not_attempted", reason: "too_large" });
+		expect(calls).toBe(0);
+
+		expect(await uploadToMalwareBazaar({ bytes: Buffer.from("x"), sha256, authKey: "k", fileName: "a.sh", fetch: async () => Response.json({ query_status: "user_blacklisted" }) }))
+			.toEqual({ state: "failed", reason: "user_blacklisted" });
+		expect(await uploadToMalwareBazaar({ bytes: Buffer.from("x"), sha256, authKey: "k", fileName: "a.sh", fetch: async () => { throw new TypeError("net"); } }))
+			.toEqual({ state: "failed", reason: "transport failure" });
+		expect(sanitizeAbuseChTags(["ClickFix", "sh", "a/b$c", "   "])).toEqual(["ClickFix", "sh", "abc"]);
+	});
+});
+
 describe("download policy: a permitted provider must be queried first", () => {
 	test("never uploads to a permitted provider that was not part of the lookups", () => {
 		// VirusTotal is permitted for upload, but no lookup for it ran: no verdict was sought.
 		const action = decideDownloadAction({
 			lookups: [notFound],
 			uploadPermitted: new Set(["malwarebazaar" as const, "virustotal" as const]),
+			corpusUploadAllowed: true,
 		});
 		expect(action).toEqual({ action: "skip", reason: "lookup_unavailable" });
 	});
@@ -178,13 +282,14 @@ describe("download policy: a permitted provider must be queried first", () => {
 			lookups: [{ provider: "virustotal", state: "not_found" }, notFound],
 			uploadPermitted: new Set(["malwarebazaar" as const, "virustotal" as const]),
 			signature: "not_signed",
+			corpusUploadAllowed: true,
 		});
 		expect(action).toEqual({ action: "upload", providers: ["malwarebazaar", "virustotal"] });
 	});
 });
 
 describe("download policy: the publisher-signature gate", () => {
-	const clean = { lookups: [notFound], uploadPermitted: permitted };
+	const clean = { lookups: [notFound], uploadPermitted: permitted, corpusUploadAllowed: true };
 
 	test("an unsigned or unexpectedly signed file is eligible for upload", () => {
 		for (const signature of ["not_signed"] as const) {
@@ -206,7 +311,7 @@ describe("download policy: the publisher-signature gate", () => {
 });
 
 describe("download policy: probe downloads may be uploaded", () => {
-	const probe = { lookups: [notFound], uploadPermitted: permitted };
+	const probe = { lookups: [notFound], uploadPermitted: permitted, corpusUploadAllowed: true };
 
 	test("a probe download with no verdict from any queried provider is uploaded", () => {
 		expect(decideDownloadAction({ ...probe, signature: "not_signed" })).toEqual({ action: "upload", providers: ["malwarebazaar"] });

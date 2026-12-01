@@ -44,6 +44,15 @@ services:
       # Cloudflare host disclosures trigger a bounded origin TLS sweep. Matching
       # captured kit files are searched on urlscan; anonymous quota is the fallback.
       URLSCAN_API_KEY: ${URLSCAN_API_KEY:-}
+      # Malware payload lookups and opt-in public submissions (VirusTotal,
+      # Hatching Triage, MalwareBazaar, URLhaus) plus protected sample storage.
+      VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY:-}
+      MALWAREBAZAAR_AUTH_KEY: ${MALWAREBAZAAR_AUTH_KEY:-}
+      URLHAUS_AUTH_KEY: ${URLHAUS_AUTH_KEY:-}
+      TRIAGE_API_KEY: ${TRIAGE_API_KEY:-}
+      EXFILTRATION_PUBLIC_UPLOAD_PROVIDERS: ${EXFILTRATION_PUBLIC_UPLOAD_PROVIDERS:-}
+      EXFILTRATION_SAMPLE_STORE_DIR: ${EXFILTRATION_SAMPLE_STORE_DIR:-}
+      SAMPLE_RETENTION_DAYS: ${SAMPLE_RETENTION_DAYS:-}
       # Reproduces the tracking token of a retried public API report that
       # carries an idempotency key; only the token's hash is stored.
       ABUSE_TRACKING_TOKEN_SECRET: ${ABUSE_TRACKING_TOKEN_SECRET:?Set ABUSE_TRACKING_TOKEN_SECRET to at least 32 random bytes}

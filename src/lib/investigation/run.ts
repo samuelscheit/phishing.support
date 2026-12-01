@@ -4,6 +4,8 @@ import { reportRedirector } from "../abuse/origin/redirector_report";
 import { AbuseRepository } from "../abuse/repository";
 import { errorText } from "../util/error_text";
 import { downloadPipelineConfigFromEnvironment, investigateSample, type DownloadPipelineConfig } from "../exfiltration/downloads/pipeline";
+import type { MalwareBazaarDeliveryMethod } from "../exfiltration/downloads/malwarebazaar";
+import { lookupUrlhaus, submitToUrlhaus } from "../exfiltration/downloads/urlhaus";
 import { awaitVirusTotalVerdict } from "../exfiltration/downloads/virustotal";
 import { enrichBackendIdentity } from "../exfiltration/identity";
 import { reportExfiltrationBackend } from "../exfiltration/reporting";
@@ -13,6 +15,7 @@ import { payloadEvidence, payloadVerdictSentence, type PayloadEvidence } from ".
 import { reportDataDrop, reportPayloadHost, type PayloadDelivery } from "../malware/payload_host_report";
 import type { ReporterMetadata } from "../http/reporter_headers";
 import { defangCommand } from "../malware/defang";
+import { serviceIdentity } from "../network/service_identity";
 import { isSameWebsite } from "../website/info/site";
 import type { InvestigationJobPayload } from "./payload";
 import { setInvestigationStatus } from "./status";
@@ -30,6 +33,8 @@ export type InvestigationDependencies = {
 	pipelineConfig(): DownloadPipelineConfig;
 	investigateSample: typeof investigateSample;
 	awaitVerdict: typeof awaitVirusTotalVerdict;
+	lookupUrlhaus?: typeof lookupUrlhaus;
+	submitToUrlhaus?: typeof submitToUrlhaus;
 	reportPayloadHost: typeof reportPayloadHost;
 	reportDataDrop: typeof reportDataDrop;
 	reportRedirector: typeof reportRedirector;
@@ -45,12 +50,69 @@ function defaultDependencies(): InvestigationDependencies {
 		pipelineConfig: () => downloadPipelineConfigFromEnvironment(),
 		investigateSample,
 		awaitVerdict: awaitVirusTotalVerdict,
+		lookupUrlhaus,
+		submitToUrlhaus,
 		reportPayloadHost,
 		reportDataDrop,
 		reportRedirector,
 		enrich: (backend, signal) => enrichBackendIdentity(backend, globalThis.fetch, signal),
 		reportBackend: reportExfiltrationBackend,
 		now: () => new Date(),
+	};
+}
+
+function interpreterExtensionHint(interpreters: readonly string[]): string | undefined {
+	const lowered = interpreters.map((item) => item.toLowerCase());
+	if (lowered.some((item) => item === "powershell" || item === "pwsh" || item === "iex" || item === "invoke-expression" || item === "iwr" || item === "irm")) return "ps1";
+	if (lowered.some((item) => item === "mshta")) return "hta";
+	if (lowered.some((item) => item === "python" || item === "python3")) return "py";
+	if (lowered.some((item) => item === "bash" || item === "zsh" || item === "sh" || item === "dash" || item === "osascript")) return "sh";
+	return undefined;
+}
+
+function fileExtensionOf(fileName: string | undefined): string | undefined {
+	if (!fileName) return undefined;
+	const match = /\.([A-Za-z0-9]{1,8})$/.exec(fileName.trim());
+	return match?.[1]?.toLowerCase();
+}
+
+function sampleMetadataForDelivery(
+	delivery: PayloadDelivery,
+	context: { submissionId: bigint; pageUrl: string; fileName?: string },
+): {
+	corpusUploadAllowed: boolean;
+	extensionHint?: string;
+	deliveryMethod: MalwareBazaarDeliveryMethod;
+	tags: string[];
+	comment: string;
+} {
+	const caseUrl = `${serviceIdentity.url}/submissions/${context.submissionId.toString()}`;
+	const ext = fileExtensionOf(context.fileName);
+	if (delivery.kind === "paste_command") {
+		const hint = interpreterExtensionHint(delivery.interpreters);
+		const tags = ["ClickFix", ...(ext ? [ext] : hint ? [hint] : [])];
+		return {
+			corpusUploadAllowed: true,
+			...(hint ? { extensionHint: hint } : {}),
+			deliveryMethod: "web_download",
+			tags,
+			comment: `ClickFix paste-command payload distributed from ${context.pageUrl} (${caseUrl})`,
+		};
+	}
+	if (delivery.kind === "exploit_loader" || delivery.kind === "exploit_stage") {
+		return {
+			corpusUploadAllowed: true,
+			deliveryMethod: "web_drive-by",
+			tags: ["exploit-loader", ...(ext ? [ext] : [])],
+			comment: `Drive-by exploit loader payload from ${context.pageUrl} (${caseUrl})`,
+		};
+	}
+	return {
+		// Offered downloads stay out of vetted malware corpora until independently confirmed.
+		corpusUploadAllowed: false,
+		deliveryMethod: "web_download",
+		tags: ext ? [ext] : [],
+		comment: `Payload offered on ${context.pageUrl} (${caseUrl})`,
 	};
 }
 
@@ -106,6 +168,7 @@ function deliveryUserAgent(delivery: PayloadDelivery): string {
  */
 async function investigatePayloads(
 	sources: ReadonlyArray<{ url: string; delivery: PayloadDelivery }>,
+	context: { submissionId: bigint; pageUrl: string },
 	deps: InvestigationDependencies,
 	signal: AbortSignal | undefined,
 ): Promise<PayloadResult[]> {
@@ -125,7 +188,23 @@ async function investigatePayloads(
 			continue;
 		}
 		const fetchedAt = deps.now();
-		const outcome = await deps.investigateSample({ bytes: fetched.body, remoteName: fetched.fileName }, config);
+		const sampleMeta = sampleMetadataForDelivery(delivery, {
+			submissionId: context.submissionId,
+			pageUrl: context.pageUrl,
+			...(fetched.fileName ? { fileName: fetched.fileName } : {}),
+		});
+		const outcome = await deps.investigateSample(
+			{
+				bytes: fetched.body,
+				remoteName: fetched.fileName,
+				corpusUploadAllowed: sampleMeta.corpusUploadAllowed,
+				...(sampleMeta.extensionHint ? { extensionHint: sampleMeta.extensionHint } : {}),
+				deliveryMethod: sampleMeta.deliveryMethod,
+				tags: sampleMeta.tags,
+				comment: sampleMeta.comment,
+			},
+			config,
+		);
 		let evidence = payloadEvidence({ ...fetched, fetchedAt, sizeBytes: fetched.body.byteLength, outcome });
 		const analysis = evidence.submittedAnalyses.find((submitted) => submitted.provider === "virustotal");
 		if (!payloadHasMaliciousProof(evidence) && analysis) {
@@ -136,6 +215,56 @@ async function investigatePayloads(
 					{ provider: verdict.provider, verdict: verdict.verdict },
 				];
 				evidence = { ...evidence, knownVerdict: { provider: verdict.provider, verdict: verdict.verdict }, knownVerdicts };
+			}
+		}
+		if (config.urlhausAuthKey && deps.lookupUrlhaus) {
+			const urlhausLookup = await deps.lookupUrlhaus({ url: fetched.finalUrl, authKey: config.urlhausAuthKey, ...(signal ? { signal } : {}) });
+			if (urlhausLookup.state === "known") {
+				const analysisId = urlhausLookup.referenceUrl ?? urlhausLookup.id;
+				const knownVerdicts = [
+					...(evidence.knownVerdicts ?? []).filter((item) => item.provider !== "urlhaus"),
+					{ provider: "urlhaus", verdict: urlhausLookup.verdict },
+				];
+				evidence = {
+					...evidence,
+					knownVerdicts,
+					...(!payloadHasMaliciousProof(evidence)
+						? { knownVerdict: { provider: "urlhaus", verdict: urlhausLookup.verdict, ...(analysisId ? { analysisId } : {}) } }
+						: {}),
+				};
+			} else if (
+				urlhausLookup.state === "not_found" &&
+				config.urlhausUploadPermitted &&
+				deps.submitToUrlhaus &&
+				(sampleMeta.corpusUploadAllowed || payloadHasMaliciousProof(evidence))
+			) {
+				const submitted = await deps.submitToUrlhaus({
+					url: fetched.finalUrl,
+					authKey: config.urlhausAuthKey,
+					tags: sampleMeta.tags,
+					...(signal ? { signal } : {}),
+				});
+				if (submitted.state === "submitted") {
+					const analysisId = submitted.referenceUrl ?? submitted.id ?? fetched.finalUrl;
+					const submittedAnalyses = [
+						...evidence.submittedAnalyses.filter((item) => item.provider !== "urlhaus"),
+						{ provider: "urlhaus", analysisId },
+					];
+					if (sampleMeta.corpusUploadAllowed && !payloadHasMaliciousProof(evidence)) {
+						const knownVerdicts = [
+							...(evidence.knownVerdicts ?? []).filter((item) => item.provider !== "urlhaus"),
+							{ provider: "urlhaus", verdict: "malicious" },
+						];
+						evidence = {
+							...evidence,
+							submittedAnalyses,
+							knownVerdicts,
+							knownVerdict: { provider: "urlhaus", verdict: "malicious", ...(submitted.referenceUrl || submitted.id ? { analysisId: submitted.referenceUrl ?? submitted.id } : {}) },
+						};
+					} else {
+						evidence = { ...evidence, submittedAnalyses };
+					}
+				}
 			}
 		}
 		results.push({ url, delivery, evidence });
@@ -178,7 +307,7 @@ export async function runReportInvestigation(
 	const brand = report.legalBrandUrl ? { legalBrandUrl: report.legalBrandUrl } : {};
 	await setInvestigationStatus(submissionId, { status: "running", updatedAt: deps.now().toISOString() });
 
-	const payloads = await investigatePayloads(payloadSources(payload), deps, signal);
+	const payloads = await investigatePayloads(payloadSources(payload), { submissionId, pageUrl: payload.pageUrl }, deps, signal);
 	// A payload or data drop on the page's own site is covered by the page's
 	// report; only another host gets a linked report of its own.
 	const linkedPayloads = payloads.filter(({ evidence }) => evidence && !isSameWebsite(evidence.url, payload.pageUrl));
