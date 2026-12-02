@@ -1,6 +1,6 @@
 import type { LinkedBrand } from "../abuse/linked_host_report";
 import { createMalwareProofHoldState, malwareProofPayloadFromEvidence, nextMalwareProofCheckDelayMs, payloadHasMaliciousProof, type MalwareProofPayload } from "../abuse/approval/malware_proof";
-import { reportRedirector } from "../abuse/origin/redirector_report";
+import { reportRedirectors, type RedirectorPayloadSummary } from "../abuse/origin/redirector_report";
 import { AbuseRepository } from "../abuse/repository";
 import { errorText } from "../util/error_text";
 import { downloadPipelineConfigFromEnvironment, investigateSample, type DownloadPipelineConfig } from "../exfiltration/downloads/pipeline";
@@ -37,7 +37,7 @@ export type InvestigationDependencies = {
 	submitToUrlhaus?: typeof submitToUrlhaus;
 	reportPayloadHost: typeof reportPayloadHost;
 	reportDataDrop: typeof reportDataDrop;
-	reportRedirector: typeof reportRedirector;
+	reportRedirectors: typeof reportRedirectors;
 	/** Name the bot, webhook, or host behind a data drop from its own API, where it has one. */
 	enrich(backend: ExfiltrationBackend, signal?: AbortSignal): Promise<ExfiltrationBackend>;
 	reportBackend: typeof reportExfiltrationBackend;
@@ -54,7 +54,7 @@ function defaultDependencies(): InvestigationDependencies {
 		submitToUrlhaus,
 		reportPayloadHost,
 		reportDataDrop,
-		reportRedirector,
+		reportRedirectors,
 		enrich: (backend, signal) => enrichBackendIdentity(backend, globalThis.fetch, signal),
 		reportBackend: reportExfiltrationBackend,
 		now: () => new Date(),
@@ -341,7 +341,12 @@ export async function runReportInvestigation(
 		}));
 	}
 
-	const reportedDrops = await reportCaseLinks({ reportId, submissionId, payload, reporter, signal, pageScreenshot: lureScreenshot, ...brand }, deps);
+	const payloadSummaries: RedirectorPayloadSummary[] = payloads.map(({ url, evidence }) => ({
+		url: evidence?.url ?? url,
+		...(evidence?.sha256 ? { sha256: evidence.sha256 } : {}),
+		...(evidence?.knownVerdict ? { verdict: `${evidence.knownVerdict.provider}: ${evidence.knownVerdict.verdict}` } : {}),
+	}));
+	const reportedDrops = await reportCaseLinks({ reportId, submissionId, payload, reporter, signal, pageScreenshot: lureScreenshot, payloads: payloadSummaries, ...brand }, deps);
 
 	const findings = [...payloadFindings(payloads), ...dataDropFindings(reportedDrops)];
 	const evidence = payloads.flatMap(({ evidence: item }) => item ? [{
@@ -385,21 +390,40 @@ export async function runReportInvestigation(
  * Returns the data drops reported, named from their own APIs.
  */
 async function reportCaseLinks(
-	params: { reportId: bigint; submissionId: bigint; payload: InvestigationJobPayload; reporter: ReporterMetadata; signal?: AbortSignal; pageScreenshot: () => ReturnType<typeof lurePageScreenshot> } & LinkedBrand,
+	params: {
+		reportId: bigint;
+		submissionId: bigint;
+		payload: InvestigationJobPayload;
+		reporter: ReporterMetadata;
+		signal?: AbortSignal;
+		pageScreenshot: () => ReturnType<typeof lurePageScreenshot>;
+		payloads?: readonly RedirectorPayloadSummary[];
+	} & LinkedBrand,
 	deps: InvestigationDependencies,
 ): Promise<ExfiltrationBackend[]> {
 	const { reportId, submissionId, payload, reporter, signal } = params;
 	const brand = params.legalBrandUrl ? { legalBrandUrl: params.legalBrandUrl } : {};
-	const redirector = await unlessRetractedSite(deps.reportRedirector({ reportId, submissionId, pageUrl: payload.pageUrl, finding: payload.finding, reporter, pageScreenshot: params.pageScreenshot, signal, ...brand }));
-	if (redirector) {
+	const feeders = await deps.reportRedirectors({
+		reportId,
+		submissionId,
+		pageUrl: payload.pageUrl,
+		finding: payload.finding,
+		reporter,
+		pageScreenshot: params.pageScreenshot,
+		...(params.payloads?.length ? { payloads: params.payloads } : {}),
+		signal,
+		...brand,
+	});
+	for (const feeder of feeders) {
 		await AbuseRepository.appendEvent({
 			reportId,
-			eventType: `redirector.${redirector.kind}`,
+			eventType: `redirector.${feeder.kind}`,
 			data: {
 				submissionId: submissionId.toString(),
-				...(redirector.kind === "reported"
-					? { url: redirector.url, reportId: redirector.report.reportId.toString(), created: redirector.report.created }
-					: { url: redirector.url, reason: redirector.reason }),
+				role: feeder.role,
+				...(feeder.kind === "reported"
+					? { url: feeder.url, reportId: feeder.report.reportId.toString(), created: feeder.report.created }
+					: { url: feeder.url, reason: feeder.reason }),
 			},
 		});
 	}

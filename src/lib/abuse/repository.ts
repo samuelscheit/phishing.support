@@ -26,6 +26,7 @@ import {
 import { appendEvent, getEvent, listEvents, listEventsOfType } from "./persistence/events";
 import { approveDraftedRoute, getCampaignReport, listRoutesAwaitingApproval, saveApprovalDraft, setCaseReference } from "./persistence/approvals";
 import {
+	advanceQueuedJobsForReport,
 	claimNextJob,
 	completeJob,
 	skipJob,
@@ -183,6 +184,7 @@ export const AbuseRepository = {
 	latestJobByDedupeKey,
 	listQueuedJobsForReport,
 	listReportsWithQueuedJob,
+	advanceQueuedJobsForReport,
 	claimNextJob,
 	renewJobLease,
 	completeJob,

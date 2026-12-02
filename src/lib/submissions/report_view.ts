@@ -6,6 +6,7 @@ import type { EscalationStepName } from "@/lib/abuse/escalation/policy";
 import { currentMove, hostMoveText, type HostMove } from "@/lib/liveness/moves";
 import { TAKEN_DOWN_STATES, type SiteCheckState } from "@/lib/liveness/schema";
 import type { ReportSubject } from "@/lib/abuse/case_report_subject";
+import { websiteSite } from "@/lib/website/info/site";
 import type { SubmissionReport, SubmissionReportMessage, SubmissionReportRoute } from "./abuse_details";
 import type { PlannedEscalationStep } from "./planned_escalation";
 
@@ -395,6 +396,7 @@ export function subjectLabel(report: Pick<SubmissionReport, "subject" | "allegat
 		payload_host: "Payload host",
 		data_drop: "Data drop",
 		redirector: "Redirector",
+		doorway: "Doorway site",
 		funnel: "Affiliate funnel",
 		linked: "Linked host",
 	};
@@ -422,9 +424,22 @@ export type TakedownSummary = {
 	best?: RouteEntry;
 	/**
 	 * When liveness checks confirm every primary reported site is currently
-	 * taken down (`TAKEN_DOWN_STATES`), and no unresolved host move stands.
+	 * taken down (`TAKEN_DOWN_STATES`), no linked entry/chain report is live,
+	 * the submitted entry host is mitigated, and no unresolved host move or
+	 * active rotation stands.
 	 */
 	takenDown?: { report: SubmissionReport; state: SiteCheckState; checkedAt: Date };
+	/**
+	 * When the primary destination is taken down, but an entry doorway,
+	 * redirector, linked host, or rotated replacement destination is still live.
+	 */
+	partiallyTakenDown?: {
+		primary: { report: SubmissionReport; state: SiteCheckState; checkedAt: Date };
+		liveLinked: Array<{ report: SubmissionReport; target: string; state: SiteCheckState }>;
+		unmitigatedEntryHost?: string;
+		liveFollowUps: Array<{ id: string; destinationHost?: string }>;
+		reason: string;
+	};
 	/** The latest liveness check of the primary reported site, if any. */
 	latestCheck?: { state: SiteCheckState; checkedAt: Date };
 	/**
@@ -438,8 +453,26 @@ export type TakedownSummary = {
 	alsoCovers: string[];
 };
 
+export type TakedownSummaryOptions = {
+	/** Submitted entry hostname (e.g. "macfilemegaz.com"), when known for a website submission. */
+	submittedHost?: string | null;
+	/** Follow-up cases opened by redirector/doorway watches when the campaign rotated. */
+	watchFollowUps?: ReadonlyArray<{ id: string; destinationHost?: string; takenDown?: boolean }>;
+};
+
+function siteKeyOfHost(hostOrUrl: string | null | undefined): string | undefined {
+	if (!hostOrUrl) return undefined;
+	const trimmed = hostOrUrl.trim();
+	if (!trimmed || /\s/.test(trimmed) || !trimmed.includes(".")) return undefined;
+	try {
+		return websiteSite(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+	} catch {
+		return undefined;
+	}
+}
+
 /** The case's takedown status: counts by standing, what was reached, and which cases share the reports. */
-export function takedownSummary(reports: readonly SubmissionReport[], caseId?: string): TakedownSummary {
+export function takedownSummary(reports: readonly SubmissionReport[], caseId?: string, options: TakedownSummaryOptions = {}): TakedownSummary {
 	const ranked = rankedRoutes(reports);
 	const counts = Object.fromEntries(routeBuckets.map((bucket) => [bucket, 0])) as Record<RouteBucket, number>;
 	for (const { standing } of ranked) counts[standing.bucket]++;
@@ -453,10 +486,53 @@ export function takedownSummary(reports: readonly SubmissionReport[], caseId?: s
 	const siteChecks = checkedReports
 		.flatMap((report) => (report.latestCheck ? [{ report, state: report.latestCheck.state, checkedAt: new Date(report.latestCheck.checkedAt) }] : []))
 		.sort((a, b) => b.checkedAt.getTime() - a.checkedAt.getTime());
-	const allTakenDown = !moved
+	const allPrimaryTakenDown = !moved
 		&& checkedReports.length > 0
 		&& checkedReports.every((report) => report.latestCheck !== null && TAKEN_DOWN_STATES.includes(report.latestCheck.state));
-	const takenDown = allTakenDown ? siteChecks[0] : undefined;
+
+	let takenDown: TakedownSummary["takenDown"];
+	let partiallyTakenDown: TakedownSummary["partiallyTakenDown"];
+	if (allPrimaryTakenDown && siteChecks[0]) {
+		const liveLinked = reports
+			.filter((report) => !checkedReports.includes(report) && report.latestCheck !== null && !TAKEN_DOWN_STATES.includes(report.latestCheck.state))
+			.map((report) => ({ report, target: report.target ?? `Report ${report.id}`, state: report.latestCheck!.state }));
+		const takenDownSites = new Set(
+			reports
+				.filter((report) => report.latestCheck !== null && TAKEN_DOWN_STATES.includes(report.latestCheck.state))
+				.map((report) => siteKeyOfHost(report.target))
+				.filter((site): site is string => Boolean(site)),
+		);
+		const submittedSite = siteKeyOfHost(options.submittedHost);
+		const unmitigatedEntryHost = submittedSite && !takenDownSites.has(submittedSite) ? options.submittedHost!.trim() : undefined;
+		const liveFollowUps = (options.watchFollowUps ?? [])
+			.filter((followUp) => !followUp.takenDown)
+			.map(({ id, destinationHost }) => ({ id, ...(destinationHost ? { destinationHost } : {}) }));
+
+		if (liveLinked.length > 0 || unmitigatedEntryHost || liveFollowUps.length > 0) {
+			const parts: string[] = [];
+			if (liveFollowUps.length > 0) {
+				const hosts = [...new Set(liveFollowUps.map((f) => f.destinationHost).filter(Boolean))];
+				parts.push(hosts.length ? `rotated to ${hosts.join(", ")}` : `rotated to ${liveFollowUps.length} new case${liveFollowUps.length === 1 ? "" : "s"}`);
+			}
+			const liveHosts = [
+				...(unmitigatedEntryHost ? [unmitigatedEntryHost] : []),
+				...liveLinked.map((item) => item.target),
+			].filter((host, index, all) => all.indexOf(host) === index);
+			if (liveHosts.length > 0) {
+				parts.push(`${liveHosts.join(", ")} still live`);
+			}
+			partiallyTakenDown = {
+				primary: siteChecks[0],
+				liveLinked,
+				...(unmitigatedEntryHost ? { unmitigatedEntryHost } : {}),
+				liveFollowUps,
+				reason: `Destination taken down · ${parts.join("; ")}`,
+			};
+		} else {
+			takenDown = siteChecks[0];
+		}
+	}
+
 	const latestCheck = siteChecks[0] ? { state: siteChecks[0].state, checkedAt: siteChecks[0].checkedAt } : undefined;
 	const coveredBy = [...new Set(reports.filter((report) => caseId !== undefined && report.submissionId !== null && String(report.submissionId) !== caseId).map((report) => String(report.submissionId)))];
 	const alsoCovers = [...new Set(reports.flatMap((report) => report.joinedCases.map(String)))].filter((id) => id !== caseId);
@@ -467,6 +543,7 @@ export function takedownSummary(reports: readonly SubmissionReport[], caseId?: s
 		providers: new Set(ranked.map(({ route }) => route.organisation)).size,
 		...(ranked[0] ? { best: ranked[0] } : {}),
 		...(takenDown ? { takenDown } : {}),
+		...(partiallyTakenDown ? { partiallyTakenDown } : {}),
 		...(latestCheck ? { latestCheck } : {}),
 		...(moved ? { moved } : {}),
 		coveredBy,

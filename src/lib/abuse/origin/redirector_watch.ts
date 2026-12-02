@@ -18,7 +18,8 @@ import { AbuseRepository } from "../repository";
 import type { Job } from "../schema";
 import { normalizePublicHttpUrl } from "../security/security";
 import { throwIfAborted } from "../worker/shared";
-import { DAY_MS } from "../../util/date_time";
+import { DAY_MS, HOUR_MS } from "../../util/date_time";
+import { sha256Hex } from "../../util/hash";
 
 /**
  * A redirector is the link a campaign hands out (in its emails, its ads)
@@ -28,8 +29,14 @@ import { DAY_MS } from "../../util/date_time";
  * redirector once a day and reports each new host it leads to.
  */
 export const REDIRECTOR_WATCH_INTERVAL_MS = DAY_MS;
+/** How soon after a destination goes down its upstream redirector/doorway watches re-check for rotation. */
+export const REDIRECTOR_WATCH_TAKEDOWN_DELAY_MS = HOUR_MS;
+/** One follow-up re-check after a takedown wake in case the operator rotates a few hours later. */
+export const REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS = 6 * HOUR_MS;
 /** Consecutive daily checks on which neither route reached the redirector before the watch ends. */
 const REDIRECTOR_WATCH_MAX_MISSES = 3;
+/** Maximum distinct upstream hops walked backwards from a confirmed destination. */
+const MAX_UPSTREAM_FEEDERS = 5;
 /** A redirector that leads nowhere new for this long has been abandoned. */
 const REDIRECTOR_WATCH_QUIET_MS = 30 * DAY_MS;
 /**
@@ -85,11 +92,61 @@ export function documentRedirect(html: string, pageUrl: string): string | undefi
 		if (url) return url;
 	}
 	const assignment = /\b(?:(?:window|document|top|self|parent)\s*\.\s*)?location(?:\s*\.\s*href)?\s*=\s*(['"`])([^'"`\s]+)\1|\blocation\s*\.\s*(?:replace|assign)\s*\(\s*(['"`])([^'"`\s]+)\3\s*\)/;
+	const windowOpenSelf = /\b(?:(?:window|self|top|parent)\s*\.\s*)?open\s*\(\s*(['"`])([^'"`\s]+)\1\s*,\s*(['"`])_(?:self|top|parent)\3\s*\)/;
+	const varRedirect = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(['"`])(https?:\/\/[^'"`\s]+)\2[\s\S]{0,240}?\b(?:(?:(?:window|document|top|self|parent)\s*\.\s*)?location(?:\s*\.\s*href)?\s*=\s*|location\s*\.\s*(?:replace|assign)\s*\(\s*)\1\b/;
 	for (const script of root.querySelectorAll("script")) {
 		if (script.getAttribute("src")) continue;
-		const found = assignment.exec(script.textContent);
-		const url = absolute(found?.[2] ?? found?.[4]);
+		const text = script.textContent;
+		const direct = assignment.exec(text);
+		const opened = direct ? undefined : windowOpenSelf.exec(text);
+		const viaVar = direct || opened ? undefined : varRedirect.exec(text);
+		const url = absolute(direct?.[2] ?? direct?.[4] ?? opened?.[2] ?? viaVar?.[3]);
 		if (url) return url;
+	}
+	return undefined;
+}
+
+const MAX_MECHANISM_CHARS = 600;
+const BOILERPLATE_SCRIPT = /wp-emoji|cdn-cgi\/challenge-platform|__CF\$cv\$params|yoast/i;
+
+/**
+ * Extract a concise verbatim snippet from an HTML page showing how it sends
+ * visitors onward (meta refresh, inline redirect/obfuscated script, or a link
+ * or form pointing to `nextUrl`). Used as concrete evidence in redirector and
+ * doorway abuse reports.
+ */
+export function extractRedirectMechanism(html: string, nextUrl?: string): string | undefined {
+	if (!html.trim()) return undefined;
+	const root = parse(html, { comment: false });
+	for (const meta of root.querySelectorAll("meta[http-equiv]")) {
+		if (meta.getAttribute("http-equiv")?.trim().toLowerCase() === "refresh") {
+			return meta.outerHTML.trim().slice(0, MAX_MECHANISM_CHARS);
+		}
+	}
+	let nextHost: string | undefined;
+	if (nextUrl) {
+		try {
+			nextHost = new URL(nextUrl).hostname.toLowerCase();
+		} catch {
+			nextHost = undefined;
+		}
+	}
+	for (const script of root.querySelectorAll("script")) {
+		if (script.getAttribute("src")) continue;
+		const type = script.getAttribute("type")?.trim().toLowerCase();
+		if (type && type !== "text/javascript" && type !== "application/javascript" && type !== "module") continue;
+		const body = script.textContent.trim();
+		if (!body || BOILERPLATE_SCRIPT.test(body)) continue;
+		const hasSignal = /\blocation\b|\bwindow\.open\b|\batob\s*\(/i.test(body) || (nextHost ? body.toLowerCase().includes(nextHost) : false);
+		if (!hasSignal) continue;
+		const compact = body.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+		return compact.length <= MAX_MECHANISM_CHARS ? compact : `${compact.slice(0, MAX_MECHANISM_CHARS - 1).trimEnd()}…`;
+	}
+	if (nextHost) {
+		for (const el of root.querySelectorAll("a[href], form[action]")) {
+			const target = (el.getAttribute("href") ?? el.getAttribute("action") ?? "").toLowerCase();
+			if (target.includes(nextHost)) return el.outerHTML.trim().slice(0, MAX_MECHANISM_CHARS);
+		}
 	}
 	return undefined;
 }
@@ -162,17 +219,49 @@ const watchStateSchema = z.object({
 	misses: z.number().int().nonnegative(),
 	/** When the redirector last led somewhere new, ISO 8601. */
 	lastNewAt: z.string().datetime(),
+	/** True when the watched URL is a visitor-step doorway page (plain HTTP will return `stays`). */
+	doorway: z.boolean().optional(),
+	/** SHA-256 of the doorway page's HTML on the last check; a change triggers a browser visit. */
+	lastPageSha256: z.string().optional(),
+	/** Force a browser visit on the next check (set when a destination is taken down). */
+	forceBrowser: z.boolean().optional(),
+	/** Schedule one +6h follow-up check after a takedown wake if no rotation is seen yet. */
+	takedownRecheck: z.boolean().optional(),
 });
 export type RedirectorWatchState = z.infer<typeof watchStateSchema>;
 
-const watchDedupeKey = (url: string) => `watch-redirector:${url}`;
+export const watchDedupeKey = (url: string) => `watch-redirector:${url}`;
+
+export type ChainFeederRole = "redirector" | "doorway";
 
 /**
- * The redirector a confirmed page was reached through in its case's chain: the
- * hop just before the chain first arrives on the page's site, when that hop
- * sent the visitor on by itself (an HTTP redirect, a refresh, a script). A
- * page the visit had to act on (follow a link, fill a field) is a step of a
- * flow, not something that hands out the kit.
+ * Every distinct upstream site leading into `destinationUrl`, walking
+ * backwards from `arrival - 1` toward the entry hop. Automatic hops get
+ * `role: "redirector"`; interactive hops (`visitorStep`) get `role: "doorway"`.
+ * Walking stops on a revisit boundary or a hop without `redirectTo`.
+ */
+export function upstreamFeederHops(hops: readonly WebsiteNavigationHop[], destinationUrl: string): Array<{ hop: WebsiteNavigationHop; role: ChainFeederRole }> {
+	const destination = websiteSite(destinationUrl);
+	const arrival = hops.findIndex((hop) => websiteSite(hop.url) === destination);
+	if (arrival <= 0) return [];
+	const seenSites = new Set<string>([destination]);
+	const feeders: Array<{ hop: WebsiteNavigationHop; role: ChainFeederRole }> = [];
+	for (let index = arrival - 1; index >= 0 && feeders.length < MAX_UPSTREAM_FEEDERS; index--) {
+		const hop = hops[index]!;
+		if (hop.revisit || !hop.redirectTo) break;
+		const site = websiteSite(hop.url);
+		if (seenSites.has(site)) continue;
+		seenSites.add(site);
+		feeders.push({ hop, role: hop.visitorStep ? "doorway" : "redirector" });
+	}
+	return feeders;
+}
+
+/**
+ * The immediate automatic redirector a confirmed page was reached through in
+ * its case's chain: the hop just before the chain first arrives on the page's
+ * site, when that hop sent the visitor on by itself (an HTTP redirect, a
+ * refresh, a script).
  */
 export function redirectorHop(hops: readonly WebsiteNavigationHop[], destinationUrl: string): WebsiteNavigationHop | undefined {
 	const destination = websiteSite(destinationUrl);
@@ -182,40 +271,65 @@ export function redirectorHop(hops: readonly WebsiteNavigationHop[], destination
 	return hop;
 }
 
-/** A confirmed page's redirector, with the case whose chain recorded it. */
+/** An upstream redirector or doorway a confirmed page was reached through, with the case whose chain recorded it. */
 export type RedirectorOf = {
 	url: string;
 	destinationUrl: string;
-	/** The case whose chain went through the redirector to the confirmed page. */
+	/** Whether the hop forwarded automatically (`redirector`) or required a visitor click/action (`doorway`). */
+	role?: ChainFeederRole;
+	/** Route and hop index within the case's recorded capture, for reading saved hop HTML. */
+	route?: number;
+	hopIndex?: number;
+	redirectTo?: string;
+	/** The case whose chain went through the feeder to the confirmed page. */
 	recorded: { caseId: bigint; createdAt: Date; hops: WebsiteNavigationHop[] };
-	/** The redirector's site is a reportable site of the same chain, reported in its own right. */
+	/** The feeder's site is a reportable site of the same chain, reported in its own right. */
 	reportedInCase: boolean;
 	/** The verdict of the confirmed page's site, which every hop of that site shares. */
 	destinationAssessment?: WebsiteSiteAssessment;
 };
 
-/** The redirector a case's confirmed page was reached through, from the case's own chain. */
-export async function redirectorOf(submissionId: bigint, pageUrl: string): Promise<RedirectorOf | undefined> {
+/**
+ * Every upstream feeder (automatic redirectors and interactive doorway
+ * candidates) leading into a case's confirmed page, ordered from nearest
+ * (`arrival - 1`) to earliest (entry site).
+ */
+export async function chainFeedersOf(submissionId: bigint, pageUrl: string): Promise<RedirectorOf[]> {
 	const submission = await SubmissionsEntity.get(submissionId);
-	if (submission?.data.kind !== "website") return undefined;
+	if (submission?.data.kind !== "website") return [];
 	const website = submission.data.website;
 	// The route that reached the confirmed page: a rotating link's other routes passed other redirectors.
 	const routes = websiteRoutes(website);
-	const route = routes[reportedSiteRoute(website, websiteSite(pageUrl))?.route ?? routes.findIndex((walked) => walked.hops.some((hop) => hop.url === pageUrl))] ?? routes[website.analyzedRoute ?? 0];
+	const matchedIndex = reportedSiteRoute(website, websiteSite(pageUrl))?.route ?? routes.findIndex((walked) => walked.hops.some((hop) => hop.url === pageUrl));
+	const routeIndex = matchedIndex >= 0 && routes[matchedIndex] ? matchedIndex : (website.analyzedRoute ?? 0);
+	const route = routes[routeIndex];
 	const { hops = [], siteAssessments = [] } = route ?? {};
-	const hop = redirectorHop(hops, pageUrl);
-	const url = hop ? normalizePublicHttpUrl(hop.url) : undefined;
-	if (!hop || !url) return undefined;
 	const assessmentOf = (site: string) => siteAssessments.find((assessment) => hops.some((other) => other.index === assessment.hopIndex && websiteSite(other.url) === site));
-	const redirectorVerdict = assessmentOf(websiteSite(hop.url));
 	const destinationAssessment = assessmentOf(websiteSite(pageUrl));
-	return {
-		url,
-		destinationUrl: pageUrl,
-		recorded: { caseId: submission.id, createdAt: submission.createdAt, hops },
-		reportedInCase: Boolean(redirectorVerdict && isReportableAssessment(redirectorVerdict)),
-		...(destinationAssessment ? { destinationAssessment } : {}),
-	};
+	const results: RedirectorOf[] = [];
+	for (const { hop, role } of upstreamFeederHops(hops, pageUrl)) {
+		const url = normalizePublicHttpUrl(hop.url);
+		if (!url) continue;
+		const feederVerdict = assessmentOf(websiteSite(hop.url));
+		results.push({
+			url,
+			destinationUrl: pageUrl,
+			role,
+			route: routeIndex,
+			hopIndex: hop.index,
+			...(hop.redirectTo ? { redirectTo: hop.redirectTo } : {}),
+			recorded: { caseId: submission.id, createdAt: submission.createdAt, hops },
+			reportedInCase: Boolean(feederVerdict && isReportableAssessment(feederVerdict)),
+			...(destinationAssessment ? { destinationAssessment } : {}),
+		});
+	}
+	return results;
+}
+
+/** The immediate automatic redirector a case's confirmed page was reached through, from the case's own chain. */
+export async function redirectorOf(submissionId: bigint, pageUrl: string): Promise<RedirectorOf | undefined> {
+	const [nearest] = await chainFeedersOf(submissionId, pageUrl);
+	return nearest?.role === "redirector" ? nearest : undefined;
 }
 
 const isReportableAssessment = (assessment: WebsiteSiteAssessment) => assessment.finding === "phishing" || assessment.finding === "malware";
@@ -233,6 +347,34 @@ export function chainDestination(website: { routes?: WebsiteRoute[]; analyzedRou
 	return (analyzed && away(analyzed) ? analyzed : hops.find((hop) => isPageHop(hop) && away(hop)) ?? hops.filter(away).at(-1))?.url;
 }
 
+/** Enqueue a watch on one redirector or confirmed doorway URL for `reportId`. */
+export async function enqueueFeederWatch(params: {
+	reportId: bigint;
+	url: string;
+	destinationUrl: string;
+	doorway?: boolean;
+	pageSha256?: string;
+	now?: Date;
+}): Promise<void> {
+	const now = params.now ?? new Date();
+	const state: RedirectorWatchState = {
+		url: params.url,
+		sites: [websiteSite(params.destinationUrl)],
+		checks: 0,
+		misses: 0,
+		lastNewAt: now.toISOString(),
+		...(params.doorway ? { doorway: true } : {}),
+		...(params.pageSha256 ? { lastPageSha256: params.pageSha256 } : {}),
+	};
+	await AbuseRepository.enqueueJob({
+		jobType: "watch_redirector",
+		reportId: params.reportId,
+		payload: state,
+		dedupeKey: watchDedupeKey(params.url),
+		nextAttemptAt: new Date(now.getTime() + REDIRECTOR_WATCH_INTERVAL_MS),
+	});
+}
+
 /**
  * Start watching the redirector a confirmed page was reached through.
  * One watch runs per redirector URL; a report for a host the watch itself
@@ -241,15 +383,26 @@ export function chainDestination(website: { routes?: WebsiteRoute[]; analyzedRou
 export async function enqueueRedirectorWatch(reportId: bigint, submissionId: bigint, pageUrl: string, now = new Date()): Promise<void> {
 	const redirector = await redirectorOf(submissionId, pageUrl);
 	if (!redirector) return;
-	const { url } = redirector;
-	const state: RedirectorWatchState = { url, sites: [websiteSite(redirector.destinationUrl)], checks: 0, misses: 0, lastNewAt: now.toISOString() };
-	await AbuseRepository.enqueueJob({
-		jobType: "watch_redirector",
-		reportId,
-		payload: state,
-		dedupeKey: watchDedupeKey(url),
-		nextAttemptAt: new Date(now.getTime() + REDIRECTOR_WATCH_INTERVAL_MS),
-	});
+	await enqueueFeederWatch({ reportId, url: redirector.url, destinationUrl: redirector.destinationUrl, now });
+}
+
+/**
+ * Bring every queued redirector/doorway watch for `reportId` forward when the
+ * reported destination is taken down — the exact moment operators rotate to a
+ * new host. Forces a browser visit on the woken check and schedules one +6h
+ * follow-up if the operator has not rotated yet.
+ */
+export async function wakeRedirectorWatchesForReport(
+	reportId: bigint,
+	now = new Date(),
+	options: { delayMs?: number } = {},
+): Promise<number> {
+	const by = new Date(now.getTime() + (options.delayMs ?? REDIRECTOR_WATCH_TAKEDOWN_DELAY_MS));
+	return AbuseRepository.advanceQueuedJobsForReport(reportId, "watch_redirector", by, (payload) => ({
+		...payload,
+		forceBrowser: true,
+		takedownRecheck: true,
+	}));
 }
 
 /** What a browser visit of the redirector found, read back from the case it opened. */
@@ -337,11 +490,21 @@ export async function watchRedirector(
 	const check = await (dependencies.checkRedirector ?? checkRedirector)(state.url, { signal });
 	throwIfAborted(signal);
 	const checkedSite = check.kind === "destination" ? websiteSite(check.url) : undefined;
+	const pageSha256 = check.page?.html ? sha256Hex(check.page.html) : undefined;
+	const doorwayUnchanged = Boolean(
+		state.doorway
+		&& check.kind === "stays"
+		&& pageSha256
+		&& state.lastPageSha256 === pageSha256,
+	);
+	const skipBrowser = !state.forceBrowser
+		&& checks % REDIRECTOR_WATCH_BROWSER_EVERY !== 0
+		&& (Boolean(checkedSite && state.sites.includes(checkedSite)) || doorwayUnchanged);
 	// A check that already opened its visit (it waited for it) reads that visit, whatever the cheap check says now.
 	const opened = await SubmissionsEntity.findIdByDedupeKey(redirectorVisitKey(job, state));
 	const visit = opened !== undefined
 		? await readRedirectorVisit(opened, state)
-		: checkedSite && state.sites.includes(checkedSite) && checks % REDIRECTOR_WATCH_BROWSER_EVERY !== 0
+		: skipBrowser
 			? undefined
 			: await visitRedirector(job, state);
 	throwIfAborted(signal);
@@ -350,12 +513,16 @@ export async function watchRedirector(
 	const found = [...new Set(reached.filter((site) => !state.sites.includes(site)))];
 	// The browser reaching the redirector at all (its own page, a decoy) is an answer; its server's bare not-found or error page is none.
 	const answered = check.kind !== "unreachable" || (visit !== undefined && visit.status !== "failed" && !visit.bareError);
+	const scheduleFollowUp = Boolean(state.takedownRecheck && found.length === 0 && answered);
 	const next: RedirectorWatchState = {
 		url: state.url,
 		sites: [...state.sites, ...found],
 		checks,
 		misses: answered ? 0 : state.misses + 1,
 		lastNewAt: found.length ? now.toISOString() : state.lastNewAt,
+		...(state.doorway ? { doorway: true } : {}),
+		...(pageSha256 ? { lastPageSha256: pageSha256 } : state.lastPageSha256 ? { lastPageSha256: state.lastPageSha256 } : {}),
+		...(scheduleFollowUp && state.doorway ? { forceBrowser: true } : {}),
 	};
 	const ended = next.misses >= REDIRECTOR_WATCH_MAX_MISSES
 		? `nothing reached the redirector on ${next.misses} daily checks in a row`
@@ -377,12 +544,13 @@ export async function watchRedirector(
 		},
 	});
 	if (ended) return;
+	const nextDelay = scheduleFollowUp ? REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS : REDIRECTOR_WATCH_INTERVAL_MS;
 	await AbuseRepository.enqueueJob({
 		jobType: "watch_redirector",
 		reportId: job.reportId,
 		payload: next,
 		dedupeKey: watchDedupeKey(state.url),
-		nextAttemptAt: new Date(now.getTime() + REDIRECTOR_WATCH_INTERVAL_MS),
+		nextAttemptAt: new Date(now.getTime() + nextDelay),
 		successorOf: job.id,
 	});
 }

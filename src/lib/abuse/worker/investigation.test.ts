@@ -134,7 +134,7 @@ describe("pre-report investigation", () => {
 		const { report } = await confirmedCase(submissionId, { finding: "malware" });
 		const params = { reportId: report.reportId, payload: readInvestigationJobPayload((await jobsOf(report.reportId))[0]!.payload), reporter: {} };
 		// The first attempt reports the payload host, then the browser service fails before the release.
-		const crashing = offline({ reportRedirector: async () => { throw new Error("Expected 101 status code"); } });
+		const crashing = offline({ reportRedirectors: async () => { throw new Error("Expected 101 status code"); } });
 		await expect(runReportInvestigation(params, crashing.deps)).rejects.toThrow("Expected 101");
 		expect(await AbuseRepository.listReportsForSubmission(submissionId)).toHaveLength(2);
 		expect((await AbuseRepository.getReport(report.reportId))?.status).toBe("investigating");
@@ -198,7 +198,7 @@ describe("pre-report investigation", () => {
 	test("a browser-service failure retries the whole investigation and keeps the report held", async () => {
 		const submissionId = 506n;
 		const { report, job } = await confirmedCase(submissionId, { finding: "phishing", phishingBasis: "credential_theft" }, "https://phish.example.com/");
-		const { deps } = offline({ reportRedirector: async () => { throw new Error("Expected 101 status code"); } });
+		const { deps } = offline({ reportRedirectors: async () => { throw new Error("Expected 101 status code"); } });
 		await workerWith(deps, "investigation-infra").processOne({ jobTypes: ["investigate_report"] });
 		expect((await getDb()).select().from(jobs).where(eq(jobs.id, job.id)).get()).toMatchObject({ status: "queued", retryCount: 1 });
 		expect((await AbuseRepository.getReport(report.reportId))?.status).toBe("investigating");
@@ -209,7 +209,7 @@ describe("pre-report investigation", () => {
 		const submissionId = 507n;
 		const { report, job } = await confirmedCase(submissionId, { finding: "phishing", phishingBasis: "credential_theft" }, "https://phish.example.com/");
 		(await getDb()).update(jobs).set({ retryCount: 8 }).where(eq(jobs.id, job.id)).run();
-		const { deps } = offline({ reportRedirector: async () => { throw new Error("browser unavailable"); } });
+		const { deps } = offline({ reportRedirectors: async () => { throw new Error("browser unavailable"); } });
 		await workerWith(deps, "investigation-exhausted-retries").processOne({ jobTypes: ["investigate_report"] });
 		expect((await getDb()).select().from(jobs).where(eq(jobs.id, job.id)).get()).toMatchObject({ status: "failed", lastError: "browser unavailable" });
 		expect((await AbuseRepository.getReport(report.reportId))?.status).toBe("accepted");
@@ -221,7 +221,7 @@ describe("pre-report investigation", () => {
 		const submissionId = 509n;
 		const { job } = await confirmedCase(submissionId, { finding: "phishing", phishingBasis: "credential_theft" }, "https://phish.example.com/");
 		let finished = false;
-		const { deps } = offline({ reportRedirector: async () => { await new Promise((resolve) => setTimeout(resolve, 1_600)); finished = true; return undefined; } });
+		const { deps } = offline({ reportRedirectors: async () => { await new Promise((resolve) => setTimeout(resolve, 1_600)); finished = true; return []; } });
 		const worker = new AbuseWorker({ owner: "investigation-long", externalJobTimeoutMs: 1_000, investigateReport: (params) => runReportInvestigation(params, deps) });
 		await worker.processOne({ jobTypes: ["investigate_report"] });
 		expect(finished).toBeTrue();
@@ -476,7 +476,7 @@ describe("ClickFix paste-command reporting to MalwareBazaar and URLhaus (macorax
 				urlhausSubmissions.push({ url: params.url, tags: params.tags });
 				return { state: "submitted", id: "881122", referenceUrl: "https://urlhaus.abuse.ch/url/881122/" };
 			},
-			reportRedirector: async () => undefined,
+			reportRedirectors: async () => [],
 			enrich: async (backend) => backend,
 			now: () => new Date("2026-12-01T08:00:00.000Z"),
 		};
@@ -551,7 +551,7 @@ describe("ClickFix paste-command reporting to MalwareBazaar and URLhaus (macorax
 			},
 			lookupUrlhaus: async () => ({ provider: "urlhaus", state: "not_found" }),
 			submitToUrlhaus: async () => { urlhausSubmits++; return { state: "submitted" }; },
-			reportRedirector: async () => undefined,
+			reportRedirectors: async () => [],
 			enrich: async (backend) => backend,
 			now: () => new Date("2026-12-01T08:00:00.000Z"),
 		};

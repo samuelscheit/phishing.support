@@ -4,13 +4,14 @@
  * downloads, a data drop its form sends to, a redirector in front of it, or
  * the business of a deceptive funnel.
  */
-export type ReportSubject = "site" | "email" | "payload_host" | "data_drop" | "redirector" | "funnel" | "linked";
+export type ReportSubject = "site" | "email" | "payload_host" | "data_drop" | "redirector" | "doorway" | "funnel" | "linked";
 
 const SUBJECT_BY_KEY_PREFIX: Readonly<Record<string, ReportSubject>> = {
 	"payload-host": "payload_host",
 	"data-drop": "data_drop",
 	exfil: "data_drop",
 	redirector: "redirector",
+	doorway: "doorway",
 	funnel: "funnel",
 };
 

@@ -125,6 +125,51 @@ describe("the reports of case 384401854580134038 as the case page reads them", (
 		], String(CASE));
 		expect(partial.takenDown).toBeUndefined();
 		expect(partial.latestCheck).toEqual({ state: "domain_suspended", checkedAt });
+
+		// Primary destination taken down, but linked redirector or payload host is confirmed still online -> partiallyTakenDown.
+		const liveRedirector = takedownSummary([
+			{ ...site!, target: "macorax.com", latestCheck: { state: "cdn_blocked", checkedAt } },
+			{ ...payloadHost!, id: 3n, primary: false, subject: "redirector", target: "macstorehub.download", latestCheck: { state: "online", checkedAt } },
+		], String(CASE));
+		expect(liveRedirector.takenDown).toBeUndefined();
+		expect(liveRedirector.partiallyTakenDown).toMatchObject({
+			primary: { state: "cdn_blocked", checkedAt },
+			liveLinked: [{ target: "macstorehub.download", state: "online" }],
+		});
+		expect(liveRedirector.partiallyTakenDown?.reason).toContain("macstorehub.download still live");
+
+		// Submitted entry host differs from taken-down primary destination and has no taken-down report -> partiallyTakenDown.
+		const liveEntry = takedownSummary(
+			[{ ...site!, target: "macorax.com", latestCheck: { state: "cdn_blocked", checkedAt } }],
+			String(CASE),
+			{ submittedHost: "macfilemegaz.com" },
+		);
+		expect(liveEntry.takenDown).toBeUndefined();
+		expect(liveEntry.partiallyTakenDown?.unmitigatedEntryHost).toBe("macfilemegaz.com");
+		expect(liveEntry.partiallyTakenDown?.reason).toContain("macfilemegaz.com still live");
+
+		// Watch follow-up detected a live rotated destination -> partiallyTakenDown.
+		const rotated = takedownSummary(
+			[{ ...site!, target: "macorax.com", latestCheck: { state: "cdn_blocked", checkedAt } }],
+			String(CASE),
+			{ submittedHost: "macorax.com", watchFollowUps: [{ id: "999", destinationHost: "macos-app.org" }] },
+		);
+		expect(rotated.takenDown).toBeUndefined();
+		expect(rotated.partiallyTakenDown?.reason).toContain("rotated to macos-app.org");
+
+		// Once entry doorway, redirector, destination, and rotated follow-up are all taken down -> full takenDown.
+		const allDown = takedownSummary(
+			[
+				{ ...site!, target: "macorax.com", latestCheck: { state: "cdn_blocked", checkedAt } },
+				{ ...payloadHost!, id: 4n, primary: false, subject: "doorway", target: "macfilemegaz.com", latestCheck: { state: "domain_suspended", checkedAt } },
+				{ ...payloadHost!, id: 5n, primary: false, subject: "redirector", target: "macstorehub.download", latestCheck: { state: "cdn_blocked", checkedAt } },
+			],
+			String(CASE),
+			{ submittedHost: "macfilemegaz.com", watchFollowUps: [{ id: "999", destinationHost: "macos-app.org", takenDown: true }] },
+		);
+		expect(allDown.partiallyTakenDown).toBeUndefined();
+		expect(allDown.takenDown).toMatchObject({ state: "cdn_blocked", checkedAt });
+		expect(subjectLabel({ subject: "doorway", allegationCategory: "malware" })).toBe("Doorway site");
 	});
 
 	test("a timeline tells each message by its key sentence, with the full email clean and our quoted report folded", async () => {

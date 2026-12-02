@@ -11,8 +11,10 @@ import { AbuseRepository } from "../repository";
 import { jobs, retractedSiteGroups } from "../schema";
 import { siteGroupOf } from "../../network/registered_domain";
 import { reportConfirmedWebsiteAbuse } from "../submission_reports";
-import { buildRedirectorRequest, reportRedirector, type RedirectorReportDependencies } from "./redirector_report";
-import { redirectorOf, type RedirectorCheck, type RedirectorOf } from "./redirector_watch";
+import { ArtifactsEntity } from "../../db/entities/artifacts";
+import { chainHopBodyFileName } from "../../website/visit/capture_files";
+import { buildRedirectorRequest, reportRedirectors, type RedirectorReportDependencies } from "./redirector_report";
+import { chainFeedersOf, enqueueRedirectorWatch, redirectorOf, watchDedupeKey, type RedirectorCheck, type RedirectorOf } from "./redirector_watch";
 import { navigationHop } from "../../website/test_helpers";
 
 const ROTATOR = "https://openanonymity.chat/x/?ots-cmpgn-refer=TEST_REFERRER";
@@ -52,6 +54,7 @@ describe("the report of a redirector", () => {
 		expect(request.observedUrls).toEqual([{ target: "openanonymity.chat", urls: [ROTATOR] }]);
 		expect(request.description).toBe([
 			"This URL forwards visitors to a confirmed credential phishing page: on 2026-11-11T11:18:20.000Z it sent our capture to https://assistdeparments-x.com/, which we confirmed as credential phishing.",
+			`Redirect mechanism observed in page source:\n<meta http-equiv="refresh" content="0;url=https://assistdeparments-x.com//">`,
 			`That page shows: "Email or username".`,
 			"Checked again at 2026-11-11T11:19:00.000Z: it serves a page that immediately sends the visitor on to https://assistdeparments-x.com/.",
 			"Disabling this URL stops the links already handed out for this campaign from reaching its current page and the ones it moves to next.",
@@ -150,8 +153,8 @@ describe("reporting a confirmed page's redirector", () => {
 	test("files one linked report against the redirector, whichever of its destinations is reported", async () => {
 		const first = await confirmedThrough(440000000000000002n, ROTATOR_HOPS);
 		const net = offline();
-		const outcome = await reportRedirector({ reportId: first.reportId, pageUrl: first.pageUrl, submissionId: 440000000000000002n, finding: X_LOGIN, reporter: { reporterCountry: "CH" }, pageScreenshot: async () => ({ buffer: SCREENSHOT, mimeType: "image/png" }) }, net.dependencies);
-		expect(outcome).toMatchObject({ kind: "reported", url: ROTATOR, report: { created: true } });
+		const [outcome] = await reportRedirectors({ reportId: first.reportId, pageUrl: first.pageUrl, submissionId: 440000000000000002n, finding: X_LOGIN, reporter: { reporterCountry: "CH" }, pageScreenshot: async () => ({ buffer: SCREENSHOT, mimeType: "image/png" }) }, net.dependencies);
+		expect(outcome).toMatchObject({ kind: "reported", role: "redirector", url: ROTATOR, report: { created: true } });
 		expect(net.checked).toEqual([ROTATOR]);
 		const linked = await AbuseRepository.getReport(outcome?.kind === "reported" ? outcome.report.reportId : 0n);
 		expect(linked).toMatchObject({ submissionId: 440000000000000002n, allegationCategory: "phishing" });
@@ -162,18 +165,19 @@ describe("reporting a confirmed page's redirector", () => {
 
 		// The watch's visit of the redirector later reached the next host.
 		const next = await confirmedThrough(440000000000000004n, [navigationHop(0, ROTATOR, { redirectTo: "https://next-kit-host.com/" }), navigationHop(1, "https://next-kit-host.com/", { contentCaptured: true })]);
-		const again = await reportRedirector({ reportId: next.reportId, pageUrl: next.pageUrl, submissionId: 440000000000000004n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, offline().dependencies);
-		expect(again).toMatchObject({ kind: "reported", report: { reportId: linked!.id, created: false } });
+		const [again] = await reportRedirectors({ reportId: next.reportId, pageUrl: next.pageUrl, submissionId: 440000000000000004n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, offline().dependencies);
+		expect(again).toMatchObject({ kind: "reported", role: "redirector", report: { reportId: linked!.id, created: false } });
 	});
 
-	test("leaves out a mail provider's click tracker, a shortener, and a redirector that is gone", async () => {
+	test("leaves out a mail provider's click tracker, a shortener, and a redirector that is gone, and stops upstream at a well-known boundary", async () => {
 		const tracker = await confirmedThrough(440000000000000012n, [
-			navigationHop(0, "https://track.pstmrk.it/3s/kit", { status: 302, redirectTo: "https://kit-a-host.com/" }),
-			navigationHop(1, "https://kit-a-host.com/", { contentCaptured: true }),
+			navigationHop(0, "https://upstream-newsletter.example/click", { status: 302, redirectTo: "https://track.pstmrk.it/3s/kit" }),
+			navigationHop(1, "https://track.pstmrk.it/3s/kit", { status: 302, redirectTo: "https://kit-a-host.com/" }),
+			navigationHop(2, "https://kit-a-host.com/", { contentCaptured: true }),
 		]);
 		const trackerNet = offline();
-		expect(await reportRedirector({ reportId: tracker.reportId, pageUrl: tracker.pageUrl, submissionId: 440000000000000012n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, trackerNet.dependencies))
-			.toEqual({ kind: "skipped", url: "https://track.pstmrk.it/3s/kit", reason: "a well-known site (Tranco top list), such as a mail provider's click tracker" });
+		expect(await reportRedirectors({ reportId: tracker.reportId, pageUrl: tracker.pageUrl, submissionId: 440000000000000012n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, trackerNet.dependencies))
+			.toEqual([{ kind: "skipped", role: "redirector", url: "https://track.pstmrk.it/3s/kit", reason: "a well-known site (Tranco top list), such as a mail provider's click tracker" }]);
 		expect(trackerNet.checked).toEqual([]);
 
 		const shortener = await confirmedThrough(440000000000000014n, [
@@ -181,29 +185,145 @@ describe("reporting a confirmed page's redirector", () => {
 			navigationHop(1, "https://kit-b-host.com/", { contentCaptured: true }),
 		]);
 		const shortenerNet = offline();
-		expect(await reportRedirector({ reportId: shortener.reportId, pageUrl: shortener.pageUrl, submissionId: 440000000000000014n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, shortenerNet.dependencies))
-			.toMatchObject({ kind: "skipped", reason: "a shared link service, whose links are reported to the service itself" });
+		expect(await reportRedirectors({ reportId: shortener.reportId, pageUrl: shortener.pageUrl, submissionId: 440000000000000014n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, shortenerNet.dependencies))
+			.toMatchObject([{ kind: "skipped", role: "redirector", reason: "a shared link service, whose links are reported to the service itself" }]);
 		expect(shortenerNet.listLoads()).toBe(0);
 
 		const gone = await confirmedThrough(440000000000000016n, ROTATOR_HOPS.map((item) => ({ ...item, url: item.url.replace("assistdeparments-x.com", "kit-c-host.com"), redirectTo: item.redirectTo?.replace("assistdeparments-x.com", "kit-c-host.com") })));
-		expect(await reportRedirector({ reportId: gone.reportId, pageUrl: gone.pageUrl, submissionId: 440000000000000016n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, offline({ kind: "unreachable", reason: "queryA ENOTFOUND openanonymity.chat", urls: [] }).dependencies))
-			.toEqual({ kind: "skipped", url: ROTATOR, reason: "it no longer answers (queryA ENOTFOUND openanonymity.chat)" });
+		expect(await reportRedirectors({ reportId: gone.reportId, pageUrl: gone.pageUrl, submissionId: 440000000000000016n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, offline({ kind: "unreachable", reason: "queryA ENOTFOUND openanonymity.chat", urls: [] }).dependencies))
+			.toEqual([{ kind: "skipped", role: "redirector", url: ROTATOR, reason: "it no longer answers (queryA ENOTFOUND openanonymity.chat)" }]);
 		for (const id of [440000000000000012n, 440000000000000014n, 440000000000000016n]) expect(await reportsOn(id)).toHaveLength(1);
 	});
 
-	test("does nothing for a page that was submitted directly, or reached by acting on a page of the flow", async () => {
+	test("does nothing for a direct submission, and skips a non-doorway interactive page while stopping upstream", async () => {
 		const net = offline();
 		const direct = await confirmedThrough(440000000000000021n, [navigationHop(0, "https://kit-d-host.com/", { contentCaptured: true })]);
-		expect(await reportRedirector({ reportId: direct.reportId, pageUrl: direct.pageUrl, submissionId: 440000000000000021n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => { throw new Error("must not be read"); } }, net.dependencies)).toBeUndefined();
-		// The visit pressed "Continue" on the lure: a step of the flow, not something that hands out the kit.
-		const stepped = await confirmedThrough(440000000000000022n, [navigationHop(0, "https://lure-e.com/", { redirectTo: "https://kit-e-host.com/", visitorStep: { submitted: [] } }), navigationHop(1, "https://kit-e-host.com/", { contentCaptured: true })]);
-		expect(await reportRedirector({ reportId: stepped.reportId, pageUrl: stepped.pageUrl, submissionId: 440000000000000022n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => { throw new Error("must not be read"); } }, net.dependencies)).toBeUndefined();
+		expect(await reportRedirectors({ reportId: direct.reportId, pageUrl: direct.pageUrl, submissionId: 440000000000000021n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => { throw new Error("must not be read"); } }, net.dependencies)).toEqual([]);
 		expect(net.listLoads()).toBe(0);
-		expect(net.checked).toEqual([]);
+
+		const stepped = await confirmedThrough(440000000000000022n, [
+			navigationHop(0, "https://pre-blog.example/", { redirectTo: "https://blog-e.com/" }),
+			navigationHop(1, "https://blog-e.com/", { redirectTo: "https://kit-e-host.com/", visitorStep: { submitted: [] } }),
+			navigationHop(2, "https://kit-e-host.com/", { contentCaptured: true }),
+		]);
+		const outcomes = await reportRedirectors(
+			{ reportId: stepped.reportId, pageUrl: stepped.pageUrl, submissionId: 440000000000000022n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => { throw new Error("must not be read"); } },
+			{
+				...offline({ kind: "stays", urls: ["https://blog-e.com/"], page: { url: "https://blog-e.com/", status: 200, html: "<html><body>Ordinary blog post</body></html>" } }).dependencies,
+				classifyDoorway: async () => ({ finding: "not_doorway", reason: "independent blog post" }),
+			},
+		);
+		expect(outcomes).toEqual([{ kind: "skipped", role: "doorway", url: "https://blog-e.com/", reason: "independent blog post" }]);
+		expect(await reportsOn(440000000000000022n)).toHaveLength(1);
 	});
 
-	test("takes the hop just before the chain reaches the reported site, however many sites came before it", async () => {
-		// The design's example chain: the confirmed site is reached through trackers and an interstitial.
+	test("reports the full multi-hop malware delivery chain (doorway + all automatic redirectors), enriches evidence, and watches from the top", async () => {
+		const subId = 440000000000000045n;
+		const DOORWAY_URL = "https://macfilemegaz.com/?utm_source=chatgpt.com";
+		const MID_URL = "https://getmacapps.org/?h=e40c2afc7ac558a5569606655fa81a64&z=182";
+		const LOADER_URL = "https://macstorehub.download/?m=182&token=abc";
+		const DEST_URL = "https://macorax.com/";
+		const DOORWAY_HTML = `<html><body><h1>Premium Download Hub</h1><button onclick="goNow()">Download for Windows</button><script>var _a = "aHR0cHM6Ly9nZXRtYWNhcHBzLm9yZy8/"; function goNow() { var w = window.open('', '_blank'); w.location.href = atob(_a); }</script></body></html>`;
+		const MID_HTML = `<script>window.open("${LOADER_URL}", "_self");</script>`;
+		const LOADER_HTML = `<script>const finalRedirectURL = '${DEST_URL}'; window.location.href = finalRedirectURL;</script>`;
+
+		const chain = [
+			navigationHop(0, DOORWAY_URL, { redirectTo: MID_URL, visitorStep: { submitted: [] }, contentCaptured: true, bodyCaptured: true }),
+			navigationHop(1, MID_URL, { redirectTo: LOADER_URL }),
+			navigationHop(2, LOADER_URL, { redirectTo: DEST_URL }),
+			navigationHop(3, DEST_URL, { contentCaptured: true }),
+		];
+		const page = await confirmedThrough(subId, chain);
+		await ArtifactsEntity.saveBuffer({
+			submissionId: subId,
+			name: chainHopBodyFileName(0, 0),
+			kind: "website_hop_body",
+			mimeType: "application/octet-stream",
+			archivedAt: CAPTURED_AT,
+			buffer: Buffer.from(DOORWAY_HTML, "utf8"),
+		});
+		await enqueueRedirectorWatch(page.reportId, subId, DEST_URL, new Date(CHECKED_AT));
+
+		const outcomes = await reportRedirectors(
+			{
+				reportId: page.reportId,
+				pageUrl: DEST_URL,
+				submissionId: subId,
+				finding: { finding: "malware" },
+				reporter: { reporterCountry: "DE" },
+				pageScreenshot: async () => ({ buffer: SCREENSHOT, mimeType: "image/png" }),
+				payloads: [{ url: "https://5ztzs.angelinnhotels.com/ConvertImagesToWebP.sh", sha256: "deadbeef".repeat(8), verdict: "malwarebazaar: malicious" }],
+			},
+			{
+				loadPopularDomains: async () => new Set(["x.com", "pstmrk.it"]),
+				checkRedirector: async (url) => {
+					if (url === LOADER_URL) return { kind: "destination", url: DEST_URL, urls: [LOADER_URL, DEST_URL], page: { url: LOADER_URL, status: 200, html: LOADER_HTML } };
+					if (url === MID_URL) return { kind: "destination", url: DEST_URL, urls: [MID_URL, LOADER_URL, DEST_URL], page: { url: MID_URL, status: 200, html: MID_HTML } };
+					return { kind: "stays", urls: [DOORWAY_URL], page: { url: DOORWAY_URL, status: 200, html: DOORWAY_HTML } };
+				},
+				classifyDoorway: async () => ({
+					finding: "dedicated_doorway",
+					reason: "Fake download hub using Base64-obfuscated goNow() into malware TDS",
+					evidenceQuote: "Premium Download Hub",
+					redirectSnippet: `var _a = "aHR0cHM6Ly9nZXRtYWNhcHBzLm9yZy8/";`,
+				}),
+				now: () => new Date(CHECKED_AT),
+			},
+		);
+
+		expect(outcomes.map(({ kind, role, url }) => ({ kind, role, url }))).toEqual([
+			{ kind: "reported", role: "redirector", url: LOADER_URL },
+			{ kind: "reported", role: "redirector", url: MID_URL },
+			{ kind: "reported", role: "doorway", url: DOORWAY_URL },
+		]);
+
+		const allReports = await reportsOn(subId);
+		expect(allReports).toHaveLength(4);
+		const doorwayReport = allReports.find((r) => r.idempotencyKey?.startsWith("doorway:"))!;
+		expect(doorwayReport).toBeDefined();
+		expect(doorwayReport.description).toContain("This doorway page funnels visitors into a confirmed malware distribution chain");
+		expect(doorwayReport.description).toContain("Observed delivery chain:");
+		expect(doorwayReport.description).toContain(`var _a = "aHR0cHM6Ly9nZXRtYWNhcHBzLm9yZy8/";`);
+		expect(doorwayReport.description).toContain("https://5ztzs.angelinnhotels.com/ConvertImagesToWebP.sh");
+		expect(doorwayReport.description).toContain("malwarebazaar: malicious");
+
+		const queuedWatches = (await getDb()).select().from(jobs).where(eq(jobs.jobType, "watch_redirector")).all().filter((j) => j.status === "queued");
+		expect(queuedWatches.map((j) => j.dedupeKey).sort()).toEqual([watchDedupeKey(MID_URL), watchDedupeKey(DOORWAY_URL)].sort());
+		const doorwayWatch = queuedWatches.find((j) => j.dedupeKey === watchDedupeKey(DOORWAY_URL))!;
+		expect(doorwayWatch.payload).toMatchObject({ doorway: true, lastPageSha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+	});
+
+	test("continues upstream when a lower redirector is already unreachable", async () => {
+		const subId = 440000000000000046n;
+		const MID_URL = "https://alive-mid-host.com/go";
+		const DEAD_URL = "https://dead-loader-host.com/step";
+		const DEST_URL = "https://kit-z-host.com/";
+		const page = await confirmedThrough(subId, [
+			navigationHop(0, MID_URL, { redirectTo: DEAD_URL }),
+			navigationHop(1, DEAD_URL, { redirectTo: DEST_URL }),
+			navigationHop(2, DEST_URL, { contentCaptured: true }),
+		]);
+		await enqueueRedirectorWatch(page.reportId, subId, DEST_URL, new Date(CHECKED_AT));
+
+		const outcomes = await reportRedirectors(
+			{ reportId: page.reportId, pageUrl: DEST_URL, submissionId: subId, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined },
+			{
+				loadPopularDomains: async () => new Set(),
+				checkRedirector: async (url) => url === DEAD_URL
+					? { kind: "unreachable", reason: "ENOTFOUND", urls: [] }
+					: { kind: "destination", url: DEST_URL, urls: [MID_URL, DEST_URL] },
+				now: () => new Date(CHECKED_AT),
+			},
+		);
+		expect(outcomes.map(({ kind, url }) => ({ kind, url }))).toEqual([
+			{ kind: "skipped", url: DEAD_URL },
+			{ kind: "reported", url: MID_URL },
+		]);
+		const queuedWatches = (await getDb()).select().from(jobs).where(eq(jobs.jobType, "watch_redirector")).all().filter((j) => j.status === "queued");
+		expect(queuedWatches.map((j) => j.dedupeKey)).toEqual([watchDedupeKey(MID_URL)]);
+	});
+
+	test("takes the immediate redirector via redirectorOf and all upstream feeders via chainFeedersOf", async () => {
 		const chain = [
 			navigationHop(0, "https://onlinesafetyall.com/", { status: 302, redirectTo: "https://wtrck.com/a" }),
 			navigationHop(1, "https://wtrck.com/a", { status: 302, redirectTo: "https://ultimateprizesearch.com/" }),
@@ -216,7 +336,13 @@ describe("reporting a confirmed page's redirector", () => {
 		const redirector = await redirectorOf(440000000000000041n, page.pageUrl);
 		expect(redirector).toMatchObject({ url: "https://miamitrk.com/c", destinationUrl: "https://zatos-kit.com/login", recorded: { caseId: 440000000000000041n, hops: chain }, reportedInCase: false });
 		expect(redirector?.destinationAssessment).toMatchObject({ finding: "phishing", evidenceQuote: "Email or username" });
-		// Each site of the chain has the hop that brought the chain to it; a site not in the chain has none.
+		const allFeeders = await chainFeedersOf(440000000000000041n, page.pageUrl);
+		expect(allFeeders.map((f) => f.url)).toEqual([
+			"https://miamitrk.com/c",
+			"https://ultimateprizesearch.com/",
+			"https://wtrck.com/a",
+			"https://onlinesafetyall.com/",
+		]);
 		expect((await redirectorOf(440000000000000041n, "https://ultimateprizesearch.com/"))?.url).toBe("https://wtrck.com/a");
 		expect(await redirectorOf(440000000000000041n, "https://elsewhere.example/")).toBeUndefined();
 	});
@@ -226,8 +352,8 @@ describe("reporting a confirmed page's redirector", () => {
 		const hops = [navigationHop(0, lure, { redirectTo: "https://final-kit.com/" }), navigationHop(1, "https://final-kit.com/", { contentCaptured: true })];
 		const page = await confirmedThrough(440000000000000051n, hops, { 0: { ...X_PAGE, hopIndex: 0, judgedHopIndex: 0 } });
 		const net = offline();
-		expect(await reportRedirector({ reportId: page.reportId, pageUrl: page.pageUrl, submissionId: 440000000000000051n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, net.dependencies))
-			.toEqual({ kind: "skipped", url: lure, reason: "its site is confirmed in the same chain and reported in its own right" });
+		expect(await reportRedirectors({ reportId: page.reportId, pageUrl: page.pageUrl, submissionId: 440000000000000051n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, net.dependencies))
+			.toEqual([{ kind: "skipped", role: "redirector", url: lure, reason: "its site is confirmed in the same chain and reported in its own right" }]);
 		expect(net.checked).toEqual([]);
 	});
 
@@ -236,7 +362,7 @@ describe("reporting a confirmed page's redirector", () => {
 		const job = (await getDb()).select().from(jobs).where(eq(jobs.reportId, page.reportId)).all().find(({ jobType }) => jobType === "investigate_report")!;
 		const net = offline();
 		const deps: Partial<InvestigationDependencies> = {
-			reportRedirector: (params) => reportRedirector(params, net.dependencies),
+			reportRedirectors: (params) => reportRedirectors(params, net.dependencies),
 			now: () => new Date(CHECKED_AT),
 		};
 		await runReportInvestigation({ reportId: page.reportId, payload: readInvestigationJobPayload(job.payload), reporter: { reporterCountry: "CH" } }, deps);
@@ -248,7 +374,7 @@ describe("reporting a confirmed page's redirector", () => {
 		const input = await AbuseRepository.getReportInput(redirector.id);
 		expect(input?.evidenceArtifacts.map(({ mimeType }) => mimeType).sort()).toEqual(["application/json", "image/png"]);
 		const events = (await AbuseRepository.listEvents(page.reportId)).filter(({ eventType }) => eventType.startsWith("redirector."));
-		expect(events.map(({ eventType, data }) => [eventType, data])).toEqual([["redirector.reported", { submissionId: expect.any(String), url: ROTATOR, reportId: redirector.id.toString(), created: true }]]);
+		expect(events.map(({ eventType, data }) => [eventType, data])).toEqual([["redirector.reported", { submissionId: expect.any(String), role: "redirector", url: ROTATOR, reportId: redirector.id.toString(), created: true }]]);
 
 		// A retried investigation finds the same report.
 		await runReportInvestigation({ reportId: page.reportId, payload: readInvestigationJobPayload(job.payload), reporter: {} }, deps);
@@ -260,10 +386,12 @@ describe("reporting a confirmed page's redirector", () => {
 		(await getDb()).insert(retractedSiteGroups).values({ siteGroup: siteGroupOf(ROTATOR).key, submissionId: 440000000000000033n, reason: "The rotator is the brand's own link shortener." }).run();
 		const job = (await getDb()).select().from(jobs).where(eq(jobs.reportId, page.reportId)).all().find(({ jobType }) => jobType === "investigate_report")!;
 		const net = offline();
-		await runReportInvestigation({ reportId: page.reportId, payload: readInvestigationJobPayload(job.payload), reporter: {} }, { reportRedirector: (params) => reportRedirector(params, net.dependencies), now: () => new Date(CHECKED_AT) });
+		await runReportInvestigation({ reportId: page.reportId, payload: readInvestigationJobPayload(job.payload), reporter: {} }, { reportRedirectors: (params) => reportRedirectors(params, net.dependencies), now: () => new Date(CHECKED_AT) });
 
 		expect((await AbuseRepository.getReport(page.reportId))?.status).toBe("accepted");
 		expect(await reportsOn(440000000000000033n)).toHaveLength(1);
-		expect((await AbuseRepository.listEvents(page.reportId)).filter(({ eventType }) => eventType.startsWith("redirector."))).toEqual([]);
+		expect((await AbuseRepository.listEvents(page.reportId)).filter(({ eventType }) => eventType.startsWith("redirector."))).toMatchObject([
+			{ eventType: "redirector.skipped", data: { role: "redirector", url: ROTATOR, reason: "its site group was marked legitimate by an operator" } },
+		]);
 	});
 });

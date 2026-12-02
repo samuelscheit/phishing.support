@@ -11,7 +11,7 @@ import { ReporterMeta } from "@/components/ReporterMeta";
 import { SubmissionReports } from "@/components/reports/ReportsTab";
 import { SITE_STATE_LABEL } from "@/components/provider_stats/labels";
 import { Badge } from "@/components/ui/badge";
-import { CheckCircle2, ExternalLink, Mail, Globe, RotateCcw } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ExternalLink, Mail, Globe, RotateCcw } from "lucide-react";
 import type { Locale } from "@/lib/i18n/locale";
 import type { SubmissionDetail } from "@/lib/submissions/details";
 import { shortUtc, takedownSummary } from "@/lib/submissions/report_view";
@@ -149,7 +149,7 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 			analyzeAgain={{ ...analyzeAgain, offered: false }}
 		/>
 	) : isReported ? (
-		<VerdictPanel sites={confirmedSites} funnels={funnels} routeCount={routes.length} onShowRoute={setChosenRoute} reports={reports} caseId={id} submittedSite={targetName ?? null} reportCount={reportCount} joinedCases={reports.every((report) => report.submissionId !== null && String(report.submissionId) !== id) ? [...new Set(reports.map((report) => String(report.submissionId)))] : []} info={submission.info} onShowReports={() => setTab("reports")} />
+		<VerdictPanel sites={confirmedSites} funnels={funnels} routeCount={routes.length} onShowRoute={setChosenRoute} reports={reports} caseId={id} submittedSite={targetName ?? null} watchFollowUps={submission.watchFollowUps} reportCount={reportCount} joinedCases={reports.every((report) => report.submissionId !== null && String(report.submissionId) !== id) ? [...new Set(reports.map((report) => String(report.submissionId)))] : []} info={submission.info} onShowReports={() => setTab("reports")} />
 	) : isInvalid ? (
 		<OutcomePanel
 			title="Not reported"
@@ -172,7 +172,12 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 	const joinedCases = reports.every((report) => report.submissionId !== null && String(report.submissionId) !== id)
 		? [...new Set(reports.map((report) => String(report.submissionId)))]
 		: [];
-	const takenDown = isReported && !retraction && reportCount > 0 ? takedownSummary(reports, id).takenDown : undefined;
+	const submittedHost = website?.url ? (targetName ?? null) : null;
+	const summary = isReported && !retraction && reportCount > 0
+		? takedownSummary(reports, id, { submittedHost, watchFollowUps: submission.watchFollowUps })
+		: undefined;
+	const takenDown = summary?.takenDown;
+	const partiallyTakenDown = summary?.partiallyTakenDown;
 	const visitorGuide = isReported && !retraction ? submissionVisitor(confirmedSites) : null;
 
 	return (
@@ -203,6 +208,15 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 							>
 								<CheckCircle2 className="h-3.5 w-3.5" aria-hidden />
 								Taken down
+							</Badge>
+						) : partiallyTakenDown ? (
+							<Badge
+								variant="outline"
+								className="gap-1 border-amber-200 bg-amber-50 text-amber-800"
+								title={partiallyTakenDown.reason}
+							>
+								<AlertTriangle className="h-3.5 w-3.5" aria-hidden />
+								Partially taken down
 							</Badge>
 						) : null}
 					</>
@@ -260,7 +274,7 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 					{
 						value: "reports",
 						label: `Reports (${reportCount})`,
-						content: <SubmissionReports reports={reports} caseId={id} {...(website?.investigation ? { investigation: website.investigation } : {})} />,
+						content: <SubmissionReports reports={reports} caseId={id} submittedHost={submittedHost} watchFollowUps={submission.watchFollowUps} {...(website?.investigation ? { investigation: website.investigation } : {})} />,
 					},
 					{
 						value: "artifacts",
@@ -294,7 +308,7 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 					<>
 						{outcome}
 						{isReported && !retraction && reportCount > 0 ? (
-							<SubmissionTakedownCard reports={reports} reportCount={reportCount} joinedCases={joinedCases} onShowReports={() => setTab("reports")} />
+							<SubmissionTakedownCard reports={reports} reportCount={reportCount} joinedCases={joinedCases} submittedHost={submittedHost} watchFollowUps={submission.watchFollowUps} onShowReports={() => setTab("reports")} />
 						) : null}
 						{visitorGuide ? <WhatToDo visitor={visitorGuide.visitor} basis={visitorGuide.basis} locale={locale} /> : null}
 						{website?.instructions ? <ReporterInstructionsPanel instructions={website.instructions} /> : null}
