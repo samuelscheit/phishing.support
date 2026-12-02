@@ -8,6 +8,7 @@ import { Card } from "@/components/ui/card";
 import type { WebsiteSubmissionData } from "@/lib/db/schema";
 import { TAKEN_DOWN_STATES } from "@/lib/liveness/schema";
 import type { SubmissionReport } from "@/lib/submissions/abuse_details";
+import type { WatchFollowUp } from "@/lib/submissions/details";
 import { nextPerTarget, nextStep, plannedStepText, rankedRoutes, routeBuckets, shortUtc, subjectLabel, takedownSummary, type RouteEntry, type TakedownSummary } from "@/lib/submissions/report_view";
 import { cn } from "@/lib/util/cn";
 import { PlannedChip, PlannedStep } from "./planned";
@@ -73,6 +74,20 @@ function Headline({ summary, reports }: { summary: TakedownSummary; reports: rea
 			</>
 		);
 	}
+	if (summary.partiallyTakenDown) {
+		const { primary, reason } = summary.partiallyTakenDown;
+		return (
+			<>
+				<h3 className="text-lg font-semibold tracking-tight [overflow-wrap:anywhere]">
+					<span className="text-amber-700">Partially taken down</span> · {SITE_STATE_LABEL[primary.state]} <span className="font-normal text-muted-foreground">· {targetName(primary.report)}</span>
+				</h3>
+				<p className="text-sm text-muted-foreground">
+					{reason}. Confirmed at {shortUtc(primary.checkedAt, primary.report.createdAt)} UTC.
+					{open ? ` ${plural(open, "report")} ${open === 1 ? "is" : "are"} still open.` : null}
+				</p>
+			</>
+		);
+	}
 	if (!best) return null;
 	const { standing, route, report } = best;
 	if (standing.bucket === "action_taken") {
@@ -129,8 +144,20 @@ function Evidence({ reports, investigation }: { reports: readonly SubmissionRepo
 }
 
 /** The case's takedown status: the strongest outcome, the reports by standing, who they reached, and what went with them. */
-function Summary({ reports, caseId, investigation }: { reports: readonly SubmissionReport[]; caseId?: string; investigation?: Investigation }) {
-	const summary = takedownSummary(reports, caseId);
+function Summary({
+	reports,
+	caseId,
+	investigation,
+	submittedHost,
+	watchFollowUps,
+}: {
+	reports: readonly SubmissionReport[];
+	caseId?: string;
+	investigation?: Investigation;
+	submittedHost?: string | null;
+	watchFollowUps?: readonly WatchFollowUp[];
+}) {
+	const summary = takedownSummary(reports, caseId, { submittedHost, watchFollowUps });
 	const present = routeBuckets.filter((bucket) => summary.counts[bucket] > 0);
 	return (
 		<Card className="overflow-hidden">
@@ -153,12 +180,27 @@ function Summary({ reports, caseId, investigation }: { reports: readonly Submiss
 				<div className="flex shrink-0 flex-col items-start gap-1.5 text-xs text-muted-foreground sm:items-end sm:text-right">
 					{summary.takenDown ? (
 						<StandingPill bucket="action_taken">Taken down</StandingPill>
+					) : summary.partiallyTakenDown ? (
+						<span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">Partially taken down</span>
 					) : summary.best ? (
 						<StandingPill bucket={summary.best.standing.bucket}>{summary.best.standing.label}</StandingPill>
 					) : null}
 					<span>{plural(summary.total, "report")} · {plural(summary.targets, "target")} · {plural(summary.providers, "provider")}</span>
 					{!summary.takenDown && summary.latestCheck ? (
 						<span>Checked {shortUtc(summary.latestCheck.checkedAt)} UTC · {SITE_STATE_LABEL[summary.latestCheck.state]}</span>
+					) : null}
+					{watchFollowUps?.length ? (
+						<span>
+							Rotated to{" "}
+							{watchFollowUps.map((item, index) => (
+								<span key={item.id}>
+									{index > 0 ? ", " : null}
+									<Link href={`/submissions/${item.id}`} className="text-primary hover:underline">
+										{item.destinationHost ?? `case ${item.id}`}
+									</Link>
+								</span>
+							))}
+						</span>
 					) : null}
 					{summary.alsoCovers.length ? <span>Also covers <CaseLinks ids={summary.alsoCovers} /></span> : null}
 					{summary.coveredBy.length ? <span>Reported for <CaseLinks ids={summary.coveredBy} /></span> : null}
@@ -274,13 +316,25 @@ function TargetGroup({ reports, caseId }: { reports: SubmissionReport[]; caseId?
  * reported target (the site, a payload host it led to) with one row per
  * provider. Read-only: a case page is public.
  */
-export function SubmissionReports({ reports, caseId, investigation }: { reports: SubmissionReport[]; caseId?: string; investigation?: Investigation }) {
+export function SubmissionReports({
+	reports,
+	caseId,
+	investigation,
+	submittedHost,
+	watchFollowUps,
+}: {
+	reports: SubmissionReport[];
+	caseId?: string;
+	investigation?: Investigation;
+	submittedHost?: string | null;
+	watchFollowUps?: readonly WatchFollowUp[];
+}) {
 	if (reports.length === 0) return <div className="py-10 text-center text-muted-foreground">No reports yet.</div>;
 	const groups = new Map<string, SubmissionReport[]>();
 	for (const report of reports) groups.set(targetName(report), [...(groups.get(targetName(report)) ?? []), report]);
 	return (
 		<div className="space-y-6">
-			<Summary reports={reports} caseId={caseId} investigation={investigation} />
+			<Summary reports={reports} caseId={caseId} investigation={investigation} submittedHost={submittedHost} watchFollowUps={watchFollowUps} />
 			{[...groups].map(([name, group]) => <TargetGroup key={name} reports={group} caseId={caseId} />)}
 		</div>
 	);

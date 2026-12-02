@@ -191,6 +191,46 @@ export async function listReportsWithQueuedJob(jobType: JobType): Promise<bigint
 }
 
 /**
+ * Bring every queued job of `jobType` for `reportId` forward to `nextAttemptAt`
+ * (when currently due later), optionally updating its payload in the same
+ * transaction. Returns the number of jobs updated.
+ */
+export async function advanceQueuedJobsForReport(
+	reportId: bigint,
+	jobType: JobType,
+	nextAttemptAt: Date,
+	updatePayload?: (payload: Record<string, unknown>) => Record<string, unknown>,
+): Promise<number> {
+	const db = await getDb();
+	return db.transaction(
+		(tx) => {
+			const waiting = tx
+				.select()
+				.from(jobs)
+				.where(and(eq(jobs.reportId, reportId), eq(jobs.jobType, jobType), eq(jobs.status, "queued")))
+				.all();
+			let updated = 0;
+			for (const job of waiting) {
+				const earlier = job.nextAttemptAt > nextAttemptAt;
+				const nextPayload = updatePayload ? updatePayload(job.payload ?? {}) : job.payload;
+				if (!earlier && !updatePayload) continue;
+				tx.update(jobs)
+					.set({
+						...(earlier ? { nextAttemptAt } : {}),
+						...(updatePayload ? { payload: nextPayload } : {}),
+						updatedAt: now(),
+					})
+					.where(eq(jobs.id, job.id))
+					.run();
+				updated++;
+			}
+			return updated;
+		},
+		{ behavior: "immediate" },
+	);
+}
+
+/**
  * Enqueue a lifecycle job exactly once, including across completed and failed
  * executions. This is for immutable source events such as a provider message;
  * recurring jobs must continue to use `enqueueJob`'s active-only dedupe.

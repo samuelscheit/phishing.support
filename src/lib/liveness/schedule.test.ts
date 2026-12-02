@@ -11,6 +11,7 @@ import { useTemporaryDatabase } from "../db/test_helpers";
 import { DAY_MS, HOUR_MS } from "../util/date_time";
 import type { SiteCheckDependencies } from "./check";
 import { listLivenessTargets, listSiteChecks, listSiteChecksForTargets, livenessJobKey, recordSiteCheck } from "./repository";
+import { enqueueFeederWatch, REDIRECTOR_WATCH_TAKEDOWN_DELAY_MS, watchDedupeKey } from "../abuse/origin/redirector_watch";
 import { ensureLivenessChecks, LIVENESS_CHECK_OFFSETS_MS, nextLivenessCheckAt, runLivenessCheck, scheduleLivenessChecks } from "./schedule";
 
 useTemporaryDatabase();
@@ -324,6 +325,32 @@ describe("running the checks", () => {
 		expect((await livenessJobs(targetId)).filter((candidate) => candidate.status === "queued")).toEqual([]);
 		await ensureLivenessChecks();
 		expect((await livenessJobs(targetId)).filter((candidate) => candidate.status === "queued")).toEqual([]);
+	});
+
+	test("wakes queued redirector/doorway watches when a target transitions into a takedown state", async () => {
+		const { reportId, targetId, reportedAt: createdAt } = await createSiteReport("macorax.com");
+		await resolve(reportId, targetId);
+		const watchUrl = "https://getmacapps.org/?z=182";
+		await enqueueFeederWatch({ reportId, url: watchUrl, destinationUrl: "https://macorax.com/", now: createdAt });
+
+		const [livenessJob] = await livenessJobs(targetId);
+		const checkedAt = new Date(createdAt.getTime() + HOUR_MS);
+		const cfBlocked: SiteCheckDependencies = {
+			dns: { resolve4: async () => ["188.114.96.3"], resolve6: async () => [], resolveCname: async () => [] },
+			rdap: { rdapLocator: async () => undefined },
+			assertPublicHost: async () => undefined,
+			fetch: async () => new Response("<h1>Suspected Phishing</h1><p>This website has been reported for potential phishing.</p>", {
+				status: 200,
+				headers: { "content-type": "text/html", "cf-ray": "a63d770a3eb8cb33-DUS", server: "cloudflare" },
+			}),
+			now: () => checkedAt,
+		};
+		await runLivenessCheck({ jobId: livenessJob!.id, targetId, dependencies: cfBlocked });
+		await complete(livenessJob!);
+
+		const watchJob = (await getDb()).select().from(jobs).where(eq(jobs.dedupeKey, watchDedupeKey(watchUrl))).get();
+		expect(watchJob?.nextAttemptAt).toEqual(new Date(checkedAt.getTime() + REDIRECTOR_WATCH_TAKEDOWN_DELAY_MS));
+		expect(watchJob?.payload).toMatchObject({ forceBrowser: true, takedownRecheck: true });
 	});
 });
 

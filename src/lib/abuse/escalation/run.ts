@@ -1,22 +1,27 @@
 import { verifyReportedContent, stillAbusive, type ContentVerification, type ContentVerificationDependencies } from "../../liveness/content";
+import { SubmissionsEntity } from "../../db/entities/submissions";
 import { listSiteChecksForTargets } from "../../liveness/repository";
 import { checkSoonAfter } from "../../liveness/schedule";
+import { TAKEN_DOWN_STATES, type SiteCheckState } from "../../liveness/schema";
 import { registeredCountry } from "../../network/ripestat";
 import { getReportsByIds } from "../../submissions/abuse_details";
 import { DAY_MS } from "../../util/date_time";
 import { asRecord } from "../../util/values";
+import { websiteSite } from "../../website/info/site";
 import { draftMailRoute } from "../approval/drafted_mail";
+import { reportSubjectOf } from "../case_report_subject";
 import { sendRouteNotice } from "../followup/route_notice";
 import { abuseEmailCaseUrl, routeGreeting } from "../mail/draft";
 import type { sendAbuseEmailRoute } from "../mail/send";
+import { chainDestination } from "../origin/redirector_watch";
 import { getProviderSubmissionProvider } from "../providers";
 import { AbuseRepository } from "../repository";
 import { routeContact } from "../resolver/contact_chain";
-import type { AbuseProviderRoute, AbuseTarget } from "../schema";
+import type { AbuseProviderRoute, AbuseReport, AbuseTarget } from "../schema";
 import { routeToContact } from "../worker/mail";
 import { UnknownExternalStateError } from "../worker/shared";
 import { contactForStep, ESCALATION_EVENT, ESCALATION_HELD_EVENT, escalates, escalationJobKey, firstSentAt, takenSteps, targetLadder, type LadderRouteState } from "./ladder";
-import { brandDraft, certDraft, dsaNoticeDraft, followUpNotice, hostingOf, icannComplaintText, plannedFacts, type Draft, type EscalationFacts, type UnactedProvider } from "./notice";
+import { brandDraft, certDraft, dsaNoticeDraft, followUpNotice, hostingOf, icannComplaintText, plannedFacts, type Draft, type EscalationFacts, type RedirectorEscalationContext, type UnactedProvider } from "./notice";
 import { escalationPlan, ESCALATED_ROLES, type EscalationStep } from "./policy";
 import { brandRecipient, DSA_COUNTRIES, ICANN_COMPLAINT, isGenericTld, NATIONAL_CERTS } from "./recipients";
 
@@ -222,8 +227,18 @@ export async function runEscalation(params: { targetId: bigint; jobId?: bigint; 
 	const check = (await listSiteChecksForTargets([target.id])).at(-1);
 	const hosting = hostingOf(check?.hosting);
 	const caseUrl = abuseEmailCaseUrl(report.submissionId);
+	const redirector = await loadRedirectorEscalationContext(report, url);
 	const facts: EscalationFacts = {
-		...plannedFacts({ domain: target.normalizedTarget, url, allegation: report.allegationCategory, reportedAt: firstSentAt(states) ?? report.createdAt, ...(caseUrl ? { caseUrl } : {}), hosting: check?.hosting, brandUrl: report.legalBrandUrl }),
+		...plannedFacts({
+			domain: target.normalizedTarget,
+			url,
+			allegation: report.allegationCategory,
+			reportedAt: firstSentAt(states) ?? report.createdAt,
+			...(caseUrl ? { caseUrl } : {}),
+			hosting: check?.hosting,
+			brandUrl: report.legalBrandUrl,
+			...(redirector ? { redirector } : {}),
+		}),
 		verification,
 	};
 	// Each step stands alone: one provider's failure neither blocks nor repeats another's.
@@ -258,4 +273,87 @@ export async function runEscalation(params: { targetId: bigint; jobId?: bigint; 
 	// A failed step is retried with the job; only a run whose steps all went through queues the next.
 	if (failure !== undefined) throw failure;
 	await scheduleEscalation(owner, now, params.jobId);
+}
+
+const ESCALATION_TAKEDOWN_LABEL: Partial<Record<SiteCheckState, string>> = {
+	cdn_blocked: "blocked behind CDN warning",
+	host_suspended: "suspended by host",
+	domain_suspended: "domain suspended",
+	domain_gone: "domain removed",
+	backend_down: "data-collection backend down",
+	persistently_unreachable: "persistently unreachable",
+};
+
+/**
+ * When escalating a redirector or doorway report, gather operational proof:
+ * whether its original confirmed destination was already taken down, and any
+ * replacement hosts the redirector watch subsequently observed it rotating to.
+ */
+async function loadRedirectorEscalationContext(report: AbuseReport, feederUrl: string): Promise<RedirectorEscalationContext | undefined> {
+	const subject = reportSubjectOf(report.idempotencyKey, undefined);
+	if (subject !== "redirector" && subject !== "doorway") return undefined;
+	const [originalArtifact] = await AbuseRepository.listArtifacts(report.id, ["original_request"]);
+	let parsedOriginal: unknown;
+	if (originalArtifact) {
+		try {
+			parsedOriginal = JSON.parse(Buffer.from(originalArtifact.blob).toString("utf8"));
+		} catch {
+			parsedOriginal = undefined;
+		}
+	}
+	const original = asRecord(parsedOriginal);
+	const role = subject === "doorway" || original?.role === "doorway" ? "doorway" : "redirector";
+	const destinationObj = asRecord(original?.destination);
+	const destinationUrl = typeof destinationObj?.url === "string" ? destinationObj.url : undefined;
+	const destinationSite = destinationUrl ? websiteSite(destinationUrl) : undefined;
+	const feederSite = websiteSite(feederUrl);
+	let sourceReportId: bigint | undefined;
+	if (typeof original?.sourceReportId === "string" && /^\d+$/.test(original.sourceReportId)) {
+		sourceReportId = BigInt(original.sourceReportId);
+	}
+
+	let destinationTakenDown: RedirectorEscalationContext["destinationTakenDown"];
+	const rotated = new Map<string, { host: string; caseUrl?: string }>();
+	if (sourceReportId !== undefined) {
+		const [sourceTargets, children, sourceEvents] = await Promise.all([
+			AbuseRepository.listTargets(sourceReportId),
+			SubmissionsEntity.listBySources([`redirector-watch:${sourceReportId.toString()}`]),
+			AbuseRepository.listEvents(sourceReportId),
+		]);
+		const watchEvents = sourceEvents.filter((event) => event.eventType === "redirector_watch.checked");
+		if (sourceTargets.length) {
+			const checks = await listSiteChecksForTargets(sourceTargets.map((item) => item.id));
+			const latest = checks.at(-1);
+			if (latest && TAKEN_DOWN_STATES.includes(latest.state)) {
+				destinationTakenDown = {
+					state: ESCALATION_TAKEDOWN_LABEL[latest.state] ?? latest.state,
+					checkedAt: latest.checkedAt.toISOString(),
+				};
+			}
+		}
+		for (const child of children) {
+			if (child.data.kind !== "website") continue;
+			const dest = chainDestination(child.data.website, feederUrl);
+			if (!dest) continue;
+			const site = websiteSite(dest);
+			if (site === feederSite || site === destinationSite || rotated.has(site)) continue;
+			const host = new URL(dest).hostname;
+			const childUrl = abuseEmailCaseUrl(child.id);
+			rotated.set(site, { host, ...(childUrl ? { caseUrl: childUrl } : {}) });
+		}
+		for (const event of watchEvents) {
+			const newSites = Array.isArray(event.data?.newSites) ? event.data.newSites : [];
+			for (const entry of newSites) {
+				if (typeof entry !== "string" || !entry || entry === feederSite || entry === destinationSite || rotated.has(entry)) continue;
+				rotated.set(entry, { host: entry });
+			}
+		}
+	}
+
+	return {
+		role,
+		...(destinationUrl ? { destinationUrl } : {}),
+		...(destinationTakenDown ? { destinationTakenDown } : {}),
+		...(rotated.size ? { rotatedDestinations: [...rotated.values()] } : {}),
+	};
 }

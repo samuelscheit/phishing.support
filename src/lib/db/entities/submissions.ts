@@ -368,4 +368,17 @@ export class SubmissionsEntity {
             .limit(1);
         return row?.id;
     }
+
+    /** Submissions created from any of the exact `sources`, newest first (e.g. redirector-watch follow-ups). */
+    static async listBySources(sources: readonly string[]) {
+        const unique = [...new Set(sources.filter(Boolean))];
+        if (!unique.length) return [];
+        const db = await getDb();
+        return db
+            .select()
+            .from(submissions)
+            .where(inArray(submissions.source, unique))
+            .orderBy(desc(submissions.createdAt), desc(submissions.id))
+            .all();
+    }
 }

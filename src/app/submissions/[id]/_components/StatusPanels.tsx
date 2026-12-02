@@ -12,7 +12,7 @@ import { describeDataEntryField } from "@/lib/website/types";
 import { findingLabel, routeLabel, type ConfirmedSite, type DeceptiveRoute } from "./helpers";
 import { hostOf } from "@/lib/network/url";
 import { cn } from "@/lib/util/cn";
-import type { SubmissionReport } from "@/lib/submissions/details";
+import type { SubmissionReport, WatchFollowUp } from "@/lib/submissions/details";
 import { routeBuckets, shortUtc, takedownSummary } from "@/lib/submissions/report_view";
 import { FunnelVerdict } from "./FunnelVerdict";
 
@@ -84,7 +84,7 @@ function SiteVerdict({ confirmed: { site, assessment, routes }, named, onShowRou
  * with their evidence and the way to the reports tab. With several routes each
  * verdict names its routes, which show that route when clicked.
  */
-export function VerdictPanel({ sites, funnels, routeCount, reports, caseId, submittedSite, reportCount, joinedCases, info, onShowReports, onShowRoute }: {
+export function VerdictPanel({ sites, funnels, routeCount, reports, caseId, submittedSite, watchFollowUps, reportCount, joinedCases, info, onShowReports, onShowRoute }: {
 	sites: readonly ConfirmedSite[];
 	/** The routes judged deceptive affiliate funnels. */
 	funnels: readonly DeceptiveRoute[];
@@ -92,6 +92,7 @@ export function VerdictPanel({ sites, funnels, routeCount, reports, caseId, subm
 	reports: readonly SubmissionReport[];
 	caseId: string;
 	submittedSite: string | null;
+	watchFollowUps?: readonly WatchFollowUp[];
 	reportCount: number;
 	/** The cases whose open reports cover this case's sites, when it filed none of its own. */
 	joinedCases: string[];
@@ -101,7 +102,9 @@ export function VerdictPanel({ sites, funnels, routeCount, reports, caseId, subm
 }) {
 	// A single route needs no naming: every finding is on it.
 	const showRoute = routeCount > 1 ? onShowRoute : undefined;
-	const takenDown = reportCount ? takedownSummary(reports, caseId).takenDown : undefined;
+	const summary = reportCount ? takedownSummary(reports, caseId, { submittedHost: submittedSite, watchFollowUps }) : undefined;
+	const takenDown = summary?.takenDown;
+	const partiallyTakenDown = summary?.partiallyTakenDown;
 	return (
 		<section className="rounded-lg border border-destructive/30 bg-destructive/5 p-4">
 			{sites.map((confirmed, index) => (
@@ -126,6 +129,8 @@ export function VerdictPanel({ sites, funnels, routeCount, reports, caseId, subm
 				<div className="mt-3 flex items-center justify-between gap-2 border-t border-destructive/15 pt-3 text-xs">
 					{takenDown ? (
 						<span className="font-medium text-emerald-700">Taken down · {SITE_STATE_LABEL[takenDown.state]}</span>
+					) : partiallyTakenDown ? (
+						<span className="font-medium text-amber-700">Partially taken down · {partiallyTakenDown.reason}</span>
 					) : (
 						<span className="text-muted-foreground">{joinedCases.length ? `Covered by the open report${reportCount === 1 ? "" : "s"} of case ${joinedCases.join(", ")}.` : "Being reported to the responsible providers."}</span>
 					)}
@@ -184,15 +189,19 @@ export function SubmissionTakedownCard({
 	reports,
 	reportCount,
 	joinedCases,
+	submittedHost,
+	watchFollowUps,
 	onShowReports,
 }: {
 	reports: readonly SubmissionReport[];
 	reportCount: number;
 	joinedCases: string[];
+	submittedHost?: string | null;
+	watchFollowUps?: readonly WatchFollowUp[];
 	onShowReports: () => void;
 }) {
 	if (!reportCount) return null;
-	const summary = takedownSummary(reports);
+	const summary = takedownSummary(reports, undefined, { submittedHost, watchFollowUps });
 	const counts = routeBuckets.map((bucket) => ({
 		key: bucket,
 		count: summary.counts[bucket],
@@ -203,16 +212,36 @@ export function SubmissionTakedownCard({
 		? summary.moved.text
 		: summary.takenDown
 			? <span className="font-medium text-emerald-700">Taken down · {SITE_STATE_LABEL[summary.takenDown.state]} (checked {shortUtc(summary.takenDown.checkedAt)} UTC)</span>
-			: summary.counts.action_taken > 0
-				? `Action taken on ${summary.counts.action_taken} of ${summary.total} route${summary.total === 1 ? "" : "s"}.`
-				: joinedCases.length
-					? `Covered by the open report${reportCount === 1 ? "" : "s"} of case ${joinedCases.join(", ")}.`
-					: `Reported to ${summary.providers} provider${summary.providers === 1 ? "" : "s"}.`;
-	const footer = !summary.takenDown && summary.latestCheck ? (
-		<p className="mt-3 border-t pt-2.5 text-xs text-muted-foreground">
-			Last checked {shortUtc(summary.latestCheck.checkedAt)} UTC ·{" "}
-			<span className={cn("font-medium", summary.latestCheck.state === "online" ? "text-red-700" : "text-foreground")}>{SITE_STATE_LABEL[summary.latestCheck.state]}</span>
+			: summary.partiallyTakenDown
+				? <span className="font-medium text-amber-700">Partially taken down · {summary.partiallyTakenDown.reason}</span>
+				: summary.counts.action_taken > 0
+					? `Action taken on ${summary.counts.action_taken} of ${summary.total} route${summary.total === 1 ? "" : "s"}.`
+					: joinedCases.length
+						? `Covered by the open report${reportCount === 1 ? "" : "s"} of case ${joinedCases.join(", ")}.`
+						: `Reported to ${summary.providers} provider${summary.providers === 1 ? "" : "s"}.`;
+	const followUpLinks = watchFollowUps?.length ? (
+		<p className="mt-2 text-xs text-muted-foreground">
+			Rotated to{" "}
+			{watchFollowUps.map((item, index) => (
+				<Fragment key={item.id}>
+					{index > 0 ? ", " : null}
+					<Link href={`/submissions/${item.id}`} className="font-medium text-primary hover:underline">
+						{item.destinationHost ?? `case ${item.id}`}
+					</Link>
+				</Fragment>
+			))}
 		</p>
+	) : null;
+	const footer = (!summary.takenDown && summary.latestCheck) || followUpLinks ? (
+		<div className="mt-3 border-t pt-2.5 text-xs text-muted-foreground">
+			{!summary.takenDown && summary.latestCheck ? (
+				<p>
+					Last checked {shortUtc(summary.latestCheck.checkedAt)} UTC ·{" "}
+					<span className={cn("font-medium", summary.latestCheck.state === "online" ? "text-red-700" : "text-foreground")}>{SITE_STATE_LABEL[summary.latestCheck.state]}</span>
+				</p>
+			) : null}
+			{followUpLinks}
+		</div>
 	) : undefined;
 	return (
 		<TakedownProgressCard

@@ -12,13 +12,20 @@ import type { WebsiteNavigationHop } from "../../website/types";
 import { validateAbuseReportRequest } from "../contracts";
 import { AbuseRepository } from "../repository";
 import { jobs, type Job } from "../schema";
+import { sha256Hex } from "../../util/hash";
 import {
 	checkRedirector,
 	documentRedirect,
+	enqueueFeederWatch,
 	enqueueRedirectorWatch,
+	extractRedirectMechanism,
 	REDIRECTOR_WATCH_INTERVAL_MS,
+	REDIRECTOR_WATCH_TAKEDOWN_DELAY_MS,
+	REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS,
 	chainDestination,
 	redirectorHop,
+	upstreamFeederHops,
+	wakeRedirectorWatchesForReport,
 	type RedirectorCheck,
 	type RedirectorWatchState,
 	watchRedirector,
@@ -514,6 +521,84 @@ describe("a daily redirector check", () => {
 		const report = await confirmedDestination();
 		const job = await AbuseRepository.enqueueJob({ jobType: "watch_redirector", reportId: report.reportId, payload: { url: ROTATOR, sites: [] } });
 		await expect(watchRedirector({ job }, { checkRedirector: async () => { throw new Error("must not check"); } })).rejects.toThrow("invalid state");
+	});
+
+	test("parses window.open(_self) and variable-assigned location redirects, and extracts redirect mechanisms", () => {
+		expect(documentRedirect(`<script>window.open("https://macstorehub.download/?m=182&tok=1", "_self");</script>`, "https://getmacapps.org/"))
+			.toBe("https://macstorehub.download/?m=182&tok=1");
+		expect(documentRedirect(`<script>window.open("https://popup.example/", "_blank");</script>`, "https://doorway.example/"))
+			.toBeUndefined();
+		expect(documentRedirect(`<script>const finalRedirectURL = 'https://macos-app.org/'; window.location.href = finalRedirectURL;</script>`, "https://macstorehub.download/"))
+			.toBe("https://macos-app.org/");
+
+		const doorwayHtml = `<html><head><script>/* wp-emoji */</script></head><body><script>var _a = "aHR0cHM6Ly9nZXRtYWNhcHBzLm9yZy8/"; function goNow(){ window.open('', '_blank').location.href = atob(_a); }</script></body></html>`;
+		expect(extractRedirectMechanism(doorwayHtml, "https://getmacapps.org/")).toContain("function goNow()");
+	});
+
+	test("upstreamFeederHops walks multi-hop redirector and doorway chains backwards from destination", () => {
+		const hops = [
+			navigationHop(0, "https://macfilemegaz.com/", { redirectTo: "https://getmacapps.org/?z=182", visitorStep: { submitted: [] } }),
+			navigationHop(1, "https://getmacapps.org/?z=182", { redirectTo: "https://macstorehub.download/?m=182" }),
+			navigationHop(2, "https://macstorehub.download/?m=182", { redirectTo: "https://macorax.com/" }),
+			navigationHop(3, "https://macorax.com/", { contentCaptured: true }),
+		];
+		expect(upstreamFeederHops(hops, "https://macorax.com/").map(({ hop, role }) => [hop.url, role])).toEqual([
+			["https://macstorehub.download/?m=182", "redirector"],
+			["https://getmacapps.org/?z=182", "redirector"],
+			["https://macfilemegaz.com/", "doorway"],
+		]);
+	});
+
+	test("doorway watch skips unchanged HTML on normal ticks, visits on HTML change or takedown wake, and schedules one +6h follow-up", async () => {
+		const report = await confirmedDestination();
+		const doorwayUrl = "https://macfilemegaz.com/";
+		const htmlV1 = "<html><body>FileHub v1</body></html>";
+		const htmlV2 = "<html><body>FileHub v2 (new link)</body></html>";
+		await enqueueFeederWatch({
+			reportId: report.reportId,
+			url: doorwayUrl,
+			destinationUrl: DESTINATION,
+			doorway: true,
+			pageSha256: sha256Hex(htmlV1),
+			now: new Date(CHECKED_AT.getTime() - REDIRECTOR_WATCH_INTERVAL_MS),
+		});
+
+		// Day 1: doorway HTML unchanged -> skips expensive browser visit.
+		const [job1] = await watchJobs();
+		const { analyzeWebsite, visits } = browser({ reaches: DESTINATION });
+		await watch({ job: job1! }, { checkRedirector: checkFinds({ kind: "stays", urls: [doorwayUrl], page: { url: doorwayUrl, status: 200, html: htmlV1 } }), analyzeWebsite, now: () => CHECKED_AT });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, job1!.id)).run();
+		expect(visits).toHaveLength(0);
+
+		// Destination taken down -> wakeRedirectorWatchesForReport pulls the queued watch forward to +1h with forceBrowser + takedownRecheck.
+		const takedownAt = new Date(CHECKED_AT.getTime() + 60_000);
+		expect(await wakeRedirectorWatchesForReport(report.reportId, takedownAt)).toBe(1);
+		const woken = (await successor(job1!))!;
+		expect(woken.nextAttemptAt).toEqual(new Date(takedownAt.getTime() + REDIRECTOR_WATCH_TAKEDOWN_DELAY_MS));
+		expect(woken.payload).toMatchObject({ forceBrowser: true, takedownRecheck: true });
+
+		// Woken tick runs browser visit even though HTML is still htmlV1; sees no new site yet -> schedules +6h follow-up.
+		const nextQueued = async (afterId: bigint) => (await watchJobs()).filter((j) => j.status === "queued" && j.id !== afterId);
+		const wokenAt = woken.nextAttemptAt;
+		await watch({ job: woken }, { checkRedirector: checkFinds({ kind: "stays", urls: [doorwayUrl], page: { url: doorwayUrl, status: 200, html: htmlV1 } }), analyzeWebsite, now: () => wokenAt });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, woken.id)).run();
+		expect(visits).toHaveLength(1);
+		const [followUp] = await nextQueued(woken.id);
+		expect(followUp).toBeDefined();
+		expect(followUp!.nextAttemptAt).toEqual(new Date(wokenAt.getTime() + REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS));
+		expect(followUp!.payload).toMatchObject({ forceBrowser: true });
+		expect((followUp!.payload as RedirectorWatchState).takedownRecheck).toBeUndefined();
+
+		// Follow-up tick sees changed HTML (htmlV2) and rotated host -> records new host and returns to 24h cadence.
+		const rotatedBrowser = browser({ reaches: "https://macos-app.org/" });
+		const followUpAt = followUp!.nextAttemptAt;
+		await watch({ job: followUp! }, { checkRedirector: checkFinds({ kind: "stays", urls: [doorwayUrl], page: { url: doorwayUrl, status: 200, html: htmlV2 } }), analyzeWebsite: rotatedBrowser.analyzeWebsite, now: () => followUpAt });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, followUp!.id)).run();
+		expect(rotatedBrowser.visits).toHaveLength(1);
+		const [daily] = await nextQueued(followUp!.id);
+		expect(daily).toBeDefined();
+		expect(daily!.nextAttemptAt).toEqual(new Date(followUpAt.getTime() + REDIRECTOR_WATCH_INTERVAL_MS));
+		expect(daily!.payload).toMatchObject({ sites: ["x-com.email", "macos-app.org"], lastPageSha256: sha256Hex(htmlV2) });
 	});
 });
 

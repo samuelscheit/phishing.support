@@ -7,6 +7,7 @@ import { attributeCheck, observeHostMove, type HostMoveDependencies } from "./ho
 import { unreachableRecheckAt } from "./layer";
 import { listLivenessTargets, listSiteChecksForTargets, livenessJobKey, recordSiteCheck, type LivenessTarget } from "./repository";
 import { scheduleEscalation } from "../abuse/escalation/run";
+import { wakeRedirectorWatchesForReport } from "../abuse/origin/redirector_watch";
 import { TAKEN_DOWN_STATES } from "./schema";
 
 /**
@@ -126,5 +127,10 @@ export async function runLivenessCheck(params: { jobId: bigint; targetId: bigint
 		now: result.checkedAt,
 		...(by ? { by } : {}),
 	});
-	if (!TAKEN_DOWN_STATES.includes(result.state)) await scheduleEscalation(target, result.checkedAt);
+	const previouslyTakenDown = Boolean(checks.at(-1) && TAKEN_DOWN_STATES.includes(checks.at(-1)!.state));
+	const takenDownNow = TAKEN_DOWN_STATES.includes(result.state);
+	if (takenDownNow && !previouslyTakenDown) {
+		await wakeRedirectorWatchesForReport(target.reportId, result.checkedAt);
+	}
+	if (!takenDownNow) await scheduleEscalation(target, result.checkedAt);
 }

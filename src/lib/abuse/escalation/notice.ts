@@ -4,6 +4,14 @@ import { serviceIdentity } from "../../network/service_identity";
 import { SIGNATURE, utc } from "../host_move/notice";
 import { brandRecipient, type Recipient } from "./recipients";
 
+/** Operational context for a redirector or doorway report: prior destination takedown and rotated hosts. */
+export type RedirectorEscalationContext = {
+	role: "redirector" | "doorway";
+	destinationUrl?: string;
+	destinationTakenDown?: { state: string; checkedAt: string };
+	rotatedDestinations?: Array<{ host: string; caseUrl?: string }>;
+};
+
 /** What the escalation texts say about the reported site and our report of it. */
 export type EscalationFacts = {
 	domain: string;
@@ -16,6 +24,7 @@ export type EscalationFacts = {
 	/** The site's hosting address and network, when known: "85.137.52.128 (AS43641 Sollutium-NL)". */
 	hosting?: string;
 	brand?: string;
+	redirector?: RedirectorEscalationContext;
 };
 
 /** The facts before the check right before sending: what a planned message says. */
@@ -30,7 +39,16 @@ export function hostingOf(hosting: SiteHosting | null | undefined): { text: stri
 }
 
 /** What every escalation text says about the site and our report of it, before the check that confirms it is still served. */
-export function plannedFacts(params: { domain: string; url: string; allegation: string; reportedAt: Date; caseUrl?: string; hosting?: SiteHosting | null; brandUrl?: string | null }): PlannedFacts {
+export function plannedFacts(params: {
+	domain: string;
+	url: string;
+	allegation: string;
+	reportedAt: Date;
+	caseUrl?: string;
+	hosting?: SiteHosting | null;
+	brandUrl?: string | null;
+	redirector?: RedirectorEscalationContext;
+}): PlannedFacts {
 	const hosting = hostingOf(params.hosting);
 	const brand = brandRecipient(params.brandUrl);
 	return {
@@ -41,6 +59,7 @@ export function plannedFacts(params: { domain: string; url: string; allegation: 
 		...(params.caseUrl ? { caseUrl: params.caseUrl } : {}),
 		...(hosting ? { hosting: hosting.text } : {}),
 		...(brand ? { brand: brand.name } : {}),
+		...(params.redirector ? { redirector: params.redirector } : {}),
 	};
 }
 
@@ -61,9 +80,26 @@ function matchLine(match: ContentMatch): string {
 	}
 }
 
-/** "phishing page", "malware distribution site". */
-function siteKind(allegation: string): string {
+/** "phishing page", "malware distribution site", or redirector/doorway equivalent. */
+function siteKind(allegation: string, role?: RedirectorEscalationContext["role"]): string {
+	if (role === "doorway") return allegation === "malware" ? "malware distribution doorway" : allegation === "phishing" ? "phishing doorway" : "reported doorway";
+	if (role === "redirector") return allegation === "malware" ? "malware distribution redirector" : allegation === "phishing" ? "phishing redirector" : "reported redirector";
 	return allegation === "malware" ? "malware distribution site" : allegation === "phishing" ? "phishing page" : "reported site";
+}
+
+function redirectorContextLines(redirector: RedirectorEscalationContext | undefined): string[] {
+	if (!redirector) return [];
+	const lines: string[] = [];
+	if (redirector.destinationUrl && redirector.destinationTakenDown) {
+		lines.push(`Confirmed destination ${redirector.destinationUrl} was already mitigated (${redirector.destinationTakenDown.state}, checked ${utc(redirector.destinationTakenDown.checkedAt)}), while this ${redirector.role} stays live.`);
+	} else if (redirector.destinationUrl) {
+		lines.push(`Confirmed destination reached through this ${redirector.role}: ${redirector.destinationUrl}`);
+	}
+	if (redirector.rotatedDestinations?.length) {
+		const formatted = redirector.rotatedDestinations.map((entry) => (entry.caseUrl ? `${entry.host} (${entry.caseUrl})` : entry.host)).join(", ");
+		lines.push(`Active rotation observed: this ${redirector.role} now forwards visitors to replacement host(s): ${formatted}.`);
+	}
+	return lines;
 }
 
 /** What our check found, in lines a reader can repeat; before it ran, where they will be. */
@@ -83,6 +119,7 @@ function caseLines(facts: PlannedFacts): string[] {
 		`Reported URL: ${facts.url}`,
 		...(facts.hosting ? [`Hosting: ${facts.hosting}`] : []),
 		...(facts.brand ? [`Impersonated brand: ${facts.brand}`] : []),
+		...redirectorContextLines(facts.redirector),
 		...(facts.caseUrl ? [`Case with screenshots, captures and timestamps: ${facts.caseUrl}`] : []),
 	];
 }
@@ -96,7 +133,7 @@ export function followUpNotice(params: { greeting: string; facts: PlannedFacts; 
 	return [
 		params.greeting,
 		"",
-		`On ${utc(facts.reportedAt.toISOString())} we reported the ${siteKind(facts.allegation)} at ${facts.url}${params.reference ? ` (your reference ${params.reference})` : ""}. We have not seen any action on it, and it is still online and still serving what we reported.`,
+		`On ${utc(facts.reportedAt.toISOString())} we reported the ${siteKind(facts.allegation, facts.redirector?.role)} at ${facts.url}${params.reference ? ` (your reference ${params.reference})` : ""}. We have not seen any action on it, and it is still online and still serving what we reported.`,
 		"",
 		...verificationLines(facts.verification),
 		"",
@@ -123,11 +160,11 @@ export type Draft = { subject: string; body: string };
 export function certDraft(params: { cert: Recipient; country: string; facts: EscalationFacts; unacted: readonly UnactedProvider[] }): Draft {
 	const { facts } = params;
 	return {
-		subject: `Unmitigated ${siteKind(facts.allegation)} on a network registered in ${params.country}: ${facts.domain}`,
+		subject: `Unmitigated ${siteKind(facts.allegation, facts.redirector?.role)} on a network registered in ${params.country}: ${facts.domain}`,
 		body: [
 			`Hello ${params.cert.name},`,
 			"",
-			`We are ${serviceIdentity.name}, a service that reports phishing and malware sites to the providers who can take them down. The ${siteKind(facts.allegation)} below is served from a network registered in ${params.country}, and the providers we reported it to have not taken it down:`,
+			`We are ${serviceIdentity.name}, a service that reports phishing and malware sites to the providers who can take them down. The ${siteKind(facts.allegation, facts.redirector?.role)} below is served from a network registered in ${params.country}, and the providers we reported it to have not taken it down:`,
 			"",
 			...unactedLines(params.unacted),
 			"",
@@ -146,13 +183,14 @@ export function certDraft(params: { cert: Recipient; country: string; facts: Esc
 export function dsaNoticeDraft(params: { host: UnactedProvider; facts: EscalationFacts }): Draft {
 	const { facts, host } = params;
 	return {
-		subject: `Notice under Article 16 Regulation (EU) 2022/2065: ${siteKind(facts.allegation)} at ${facts.url} (please confirm receipt)`,
+		subject: `Notice under Article 16 Regulation (EU) 2022/2065: ${siteKind(facts.allegation, facts.redirector?.role)} at ${facts.url} (please confirm receipt)`,
 		body: [
 			`Hello ${host.name},`,
 			"",
 			"This is a notice under Article 16 of Regulation (EU) 2022/2065 (Digital Services Act) about content you host.",
 			"",
-			`1. Reasons (Art. 16(2)(a)): the URL below hosts a ${siteKind(facts.allegation)}${facts.brand ? ` impersonating ${facts.brand}` : ""} that deceives visitors into handing over their credentials or payment data, or into running malware. We consider this illegal content: fraud${facts.brand ? " and an infringement of the brand's trademark" : ""}. ${facts.caseUrl ? `The evidence (screenshots, captures, timestamps) is at ${facts.caseUrl}.` : ""}`.trim(),
+			`1. Reasons (Art. 16(2)(a)): the URL below hosts a ${siteKind(facts.allegation, facts.redirector?.role)}${facts.brand ? ` impersonating ${facts.brand}` : ""} that deceives visitors into handing over their credentials or payment data, or into running malware. We consider this illegal content: fraud${facts.brand ? " and an infringement of the brand's trademark" : ""}. ${facts.caseUrl ? `The evidence (screenshots, captures, timestamps) is at ${facts.caseUrl}.` : ""}`.trim(),
+			...redirectorContextLines(facts.redirector).map((line) => `   ${line}`),
 			...verificationLines(facts.verification).map((line) => `   ${line}`),
 			`2. Exact location (Art. 16(2)(b)): ${facts.url}${facts.hosting ? `, served from ${facts.hosting}` : ""}.`,
 			`3. Notifier (Art. 16(2)(c)): ${serviceIdentity.name}, ${serviceIdentity.mailbox}.`,
@@ -173,7 +211,7 @@ export function brandDraft(params: { brand: Recipient; facts: EscalationFacts; u
 		body: [
 			`Hello ${params.brand.name} anti-phishing team,`,
 			"",
-			`The ${siteKind(facts.allegation)} below impersonates ${params.brand.name}. We reported it to the providers responsible for it, and they have not taken it down:`,
+			`The ${siteKind(facts.allegation, facts.redirector?.role)} below impersonates ${params.brand.name}. We reported it to the providers responsible for it, and they have not taken it down:`,
 			"",
 			...unactedLines(params.unacted),
 			"",
@@ -199,7 +237,8 @@ export function icannComplaintText(params: { registrar: UnactedProvider; facts: 
 		`Domain: ${facts.domain}`,
 		`Registrar: ${registrar.name}${registrar.email ? ` (abuse contact ${registrar.email})` : ""}`,
 		"",
-		`On ${utc(registrar.reportedAt.toISOString())} we reported ${facts.domain} to the registrar's abuse contact as a ${siteKind(facts.allegation)}${registrar.reference ? ` (reference ${registrar.reference})` : ""}. ${facts.allegation === "malware" ? "Malware distribution" : "Phishing"} is DNS Abuse under RAA §3.18.1 (SAC115). ${registrar.answer ? `The registrar answered that ${registrar.answer === "declined" ? "it would not act" : "it found no threat"}` : "We have received no confirmation that the registrar acted"}, and our own check finds the domain still serving it:`,
+		`On ${utc(registrar.reportedAt.toISOString())} we reported ${facts.domain} to the registrar's abuse contact as a ${siteKind(facts.allegation, facts.redirector?.role)}${registrar.reference ? ` (reference ${registrar.reference})` : ""}. ${facts.allegation === "malware" ? "Malware distribution" : "Phishing"} is DNS Abuse under RAA §3.18.1 (SAC115). ${registrar.answer ? `The registrar answered that ${registrar.answer === "declined" ? "it would not act" : "it found no threat"}` : "We have received no confirmation that the registrar acted"}, and our own check finds the domain still serving it:`,
+		...redirectorContextLines(facts.redirector),
 		...verificationLines(facts.verification),
 		"",
 		"Under RAA §3.18.1 the registrar must take reasonable and prompt steps to investigate and respond appropriately, and under §3.18.2, with actionable evidence of DNS Abuse, promptly take appropriate mitigation action. We ask ICANN to look into whether that happened here.",

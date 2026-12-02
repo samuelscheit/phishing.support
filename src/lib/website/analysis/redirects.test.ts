@@ -396,9 +396,9 @@ describe("one report per site across cases", () => {
 			owner: "joined-case-test",
 			investigateJoinedCase: (params) => runJoinedCaseInvestigation(params, {
 				enrich: async (backend) => backend,
-				reportRedirector: async ({ reportId, submissionId, pageUrl }) => {
+				reportRedirectors: async ({ reportId, submissionId, pageUrl }) => {
 					redirectors.push({ reportId, submissionId, pageUrl });
-					return { kind: "skipped", url: lure(2), reason: "test" };
+					return [{ kind: "skipped", role: "redirector", url: lure(2), reason: "test" }];
 				},
 			}),
 		});
@@ -413,7 +413,7 @@ describe("one report per site across cases", () => {
 		expect((await AbuseRepository.getReportInput(drops[0]!.id))!.evidenceArtifacts.map(({ name }) => name)).toContain("exfiltration-evidence.json");
 		const after = (await SubmissionsEntity.get(second))!.data;
 		expect(after.kind === "website" && after.website.investigation).toMatchObject({ status: "completed", backendCount: 1 });
-		expect((await AbuseRepository.listEvents(report.id)).filter(({ eventType }) => eventType === "redirector.skipped").map(({ data }) => data)).toEqual([{ submissionId: second.toString(), url: lure(2), reason: "test" }]);
+		expect((await AbuseRepository.listEvents(report.id)).filter(({ eventType }) => eventType === "redirector.skipped").map(({ data }) => data)).toEqual([{ submissionId: second.toString(), role: "redirector", url: lure(2), reason: "test" }]);
 		// The owning report was never held or released again.
 		expect((await AbuseRepository.getReport(report.id))!.status).toBe(report.status);
 
