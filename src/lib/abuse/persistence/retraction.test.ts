@@ -1,8 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { NextRequest } from "next/server";
 
 import { GET, POST } from "@/app/api/operator/retracted-site-groups/route";
-import { POST as reportViaApi } from "@/app/api/abuse/reports/route";
 import { confirmedCase } from "@/lib/campaign/test_sites";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
 import { useTemporaryDatabase } from "@/lib/db/test_helpers";
@@ -45,10 +43,6 @@ describe("a site group an operator found legitimate", () => {
 		// Another host of the domain, from another case's derived report, and from no case at all.
 		await expect(report("https://www.dialogpay-test.net/pay", 999n)).rejects.toBeInstanceOf(RetractedSiteError);
 		await expect(report("https://cdn.dialogpay-test.net/app.js")).rejects.toThrow("dialogpay-test.net was found legitimate when case 101 was retracted as a false positive");
-		// The public API answers with the reason, not a server error.
-		const api = await reportViaApi(new NextRequest("http://localhost/api/abuse/reports", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ targets: ["dialogpay-test.net"], allegationCategory: "phishing", description: "Phishing." }) }));
-		expect(api.status).toBe(400);
-		expect(((await api.json()) as { error: string }).error).toContain("was found legitimate");
 		// Another domain is reported as before.
 		expect((await report("https://dialog-pay-test.org/")).created).toBeTrue();
 		// A caller reporting several things leaves this one out and goes on; any other failure still fails it.

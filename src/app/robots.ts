@@ -6,8 +6,8 @@ export default function robots(): MetadataRoute.Robots {
 		rules: {
 			userAgent: "*",
 			allow: "/",
-			// The API answers machines, and an abuse report's tracking page is private to whoever holds its link.
-			disallow: ["/api/", "/abuse-reporting/"],
+			// The API answers machines.
+			disallow: ["/api/"],
 		},
 		sitemap: absoluteUrl("/sitemap.xml"),
 		host: SITE_URL,

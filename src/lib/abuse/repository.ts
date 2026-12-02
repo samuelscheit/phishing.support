@@ -85,7 +85,6 @@ import {
 	replaceStartingDraft,
 	requeueNeverSentProviderRuns,
 } from "./persistence/provider_runs";
-import { getPublicStatus } from "./persistence/public_status";
 import {
 	createReport,
 	dismissMalwareProofReport,
@@ -98,7 +97,6 @@ import {
 	listReportsForSubmission,
 	listJoinedReportsForSubmission,
 	listJoinedCases,
-	getReportByTrackingToken,
 	getReportInput,
 	getRoute,
 	getTarget,
@@ -128,7 +126,6 @@ export const AbuseRepository = {
 	listReportsAwaitingMalwareProof,
 	releaseInvestigatedReport,
 	getReport,
-	getReportByTrackingToken,
 	getReportForSubmission,
 	listReportsForSubmission,
 	listJoinedReportsForSubmission,
@@ -221,7 +218,6 @@ export const AbuseRepository = {
 	getEvent,
 	appendEvent,
 	recomputeReportStatus,
-	getPublicStatus,
 	saveApprovalDraft,
 	approveDraftedRoute,
 	listRoutesAwaitingApproval,

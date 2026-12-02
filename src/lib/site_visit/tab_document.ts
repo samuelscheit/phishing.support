@@ -1,6 +1,7 @@
 import type { Page } from "rebrowser-puppeteer-core";
 
 import { targetIdOf } from "../browser/visitor_tabs";
+import { isOwnServiceUrl } from "../network/service_identity";
 import { errorText } from "../util/error_text";
 
 /** A tab's document: its address, and the web origin it runs in (`self.origin`; "null" when opaque). */
@@ -61,9 +62,12 @@ export function unvisitableDocument({ url, origin }: TabDocument): string | unde
 	if (address.username || address.password) return "an address with credentials";
 	if (address.protocol === "file:") return "a local file";
 	if (address.protocol === "chrome-error:") return "Chromium's error page (its navigation failed)";
-	if (/^https?:$/.test(address.protocol)) return undefined;
+	if (/^https?:$/.test(address.protocol)) {
+		return isOwnServiceUrl(url) || isOwnServiceUrl(origin) ? "Phishing Support's own site" : undefined;
+	}
 	if (address.protocol === "about:" || address.protocol === "blob:") {
-		return webOrigin(origin) ? undefined : `an opaque ${address.protocol === "about:" ? `about:${address.pathname}` : "blob:"} document`;
+		if (!webOrigin(origin)) return `an opaque ${address.protocol === "about:" ? `about:${address.pathname}` : "blob:"} document`;
+		return isOwnServiceUrl(url) || isOwnServiceUrl(origin) ? "Phishing Support's own site" : undefined;
 	}
 	return address.protocol === "data:" ? "an opaque data: document" : `a ${address.protocol} document`;
 }

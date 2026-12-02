@@ -23,7 +23,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 /**
  * One report with every provider route and the whole correspondence. A
  * report made from a website or email submission lives on that case's page;
- * this page shows the others, such as reports made through the API.
+ * this page shows standalone historical and campaign reports.
  */
 export default async function ReportPage({ params }: Props) {
 	const { id } = await params;

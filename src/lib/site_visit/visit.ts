@@ -1,10 +1,12 @@
 import type { Browser, Page, Protocol } from "rebrowser-puppeteer-core";
 
 import type { ClipboardRecorder, ClipboardWrite } from "../browser/clipboard";
+import { sendBeforeRun } from "../browser/cdp";
 import { shownFrames } from "../browser/shown_frames";
 import type { TaskSteering } from "../browser/task/agent";
 import { matchedCanaries } from "../exfiltration/analysis";
 import { VisitorTabs, type TabSetup, type VisitorTab } from "../browser/visitor_tabs";
+import { isOwnServiceUrl, ownServiceBlockedUrlPatterns } from "../network/service_identity";
 import { errorText } from "../util/error_text";
 import { ExfiltrationNetworkRecorder } from "../exfiltration/recorder";
 import type { CapturedNetworkRequest, ExfiltrationCanaries } from "../exfiltration/types";
@@ -217,9 +219,20 @@ export async function startSiteRecording(params: SiteRecordingParams): Promise<S
 		for (const tab of tabs?.tabs() ?? []) await tab.session.send("Fetch.disable").catch(() => undefined);
 		await tabs?.stop();
 	})();
+	const blockOwnService: TabSetup = async (tab) => {
+		const urls = ownServiceBlockedUrlPatterns();
+		if (!tab.opener) {
+			await tab.session.send("Network.enable").catch(() => undefined);
+			await tab.session.send("Network.setBlockedURLs", { urls }).catch(() => undefined);
+			return;
+		}
+		sendBeforeRun(tab.session, "Network.setBlockedURLs", { urls });
+	};
 	try {
 		await network.start(browser, { userAgentOverride: params.userAgentOverride });
 		tabs = await VisitorTabs.start(browser, page, [
+			// Never let a visited site redirect, frame, open a tab, or submit a request to Phishing Support itself.
+			blockOwnService,
 			// The visitor's tab's own session keeps its identity; a tab the site opens is given it by `tabSetup`.
 			(tab) => (tab.opener ? undefined : tab.session.send("Emulation.setUserAgentOverride", params.userAgentOverride)),
 			// Every file any tab downloads.
@@ -298,6 +311,10 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 			const tab = visitorTabs.active();
 			const state = tab.page ? await pageState(tab.page) : undefined;
 			if (!state) return false;
+			if (isOwnServiceUrl(state.url)) {
+				walkAbort.abort();
+				return false;
+			}
 			if (showsSame(state, recorded)) {
 				pending = undefined;
 				// Values typed into the page the agent acts on next, unlike the page held before.

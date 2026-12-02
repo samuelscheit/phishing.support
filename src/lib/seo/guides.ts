@@ -17,11 +17,6 @@ export const GUIDES = [
 		label: "Check a suspicious link",
 		description: "How to tell whether a link is a phishing site, the signs to look for, and how to check one safely without opening it yourself.",
 	},
-	{
-		slug: "report-ip-abuse",
-		label: "Report IP address or domain abuse",
-		description: "Find the abuse contact behind an IP address or domain and report spam, attacks, or phishing to the network provider and registrar that can stop it.",
-	},
 ] as const;
 
 export type GuideSlug = (typeof GUIDES)[number]["slug"];

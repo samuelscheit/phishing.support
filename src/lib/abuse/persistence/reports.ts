@@ -3,6 +3,7 @@ import { and, asc, eq, exists, inArray, isNotNull, isNull, like, or } from "driz
 import { getDb, type DbExecutor, type Transaction } from "../../db";
 import { submissions } from "../../db/schema";
 import { siteGroupOf } from "../../network/registered_domain";
+import { isOwnServiceHost, isOwnServiceUrl } from "../../network/service_identity";
 import { generateId } from "../../db/ids";
 import type { ReporterMetadata } from "../../http/reporter_headers";
 import type { ValidatedAbuseReportRequest } from "../contracts";
@@ -210,25 +211,6 @@ export function openReportsOfGroups(tx: DbExecutor, groups: readonly string[], a
 }
 
 /**
- * Whether an open report refuses a new public report of its site group: one
- * our checks can find taken down (it names a URL; else a site that came back
- * stays refused for the whole window), and, when it waits for the operator
- * (`needs_human`), one that reached a provider (else no provider was told
- * yet, and the new report may be the one that tells it).
- */
-function refuses(report: OpenTargetReport): boolean {
-	return report.checkable && (report.status !== "needs_human" || report.reached);
-}
-
-/** A report without a case named targets open reports name already: it is refused, naming those reports. */
-export class OpenReportExistsError extends AbuseInputError {
-	constructor(readonly existing: ReadonlyArray<Pick<OpenTargetReport, "target" | "reportId" | "submissionId">>) {
-		super(`${existing.map((report) => report.target).join(", ")} ${existing.length === 1 ? "is" : "are"} already under an open report.`, 409);
-		this.name = "OpenReportExistsError";
-	}
-}
-
-/**
  * The report that stands for a site group, which a host of the group is
  * collected into instead of visited: the oldest open one a later case may
  * join, else the newest one our checks found taken down (the registrar or
@@ -288,13 +270,6 @@ export async function createReport(params: {
 	 * operator's approval instead of resolved, so no first job is queued.
 	 */
 	campaignId?: bigint;
-	/**
-	 * A report of the public API: refused (`OpenReportExistsError`) when an
-	 * open report names one of its targets already, as it would mail the same
-	 * providers a second time and run a second escalation ladder beside the
-	 * first. Its own idempotent retry is answered before.
-	 */
-	refuseOpenTargets?: boolean;
 }): Promise<CreatedAbuseReport> {
 	// Every kind of report (a case's site, its payload host, data drop or redirector, an email's sender, the public API)
 	// passes here: a site group an operator found legitimate is reported by none of them (RetractedSiteError).
@@ -308,6 +283,21 @@ export async function createReport(params: {
 
 	return db.transaction(
 		(tx) => {
+			// Defense in depth: never persist a report targeting Phishing Support's own domain, email domain, or URLs.
+			for (const target of request.targets) {
+				if ((target.targetType === "domain" || target.targetType === "ip") && isOwnServiceHost(target.normalizedTarget)) {
+					throw new AbuseInputError(`Target ${target.normalizedTarget} belongs to Phishing Support and cannot be reported.`);
+				}
+				if (target.targetType === "email" && target.normalizedTarget.includes("@")) {
+					const mailboxDomain = target.normalizedTarget.slice(target.normalizedTarget.lastIndexOf("@") + 1);
+					if (isOwnServiceHost(mailboxDomain)) {
+						throw new AbuseInputError(`Target ${target.normalizedTarget} belongs to Phishing Support and cannot be reported.`);
+					}
+				}
+				if (target.observedUrls.some((url) => isOwnServiceUrl(url))) {
+					throw new AbuseInputError(`Target ${target.normalizedTarget} includes a Phishing Support URL and cannot be reported.`);
+				}
+			}
 			// Any site or address it names: an email report names the message first and its sender's address after it.
 			for (const target of request.targets) {
 				const siteGroup = targetSiteGroup(target);
@@ -335,16 +325,6 @@ export async function createReport(params: {
 					}
 					return { reportId: existing.id, trackingToken, created: false };
 				}
-			}
-			if (params.refuseOpenTargets) {
-				const groups = new Map(request.targets.flatMap((target) => {
-					const group = targetDedupeGroup(target);
-					return group ? [[group, target.normalizedTarget] as const] : [];
-				}));
-				const open = openReportsOfGroups(tx, [...groups.keys()], now()).filter(refuses);
-				// The oldest open report of each group stands for it; the refusal names the target the request gave.
-				const oldest = open.filter((report, index) => open.findIndex((other) => other.group === report.group) === index);
-				if (oldest.length) throw new OpenReportExistsError(oldest.map((report) => ({ ...report, target: groups.get(report.group)! })));
 			}
 
 			const reportId = generateId();
@@ -408,7 +388,7 @@ export async function createReport(params: {
 					kind: "user_evidence_original",
 					mimeType: evidence.mimeType,
 					buffer: evidence.buffer,
-					metadata: { source: params.submissionId === undefined ? "public_api" : "submission", decodedMimeType: evidence.mimeType },
+					metadata: { source: params.campaignId !== undefined ? "campaign" : "submission", decodedMimeType: evidence.mimeType },
 				});
 			}
 
@@ -698,11 +678,6 @@ export async function getReport(reportId: bigint): Promise<AbuseReport | undefin
 	return db.select().from(abuseReports).where(eq(abuseReports.id, reportId)).get();
 }
 
-async function getReportByTrackingTokenHash(trackingTokenHash: string): Promise<AbuseReport | undefined> {
-	const db = await getDb();
-	return db.select().from(abuseReports).where(eq(abuseReports.trackingTokenHash, trackingTokenHash)).get();
-}
-
 /**
  * The first report a case owns: an email case's only one, a website case's
  * first confirmed site's or funnel business's. A case may own several (one
@@ -738,10 +713,6 @@ export async function listJoinedCases(reportId: bigint): Promise<bigint[]> {
 		.orderBy(asc(abuseReportCases.createdAt))
 		.all()
 		.map(({ submissionId }) => submissionId);
-}
-
-export async function getReportByTrackingToken(token: string): Promise<AbuseReport | undefined> {
-	return getReportByTrackingTokenHash(hashTrackingToken(token));
 }
 
 export async function listTargets(reportId: bigint) {

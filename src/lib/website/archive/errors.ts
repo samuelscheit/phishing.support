@@ -38,12 +38,25 @@ export class WebsiteHostOfflineError extends Error {
 }
 
 /**
+ * The target URL cannot be visited (for example, Phishing Support's own site).
+ * Neither another egress route nor a retry changes it.
+ */
+export class WebsiteTargetRefusedError extends Error {
+	readonly retryable = false as const;
+
+	constructor(readonly url: string, message: string) {
+		super(message);
+		this.name = "WebsiteTargetRefusedError";
+	}
+}
+
+/**
  * Whether a capture failure came from the browser service rather than the
  * site. A verdict about the site and a cancelled capture never are.
  */
 export function isBrowserInfrastructureFailure(error: unknown): boolean {
 	// A missing browser (`BrowserUnavailableError`) belongs to the worker's outage pause, not a local capture retry loop.
-	if (error instanceof WebsiteUnreachableError || error instanceof WebsiteCaptureFailedError || error instanceof WebsiteHostOfflineError || isBrowserUnavailable(error) || isAbortError(error)) return false;
+	if (error instanceof WebsiteUnreachableError || error instanceof WebsiteCaptureFailedError || error instanceof WebsiteHostOfflineError || error instanceof WebsiteTargetRefusedError || isBrowserUnavailable(error) || isAbortError(error)) return false;
 	return error instanceof BrowserInfrastructureError || BROWSER_INFRASTRUCTURE_FAILURE.test(errorText(error));
 }
 

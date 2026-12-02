@@ -3,7 +3,7 @@ import { confirmHostNxdomain, isTunnelConnectionFailure } from "../../network/de
 import { errorText } from "../../util/error_text";
 import { withBrowserBackoff } from "../analysis/failure";
 import { scriptDestinationSite, WEBSITE_CAPTURE_EGRESS } from "./cloaking";
-import { WebsiteCaptureFailedError, WebsiteHostOfflineError, WebsiteUnreachableError } from "./errors";
+import { WebsiteCaptureFailedError, WebsiteHostOfflineError, WebsiteTargetRefusedError, WebsiteUnreachableError } from "./errors";
 import { openLivePage, type LivePage } from "./live_page";
 import type { SiteVisit, SiteVisitDependencies, SiteVisitOptions } from "./types";
 
@@ -99,6 +99,7 @@ async function openReachable(options: SiteVisitOptions, dependencies: SiteVisitD
  */
 function unreachableReason(error: unknown, egress: FabricEgress, fallback: boolean): WebsiteUnreachableError | undefined {
 	if (error instanceof WebsiteUnreachableError) return error;
+	if (error instanceof WebsiteTargetRefusedError) return undefined;
 	return fallback && egress === "residential" ? new WebsiteUnreachableError(egress, errorText(error)) : undefined;
 }
 

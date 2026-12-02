@@ -13,7 +13,9 @@ import { claimNextJob } from "../abuse/persistence/jobs";
 import { jobs } from "../abuse/schema";
 import { getDb } from "../db";
 import { eq } from "drizzle-orm";
-import { createWebsiteSubmission, SubmissionRetryError, retryWebsiteAnalysis, websiteSubmissionUrl } from "./website";
+import { createWebsiteSubmission, SubmissionRetryError, WebsiteSubmissionInputError, retryWebsiteAnalysis, websiteSubmissionUrl } from "./website";
+import { NextRequest } from "next/server";
+import { POST as submitWebsiteRoute } from "@/app/api/submissions/website/route";
 
 useTemporaryDatabase();
 
@@ -330,6 +332,37 @@ describe("createWebsiteSubmission", () => {
 	test("ordinary page addresses are kept as submitted", () => {
 		expect(websiteSubmissionUrl(" https://kit.example/c2222120?x=1 ")).toBe("https://kit.example/c2222120?x=1");
 		expect(websiteSubmissionUrl("http://85.215.226.225/Netflix/Home/login.php")).toBe("http://85.215.226.225/Netflix/Home/login.php");
-		expect(() => websiteSubmissionUrl("not a url")).toThrow();
+		expect(() => websiteSubmissionUrl("not a url")).toThrow(WebsiteSubmissionInputError);
+		expect(() => websiteSubmissionUrl("file:///etc/passwd")).toThrow(WebsiteSubmissionInputError);
+	});
+
+	test("refuses Phishing Support's own domain on create, API submit, and retry of historical cases", async () => {
+		for (const url of [
+			"https://phishing.support/",
+			"https://phishing.support/abuse-reporting",
+			"https://mail.phishing.support/login",
+			"blob:https://phishing.support/1234-5678",
+		]) {
+			expect(() => websiteSubmissionUrl(url), url).toThrow(WebsiteSubmissionInputError);
+			await expect(createWebsiteSubmission({ url }), url).rejects.toThrow("own domain cannot be submitted");
+		}
+		expect(await queuedVisits()).toEqual([]);
+
+		const response = await submitWebsiteRoute(new NextRequest("http://test.local/api/submissions/website", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ url: "https://phishing.support/abuse-reporting" }),
+		}));
+		expect(response.status).toBe(400);
+		expect(await response.json()).toEqual({ error: "Phishing Support's own domain cannot be submitted for analysis." });
+
+		const historicalId = await SubmissionsEntity.create({
+			id: 99n,
+			kind: "website",
+			data: { kind: "website", website: { url: "https://phishing.support/abuse-reporting" } },
+			dedupeKey: "website-historical-self",
+			status: "invalid",
+		});
+		await expect(retryWebsiteAnalysis(historicalId)).rejects.toThrow(SubmissionRetryError);
 	});
 });

@@ -38,6 +38,15 @@ describe("a tab's document the agent may act on", () => {
 		expect(unvisitableDocument({ url: "about:blank", origin: "ftp://phish.example" })).toBe("an opaque about:blank document");
 	});
 
+	test("is never Phishing Support's own site or a browser-made document on its origin", () => {
+		expect(unvisitableDocument({ url: "https://phishing.support/abuse-reporting", origin: "https://phishing.support" })).toBe("Phishing Support's own site");
+		expect(unvisitableDocument({ url: "https://sub.phishing.support/path", origin: "null" })).toBe("Phishing Support's own site");
+		expect(unvisitableDocument({ url: "blob:https://phishing.support/2f1d", origin: "https://phishing.support" })).toBe("Phishing Support's own site");
+		expect(unvisitableDocument({ url: "about:blank", origin: "https://phishing.support" })).toBe("Phishing Support's own site");
+		expect(documentSite({ url: "https://phishing.support/", origin: "https://phishing.support" })).toBeUndefined();
+		expect(documentAddress({ url: "https://phishing.support/abuse-reporting", origin: "https://phishing.support" }, "https://phish.example/")).toBeUndefined();
+	});
+
 	test("belongs to the site of its address when the site served it, else to its origin", () => {
 		expect(documentSite({ url: "https://phish.example/a", origin: "null" })).toBe("https://phish.example");
 		expect(documentSite({ url: "about:blank", origin: "https://phish.example" })).toBe("https://phish.example");

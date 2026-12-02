@@ -1,6 +1,7 @@
 import type { CDPSession, Page } from "rebrowser-puppeteer-core";
 
 import { sendBeforeRun } from "../../browser/cdp";
+import { isOwnServiceUrl } from "../../network/service_identity";
 import { sleep } from "../../util/sleep";
 import { passDocument, type DocumentAnswer, type PausedDocument } from "./document_bodies";
 import { takeHeldBody } from "./held_body";
@@ -116,6 +117,10 @@ export function interceptDownloads<Tab extends DownloadTab>(userAgent: string, t
 		const cdp = tab.session;
 		let showedPage = false;
 		cdp.on("Fetch.requestPaused", (paused: PausedDocument) => track((async () => {
+			if (isOwnServiceUrl(paused.request.url)) {
+				await cdp.send("Fetch.failRequest", { requestId: paused.requestId, errorReason: "BlockedByClient" }).catch(() => undefined);
+				return;
+			}
 			if (!isDownloadResponse(paused) || full()) {
 				if (paused.frameId === tab.targetId && !showedPage) {
 					showedPage = true;

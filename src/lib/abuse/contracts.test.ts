@@ -174,4 +174,25 @@ describe("public abuse-report input contract", () => {
 
 		await expect(validateAbuseReportRequest({ ...baseRequest, evidence })).rejects.toThrow("Evidence exceeds the 20 MB report limit");
 	});
+
+	test("rejects Phishing Support's own domains and synthetic site-visit canary reporters, while allowing phishing.support as legalBrandUrl", async () => {
+		for (const target of ["phishing.support", "PHISHING.SUPPORT.", "mail.phishing.support", "sub.phishing.support"]) {
+			expect(() => normalizeAbuseTarget(target), target).toThrow(AbuseInputError);
+			await expect(validateAbuseReportRequest({ ...baseRequest, targets: [target] })).rejects.toThrow("belongs to Phishing Support");
+		}
+		await expect(validateAbuseReportRequest({
+			...baseRequest,
+			reporterContactEmail: "probe.79d37b0a5af26e98@probe-canary.invalid",
+		})).rejects.toThrow("Synthetic probe email");
+		await expect(validateAbuseReportRequest({
+			...baseRequest,
+			reporterName: "Phishing Support psprobe_79d37b0a5af26e98",
+		})).rejects.toThrow("Synthetic probe markers");
+		const impersonatedSelf = await validateAbuseReportRequest({
+			...baseRequest,
+			targets: ["fake-phishing-support.com"],
+			legalBrandUrl: "https://phishing.support/",
+		});
+		expect(impersonatedSelf.legalBrandUrl).toBe("https://phishing.support/");
+	});
 });

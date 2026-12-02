@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getReporterMetadata } from "@/lib/http/reporter_metadata";
-import { createWebsiteSubmission } from "@/lib/submissions/website";
+import { createWebsiteSubmission, WebsiteSubmissionInputError } from "@/lib/submissions/website";
 import { parseReporterInstructions } from "@/lib/submissions/instructions";
 
 export const runtime = "nodejs";
@@ -39,6 +39,9 @@ export async function POST(req: NextRequest) {
 		// The id is the case's live stream: its events start when the visit queue reaches it.
 		return NextResponse.json({ stream_id: submission.id.toString(), status: submission.status });
 	} catch (err) {
+		if (err instanceof WebsiteSubmissionInputError) {
+			return NextResponse.json({ error: err.message }, { status: err.status });
+		}
 		console.error("Submission error:", err);
 		return NextResponse.json({ error: "Internal Server Error" }, { status: 500 });
 	}

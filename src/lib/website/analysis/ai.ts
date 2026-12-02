@@ -32,6 +32,7 @@ import { firstWalkBrowser, ROTATION_EGRESS, sampleRotation, samplesRotation, typ
 import type { FunnelChain } from "../../abuse/funnel/chain";
 import type { DeceptiveFunnelFinding } from "../../abuse/funnel/classification";
 import { cloakedDestinationInfo, cloakingSuspectedInfo, harmlessScriptedDestination } from "../archive/cloaking";
+import { WebsiteTargetRefusedError } from "../archive/errors";
 import { BROWSER_BACKOFF_MS, failWebsiteAnalysis, recordWebsiteAnalysisFailure } from "./failure";
 import type { WebsiteAnalysisDependencies, WebsiteCapture } from "./analysis_types";
 import type { ReporterInstructions } from "../../submissions/instructions";
@@ -300,6 +301,11 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			console.warn(`Website analysis ${submissionId.toString()} waits for a browser: ${errorText(error)}`);
 			await SubmissionsEntity.update(submissionId, { status: "queued", info: "Waiting for the browser service." });
 			throw error;
+		}
+		if (error instanceof WebsiteTargetRefusedError) {
+			await SubmissionsEntity.update(submissionId, { status: "invalid", info: error.message });
+			await emitStep(submissionId, "completed", 100);
+			return submissionId;
 		}
 		console.error("Website analysis failed:", error);
 		// Keep WHOIS/RDAP evidence even when the visit fails (offline NXDOMAIN hosts especially need registrar info).

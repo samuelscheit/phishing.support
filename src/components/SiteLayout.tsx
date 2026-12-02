@@ -28,11 +28,6 @@ export function SiteFooter() {
 							</li>
 						))}
 						<li>
-							<Link href="/abuse-reporting" className="text-muted-foreground hover:text-primary hover:underline">
-								Abuse reporting
-							</Link>
-						</li>
-						<li>
 							<Link href="/providers" className="text-muted-foreground hover:text-primary hover:underline">
 								Provider statistics
 							</Link>

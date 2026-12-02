@@ -1,3 +1,6 @@
+import { isIP } from "node:net";
+import { domainToASCII } from "node:url";
+
 /**
  * The identity every provider sees for a report this service files: Netcraft,
  * Cloudflare, Tencent, and abuse mailboxes. A public submitter is only named
@@ -10,6 +13,60 @@ export const serviceIdentity = {
 	countryCode: "DE",
 	countryName: "Germany",
 } as const;
+
+function canonicalServiceDomain(value: string | undefined): string | undefined {
+	if (!value) return undefined;
+	const trimmed = value.trim().replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "");
+	if (!trimmed || /[\u0000-\u001f\u007f\s/@:\\]/.test(trimmed) || isIP(trimmed)) return undefined;
+	const ascii = domainToASCII(trimmed).toLowerCase();
+	return ascii && ascii.includes(".") ? ascii : undefined;
+}
+
+function urlHost(value: string | undefined): string | undefined {
+	if (!value || !URL.canParse(value)) return undefined;
+	const parsed = new URL(value);
+	if (parsed.protocol === "blob:") return urlHost(parsed.pathname);
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+	return parsed.hostname;
+}
+
+/**
+ * Domains owned by this service: its canonical site, its mailbox domain, and
+ * any deployment-configured `NEXT_PUBLIC_SITE_URL` or `REPLY_DOMAIN`. Neither
+ * website visits nor abuse reports may ever target them or their subdomains.
+ */
+export function ownServiceDomains(env: Readonly<Record<string, string | undefined>> = process.env): string[] {
+	const candidates = [
+		urlHost(serviceIdentity.url),
+		serviceIdentity.mailbox.slice(serviceIdentity.mailbox.lastIndexOf("@") + 1),
+		urlHost(env.NEXT_PUBLIC_SITE_URL),
+		env.REPLY_DOMAIN,
+	];
+	return [...new Set(candidates.map(canonicalServiceDomain).filter((domain): domain is string => Boolean(domain)))];
+}
+
+/** Whether `host` is one of this service's own domains or a subdomain of one. */
+export function isOwnServiceHost(host: string, env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+	const normalized = canonicalServiceDomain(host);
+	if (!normalized) return false;
+	return ownServiceDomains(env).some((domain) => normalized === domain || normalized.endsWith(`.${domain}`));
+}
+
+/** Whether `value` is an http(s) or `blob:` URL pointing at this service's own domain or a subdomain. */
+export function isOwnServiceUrl(value: string, env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+	const host = urlHost(value.trim());
+	return host ? isOwnServiceHost(host, env) : false;
+}
+
+/** CDP `Network.setBlockedURLs` wildcard patterns covering every own-service domain, subdomain, and port. */
+export function ownServiceBlockedUrlPatterns(env: Readonly<Record<string, string | undefined>> = process.env): string[] {
+	return ownServiceDomains(env).flatMap((domain) => [
+		`*://${domain}/*`,
+		`*://${domain}:*/*`,
+		`*://*.${domain}/*`,
+		`*://*.${domain}:*/*`,
+	]);
+}
 
 /**
  * The User-Agent of a desktop browser, for requests a provider's own web page

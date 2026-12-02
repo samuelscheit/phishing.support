@@ -1,6 +1,7 @@
 import { ArtifactsEntity } from "@/lib/db/entities/artifacts";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
 import { generateId } from "@/lib/db/ids";
+import { isOwnServiceUrl } from "@/lib/network/service_identity";
 import type { AnalyzeWebsiteOptions } from "@/lib/website/analysis/ai";
 import type { ReporterMetadata } from "@/lib/http/reporter_headers";
 import { websiteSite } from "@/lib/website/info/site";
@@ -12,6 +13,17 @@ import { claimRetry, getRetryableSubmission, SubmissionRetryError } from "./retr
 import type { ReporterInstructions } from "./instructions";
 
 export { SubmissionRetryError } from "./retry";
+
+/** A user-visible website submission input failure that routes can return as a 4xx response. */
+export class WebsiteSubmissionInputError extends Error {
+	constructor(
+		message: string,
+		public readonly status: 400 = 400,
+	) {
+		super(message);
+		this.name = "WebsiteSubmissionInputError";
+	}
+}
 
 export type WebsiteSubmissionOptions = ReporterMetadata
 	& Pick<AnalyzeWebsiteOptions, "url" | "instructions" | "mhtmlSnapshot">
@@ -39,9 +51,33 @@ export type WebsiteSubmissionOptions = ReporterMetadata
  * that served it.
  */
 export function websiteSubmissionUrl(url: string): string {
-	const parsed = new URL(url.trim());
-	if (parsed.protocol === "blob:") return new URL(parsed.pathname).origin + "/";
-	return parsed.toString();
+	let parsed: URL;
+	try {
+		parsed = new URL(url.trim());
+	} catch {
+		throw new WebsiteSubmissionInputError("Enter a valid http(s) website URL.");
+	}
+	let resolved: string;
+	if (parsed.protocol === "blob:") {
+		let inner: URL;
+		try {
+			inner = new URL(parsed.pathname);
+		} catch {
+			throw new WebsiteSubmissionInputError("Enter a valid http(s) website URL.");
+		}
+		if (inner.protocol !== "http:" && inner.protocol !== "https:") {
+			throw new WebsiteSubmissionInputError("Enter a valid http(s) website URL.");
+		}
+		resolved = inner.origin + "/";
+	} else if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+		resolved = parsed.toString();
+	} else {
+		throw new WebsiteSubmissionInputError("Enter a valid http(s) website URL.");
+	}
+	if (isOwnServiceUrl(resolved)) {
+		throw new WebsiteSubmissionInputError("Phishing Support's own domain cannot be submitted for analysis.");
+	}
+	return resolved;
 }
 
 /**
@@ -116,6 +152,7 @@ export async function retryWebsiteAnalysis(
 	const { submission } = await getRetryableSubmission(submissionId, "website");
 	const websiteData = submission.data.kind === "website" ? submission.data.website : undefined;
 	if (!websiteData?.url) throw new SubmissionRetryError("The original website URL is unavailable.");
+	if (isOwnServiceUrl(websiteData.url)) throw new SubmissionRetryError("Phishing Support's own domain cannot be analyzed.");
 
 	await claimRetry(submission, "manual", { to: "queued" });
 	// A collected host leaves its group's report: what its own visit finds is reported on its own.
