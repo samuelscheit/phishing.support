@@ -96,4 +96,63 @@ describe("saveVisitEvidence", () => {
 		expect(protocolText).not.toContain("egress_tor@1");
 		expect(recordJson.environment.egress).toBe("Browser Fabric egress policy egress_residential@1");
 	});
+
+	test("records the pinned exit country for country-pinned Tor visits", async () => {
+		setFabricEnv();
+		const submissionId = 9002n;
+		const url = "https://lure.example/";
+		await SubmissionsEntity.create({
+			id: submissionId,
+			kind: "website",
+			data: { kind: "website", website: { url } },
+			dedupeKey: "website-evidence-egress-tor-pl",
+			status: "running",
+			source: url,
+		});
+		const canaries = createExfiltrationCanaries();
+		await saveVisitEvidence({
+			submissionId,
+			route: 1,
+			url,
+			egress: "phishing",
+			egressCountry: "PL",
+			recording: {
+				startedAt: new Date("2026-12-02T17:45:00Z"),
+				steps: [],
+				requests: [],
+				downloads: [],
+				downloadFailures: [],
+				clipboardWrites: [],
+				agent: { outcome: "completed", actions: [] },
+			},
+			pages: [{
+				archive: {
+					requestedUrl: url,
+					url,
+					hostname: "lure.example",
+					navigationHops: [navigationHop(0, url, { contentCaptured: true })],
+					archivedAt: new Date("2026-12-02T17:45:00Z"),
+					mhtml: Buffer.from(""),
+					html: Buffer.from("<html></html>"),
+					text: Buffer.from(""),
+				},
+				shownFrom: new Date("2026-12-02T17:45:00Z"),
+				downloads: [],
+				dataSent: [],
+				clipboardWrites: [],
+			}],
+			canaries,
+			dependencies: { timestampEvidence: async () => undefined },
+		});
+
+		const artifacts = await ArtifactsEntity.listForSubmission(submissionId);
+		const protocol = artifacts.find((a) => a.name === "route2-visit-protocol.txt");
+		const record = artifacts.find((a) => a.name === "route2-visit-record.json");
+		expect(protocol).toBeDefined();
+		expect(record).toBeDefined();
+		const protocolText = (await ArtifactsEntity.get(protocol!.id))!.blob.toString("utf8");
+		const recordJson = JSON.parse((await ArtifactsEntity.get(record!.id))!.blob.toString("utf8"));
+		expect(protocolText).toContain("egress_tor@1 (exit country PL)");
+		expect(recordJson.environment.egress).toBe("Browser Fabric egress policy egress_tor@1 (exit country PL)");
+	});
 });

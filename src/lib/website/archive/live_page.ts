@@ -3,7 +3,7 @@ import { type HTTPResponse, type Page } from "rebrowser-puppeteer-core";
 import { getBrowser, getBrowserPage } from "../../browser";
 import { agentAddressOf } from "../../browser/browser";
 import { ClipboardRecorder } from "../../browser/clipboard";
-import { FABRIC_EGRESS_LABEL, type FabricEgress } from "../../browser/fabric";
+import { fabricEgressLabel, type FabricEgress } from "../../browser/fabric";
 import { presentIdentityToNewTab, presentIdentityToPage } from "../../browser/page";
 import { observedPuppeteerResponse, observeSessionResponses } from "../../browser/tab_traffic";
 import { targetIdOf, type TabSetup, type VisitorTab } from "../../browser/visitor_tabs";
@@ -60,11 +60,15 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 	if (isOwnServiceUrl(url)) {
 		throw new WebsiteTargetRefusedError(url, "Phishing Support's own site cannot be visited.");
 	}
-	const route = FABRIC_EGRESS_LABEL[egress];
+	const torCountry = egress === "phishing" ? options.egressCountry : undefined;
+	const route = fabricEgressLabel(egress, torCountry);
 	let close = async () => undefined as void;
 	try {
 		control?.setStatus(`Starting browser via ${route}…`);
-		const browser = await (dependencies.getBrowser ?? getBrowser)(egress, signal ? { signal } : {}).catch((error: unknown) => {
+		const browser = await (dependencies.getBrowser ?? getBrowser)(egress, {
+			...(signal ? { signal } : {}),
+			...(torCountry ? { egressCountry: torCountry } : {}),
+		}).catch((error: unknown) => {
 			signal?.throwIfAborted();
 			throw new BrowserInfrastructureError(`Browser service unavailable: ${errorText(error)}`, { cause: error });
 		});
@@ -248,6 +252,7 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 				...(chain.bodies.length ? { hopBodies: chain.bodies } : {}),
 				route,
 				egress,
+				...(torCountry ? { egressCountry: torCountry } : {}),
 				screenshotPng: screenshotBytes && shownAddress === capturedDocumentUrl ? Buffer.from(screenshotBytes) : undefined,
 				...(documentHtml ? { documentHtml } : {}),
 				kitResources: await tab.recording.kitResources(),

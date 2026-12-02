@@ -39,6 +39,18 @@ export type FabricEgress = "phishing" | "reporting" | "residential";
 /** How each egress appears to a visited site, for logs and evidence. */
 export const FABRIC_EGRESS_LABEL: Readonly<Record<FabricEgress, string>> = { phishing: "Tor exit", reporting: "server IP", residential: "residential exit" };
 
+/** Human-readable route label, naming the pinned Tor exit country when one was requested. */
+export function fabricEgressLabel(egress: FabricEgress, egressCountry?: string): string {
+	const code = egressCountry?.trim().toUpperCase();
+	return egress === "phishing" && code && /^[A-Z]{2}$/.test(code) ? `${FABRIC_EGRESS_LABEL[egress]} (${code})` : FABRIC_EGRESS_LABEL[egress];
+}
+
+/** ISO-3166 alpha-2 country of the operator's residential exit (default `DE`). */
+export function residentialExitCountry(environment: FabricEnvironment = process.env): string {
+	const raw = environment.FABRIC_RESIDENTIAL_COUNTRY?.trim().toUpperCase();
+	return raw && /^[A-Z]{2}$/.test(raw) ? raw : "DE";
+}
+
 /**
  * Defaults are Browser Fabric's built-ins, except the residential exit: Fabric
  * has no such built-in, so the deployment catalog must declare it (README,
@@ -62,6 +74,8 @@ const FABRIC_DEFAULTS = {
 export interface FabricSessionOptions {
 	leaseMode?: "writer" | "clone";
 	egress?: FabricEgress;
+	/** Optional ISO-3166 alpha-2 exit country code (e.g. `PL`) for Tor sessions (`egress: "phishing"`). */
+	egressCountry?: string;
 	/** Explicitly opt into a recorder plus one automation client. */
 	maxExternalConnections?: 1 | 2;
 	/**
@@ -332,9 +346,12 @@ export function buildFabricBrowserSessionCreatePayload(
 	idempotencyKey: string,
 	egress: FabricEgress = "phishing",
 	maxExternalConnections: 1 | 2 = 1,
+	egressCountry?: string,
 ): Record<string, unknown> {
 	if (!idempotencyKey || idempotencyKey.length > 255) throw new Error("Browser Fabric idempotency key is invalid");
 	assertFabricMetadata(metadata);
+	const country = egress === "phishing" && egressCountry ? egressCountry.trim().toUpperCase() : undefined;
+	if (country && !/^[A-Z]{2}$/.test(country)) throw new Error(`Browser Fabric egress country ${egressCountry} is invalid`);
 	return {
 		project: config.project,
 		idempotencyKey,
@@ -343,6 +360,7 @@ export function buildFabricBrowserSessionCreatePayload(
 		profileRef: config.profileRef,
 		leaseMode,
 		egressPolicyRef: config.egressPolicyRefs[egress],
+		...(country ? { egressCountry: country } : {}),
 		artifactPolicyRef: config.artifactPolicyRef,
 		maxExternalConnections,
 		ttlSeconds: config.ttlSeconds,
@@ -424,9 +442,9 @@ async function sessionAction(config: FabricBrowserConfig, sessionId: string, act
 async function acquireFabricSession(
 	config: FabricBrowserConfig,
 	metadata: Record<string, FabricScalar>,
-	{ leaseMode = "writer", egress = "phishing", maxExternalConnections = 1, idempotencyKey = `phishing-${crypto.randomUUID()}`, signal }: FabricSessionOptions,
+	{ leaseMode = "writer", egress = "phishing", egressCountry, maxExternalConnections = 1, idempotencyKey = `phishing-${crypto.randomUUID()}`, signal }: FabricSessionOptions,
 ): Promise<string> {
-	const body = buildFabricBrowserSessionCreatePayload(config, metadata, leaseMode, idempotencyKey, egress, maxExternalConnections);
+	const body = buildFabricBrowserSessionCreatePayload(config, metadata, leaseMode, idempotencyKey, egress, maxExternalConnections, egressCountry);
 	let created: Record<string, unknown> | undefined;
 	for (let attempt = 1; !created; attempt++) {
 		try {

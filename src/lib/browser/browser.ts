@@ -18,7 +18,7 @@ export function agentAddressOf(browser: Browser): string | undefined {
  * `signal` bounds the lease (see `FabricSessionOptions.signal`): its abort
  * rejects a pending lease with its own reason and cancels a held one.
  */
-export async function getBrowser(egress: FabricEgress = "phishing", options: { signal?: AbortSignal } = {}): Promise<Browser> {
+export async function getBrowser(egress: FabricEgress = "phishing", options: { signal?: AbortSignal; egressCountry?: string } = {}): Promise<Browser> {
 	// A clone of the reviewed Fabric profile provides a disposable volume while
 	// preserving the manager-owned browser fingerprint. The caller receives the
 	// worker's default context, never an app-created incognito context.

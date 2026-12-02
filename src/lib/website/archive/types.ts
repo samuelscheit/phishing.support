@@ -29,6 +29,8 @@ export type WebsiteArchiveResult = {
 	route?: string;
 	/** The Fabric egress of a live capture; `route` is how it reads. */
 	egress?: FabricEgress;
+	/** ISO-3166 alpha-2 Tor exit country code when the capture pinned Tor to a country. */
+	egressCountry?: string;
 	screenshotPng?: Buffer;
 	mhtml: Buffer;
 	html: Buffer;
@@ -93,6 +95,8 @@ export type SiteVisitOptions = {
 	 * visit a CAPTCHA or browser check blocked is repeated from another network.
 	 */
 	egress?: FabricEgress;
+	/** Optional ISO-3166 alpha-2 country code for Tor visits (`egress: "phishing"`), e.g. `PL`. */
+	egressCountry?: string;
 	/**
 	 * The live view of the visit, opened by the caller in `loading` mode: its
 	 * viewers watch every route's browser load the site, then the walk.

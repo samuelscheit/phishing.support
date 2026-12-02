@@ -1,4 +1,4 @@
-import { FABRIC_EGRESS_LABEL, type FabricEgress } from "../../browser/fabric";
+import { FABRIC_EGRESS_LABEL, fabricEgressLabel, type FabricEgress } from "../../browser/fabric";
 import { confirmHostNxdomain, isTunnelConnectionFailure } from "../../network/dead_dns";
 import { errorText } from "../../util/error_text";
 import { withBrowserBackoff } from "../analysis/failure";
@@ -58,7 +58,9 @@ async function openReachable(options: SiteVisitOptions, dependencies: SiteVisitD
 				unreachable = unreachableReason(error, egress, routes.length > 1);
 				// The failed route's last frame goes from the live view before its browser closes.
 				const short = errorText(unreachable?.reason ?? error).slice(0, SHORT_REASON_CHARS);
-				await control?.watchTab(undefined, `${capitalize(FABRIC_EGRESS_LABEL[egress])} failed (${short})${unreachable && next ? `, trying ${FABRIC_EGRESS_LABEL[next]}…` : "."}`);
+				const currentLabel = fabricEgressLabel(egress, egress === "phishing" ? options.egressCountry : undefined);
+				const nextLabel = next ? fabricEgressLabel(next, next === "phishing" ? options.egressCountry : undefined) : undefined;
+				await control?.watchTab(undefined, `${capitalize(currentLabel)} failed (${short})${unreachable && nextLabel ? `, trying ${nextLabel}…` : "."}`);
 			});
 		} catch (error) {
 			signal?.throwIfAborted();
@@ -70,7 +72,7 @@ async function openReachable(options: SiteVisitOptions, dependencies: SiteVisitD
 		const site = options.egress ? undefined : scriptDestinationSite(live.initial);
 		if (site) {
 			// One route alone cannot tell a decoy from the site's real destination: where it goes is the page.
-			const route = FABRIC_EGRESS_LABEL[egress];
+			const route = live.initial.route ?? FABRIC_EGRESS_LABEL[egress];
 			console.warn(`Visiting ${url} via ${route}: the page sent the visitor to ${site} by script`);
 			live.initial = {
 				...live.initial,
