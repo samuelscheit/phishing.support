@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { isDown, isUp, PERSISTENT_UNREACHABLE_CHECKS, PERSISTENT_UNREACHABLE_MS, persistentlyUnreachable, siteCheckLayer, takedownOf } from "./layer";
+import { isDown, isUp, PERSISTENT_UNREACHABLE_CHECKS, PERSISTENT_UNREACHABLE_MS, persistentlyUnreachable, siteCheckLayer, takedownOf, unreachableRecheckAt } from "./layer";
 import { siteCheckStates, type SiteCheck, type SiteCheckState } from "./schema";
 
 const HOUR = 60 * 60_000;
@@ -144,5 +144,26 @@ describe("takedownOf", () => {
 	test("a redirect is the site up", () => {
 		expect(takedownOf(checks([1, "redirected"], [6, "parked"]), reportedAt))
 			.toMatchObject({ downAt: at(6), lastOnlineAt: at(1), layer: "registrar", exactTime: true });
+	});
+});
+
+describe("unreachableRecheckAt", () => {
+	test("schedules follow-ups to reach 3 checks over 72 hours, and stops once confirmed or cleared", () => {
+		expect(unreachableRecheckAt([], reportedAt)).toBeUndefined();
+		expect(unreachableRecheckAt(checks([1, "online"]), reportedAt)).toBeUndefined();
+		expect(unreachableRecheckAt(checks([1, "domain_suspended"]), reportedAt)).toBeUndefined();
+		expect(unreachableRecheckAt(checks([1, "removed"]), reportedAt)).toBeUndefined();
+		// First unreachable check at day 7: splits 72 h into two 36 h steps.
+		expect(unreachableRecheckAt(checks([168, "unreachable"]), reportedAt)).toEqual(at(168 + 36));
+		// Second unreachable check at +36 h: schedules the third right at +72 h.
+		expect(unreachableRecheckAt(checks([168, "unreachable"], [168 + 36, "unreachable"]), reportedAt)).toEqual(at(168 + 72));
+		// Once confirmed persistently_unreachable, no extra recheck is needed.
+		expect(unreachableRecheckAt(checks([168, "unreachable"], [168 + 36, "unreachable"], [168 + 72, "persistently_unreachable"]), reportedAt)).toBeUndefined();
+		// Dense early checks (1 h, 6 h, 24 h, 72 h = 71 h span): schedules 1 h later to cross 72 h.
+		expect(unreachableRecheckAt(checks([1, "unreachable"], [6, "unreachable"], [24, "unreachable"], [72, "unreachable"]), reportedAt)).toEqual(at(73));
+		// Two checks already spanning >= 72 h (day 7 and day 14): schedules one min-step later for the 3rd check.
+		expect(unreachableRecheckAt(checks([168, "unreachable"], [336, "unreachable"]), reportedAt, HOUR)).toEqual(at(337));
+		// Ignores checks before reportedAt and resets streak after an online check.
+		expect(unreachableRecheckAt(checks([-48, "unreachable"], [-1, "unreachable"], [1, "online"], [168, "unreachable"]), reportedAt)).toEqual(at(168 + 36));
 	});
 });

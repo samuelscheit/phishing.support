@@ -4,6 +4,7 @@ import type { AbuseMailClassification } from "@/lib/abuse/schema";
 import { leadSentence } from "@/lib/abuse/mail/clean_text";
 import type { EscalationStepName } from "@/lib/abuse/escalation/policy";
 import { currentMove, hostMoveText, type HostMove } from "@/lib/liveness/moves";
+import { TAKEN_DOWN_STATES, type SiteCheckState } from "@/lib/liveness/schema";
 import type { ReportSubject } from "@/lib/abuse/case_report_subject";
 import type { SubmissionReport, SubmissionReportMessage, SubmissionReportRoute } from "./abuse_details";
 import type { PlannedEscalationStep } from "./planned_escalation";
@@ -420,6 +421,13 @@ export type TakedownSummary = {
 	/** The strongest outcome of any route. */
 	best?: RouteEntry;
 	/**
+	 * When liveness checks confirm every primary reported site is currently
+	 * taken down (`TAKEN_DOWN_STATES`), and no unresolved host move stands.
+	 */
+	takenDown?: { report: SubmissionReport; state: SiteCheckState; checkedAt: Date };
+	/** The latest liveness check of the primary reported site, if any. */
+	latestCheck?: { state: SiteCheckState; checkedAt: Date };
+	/**
 	 * Where a reported site moved after the report and still serves, when no
 	 * provider acted on it since: that, not an earlier action, is where the
 	 * takedown stands.
@@ -440,6 +448,16 @@ export function takedownSummary(reports: readonly SubmissionReport[], caseId?: s
 		const actedSince = move && ranked.some((entry) => entry.report === report && entry.standing.bucket === "action_taken" && (entry.standing.at?.getTime() ?? 0) > new Date(move.at).getTime());
 		return move && !actedSince ? [{ report, move, text: hostMoveText(move, report.allegationCategory) }] : [];
 	})[0];
+	const primaryReports = reports.filter((report) => report.primary);
+	const checkedReports = primaryReports.length ? primaryReports : reports;
+	const siteChecks = checkedReports
+		.flatMap((report) => (report.latestCheck ? [{ report, state: report.latestCheck.state, checkedAt: new Date(report.latestCheck.checkedAt) }] : []))
+		.sort((a, b) => b.checkedAt.getTime() - a.checkedAt.getTime());
+	const allTakenDown = !moved
+		&& checkedReports.length > 0
+		&& checkedReports.every((report) => report.latestCheck !== null && TAKEN_DOWN_STATES.includes(report.latestCheck.state));
+	const takenDown = allTakenDown ? siteChecks[0] : undefined;
+	const latestCheck = siteChecks[0] ? { state: siteChecks[0].state, checkedAt: siteChecks[0].checkedAt } : undefined;
 	const coveredBy = [...new Set(reports.filter((report) => caseId !== undefined && report.submissionId !== null && String(report.submissionId) !== caseId).map((report) => String(report.submissionId)))];
 	const alsoCovers = [...new Set(reports.flatMap((report) => report.joinedCases.map(String)))].filter((id) => id !== caseId);
 	return {
@@ -448,6 +466,8 @@ export function takedownSummary(reports: readonly SubmissionReport[], caseId?: s
 		targets: new Set(reports.map((report) => report.target ?? String(report.id))).size,
 		providers: new Set(ranked.map(({ route }) => route.organisation)).size,
 		...(ranked[0] ? { best: ranked[0] } : {}),
+		...(takenDown ? { takenDown } : {}),
+		...(latestCheck ? { latestCheck } : {}),
 		...(moved ? { moved } : {}),
 		coveredBy,
 		alsoCovers,

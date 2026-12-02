@@ -1,7 +1,9 @@
 /** Small facts about one site, shown wherever the page names it. */
+import { SITE_STATE_LABEL } from "@/components/provider_stats/labels";
 import type { PublicCampaignSite, SiteTakedown } from "@/lib/campaign/public_view";
 import type { Locale } from "@/lib/i18n/locale";
 import { hostMoveText } from "@/lib/liveness/moves";
+import { shortUtc } from "@/lib/submissions/report_view";
 import { cn } from "@/lib/util/cn";
 import { COPY } from "./copy";
 
@@ -29,8 +31,9 @@ export const TAKEDOWN_STYLE: Record<SiteTakedown, { pill: string; dot: string }>
 
 /** Where the takedown of a site stands: taken down, blocklisted but up, reported, or not reported. */
 export function TakedownPill({ site, locale }: { site: PublicCampaignSite; locale: Locale }) {
+	const checkTitle = site.latestCheck ? `${SITE_STATE_LABEL[site.latestCheck.state]} · ${shortUtc(site.latestCheck.checkedAt)} UTC` : undefined;
 	return (
-		<span className={cn("inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-0.5 text-xs font-medium", TAKEDOWN_STYLE[site.takedown].pill)}>
+		<span title={checkTitle} className={cn("inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-0.5 text-xs font-medium", TAKEDOWN_STYLE[site.takedown].pill)}>
 			<span className="size-1.5 rounded-full bg-current" />
 			{COPY[locale].takedownState[site.takedown]}
 		</span>

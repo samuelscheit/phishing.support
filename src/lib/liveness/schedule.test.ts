@@ -97,6 +97,16 @@ function siteAnswering(status: number, now: () => Date, body = "<html><title>Sig
 	};
 }
 
+function siteUnreachable(now: () => Date): SiteCheckDependencies {
+	return {
+		dns: { resolve4: async () => ["203.0.113.10"], resolve6: async () => [], resolveCname: async () => [] },
+		rdap: { rdapLocator: async () => undefined },
+		assertPublicHost: async () => undefined,
+		fetch: async () => { throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }); },
+		now,
+	};
+}
+
 describe("scheduling a target's checks", () => {
 	test("a resolved site target gets its first check an hour after the report, once", async () => {
 		const { reportId, targetId, reportedAt: createdAt } = await createSiteReport();
@@ -245,6 +255,75 @@ describe("running the checks", () => {
 		const worker = new AbuseWorker();
 		expect(await worker.processOne({ jobTypes: ["check_site_liveness"] })).toBe(true);
 		expect((await livenessJobs(targetId))[0]).toMatchObject({ status: "completed" });
+	});
+
+	test("a site that goes unreachable after day 7 gets follow-up checks until persistently_unreachable", async () => {
+		const { reportId, targetId, reportedAt: createdAt } = await createSiteReport("late-down-example.com");
+		await resolve(reportId, targetId);
+		// Online at day 7: normally only day 14 and day 30 remain (2 checks, never enough for 3).
+		await recordSiteCheck({ reportId, targetId }, {
+			url: "https://login.late-down-example.com/verify",
+			state: "online",
+			checkedAt: new Date(createdAt.getTime() + 7 * DAY_MS),
+			resolvedAddresses: ["203.0.113.10"],
+			domainStatuses: [],
+		});
+		const runNext = async (at: Date, deps: SiteCheckDependencies) => {
+			const [job] = (await livenessJobs(targetId)).filter((candidate) => candidate.status === "queued");
+			expect(job).toBeDefined();
+			await runLivenessCheck({ jobId: job!.id, targetId, dependencies: deps });
+			await complete(job!);
+			return (await livenessJobs(targetId)).filter((candidate) => candidate.status === "queued")[0];
+		};
+
+		const t0 = new Date(createdAt.getTime() + 14 * DAY_MS);
+		const afterFirst = await runNext(t0, siteUnreachable(() => t0));
+		expect(afterFirst!.nextAttemptAt).toEqual(new Date(t0.getTime() + 36 * HOUR_MS));
+
+		const t1 = afterFirst!.nextAttemptAt;
+		const afterSecond = await runNext(t1, siteUnreachable(() => t1));
+		expect(afterSecond!.nextAttemptAt).toEqual(new Date(t0.getTime() + 72 * HOUR_MS));
+
+		const t2 = afterSecond!.nextAttemptAt;
+		const afterThird = await runNext(t2, siteUnreachable(() => t2));
+		// Confirmed persistently_unreachable; next check returns to the normal +30d offset.
+		expect(afterThird!.nextAttemptAt).toEqual(new Date(createdAt.getTime() + 30 * DAY_MS));
+		expect((await listSiteChecksForTargets([targetId])).map((check) => check.state))
+			.toEqual(["online", "unreachable", "unreachable", "persistently_unreachable"]);
+	});
+
+	test("an unreachable check at day 30 finishes its 72 h confirmation and then stops cleanly, and startup repairs a broken streak", async () => {
+		const { reportId, targetId } = await createSiteReport("day30-down-example.com");
+		await AbuseRepository.setTargetResolution({ targetId, status: "resolved", resolverSnapshot: {} });
+		const start = new Date(Date.now() - 35 * DAY_MS);
+		await setReportedAt(reportId, start);
+		// Recorded one unreachable check past day 30 with no pending job (e.g. worker crashed).
+		const firstDown = new Date(Date.now() - 40 * HOUR_MS);
+		await recordSiteCheck({ reportId, targetId }, {
+			url: "https://login.day30-down-example.com/verify",
+			state: "unreachable",
+			checkedAt: firstDown,
+			resolvedAddresses: ["203.0.113.10"],
+			domainStatuses: [],
+		});
+		await ensureLivenessChecks();
+		const [repaired] = (await livenessJobs(targetId)).filter((candidate) => candidate.status === "queued");
+		expect(repaired).toBeDefined();
+
+		// Second unreachable check at +40h schedules the 3rd right at +72h from firstDown.
+		const t1 = new Date(firstDown.getTime() + 40 * HOUR_MS);
+		await runLivenessCheck({ jobId: repaired!.id, targetId, dependencies: siteUnreachable(() => t1) });
+		await complete(repaired!);
+		const [third] = (await livenessJobs(targetId)).filter((candidate) => candidate.status === "queued");
+		expect(third!.nextAttemptAt).toEqual(new Date(firstDown.getTime() + 72 * HOUR_MS));
+
+		// Third check confirms persistently_unreachable and stops queueing.
+		await runLivenessCheck({ jobId: third!.id, targetId, dependencies: siteUnreachable(() => third!.nextAttemptAt) });
+		await complete(third!);
+		expect((await listSiteChecksForTargets([targetId])).map((check) => check.state)).toEqual(["unreachable", "unreachable", "persistently_unreachable"]);
+		expect((await livenessJobs(targetId)).filter((candidate) => candidate.status === "queued")).toEqual([]);
+		await ensureLivenessChecks();
+		expect((await livenessJobs(targetId)).filter((candidate) => candidate.status === "queued")).toEqual([]);
 	});
 });
 

@@ -93,12 +93,38 @@ describe("the reports of case 384401854580134038 as the case page reads them", (
 		expect(summary.counts).toEqual({ action_taken: 1, bypassed: 0, received: 2, declined: 2, unconfirmed: 1, waiting: 1, not_sent: 0 });
 		// No check has seen the site move: Cloudflare's restriction stands.
 		expect(summary.moved).toBeUndefined();
+		expect(summary.takenDown).toBeUndefined();
+		expect(summary.latestCheck).toBeUndefined();
 		expect({ total: summary.total, targets: summary.targets, providers: summary.providers, coveredBy: summary.coveredBy, alsoCovers: summary.alsoCovers }).toEqual({ total: 7, targets: 2, providers: 5, coveredBy: [], alsoCovers: [] });
 		expect(summary.best?.route.organisation).toBe("Cloudflare");
 		expect(summary.best?.report.target).toBe("trylevo.app");
 		expect(rankedRoutes(reports).map(({ route, standing }) => `${route.organisation}:${standing.bucket}`)).toEqual([
 			"Cloudflare:action_taken", "Eranet:received", "NameSilo:received", "Netcraft:declined", "Netcraft:declined", "Cloudflare:unconfirmed", "Sollutium-NL:waiting",
 		]);
+	});
+
+	test("takedownSummary reflects liveness takedown states and latest check on primary site reports", async () => {
+		const [site, payloadHost] = await trylevo();
+		const checkedAt = trylevoAt("22:00:00");
+		// Confirmed takedown on the primary report sets takenDown even when linked reports have no check.
+		const down = takedownSummary([{ ...site!, latestCheck: { state: "domain_suspended", checkedAt } }, payloadHost!], String(CASE));
+		expect(down.takenDown).toMatchObject({ state: "domain_suspended", checkedAt, report: { target: "trylevo.app" } });
+		expect(down.latestCheck).toEqual({ state: "domain_suspended", checkedAt });
+
+		// Non-takedown states expose latestCheck without claiming takenDown.
+		for (const state of ["online", "unreachable", "removed", "parked"] as const) {
+			const live = takedownSummary([{ ...site!, latestCheck: { state, checkedAt } }], String(CASE));
+			expect(live.takenDown).toBeUndefined();
+			expect(live.latestCheck).toEqual({ state, checkedAt });
+		}
+
+		// Multi-site case: only takenDown when every primary site is confirmed taken down.
+		const partial = takedownSummary([
+			{ ...site!, id: 1n, latestCheck: { state: "domain_suspended", checkedAt } },
+			{ ...site!, id: 2n, latestCheck: { state: "online", checkedAt } },
+		], String(CASE));
+		expect(partial.takenDown).toBeUndefined();
+		expect(partial.latestCheck).toEqual({ state: "domain_suspended", checkedAt });
 	});
 
 	test("a timeline tells each message by its key sentence, with the full email clean and our quoted report folded", async () => {
