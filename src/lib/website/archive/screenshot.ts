@@ -51,8 +51,31 @@ class ScreenshotTimeoutError extends Error {}
  * blank after all has no picture: one flat colour shows a reader nothing, and
  * its MHTML and text remain the evidence.
  */
+/**
+ * Whether the entire document already fits inside the unscrolled viewport.
+ * Chromium's `Page.captureScreenshot` with `captureBeyondViewport: true`
+ * temporarily sets `view_size` to `1×1` (`crbug.com/40727379`) and fires
+ * `window` `resize` events, which trips anti-DevTools scripts checking
+ * `outerWidth - innerWidth > 160` (production cases 386642078861365249 &
+ * 385908436119851012). Skipping `captureBeyondViewport` when the page
+ * already fits captures the exact same full page with zero resize events.
+ */
+async function fitsInViewport(page: Page): Promise<boolean> {
+	return page.evaluate(() => {
+		const root = document.documentElement;
+		const body = document.body;
+		if (!root || !(window.innerWidth > 0) || !(window.innerHeight > 0)) return false;
+		if (window.scrollX !== 0 || window.scrollY !== 0) return false;
+		const scrollWidth = Math.max(root.scrollWidth, body?.scrollWidth ?? 0);
+		const scrollHeight = Math.max(root.scrollHeight, body?.scrollHeight ?? 0);
+		return scrollWidth <= window.innerWidth && scrollHeight <= window.innerHeight;
+	}).then((fits) => fits === true, () => false);
+}
+
 export async function capturePaintedScreenshot(page: Page, timeoutMs = SCREENSHOT_TIMEOUT_MS, paintWaitMs = SCREENSHOT_PAINT_WAIT_MS): Promise<Uint8Array | undefined> {
-	let fullPage = true;
+	const deadline = Date.now() + paintWaitMs;
+	await settleFrames(page, deadline);
+	let fullPage = !(await fitsInViewport(page));
 	const capture = async (): Promise<Uint8Array | undefined> => {
 		const shot = page.screenshot({ fullPage, captureBeyondViewport: fullPage, type: "png" });
 		try {
@@ -76,8 +99,6 @@ export async function capturePaintedScreenshot(page: Page, timeoutMs = SCREENSHO
 			throw error;
 		}
 	};
-	const deadline = Date.now() + paintWaitMs;
-	await settleFrames(page, deadline);
 	let screenshot = await capture();
 	for (let attempt = 1; screenshot && await isBlankCapture(Buffer.from(screenshot)); attempt++) {
 		if (Date.now() >= deadline || !drawsContent(await shownFrames(page))) {

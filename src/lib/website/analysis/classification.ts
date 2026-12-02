@@ -49,6 +49,8 @@ export type WebsiteEvidenceArchive = {
 	navigationHops: WebsiteNavigationHop[];
 	verificationGate?: WebsiteVerificationGate;
 	html: Buffer;
+	/** Raw `document.documentElement.outerHTML` (retains `<script>` tags stripped from `html`). */
+	documentHtml?: string;
 	text: Buffer;
 	screenshotPng?: Buffer;
 	hiddenFrames?: WebsiteHiddenFrame[];

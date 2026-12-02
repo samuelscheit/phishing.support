@@ -142,4 +142,47 @@ describe("rendering", () => {
 		// The document answers and the visit's download interception each let the tab's documents go once.
 		expect(fixture.cdpCommands.filter(({ method }) => method === "Fetch.disable")).toHaveLength(2);
 	});
+
+	test("follows, settles, and re-snapshots when a delayed script redirect lands mid-snapshot without throwing", async () => {
+		// Production case 386642078861365249: macstorehub.download's 2 s setTimeout redirect fired
+		// after settleRendering finished, during captureInitial's screenshot. Page.captureSnapshot
+		// succeeded on macos-app.org without throwing, dropping screenshotPng and skipping render settle.
+		const loader = "https://macstorehub.download/?m=182";
+		const destination = "https://macos-app.org/";
+		const settledEvents: string[] = [];
+		let onDestination = false;
+		const fixture = archiveBrowserFixture({
+			pageUrl: loader,
+			goto: async () => responseForNavigation(loader, 200, { contentType: "text/html" }),
+			networkIdle: async ({ render }) => {
+				if (onDestination) {
+					settledEvents.push("destination");
+					render("<h1>Download for macOS</h1><p>Command loaded via POST /data</p>");
+				} else {
+					settledEvents.push("loader");
+					render("<div class=\"spinner\">Loading...</div>");
+				}
+			},
+			onScreenshot: ({ count, replaceDocument, render }) => {
+				if (count === 0) {
+					onDestination = true;
+					render("<h1>Download for macOS</h1><p>Initial shell before POST /data</p>");
+					replaceDocument(responseForNavigation(destination, 200, { contentType: "text/html" }));
+				}
+			},
+		});
+
+		const archive = await firstPage({ url: loader }, { ...fast, getBrowser: fixture.getBrowser });
+
+		expect(settledEvents).toEqual(["loader", "destination"]);
+		expect(archive.url).toBe(destination);
+		expect(archive.text.toString()).toContain("Command loaded via POST /data");
+		expect(archive.screenshotPng).toBeDefined();
+		expect(archive.navigationHops.map(({ url, redirectTo, contentCaptured }) => ({ url, redirectTo, contentCaptured }))).toEqual([
+			{ url: loader, redirectTo: destination, contentCaptured: false },
+			{ url: destination, redirectTo: undefined, contentCaptured: true },
+		]);
+		expect(fixture.screenshotCount).toBe(2);
+		expect(fixture.captureSnapshotCount).toBe(2);
+	});
 });

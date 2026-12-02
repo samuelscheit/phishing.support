@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Browser, BrowserContext, Page } from "rebrowser-puppeteer-core";
 
-import { chromeBrands, getBrowserPage, IPHONE_SCREEN, IPHONE_USER_AGENT, presentIdentityToNewTab, windowsDesktopIdentity } from "./page";
+import { chromeBrands, getBrowserPage, IPHONE_SCREEN, IPHONE_USER_AGENT, presentIdentityToNewTab, presentIdentityToPage, windowsDesktopIdentity } from "./page";
 import { reporterBrowserIdentity } from "./reporter_identity";
 
 function fakePage() {
@@ -194,4 +194,65 @@ test("presentIdentityToNewTab still applies desktop viewport metrics if Browser.
 		screenWidth: 1920,
 		screenHeight: 1080,
 	});
+});
+
+test("getBrowserPage applies Emulation overrides on Puppeteer's primary CDP session when available", async () => {
+	// Production cases 386642078861365249 & 385908436119851012: if Emulation.setDeviceMetricsOverride
+	// lives only on a side session, page.screenshot({ captureBeyondViewport: true }) on the primary
+	// session calls DisableDeviceEmulation() and trips outerWidth - innerWidth > 160 DevTools wipes.
+	const context = {} as BrowserContext;
+	const browser = { defaultBrowserContext: () => context, version: async () => "Chrome/158.0.0.0" } as unknown as Browser;
+	const primaryCalls: Array<{ method: string; params: unknown }> = [];
+	let sideSessionsCreated = 0;
+	const primary = {
+		send: async (method: string, params: unknown) => {
+			primaryCalls.push({ method, params });
+			return method === "Browser.getWindowForTarget" ? { windowId: 9 } : {};
+		},
+	};
+	const page = {
+		browser: () => browser,
+		browserContext: () => context,
+		_client: () => primary,
+		createCDPSession: async () => {
+			sideSessionsCreated++;
+			return { send: async () => ({}) };
+		},
+		setUserAgent: async () => undefined,
+		evaluateOnNewDocument: async () => undefined,
+		on: () => undefined,
+	} as unknown as Page;
+
+	await getBrowserPage(page);
+
+	expect(sideSessionsCreated).toBe(0);
+	expect(primaryCalls.map(({ method }) => method)).toEqual([
+		"Emulation.setUserAgentOverride",
+		"Browser.getWindowForTarget",
+		"Browser.setWindowBounds",
+		"Emulation.setDeviceMetricsOverride",
+	]);
+});
+
+test("presentIdentityToPage mirrors Emulation overrides onto Puppeteer's primary session without resizing the window", async () => {
+	const primaryCalls: Array<{ method: string; params: unknown }> = [];
+	const userAgents: unknown[] = [];
+	const page = {
+		_client: () => ({
+			send: async (method: string, params: unknown) => {
+				primaryCalls.push({ method, params });
+				return {};
+			},
+		}),
+		setUserAgent: async (options: unknown) => { userAgents.push(options); },
+	} as unknown as Page;
+	const desktopIdentity = { override: windowsDesktopIdentity("Chrome/158.0.0.0"), screen: "desktop" as const };
+
+	await presentIdentityToPage(page, desktopIdentity);
+
+	expect(userAgents).toHaveLength(1);
+	expect(primaryCalls).toEqual([
+		{ method: "Emulation.setUserAgentOverride", params: desktopIdentity.override },
+		{ method: "Emulation.setDeviceMetricsOverride", params: { width: 1920, height: 963, deviceScaleFactor: 1, mobile: false, screenWidth: 1920, screenHeight: 1080 } },
+	]);
 });

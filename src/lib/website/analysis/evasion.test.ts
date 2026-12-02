@@ -62,4 +62,41 @@ describe("evasion signal detection", () => {
 			{ url: "https://cdn.jsdelivr.net/npm/disable-devtool", mimeType: "application/javascript", size: 100, sha256: "b".repeat(64) },
 		])).toEqual(["https://cdn.jsdelivr.net/npm/disable-devtool"]);
 	});
+
+	test("detects inline outerWidth/innerWidth DevTools probes that wipe the DOM and selectstart listeners", () => {
+		// Excerpt from production cases 386642078861365249 (macos-app.org) & 385908436119851012 (macorax.com).
+		const html = `<!doctype html><html><body><script>
+			document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+			document.addEventListener('selectstart', function (e) { e.preventDefault(); });
+			document.addEventListener('keydown', function (e) { if (e.key === 'F12') { e.preventDefault(); } });
+			function checkDevTools() {
+				const widthDifference = window.outerWidth - window.innerWidth;
+				const heightDifference = window.outerHeight - window.innerHeight;
+				if (widthDifference > 160 || heightDifference > 160) {
+					document.documentElement.innerHTML = '';
+					document.documentElement.style.display = 'none';
+				}
+			}
+			setInterval(checkDevTools, 500);
+		</script></body></html>`;
+		expect(detectPageEvasionSignals({ url: "https://macos-app.org/", html })).toEqual([
+			"blocks right-click context menu and DevTools/source keyboard shortcuts (e.g. F12 / Ctrl+Shift+I)",
+			"probes outerWidth/innerWidth or outerHeight/innerHeight for DevTools and wipes/hides the DOM",
+			"disables text selection",
+		]);
+		// Raw captured hop bodies >16 KB still surface inline anti-DevTools scripts even if the live DOM was wiped.
+		const padded = `<html><body>${"<!-- pad -->".repeat(1600)}${html}</body></html>`;
+		expect(padded.length).toBeGreaterThan(16_384);
+		const hops = [hop(0, "https://macos-app.org/", { status: 200, contentCaptured: true })];
+		expect(detectHopBodyEvasionSignals(hops, [{ hopIndex: 0, body: Buffer.from(padded) }])).toEqual([
+			{
+				url: "https://macos-app.org/",
+				signals: [
+					"blocks right-click context menu and DevTools/source keyboard shortcuts (e.g. F12 / Ctrl+Shift+I)",
+					"probes outerWidth/innerWidth or outerHeight/innerHeight for DevTools and wipes/hides the DOM",
+					"disables text selection",
+				],
+			},
+		]);
+	});
 });
