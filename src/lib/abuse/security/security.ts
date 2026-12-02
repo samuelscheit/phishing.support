@@ -41,10 +41,6 @@ export function hashTrackingToken(token: string): string {
 	return sha256Hex(token);
 }
 
-export function isTrackingToken(value: string): boolean {
-	return /^[A-Za-z0-9_-]{43}$/.test(value);
-}
-
 export function normalizeDomain(value: string): string | undefined {
 	const trimmed = value.trim().replace(/\.+$/, "");
 	if (!trimmed || trimmed.length > 253 || /[\u0000-\u001F\u007F\s/@/:\\]/.test(trimmed)) return undefined;

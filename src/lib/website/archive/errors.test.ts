@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { BrowserUnavailableError } from "../../browser/fabric";
-import { BrowserInfrastructureError, isBrowserInfrastructureFailure, WebsiteCaptureFailedError, WebsiteHostOfflineError, WebsiteUnreachableError } from "./errors";
+import { BrowserInfrastructureError, isBrowserInfrastructureFailure, WebsiteCaptureFailedError, WebsiteHostOfflineError, WebsiteTargetRefusedError, WebsiteUnreachableError } from "./errors";
 
 describe("WebsiteHostOfflineError", () => {
 	test("is a final, readable verdict about the site", () => {
@@ -25,6 +25,7 @@ describe("isBrowserInfrastructureFailure", () => {
 
 	test("never blames it for a verdict about the site, even one quoting browser trouble", () => {
 		expect(isBrowserInfrastructureFailure(new WebsiteHostOfflineError("gone.example"))).toBeFalse();
+		expect(isBrowserInfrastructureFailure(new WebsiteTargetRefusedError("https://phishing.support/", "Phishing Support's own site cannot be visited."))).toBeFalse();
 		expect(isBrowserInfrastructureFailure(new WebsiteUnreachableError("phishing", "net::ERR_CONNECTION_RESET (Target closed)"))).toBeFalse();
 		expect(isBrowserInfrastructureFailure(new WebsiteCaptureFailedError([new WebsiteUnreachableError("phishing", "Session closed")]))).toBeFalse();
 	});

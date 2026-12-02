@@ -1,15 +1,12 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
-import { NextRequest } from "next/server";
-
-import { GET as getReportStatus } from "../../app/api/abuse/reports/[trackingToken]/route";
-import { POST as createReportRoute } from "../../app/api/abuse/reports/route";
 import { getDb, resetDatabaseForTesting } from "../db";
 import { useTemporaryDatabase } from "../db/test_helpers";
-import { validateAbuseReportRequest } from "./contracts";
+import { validateAbuseReportRequest, type ValidatedAbuseReportRequest } from "./contracts";
 import { sendAbuseEmailRoute } from "./mail/send";
 import { AbuseRepository, aggregateReportStatus } from "./repository";
+import { AbuseInputError } from "./security/security";
 import { abuseArtifacts, jobs, abuseMailMessages } from "./schema";
 import { sha256Hex } from "../util/hash";
 
@@ -128,13 +125,8 @@ describe("abuse persistence boundary", () => {
 		})).rejects.toThrow("already used for a different report");
 
 		const report = await AbuseRepository.getReport(first.reportId);
-		const publicStatus = await AbuseRepository.getPublicStatus(first.trackingToken);
-		expect(report).toBeDefined();
-		expect(publicStatus).toMatchObject({ status: "accepted", targets: [{ target: "example.com" }] });
-		const serialized = JSON.stringify(publicStatus);
-		expect(serialized).not.toContain(first.reportId.toString());
-		expect(serialized).not.toContain(report!.trackingTokenHash);
-		expect(serialized).not.toContain(reportPayload.description);
+		expect(report).toMatchObject({ status: "accepted", id: first.reportId });
+		expect(await AbuseRepository.listTargets(first.reportId)).toMatchObject([{ normalizedTarget: "example.com" }]);
 	});
 
 	test("retains repeated bytes as independent immutable artifact occurrences", async () => {
@@ -158,55 +150,36 @@ describe("abuse persistence boundary", () => {
 		expect((await AbuseRepository.listArtifacts(first.reportId)).filter((artifact) => artifact.sha256 === sha256Hex(bytes))).toHaveLength(2);
 	});
 
-	test("exposes anonymous creation and token-only status without a public report listing surface", async () => {
-		const response = await createReportRoute(new NextRequest("http://test.local/api/abuse/reports", {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify(reportPayload),
-		}));
-		expect(response.status).toBe(202);
-		const created = await response.json() as { trackingToken: string; status: string; statusUrl: string };
-		expect(created).toMatchObject({ status: "accepted" });
-		expect(created.trackingToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
-		expect(created.statusUrl).toContain(`/abuse-reporting/${created.trackingToken}`);
+	test("refuses reports targeting Phishing Support itself at the persistence boundary", async () => {
+		const fakeRequest = (targets: ValidatedAbuseReportRequest["targets"]): ValidatedAbuseReportRequest => ({
+			originalRequest: {},
+			targets,
+			allegationCategory: "phishing",
+			description: "Self-report attempt.",
+			observedUrls: [],
+			evidence: [],
+			requestPayloadHash: sha256Hex(JSON.stringify(targets)),
+		});
 
-		const statusResponse = await getReportStatus(
-			new Request(`http://test.local/api/abuse/reports/${created.trackingToken}`),
-			{ params: Promise.resolve({ trackingToken: created.trackingToken }) },
-		);
-		expect(statusResponse.status).toBe(200);
-		const status = await statusResponse.json() as Record<string, unknown>;
-		expect(status).toMatchObject({ status: "accepted" });
-		expect(Object.keys(status)).toEqual(["status", "createdAt", "updatedAt", "targets"]);
+		await expect(AbuseRepository.createReport({
+			request: fakeRequest([{ ordinal: 0, originalInput: "phishing.support", originalInputs: ["phishing.support"], normalizedTarget: "phishing.support", targetType: "domain", observedUrls: [] }]),
+			reporter: {},
+		})).rejects.toThrow(AbuseInputError);
 
-		const invalid = await createReportRoute(new NextRequest("http://test.local/api/abuse/reports", {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ ...reportPayload, providerUrl: "https://attacker.invalid/portal" }),
-		}));
-		expect(invalid.status).toBe(400);
+		await expect(AbuseRepository.createReport({
+			request: fakeRequest([{ ordinal: 0, originalInput: "mail.phishing.support", originalInputs: ["mail.phishing.support"], normalizedTarget: "mail.phishing.support", targetType: "domain", observedUrls: [] }]),
+			reporter: {},
+		})).rejects.toThrow(AbuseInputError);
 
-		// An API client that sends no identity is attributed to the service alone.
-		const { reporterName: _name, reporterContactEmail: _email, ...withoutReporter } = reportPayload;
-		const unattributed = await createReportRoute(new NextRequest("http://test.local/api/abuse/reports", {
-			method: "POST",
-			headers: { "content-type": "application/json", "user-agent": "Hermes-Phishing-Reporter/0.1" },
-			body: JSON.stringify({ ...withoutReporter, ...aboutHost("example.net"), idempotencyKey: "hermes-20261020T121945Z-316fb2b3d923" }),
-		}));
-		expect(unattributed.status).toBe(202);
-		const unattributedReport = await AbuseRepository.getReportByTrackingToken((await unattributed.json() as { trackingToken: string }).trackingToken);
-		expect(unattributedReport).toMatchObject({ reporterName: null, reporterContactEmail: null });
+		await expect(AbuseRepository.createReport({
+			request: fakeRequest([{ ordinal: 0, originalInput: "support@phishing.support", originalInputs: ["support@phishing.support"], normalizedTarget: "support@phishing.support", targetType: "email", observedUrls: [] }]),
+			reporter: {},
+		})).rejects.toThrow(AbuseInputError);
 
-		const emailOnly = await createPublicReport({ ...aboutHost("example.org"), reporterName: undefined, reporterContactEmail: " Reporter@Example.ORG " });
-		expect(await AbuseRepository.getReport(emailOnly.reportId)).toMatchObject({ reporterName: null, reporterContactEmail: "reporter@example.org" });
-
-		const malformedEmail = await createReportRoute(new NextRequest("http://test.local/api/abuse/reports", {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ ...reportPayload, reporterContactEmail: "not-an-email" }),
-		}));
-		expect(malformedEmail.status).toBe(400);
-		expect((await getReportStatus(new Request("http://test.local/api/abuse/reports/not-a-token"), { params: Promise.resolve({ trackingToken: "not-a-token" }) })).status).toBe(404);
+		await expect(AbuseRepository.createReport({
+			request: fakeRequest([{ ordinal: 0, originalInput: "example.com", originalInputs: ["example.com"], normalizedTarget: "example.com", targetType: "domain", observedUrls: ["https://phishing.support/abuse-reporting"] }]),
+			reporter: {},
+		})).rejects.toThrow(AbuseInputError);
 	});
 });
 

@@ -59,6 +59,8 @@ describe("the site visit task", () => {
 	});
 
 	test("forbids real logins, permissions, extensions and installers, and stops on ordinary sites and phone hand-offs", () => {
+		expect(goal).toContain("Never visit, interact with, or submit any form on phishing.support.");
+		expect(goal).toContain("Never fill out or submit abuse-reporting, takedown, complaint, contact, or support-ticket forms");
 		expect(goal).toContain("Do not authenticate to a real service, approve a real login or second factor, grant browser permissions, install extensions");
 		expect(goal).toContain("when it asks to be opened on a phone instead (set asksForPhone)");
 		expect(goal).toContain("when the site is an ordinary site with nothing to submit or download");

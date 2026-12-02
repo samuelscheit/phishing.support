@@ -100,3 +100,22 @@ test("a link that already has a case links that case; one failing link does not 
 
 	expect(linked).toEqual([{ url: "https://kit.example.com/other", submissionId: existingId.toString() }]);
 });
+
+test("links pointing at Phishing Support itself are never handed off as website submissions", async () => {
+	const handed: string[] = [];
+	const linked = await handOffMailLinks({
+		mail: {
+			text: "See https://phishing.support/reports/1 and https://sub.phishing.support/info",
+			html: '<a href="https://phishing.support/">home</a><a href="https://evil.example/login">phish</a>',
+		} as Parameters<typeof handOffMailLinks>[0]["mail"],
+		submissionId: 2n,
+		reporter: {},
+		createWebsite: async (options) => {
+			handed.push(options.url);
+			return createWebsiteSubmission(options);
+		},
+	});
+
+	expect(handed).toEqual(["https://evil.example/login"]);
+	expect(linked.map((entry) => entry.url)).toEqual(["https://evil.example/login"]);
+});

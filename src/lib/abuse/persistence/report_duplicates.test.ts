@@ -1,25 +1,20 @@
 import { afterAll, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
-import { eq, ne } from "drizzle-orm";
-import { NextRequest } from "next/server";
-
-import { POST as createReportRoute } from "../../../app/api/abuse/reports/route";
-import { getDb } from "../../db";
-import { SubmissionsEntity } from "../../db/entities/submissions";
-import { generateId } from "../../db/ids";
-import { useTemporaryDatabase } from "../../db/test_helpers";
-import { recordSiteCheck } from "../../liveness/repository";
-import { validateAbuseReportRequest } from "../contracts";
-import { AbuseRepository } from "../repository";
-import { abuseMailMessages, abuseProviderRuns, abuseReports, abuseTargets, jobs, type AbuseReportStatus } from "../schema";
+import { eq } from "drizzle-orm";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { getDb } from "../../db";
+import { SubmissionsEntity } from "../../db/entities/submissions";
+import { generateId } from "../../db/ids";
+import { useTemporaryDatabase } from "../../db/test_helpers";
+import { AbuseRepository } from "../repository";
+import { abuseMailMessages, abuseProviderRuns, abuseReports, abuseTargets, jobs, type AbuseReportStatus } from "../schema";
+
 import { escalationJobKey } from "../escalation/ladder";
 import { AbuseWorker } from "../worker";
 import { cancelDuplicateReport, chooseSurvivor, listDuplicateReports, type ReportStanding } from "./report_duplicates";
-import { OpenReportExistsError, REPORT_JOIN_WINDOW_MS } from "./reports";
 
 useTemporaryDatabase();
 
@@ -32,21 +27,6 @@ afterAll(() => {
 });
 
 const PANEL = "panel.nunezi27.xyz";
-/** A public report of the targets, each with a URL on it (liveness checks those) unless `extra` says otherwise. */
-const body = (targets: string[], extra: Record<string, unknown> = {}) => ({ targets, allegationCategory: "malware", description: "WARDEN Stealer panel C2", observedUrls: targets.map((target) => ({ target, urls: [`https://${target}/login`] })), ...extra });
-const withoutUrls = { observedUrls: undefined };
-
-async function post(payload: Record<string, unknown>) {
-	const response = await createReportRoute(new NextRequest("http://test.local/api/abuse/reports", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }));
-	return { status: response.status, body: await response.json() as Record<string, unknown> };
-}
-
-/** A report made through the public API, as it is stored; its status set as the pipeline would have moved it. */
-async function publicReport(targets: string[], status: AbuseReportStatus = "waiting_provider", extra: Record<string, unknown> = {}) {
-	const created = await AbuseRepository.createReport({ request: await validateAbuseReportRequest(body(targets, extra)), reporter: {} });
-	(await getDb()).update(abuseReports).set({ status }).where(eq(abuseReports.id, created.reportId)).run();
-	return created.reportId;
-}
 
 /** A website case the reports of a case belong to. */
 async function submission(): Promise<bigint> {
@@ -54,111 +34,6 @@ async function submission(): Promise<bigint> {
 	await SubmissionsEntity.create({ id, kind: "website", dedupeKey: `dup-${id}`, status: "reported", data: { kind: "website", website: { url: `https://${PANEL}/` } } as never });
 	return id;
 }
-
-const reportCount = async () => (await getDb()).select({ id: abuseReports.id }).from(abuseReports).all().length;
-
-describe("a public report of a target an open report names already", () => {
-	test("is refused with the open report's page, also with a different payload, another path, and without an idempotency key", async () => {
-		const first = await post(body([PANEL]));
-		expect(first.status).toBe(202);
-		const reportId = (await AbuseRepository.getReportByTrackingToken(first.body.trackingToken as string))!.id;
-		(await getDb()).update(abuseReports).set({ status: "waiting_provider" }).where(eq(abuseReports.id, reportId)).run();
-
-		const again = await post(body([PANEL.toUpperCase()], { description: "WARDEN Stealer panel, with screenshots", observedUrls: [{ target: PANEL, urls: [`https://${PANEL}/admin/index.php`] }] }));
-		expect(again.status).toBe(409);
-		expect(again.body).toEqual({
-			error: `${PANEL} is already under an open report. Follow it at http://test.local/reports/${reportId}`,
-			existingReports: [{ target: PANEL, reportUrl: `http://test.local/reports/${reportId}` }],
-		});
-		expect(await reportCount()).toBe(1);
-	});
-
-	test("a retry under its idempotency key still gets its own report back; a new key for the same target is refused", async () => {
-		const first = await post(body([PANEL], { idempotencyKey: "hermes-panel-0001" }));
-		const retry = await post(body([PANEL], { idempotencyKey: "hermes-panel-0001" }));
-		expect([first.status, retry.status]).toEqual([202, 200]);
-		expect(retry.body.trackingToken).toBe(first.body.trackingToken);
-		expect((await post(body([PANEL], { idempotencyKey: "hermes-panel-0002" }))).status).toBe(409);
-		expect(await reportCount()).toBe(1);
-	});
-
-	test("a report of several targets is refused whole, naming each covered target's oldest report; its other targets are not filed", async () => {
-		const older = await publicReport(["a-panel.xyz"]);
-		await publicReport(["c-panel.xyz"], "submitted");
-		await expect(AbuseRepository.createReport({ request: await validateAbuseReportRequest(body(["b-panel.xyz", "a-panel.xyz", "c-panel.xyz"])), reporter: {}, refuseOpenTargets: true }))
-			.rejects.toMatchObject({ name: "OpenReportExistsError", status: 409, existing: [expect.objectContaining({ target: "a-panel.xyz", reportId: older }), expect.objectContaining({ target: "c-panel.xyz" })] });
-		expect(await reportCount()).toBe(2);
-		expect((await post(body(["b-panel.xyz"]))).status).toBe(202);
-	});
-
-	test("a case's open report covers the target too, and the refusal links the case", async () => {
-		const submissionId = await submission();
-		await AbuseRepository.createReport({ request: await validateAbuseReportRequest(body([PANEL])), reporter: {}, submissionId });
-		const refused = await post(body([PANEL]));
-		expect(refused.status).toBe(409);
-		expect(refused.body.existingReports).toEqual([{ target: PANEL, reportUrl: `http://test.local/submissions/${submissionId}` }]);
-	});
-
-	test("a target under an ended, canceled, taken-down or expired report is reported anew", async () => {
-		for (const status of ["insufficient_evidence", "no_route", "failed", "canceled"] as const) {
-			await publicReport([PANEL], status);
-			expect((await post(body([PANEL]))).status).toBe(202);
-			(await getDb()).update(abuseReports).set({ status: "canceled" }).run();
-		}
-		// Taken down by our checks: the site is back.
-		const down = await publicReport(["down-panel.xyz"]);
-		const [target] = await AbuseRepository.listTargets(down);
-		await recordSiteCheck({ reportId: down, targetId: target!.id }, { url: "https://down-panel.xyz/", state: "domain_gone", detail: "NXDOMAIN.", httpStatus: null, finalUrl: null, resolvedAddresses: [], hosting: null, domainStatuses: [], pageFingerprints: null, checkedAt: new Date() });
-		expect((await post(body(["down-panel.xyz"]))).status).toBe(202);
-		// Older than the join window.
-		await publicReport(["old-panel.xyz"]);
-		setSystemTime(new Date(Date.now() + REPORT_JOIN_WINDOW_MS + 60_000));
-		expect((await post(body(["old-panel.xyz"]))).status).toBe(202);
-		setSystemTime();
-	});
-
-	test("cases still report their own sites whatever public report names them", async () => {
-		await publicReport([PANEL]);
-		const created = await AbuseRepository.createReport({ request: await validateAbuseReportRequest(body([PANEL])), reporter: {}, submissionId: await submission() });
-		expect(created.created).toBe(true);
-	});
-
-	test("sites compare by site group: a registrable domain's hosts together, a platform's tenants and two forms on one host apart", async () => {
-		const form = (id: string) => ({ target: "docs.google.com", urls: [`https://docs.google.com/forms/d/${id}/viewform`] });
-		expect((await post(body(["docs.google.com"], { observedUrls: [form("1FAIpQLSformAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")] }))).status).toBe(202);
-		expect((await post(body(["docs.google.com"], { observedUrls: [form("1FAIpQLSformBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")] }))).status).toBe(202);
-		expect((await post(body(["docs.google.com"], { observedUrls: [form("1FAIpQLSformAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")] }))).status).toBe(409);
-		// The host of path tenants named without a URL: which tenant is unknown, so it is compared with nothing.
-		expect((await post(body(["docs.google.com"], withoutUrls))).status).toBe(202);
-		expect((await post(body(["docs.google.com"], withoutUrls))).status).toBe(202);
-		expect((await post(body(["kit.pages.dev"]))).status).toBe(202);
-		expect((await post(body(["other.pages.dev"]))).status).toBe(202);
-		expect((await post(body(["login.kit.pages.dev"]))).status).toBe(409);
-		expect((await post(body(["nunezi27.xyz"]))).status).toBe(202);
-		const sibling = await post(body(["cdn.nunezi27.xyz"]));
-		expect(sibling.status).toBe(409);
-		expect((sibling.body.existingReports as Array<{ target: string }>).map((report) => report.target)).toEqual(["cdn.nunezi27.xyz"]);
-	});
-
-	test("a report our checks cannot see taken down (no URL) refuses nothing; a stalled one refuses only once it reached a provider", async () => {
-		await publicReport([PANEL], "waiting_provider", withoutUrls);
-		expect((await post(body([PANEL]))).status).toBe(202);
-		(await getDb()).update(abuseReports).set({ status: "canceled" }).run();
-
-		const stalled = await publicReport([PANEL], "needs_human");
-		expect((await post(body([PANEL]))).status).toBe(202);
-		(await getDb()).update(abuseReports).set({ status: "canceled" }).where(ne(abuseReports.id, stalled)).run();
-		const [target] = await AbuseRepository.listTargets(stalled);
-		const route = await AbuseRepository.upsertResolvedRoute(target!.id, { routeKey: "email:gdg", providerRegistryKey: "email:globaldomaingroup.com", providerDisplayName: "Global Domain Group", routeType: "email", verifiedEmail: "abuse@globaldomaingroup.com", resolverProvenance: { source: "test" }, resolutionSnapshot: {}, status: "needs_human" });
-		(await getDb()).insert(abuseProviderRuns).values({ id: generateId(), reportId: stalled, routeId: route.id, providerPayload: {}, payloadHash: "run", correlationKey: "run:gdg", attemptCount: 1, executionStatus: "delivered" }).run();
-		expect((await post(body([PANEL]))).status).toBe(409);
-	});
-
-	test("the error carries the open reports for any other caller", () => {
-		const error = new OpenReportExistsError([{ target: "a-panel.xyz", reportId: 1n, submissionId: null }, { target: "b-panel.xyz", reportId: 2n, submissionId: 3n }]);
-		expect(error.message).toBe("a-panel.xyz, b-panel.xyz are already under an open report.");
-	});
-});
 
 describe("merging the duplicates made before the API refused them", () => {
 	const ago = (hours: number) => new Date(Date.now() - hours * 3_600_000);

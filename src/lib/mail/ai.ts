@@ -11,7 +11,7 @@ import { smtpReturnPath, smtpSender, smtpTransport } from "./config";
 import { createWebsiteSubmission } from "../submissions/website";
 import { fairKeyOfCaseId } from "../website/visit_queue/queue";
 import { defaultReasoning, defaultResponseModel } from "../openai/client";
-import { serviceIdentity } from "../network/service_identity";
+import { isOwnServiceUrl, serviceIdentity } from "../network/service_identity";
 import { errorText } from "../util/error_text";
 import type { EmailSubmissionData } from "../db/schema";
 import type { ReporterMetadata } from "../http/reporter_headers";
@@ -92,6 +92,7 @@ export async function handOffMailLinks(params: {
 	// The email's links count against the share of whoever sent the email in.
 	const fairKey = await fairKeyOfCaseId(params.submissionId);
 	for (const url of getMailWebsiteUrls(params.mail)) {
+		if (isOwnServiceUrl(url)) continue;
 		try {
 			const { id } = await createWebsite({ url, source: `email:${params.submissionId.toString()}`, ...params.reporter, fairKey });
 			linked.push({ url, submissionId: id.toString() });

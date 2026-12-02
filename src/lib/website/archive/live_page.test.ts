@@ -130,3 +130,22 @@ test("a page that shows nothing pictures blank once and is captured without a pi
 	expect(fixture.screenshotCount).toBe(1);
 	expect(archive.screenshotPng).toBeUndefined();
 });
+
+test("refuses Phishing Support's own domain before starting a browser, and refuses redirects onto it without falling back", async () => {
+	const { WebsiteTargetRefusedError } = await import("./errors");
+	const unusedFixture = archiveBrowserFixture({});
+	await expect(firstPage({ url: "https://phishing.support/reports/1" }, { ...fast, getBrowser: unusedFixture.getBrowser }))
+		.rejects.toBeInstanceOf(WebsiteTargetRefusedError);
+	expect(unusedFixture.leasedEgress).toEqual([]);
+
+	const redirectFixture = archiveBrowserFixture({
+		pageUrl: "https://phishing.support/",
+		goto: async () => responseForNavigation("https://phishing.support/", 200, {
+			contentType: "text/html",
+			redirects: [{ url: "https://redirector.example/go", status: 302, location: "https://phishing.support/" }],
+		}),
+	});
+	await expect(firstPage({ url: "https://redirector.example/go" }, { ...fast, getBrowser: redirectFixture.getBrowser }))
+		.rejects.toBeInstanceOf(WebsiteTargetRefusedError);
+	expect(redirectFixture.leasedEgress).toEqual(["residential"]);
+});

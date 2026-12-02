@@ -7,6 +7,7 @@ import { FABRIC_EGRESS_LABEL, type FabricEgress } from "../../browser/fabric";
 import { presentIdentityToNewTab, presentIdentityToPage } from "../../browser/page";
 import { observedPuppeteerResponse, observeSessionResponses } from "../../browser/tab_traffic";
 import { targetIdOf, type TabSetup, type VisitorTab } from "../../browser/visitor_tabs";
+import { isOwnServiceUrl } from "../../network/service_identity";
 import { errorText } from "../../util/error_text";
 import { startSiteRecording, type SiteRecording, type SiteVisitRecording } from "../../site_visit/visit";
 import { documentAddress, tabDocument } from "../../site_visit/tab_document";
@@ -16,7 +17,7 @@ import { passProviderWarning } from "../analysis/provider_warning";
 import { actionResultHops, documentNavigationHops, isDocumentAnswer, isNetworkDocument, recordTab, type CapturedChain, type TabRecording } from "../visit/tab_recording";
 import { interceptDocumentAnswers } from "../visit/document_bodies";
 import type { WebsiteProviderWarning } from "../types";
-import { BrowserInfrastructureError, isBrowserInfrastructureFailure, WebsiteUnreachableError } from "./errors";
+import { BrowserInfrastructureError, isBrowserInfrastructureFailure, WebsiteTargetRefusedError, WebsiteUnreachableError } from "./errors";
 import { getMhtmlArchiveLocation, parseMhtmlSnapshot } from "./mhtml";
 import { capturePaintedScreenshot } from "./screenshot";
 import { WEBSITE_INTERSTITIAL_SETTLE_MS, settleInterstitial, turnedAway } from "./interstitial";
@@ -56,6 +57,9 @@ export type LivePage = {
  */
 export async function openLivePage(options: SiteVisitOptions, egress: FabricEgress, dependencies: SiteVisitDependencies, failed: (error: unknown) => Promise<void>): Promise<LivePage> {
 	const { url, control, signal } = options;
+	if (isOwnServiceUrl(url)) {
+		throw new WebsiteTargetRefusedError(url, "Phishing Support's own site cannot be visited.");
+	}
 	const route = FABRIC_EGRESS_LABEL[egress];
 	let close = async () => undefined as void;
 	try {
@@ -132,9 +136,20 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 		// The last final (non-redirect) main-frame document response, so a
 		// document that replaces an interstitial is seen.
 		let latestDocumentResponse = null as HTTPResponse | null;
+		let redirectedToOwnService = false;
 		page.on("response", (response) => {
 			const observed = observedPuppeteerResponse(page, response);
 			visitorTab.recording.observe(observed);
+			if (observed.mainFrameNavigation && observed.status !== null && observed.status >= 300 && observed.status < 400) {
+				const location = observed.headers.location;
+				if (location) {
+					try {
+						if (isOwnServiceUrl(new URL(location, observed.url).toString())) redirectedToOwnService = true;
+					} catch {
+						// Ignore malformed Location headers.
+					}
+				}
+			}
 			if (isDocumentAnswer(observed)) latestDocumentResponse = response;
 		});
 
@@ -147,6 +162,9 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 		// turned this network away (see `turnedAway`).
 		let navigationResponse = await page.goto(url, { waitUntil: "domcontentloaded", timeout: WEBSITE_NAVIGATION_TIMEOUT_MS }).catch((error: unknown) => {
 			signal?.throwIfAborted();
+			if (redirectedToOwnService && /ERR_BLOCKED_BY_CLIENT/i.test(errorText(error))) {
+				throw new WebsiteTargetRefusedError(url, "The page redirected to Phishing Support's own site and cannot be visited.");
+			}
 			// A browser that died under the navigation says nothing about the site.
 			if (isBrowserInfrastructureFailure(error)) throw new BrowserInfrastructureError(errorText(error), { cause: error });
 			throw new WebsiteUnreachableError(egress, errorText(error));
@@ -191,7 +209,11 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 		// (chrome-error://) in the main frame. That is not a site: the
 		// destination was unreachable.
 		const loadedUrl = visitorTab.loadedUrl = (scripted ?? navigationResponse)?.url() ?? url;
-		if (!documentAddress(await tabDocument(page), loadedUrl)) {
+		const shownDocument = await tabDocument(page);
+		if (isOwnServiceUrl(loadedUrl) || isOwnServiceUrl(shownDocument.url) || isOwnServiceUrl(shownDocument.origin)) {
+			throw new WebsiteTargetRefusedError(loadedUrl, "The page led to Phishing Support's own site and cannot be visited.");
+		}
+		if (!documentAddress(shownDocument, loadedUrl)) {
 			const failure = latestDocumentResponse !== navigationResponse ? latestDocumentResponse : null;
 			throw new WebsiteUnreachableError(egress, failure
 				? `the page sent the visitor to ${failure.request().redirectChain()[0]?.url() ?? failure.url()}, which ended in HTTP ${failure.status()} at ${failure.url()}`

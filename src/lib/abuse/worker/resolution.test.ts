@@ -325,16 +325,13 @@ describe("direct provider resolution and dispatch", () => {
 			lastError: failure,
 		});
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "failed" });
-		expect(await AbuseRepository.getProviderRun(execution.run.id)).toMatchObject({
+		const settledRun = await AbuseRepository.getProviderRun(execution.run.id);
+		expect(settledRun).toMatchObject({
 			executionStatus: "failed",
 			failureReason: failure,
 		});
-		const publicStatus = await AbuseRepository.getPublicStatus(created.trackingToken);
-		expect(publicStatus?.targets[0]?.providerRoutes[0]).toMatchObject({
-			status: "failed",
-			executionStatus: "failed",
-			error: "The provider route did not complete safely.",
-		});
+		const { safePublicError } = await import("../security/security");
+		expect(safePublicError("failed", settledRun?.failureReason)).toBe("The provider route did not complete safely.");
 	});
 });
 

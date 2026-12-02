@@ -5,7 +5,10 @@ import { z } from "zod";
 
 import type { AbuseTargetType } from "./schema";
 import { AbuseInputError, hostBelongsToTarget, normalizePublicHost, normalizePublicHttpUrl } from "./security/security";
+import { isOwnServiceHost, isOwnServiceUrl } from "../network/service_identity";
 import { hashStableJson, sha256Hex } from "../util/hash";
+
+const SYNTHETIC_CANARY_RE = /\bpsprobe_[a-f0-9]+\b/i;
 
 const MAX_TARGETS_PER_REPORT = 100;
 const MAX_OBSERVED_URLS_PER_TARGET = 100;
@@ -99,6 +102,9 @@ export function normalizeAbuseTarget(value: string): { normalizedTarget: string;
 			? `Target ${original} is not a public routable IP address.`
 			: `Target ${original} is not a public domain or IP address.`);
 	}
+	if (isOwnServiceHost(host)) {
+		throw new AbuseInputError(`Target ${host} belongs to Phishing Support and cannot be reported.`);
+	}
 	return { normalizedTarget: host, targetType: isIP(host) ? "ip" : "domain" };
 }
 
@@ -113,6 +119,9 @@ export function normalizeObservedUrl(value: string): string {
 	if (url.username || url.password) throw new AbuseInputError("Observed URLs must not contain credentials.");
 	const normalized = normalizePublicHttpUrl(value);
 	if (!normalized) throw new AbuseInputError("Observed URL host must be a public domain or public IP address.");
+	if (isOwnServiceUrl(normalized)) {
+		throw new AbuseInputError(`Observed URL ${normalized} belongs to Phishing Support and cannot be reported.`);
+	}
 	return normalized;
 }
 
@@ -216,8 +225,15 @@ export async function validateAbuseReportRequest(value: unknown): Promise<Valida
 	}
 
 	const legalBrandUrl = normalizeLegalBrandUrl(input.legalBrandUrl);
-	const reporter = input.reporterName || input.reporterContactEmail
-		? { name: input.reporterName, email: input.reporterContactEmail?.toLowerCase() }
+	const reporterEmail = input.reporterContactEmail?.toLowerCase();
+	if (reporterEmail && (reporterEmail.endsWith(".invalid") || SYNTHETIC_CANARY_RE.test(reporterEmail))) {
+		throw new AbuseInputError("Synthetic probe email addresses cannot be used as reporter contacts.");
+	}
+	if (input.reporterName && SYNTHETIC_CANARY_RE.test(input.reporterName)) {
+		throw new AbuseInputError("Synthetic probe markers cannot be used as reporter names.");
+	}
+	const reporter = input.reporterName || reporterEmail
+		? { name: input.reporterName, email: reporterEmail }
 		: undefined;
 	const normalizedForHash = {
 		targets: targets.map(({ normalizedTarget, targetType, observedUrls: targetUrls }) => ({ normalizedTarget, targetType, observedUrls: targetUrls })),

@@ -11,7 +11,6 @@ export const dynamic = "force-dynamic";
 const STATIC_PAGES: Array<{ path: string; priority: number; changeFrequency: MetadataRoute.Sitemap[number]["changeFrequency"] }> = [
 	{ path: "/", priority: 1, changeFrequency: "hourly" },
 	...GUIDES.map(({ slug }) => ({ path: `/${slug}`, priority: 0.9, changeFrequency: "monthly" as const })),
-	{ path: "/abuse-reporting", priority: 0.8, changeFrequency: "monthly" },
 	{ path: "/providers", priority: 0.8, changeFrequency: "daily" },
 	{ path: "/reports", priority: 0.6, changeFrequency: "hourly" },
 	{ path: "/info", priority: 0.5, changeFrequency: "monthly" },
