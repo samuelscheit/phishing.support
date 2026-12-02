@@ -19,17 +19,25 @@ function siteOfUrl(url: string): string {
 }
 
 /**
- * The site a capture's submitted page sent the visitor to by script, or
- * undefined when the capture stayed on the submitted site or followed an HTTP
- * redirect (the submitted host's declared destination).
+ * The site a capture's submitted page sent the visitor to by script or
+ * meta-refresh, or undefined when the capture stayed on that site or followed
+ * only HTTP redirects (the submitted host's declared destination).
  */
 export function scriptDestinationSite(archive: WebsiteArchiveResult): string | undefined {
-	// The page that ran the script is the one that answered with a document
-	// instead of an HTTP redirect. Short links reach a cloaker through HTTP
-	// redirects of their own, which say nothing about where its script sends
-	// this visitor.
-	const scripted = archive.navigationHops.find((hop) => hop.redirectTo && !isHttpRedirect(hop.status) && siteOfUrl(hop.redirectTo) !== siteOfUrl(hop.url));
-	return scripted ? siteOfUrl(archive.url) : undefined;
+	// The page that ran the script or meta-refresh is the one that answered with
+	// a document instead of an HTTP redirect. Short links reach a cloaker through
+	// HTTP redirects of their own, which say nothing about where its script sends
+	// this visitor. A TDS that bounces through same-site meta-refresh hops
+	// (/proceed2 -> /gg/<rand> -> /campaign) and then 302s to a benign decoy
+	// (production cases 386572393528692764 et al.) also leaves that hop's site
+	// for a different final destination.
+	const destination = siteOfUrl(archive.url);
+	const scripted = archive.navigationHops.find((hop) => {
+		if (!hop.redirectTo || isHttpRedirect(hop.status) || hop.visitorStep) return false;
+		const hopSite = siteOfUrl(hop.url);
+		return siteOfUrl(hop.redirectTo) !== hopSite || hopSite !== destination;
+	});
+	return scripted ? destination : undefined;
 }
 
 function isHttpRedirect(status: number | null): boolean {

@@ -25,8 +25,10 @@ import { lookupDomainRegistration } from "../info/domain_registration";
 import { buildWebsiteClassificationInput, validateWebsiteSiteClassification, websiteClassificationFingerprint, websiteMobileHandoff, WEBSITE_CLASSIFICATION_FORMAT, type WebsiteEvidenceArchive } from "../analysis/classification";
 import { emitStep } from "./progress";
 import { analyzedCaptureStep, type CapturePage } from "./capture_files";
+import { isNetworkDocument } from "./tab_recording";
 import { capturedArchiveHop, chainSiteAssessments, isReportable } from "../info/report_hops";
 import { saveVisitEvidence, websiteEvidence } from "../analysis/evidence";
+import { detectPageEvasionSignals } from "../analysis/evasion";
 import { challengeInconclusive, CHALLENGE_RETRY_EGRESS, continuedRevisit } from "./revisit";
 import type { WebsiteAnalysisDependencies, WebsiteCapture } from "../analysis/analysis_types";
 import type { ReporterInstructions } from "../../submissions/instructions";
@@ -231,7 +233,7 @@ async function walkLive(params: WalkParams): Promise<LiveWalk | undefined> {
 		const canaries = createExfiltrationCanaries();
 		let stopped = false;
 		const visit = await (dependencies.visitSite ?? visitSite)({
-			url: params.start ?? stored?.url ?? params.url,
+			url: params.start ?? (stored && isNetworkDocument(stored.url) ? stored.url : undefined) ?? params.url,
 			...params.browser({ device: params.device ?? stored?.device, egress: params.egress }),
 			control,
 			...(dependencies.signal ? { signal: dependencies.signal } : {}),
@@ -260,7 +262,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	const pages = visitPages<WebsiteCapture>(first, recording, canaries);
 	const record = visitRecord(recording, pages);
 	// A visit that walked the live site is evidence of how the values were entered and where they went.
-	if (walk.recording) await saveVisitEvidence({ submissionId, route: params.route, url, device: first.device, recording, pages, canaries, dependencies });
+	if (walk.recording) await saveVisitEvidence({ submissionId, route: params.route, url, device: first.device, egress: walk.egress ?? first.egress, recording, pages, canaries, dependencies });
 
 	// Each page with the navigation that led to it, what it sent, and the file it delivered.
 	const lookups = dependencies.downloadLookups;
@@ -292,14 +294,18 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	// The narrative and the funnel read every page shown, the earlier visit's too.
 	const shownPages: WebsiteShownPage[] = [
 		...(params.revisit?.pages ?? []),
-		...archives.map((page) => ({
-			url: page.url,
-			...(pageTitle(page.html) ? { title: pageTitle(page.html) } : {}),
-			text: page.text.toString("utf-8"),
-			hopIndex: capturedArchiveHop(page).index,
-			capturedAt: page.archivedAt,
-			page: { route: params.route, step: analyzedCaptureStep(page.navigationHops) },
-		})),
+		...archives.map((page) => {
+			const evasion = detectPageEvasionSignals({ url: page.url, html: page.html.toString("utf-8"), kitResources: page.kitResources });
+			return {
+				url: page.url,
+				...(pageTitle(page.html) ? { title: pageTitle(page.html) } : {}),
+				text: page.text.toString("utf-8"),
+				...(evasion.length ? { evasion } : {}),
+				hopIndex: capturedArchiveHop(page).index,
+				capturedAt: page.archivedAt,
+				page: { route: params.route, step: analyzedCaptureStep(page.navigationHops) },
+			};
+		}),
 	];
 
 	// Judge the pages in the order they were shown, each site until one of its pages is reportable.
@@ -417,8 +423,9 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		});
 		if (retried) return judgeWalk(next, retried);
 	}
-	// A visit that did not get past the site's challenge saw nothing of the site behind it.
+	// A visit that did not get past the site's challenge or ended on a failed navigation saw nothing of the site behind it.
 	const inconclusive = recording.agent.outcome !== "completed" ? recording.agent.failure ?? "The visiting agent did not finish the site's flow."
+		: recording.agent.endedOnError ? recording.agent.endedOnError
 		: challenge ? challengeInconclusive(recording.agent.report!.stoppedReason, { retried: params.challengeRetried === true, unreached })
 		: undefined;
 	return { ...judged, archive, capturedHop, classification, ...(inconclusive ? { inconclusive } : {}) };

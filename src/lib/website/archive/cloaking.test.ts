@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 
 import type { FabricEgress } from "../../browser/fabric";
+import { navigationHop } from "../test_helpers";
+import { scriptDestinationSite } from "./cloaking";
 import { archiveBrowserFixture, fast, firstPage, responseForNavigation } from "./test_fixture";
+import type { WebsiteArchiveResult } from "./types";
 
 describe("cloaking", () => {
 	const url = "https://lookup-lgr.to/en/verification";
@@ -251,5 +254,35 @@ describe("cloaking", () => {
 
 		expect(fixture.leasedEgress).toEqual(["residential"]);
 		expect(archive.cloaking).toBeUndefined();
+	});
+
+	test("same-site meta-refresh hops on a tracker that then 302s to a benign decoy count as scripted cloaking", () => {
+		// Production cases 386572393528692764 et al.: .autos 302s to trk.*.run/proceed2,
+		// which meta-refreshes through /gg/<rand> -> /campaign on the same tracker host,
+		// then 302s to google.com.
+		const archive = {
+			url: "https://www.google.com/?zx=1796233537762",
+			navigationHops: [
+				navigationHop(0, "https://www.table-fire-plumb.autos/1k8rst2fu/l", { status: 302, redirectTo: "https://trk.port-type-previous-building.run/proceed2" }),
+				navigationHop(1, "https://trk.port-type-previous-building.run/proceed2", { status: 200, redirectTo: "https://trk.port-type-previous-building.run/gg/twyx" }),
+				navigationHop(2, "https://trk.port-type-previous-building.run/gg/twyx", { status: 200, redirectTo: "https://trk.port-type-previous-building.run/campaign?id=1" }),
+				navigationHop(3, "https://trk.port-type-previous-building.run/campaign?id=1", { status: 302, redirectTo: "https://www.google.com/" }),
+				navigationHop(4, "https://www.google.com/", { status: 200, redirectTo: "https://www.google.com/?zx=1796233537762" }),
+				navigationHop(5, "https://www.google.com/?zx=1796233537762", { status: null, contentCaptured: true }),
+			],
+		} as unknown as WebsiteArchiveResult;
+
+		expect(scriptDestinationSite(archive)).toBe("google.com");
+
+		// A direct 302 straight to google.com (which then self-navigates to ?zx=...) is not cloaking.
+		const direct = {
+			url: "https://www.google.com/?zx=1796233537762",
+			navigationHops: [
+				navigationHop(0, "https://short.example/g", { status: 302, redirectTo: "https://www.google.com/" }),
+				navigationHop(1, "https://www.google.com/", { status: 200, redirectTo: "https://www.google.com/?zx=1796233537762" }),
+				navigationHop(2, "https://www.google.com/?zx=1796233537762", { status: null, contentCaptured: true }),
+			],
+		} as unknown as WebsiteArchiveResult;
+		expect(scriptDestinationSite(direct)).toBeUndefined();
 	});
 });

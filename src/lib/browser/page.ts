@@ -31,6 +31,12 @@ export function chromeBrands(major: number, version: string): Protocol.Emulation
 	return shuffled;
 }
 
+function parseChromeProduct(product: string): { major: string; fullVersion: string } {
+	const fullVersion = /^(?:Headless)?Chrome\/(\d+)\.[\d.]+$/.exec(product) ? product.slice(product.indexOf("/") + 1) : undefined;
+	if (!fullVersion) throw new Error(`The browser reports no Chrome version: ${product}`);
+	return { major: fullVersion.split(".")[0]!, fullVersion };
+}
+
 /**
  * The browser's own Chrome build, presented as Google Chrome on 64-bit
  * Windows: the User-Agent header, navigator.userAgent/platform and the client
@@ -39,9 +45,7 @@ export function chromeBrands(major: number, version: string): Protocol.Emulation
  * (device.ledger-access.live → ogenhoallin.com for production case 374589286864916480).
  */
 export function windowsDesktopIdentity(product: string): Protocol.Emulation.SetUserAgentOverrideRequest {
-	const fullVersion = /^(?:Headless)?Chrome\/(\d+)\.[\d.]+$/.exec(product) ? product.slice(product.indexOf("/") + 1) : undefined;
-	if (!fullVersion) throw new Error(`The browser reports no Chrome version: ${product}`);
-	const major = fullVersion.split(".")[0]!;
+	const { major, fullVersion } = parseChromeProduct(product);
 	return {
 		userAgent: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
 		platform: "Win32",
@@ -71,7 +75,37 @@ export type TouchScreen = { width: number; height: number; deviceScaleFactor: nu
 export type BrowserIdentity = {
 	override: Protocol.Emulation.SetUserAgentOverrideRequest;
 	screen: "desktop" | TouchScreen;
+	/**
+	 * True when this identity was synthesized as Chrome for a non-Chromium
+	 * reporter (e.g. Firefox or desktop Safari) so `getBrowserPage` aligns
+	 * its Chrome version and client hints with the running Chromium binary.
+	 */
+	matchBrowserChromeVersion?: boolean;
 };
+
+/** Align a synthesized Chrome identity's User-Agent and client hints with the running Chromium build. */
+export function resolveBrowserIdentity(identity: BrowserIdentity, product: string): BrowserIdentity {
+	if (!identity.matchBrowserChromeVersion) return identity;
+	const { major, fullVersion } = parseChromeProduct(product);
+	const { override } = identity;
+	return {
+		screen: identity.screen,
+		override: {
+			...override,
+			userAgent: override.userAgent.replace(/\bChrome\/\d+(?:\.\d+)*/, `Chrome/${major}.0.0.0`),
+			...(override.userAgentMetadata
+				? {
+					userAgentMetadata: {
+						...override.userAgentMetadata,
+						brands: chromeBrands(Number(major), major),
+						fullVersionList: chromeBrands(Number(major), fullVersion),
+						fullVersion,
+					},
+				}
+				: {}),
+		},
+	};
+}
 
 /** Safari and Firefox expose no User-Agent client hints; Chromium's would give the Linux build away. */
 const NO_CLIENT_HINTS = "delete Navigator.prototype.userAgentData;";
@@ -187,7 +221,11 @@ export async function getBrowserPage(existingPage?: Page, device: WebsiteDevice 
 		await dialog.dismiss();
 	});
 	/** The User-Agent every request of the page sends. */
-	const identity = device === "iphone" ? IPHONE_IDENTITY : visitor ?? { override: windowsDesktopIdentity(await browser.version()), screen: "desktop" as const };
+	const identity = device === "iphone"
+		? IPHONE_IDENTITY
+		: visitor
+			? (visitor.matchBrowserChromeVersion ? resolveBrowserIdentity(visitor, await browser.version()) : visitor)
+			: { override: windowsDesktopIdentity(await browser.version()), screen: "desktop" as const };
 	const userAgent = await presentIdentity(page, identity);
 
 	return { page, context, browser, userAgent, identity };

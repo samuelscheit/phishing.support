@@ -4,6 +4,7 @@ import { extractPasteCommands } from "../../malware/paste_commands";
 import { capturedDeviceStatement, clipboardEvidence, copiedTexts, dataSentEvidence, hiddenFrameEvidence, MAX_HTML_EXCERPT_CHARACTERS, pageText, pasteCommandEvidence, WEBSITE_FINDING_CRITERIA, type WebsiteEvidenceArchive } from "./classification";
 import type { WhoISInfo } from "../info/info";
 import { offeredDownloadEvidence } from "../visit/offered_download";
+import { detectHopBodyEvasionSignals, detectPageEvasionSignals, notableEvasionScriptUrls } from "./evasion";
 import { reporterNote } from "./reporter_note";
 import { revisitWording, type WebsiteKitResource, type WebsiteNavigationHop, type WebsiteVisitRecord, canaryFieldList } from "../types";
 import { DAY_MS } from "../../util/date_time";
@@ -22,7 +23,7 @@ const MAX_VISITED_PAGE_TEXT = 2_500;
 const MAX_KIT_HOSTS = 20;
 
 /** One page the visit showed, as the narrative reads it. */
-export type NarrativeVisitPage = { url: string; title?: string; text: string };
+export type NarrativeVisitPage = { url: string; title?: string; text: string; evasion?: string[] };
 
 export type WebsiteNarrativeContext = {
 	/** The case's decided finding in plain sentences, as the case states it everywhere else. */
@@ -34,6 +35,8 @@ export type WebsiteNarrativeContext = {
 	pages?: NarrativeVisitPage[];
 	visit?: WebsiteVisitRecord;
 	kitResources?: WebsiteKitResource[];
+	/** Raw bodies of intermediate navigation hops captured on the chain. */
+	hopBodies?: ReadonlyArray<{ hopIndex: number; body: Buffer }>;
 	capturedAt?: Date;
 	/** The case's whole chain, when it went on past the analyzed page (another site, a funnel's merchant). */
 	chain?: readonly WebsiteNavigationHop[];
@@ -120,6 +123,22 @@ export function visitNarrativeEvidence(context: WebsiteNarrativeContext): string
 		}
 	}).filter((host): host is string => Boolean(host)))].slice(0, MAX_KIT_HOSTS);
 	if (hosts.length) parts.push(`Hosts the site's scripts and stylesheets were loaded from: ${hosts.join(", ")}.`);
+	const evasionScripts = notableEvasionScriptUrls(kitResources);
+	if (evasionScripts.length) parts.push(`Anti-analysis scripts observed in network traffic: ${evasionScripts.join(", ")}.`);
+	const observedEvasion: Array<{ url: string; signals: string[] }> = [];
+	const seenEvasion = new Set<string>();
+	const recordEvasion = (url: string, signals: readonly string[]) => {
+		if (!signals.length) return;
+		const key = `${url}\n${signals.join("\n")}`;
+		if (seenEvasion.has(key)) return;
+		seenEvasion.add(key);
+		observedEvasion.push({ url, signals: [...signals] });
+	};
+	for (const page of pages ?? []) recordEvasion(page.url, page.evasion ?? []);
+	for (const hop of detectHopBodyEvasionSignals(context.chain ?? [], context.hopBodies)) recordEvasion(hop.url, hop.signals);
+	if (observedEvasion.length) {
+		parts.push(`Observed client-side evasion techniques by page or intermediate hop (attribute each strictly to the URL listed, never to another host):\n${toon.encode({ evasion_by_url: observedEvasion })}`);
+	}
 	return parts.length ? `\n${parts.join("\n\n")}\n` : "";
 }
 
@@ -130,6 +149,10 @@ export function buildWebsiteAnalysisInput(archive: WebsiteEvidenceArchive, conte
 	// The archive's hops end at its own page; the case's chain may go on past it.
 	const analyzedIndex = archive.navigationHops.find((hop) => hop.contentCaptured)?.index;
 	const hops = (context.chain ?? archive.navigationHops).map(({ index, url, status, redirectTo, visitorStep, revisit }) => ({ index, url, status, redirect_to: redirectTo, visitor_step: visitorStep ? (visitorStep.submitted.length ? `sent the synthetic ${canaryFieldList(visitorStep.submitted)}` : "moved on") : revisit ? `opened again ${revisitWording(revisit).opened}` : undefined, analyzed_page: index === analyzedIndex }));
+	const analyzedEvasion = detectPageEvasionSignals({ url: archive.url, html: archive.html.toString("utf-8"), kitResources: context.kitResources });
+	const narrativeContext = analyzedEvasion.length && !context.pages?.some((page) => page.url === archive.url && page.evasion?.length)
+		? { ...context, pages: [...(context.pages ?? []), { url: archive.url, text, evasion: analyzedEvasion }] }
+		: context;
 	return [
 		{
 			role: "system" as const,
@@ -147,7 +170,7 @@ Submitted URL: ${archive.requestedUrl}
 ${infrastructureEvidence(context.whois, context.capturedAt)}
 Navigation hops, recorded individually: HTTP redirect responses, pages whose own script sent the visitor on (an HTTP 2xx status with redirect_to), pages the visit moved on from as a victim would (visitor_step), and pages opened again as a phone:
 ${toon.encode(hops)}
-${visitNarrativeEvidence(context)}
+${visitNarrativeEvidence(narrativeContext)}
 The analyzed page is ${archive.url}:
 ${archive.verificationGate ? `It first showed only its own human-verification control (${JSON.stringify(archive.verificationGate.label)}), drawn by the page itself; the capture clicked it, as a visitor would.\n` : ""}${capturedDeviceStatement(archive)}<website_text>
 ${pageText(archive)}

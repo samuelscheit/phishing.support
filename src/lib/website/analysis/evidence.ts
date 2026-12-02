@@ -1,4 +1,4 @@
-import { fabricBrowserConfigFromEnvironment } from "../../browser/fabric";
+import { fabricBrowserConfigFromEnvironment, type FabricEgress } from "../../browser/fabric";
 import { buildWebsiteEvidence, type WebsiteEvidencePackage } from "../../evidence/package";
 import { buildVisitEvidence } from "../../evidence/visit";
 import { WEBSITE_DEVICE_LABEL, type WebsiteDevice } from "../types";
@@ -57,6 +57,7 @@ export async function saveVisitEvidence(params: {
 	route: number;
 	url: string;
 	device?: WebsiteDevice;
+	egress?: FabricEgress;
 	recording: SiteVisitRecording<WebsiteCapture>;
 	pages: ReadonlyArray<VisitPage<WebsiteCapture>>;
 	canaries: ExfiltrationCanaries;
@@ -64,8 +65,9 @@ export async function saveVisitEvidence(params: {
 }): Promise<void> {
 	const { recording } = params;
 	const endedAt = new Date();
-	// The policy the visit's browser was leased with: the configured ref or Fabric's built-in default.
-	const egressPolicy = fabricBrowserConfigFromEnvironment()?.egressPolicyRefs.phishing;
+	// The policy the visit's browser was actually leased with: residential, Tor, or direct reporting.
+	const egressPolicies = fabricBrowserConfigFromEnvironment()?.egressPolicyRefs;
+	const egressPolicy = egressPolicies?.[params.egress ?? "phishing"];
 	const evidence = await buildVisitEvidence({
 		caseId: params.submissionId.toString(),
 		route: params.route,
