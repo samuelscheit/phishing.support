@@ -282,4 +282,18 @@ describe("escalating a report nobody acts on", () => {
 		await work(targetId, { verify: { site: site("kit"), isShared: async () => false }, send, providerFor: () => undefined, now: () => day(2) });
 		expect((await steps(reportId)).sort()).toEqual([`follow_up@${host}:followed_up`, `follow_up@${registrar}:no_channel`].sort());
 	});
+
+	test("contacting a provider during a sparse liveness interval pulls the next liveness check within a day", async () => {
+		const { reportId, targetId } = await reported();
+		(await getDb()).update(abuseReports).set({ createdAt: SENT }).where(eq(abuseReports.id, reportId)).run();
+		// Day-7 check ran online, so the next normal liveness check is day 14.
+		await live(targetId, "kit", day(7));
+		const nextLiveness = async () => (await getDb()).select().from(jobs).where(eq(jobs.dedupeKey, livenessJobKey(targetId))).all().find((job) => job.status === "queued")?.nextAttemptAt;
+		expect(await nextLiveness()).toEqual(day(14));
+
+		// Escalation runs at day 7 and contacts providers: liveness is pulled forward to day 8.
+		const { send } = relay();
+		await work(targetId, { verify: { site: { ...site("kit"), now: () => day(7) }, isShared: async () => false }, send, providerFor: () => undefined, countryOf: async () => "NL", now: () => day(7) });
+		expect(await nextLiveness()).toEqual(day(8));
+	});
 });

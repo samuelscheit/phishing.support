@@ -1,7 +1,9 @@
 import { verifyReportedContent, stillAbusive, type ContentVerification, type ContentVerificationDependencies } from "../../liveness/content";
 import { listSiteChecksForTargets } from "../../liveness/repository";
+import { checkSoonAfter } from "../../liveness/schedule";
 import { registeredCountry } from "../../network/ripestat";
 import { getReportsByIds } from "../../submissions/abuse_details";
+import { DAY_MS } from "../../util/date_time";
 import { asRecord } from "../../util/values";
 import { draftMailRoute } from "../approval/drafted_mail";
 import { sendRouteNotice } from "../followup/route_notice";
@@ -226,6 +228,7 @@ export async function runEscalation(params: { targetId: bigint; jobId?: bigint; 
 	};
 	// Each step stands alone: one provider's failure neither blocks nor repeats another's.
 	let failure: unknown;
+	let contactedProvider = false;
 	for (const step of plan.due) {
 		// The check above can take minutes: a step the operator skipped meanwhile is not taken.
 		if (takenSteps(await AbuseRepository.listEvents(report.id), target.id).has(step.key)) continue;
@@ -240,6 +243,7 @@ export async function runEscalation(params: { targetId: bigint; jobId?: bigint; 
 			}
 			outcome = { action: "unknown", error: error.message };
 		}
+		if (outcome.action === "followed_up" || outcome.action === "reported") contactedProvider = true;
 		await AbuseRepository.appendEvent({
 			reportId: report.id,
 			targetId: target.id,
@@ -248,6 +252,9 @@ export async function runEscalation(params: { targetId: bigint; jobId?: bigint; 
 			data: { level: step.level, step: step.step, ...outcome, verification: verificationSummary(verification) },
 		});
 	}
+	// Pull the next liveness check within a day after escalation contacts a provider,
+	// so silent takedowns triggered by late steps are not missed until the next sparse offset.
+	if (contactedProvider) await checkSoonAfter(target.id, now, { delayMs: DAY_MS, now });
 	// A failed step is retried with the job; only a run whose steps all went through queues the next.
 	if (failure !== undefined) throw failure;
 	await scheduleEscalation(owner, now, params.jobId);

@@ -132,6 +132,26 @@ describe("what the public page tells a campaign's visitors", () => {
 		const [after] = (await getPublicCampaign(campaign, { loadSiteReports }))!.sites;
 		expect(after!.moved).toBeUndefined();
 		expect(after!.takedown).toBe("taken_down");
+		expect(after!.latestCheck).toEqual({ state: "host_suspended", checkedAt: trylevoAt("23:30:00").toISOString() });
+	});
+
+	test("a silent takedown confirmed by liveness marks the campaign site taken_down even when only a blocklist replied", async () => {
+		const campaign = await site(1n, "silent-down.vip");
+		await SubmissionsEntity.create({ id: TRYLEVO, kind: "website", data: { kind: "website", website: { url: "https://silent-down.vip/" } }, dedupeKey: "website-silent-down.vip", status: "reported" });
+		const { site: owner } = await seedTrylevoReports(TRYLEVO);
+		const loadSiteReports = async () => (await getReportsForSubmission(TRYLEVO)).filter((report) => report.subject === "site").map((report) => ({
+			...report,
+			// Simulate only a blocklist acting while host/registrar stay waiting.
+			routes: report.routes.filter((route) => route.role !== "cdn").map((route) => route.role === "blocklist" ? { ...route, messages: [{ ...route.messages[0]!, decision: { outcome: "action_taken" as const, label: "Blocklisted" } }] } : route),
+		}));
+
+		const [before] = (await getPublicCampaign(campaign, { loadSiteReports }))!.sites;
+		expect(before!.takedown).toBe("blocklisted");
+
+		await recordSiteCheck(owner, { url: "https://silent-down.vip/", state: "domain_suspended", resolvedAddresses: [], domainStatuses: ["client hold"], checkedAt: trylevoAt("22:00:00") });
+		const [after] = (await getPublicCampaign(campaign, { loadSiteReports }))!.sites;
+		expect(after!.takedown).toBe("taken_down");
+		expect(after!.latestCheck).toEqual({ state: "domain_suspended", checkedAt: trylevoAt("22:00:00").toISOString() });
 	});
 });
 
@@ -140,6 +160,17 @@ describe("how far a site's takedown got", () => {
 	test("a host, registrar, CDN or platform acting takes it down; a blocklist acting only blocklists it", () => {
 		for (const role of ["host", "registrar", "cdn", "platform"] as const) expect(siteTakedown([report("blocklist", "action_taken"), report(role, "action_taken")])).toBe("taken_down");
 		expect(siteTakedown([report("blocklist", "action_taken"), report("host", "waiting")])).toBe("blocklisted");
+	});
+
+	test("a confirmed liveness takedown state marks the site taken_down even without a provider reply; non-takedown states do not", () => {
+		const check = (state: NonNullable<Parameters<typeof siteTakedown>[1]>["state"]) => ({ state, checkedAt: "2026-11-30T17:22:14.000Z" });
+		for (const state of ["domain_suspended", "domain_gone", "host_suspended", "cdn_blocked", "backend_down", "persistently_unreachable"] as const) {
+			expect(siteTakedown([report("blocklist", "action_taken"), report("host", "waiting")], check(state))).toBe("taken_down");
+			expect(siteTakedown([report("host", "waiting")], check(state))).toBe("taken_down");
+		}
+		for (const state of ["online", "redirected", "unreachable", "removed", "parked"] as const) {
+			expect(siteTakedown([report("blocklist", "action_taken"), report("host", "waiting")], check(state))).toBe("blocklisted");
+		}
 	});
 
 	test("a report a provider has, whatever it decided, counts as reported; only reports that never went out are a problem", () => {

@@ -9,10 +9,12 @@ import { ExternalLinkConfirm } from "@/components/ExternalLinkConfirm";
 import { WhoisTab } from "@/components/WhoisTab";
 import { ReporterMeta } from "@/components/ReporterMeta";
 import { SubmissionReports } from "@/components/reports/ReportsTab";
+import { SITE_STATE_LABEL } from "@/components/provider_stats/labels";
 import { Badge } from "@/components/ui/badge";
-import { ExternalLink, Mail, Globe, RotateCcw } from "lucide-react";
+import { CheckCircle2, ExternalLink, Mail, Globe, RotateCcw } from "lucide-react";
 import type { Locale } from "@/lib/i18n/locale";
 import type { SubmissionDetail } from "@/lib/submissions/details";
+import { shortUtc, takedownSummary } from "@/lib/submissions/report_view";
 import { formatUtcDateTime } from "@/lib/util/date_time";
 import { selectDisplayAnalysisRuns } from "@/lib/analysis/run_view";
 import { isFlowStepHop, type WebsiteRoute } from "@/lib/website/types";
@@ -170,6 +172,7 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 	const joinedCases = reports.every((report) => report.submissionId !== null && String(report.submissionId) !== id)
 		? [...new Set(reports.map((report) => String(report.submissionId)))]
 		: [];
+	const takenDown = isReported && !retraction && reportCount > 0 ? takedownSummary(reports, id).takenDown : undefined;
 	const visitorGuide = isReported && !retraction ? submissionVisitor(confirmedSites) : null;
 
 	return (
@@ -192,6 +195,16 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 							</span>
 						) : null}
 						<SubmissionStatus status={submission.status} reportedAs={caseReportedAs(submission.data)} queue={submission.visitQueue} />
+						{takenDown ? (
+							<Badge
+								variant="outline"
+								className="gap-1 border-emerald-200 bg-emerald-50 text-emerald-800"
+								title={`${SITE_STATE_LABEL[takenDown.state]} · checked ${shortUtc(takenDown.checkedAt)} UTC`}
+							>
+								<CheckCircle2 className="h-3.5 w-3.5" aria-hidden />
+								Taken down
+							</Badge>
+						) : null}
 					</>
 				}
 				banner={

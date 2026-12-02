@@ -16,6 +16,7 @@ import type { ProviderRole } from "../provider_stats/role";
 import { getReportsByIds, type SubmissionReport } from "../submissions/abuse_details";
 import { nextStep, rankedRoutes, takedownSummary, type RouteBucket, type RouteStanding } from "../submissions/report_view";
 import type { HostMove } from "../liveness/moves";
+import { TAKEN_DOWN_STATES, type SiteCheckState } from "../liveness/schema";
 
 export type { GuidancePurpose } from "./guidance";
 export type { VisitorKind } from "./kinds";
@@ -52,16 +53,21 @@ export type PublicSiteReport = {
 };
 
 /**
- * How far the takedown of a site got: a host, registrar, CDN or platform
- * acted on it (`taken_down`); only a blocklist did, so browsers warn but the
- * site is up (`blocklisted`); a report reached a provider (`reported`);
- * every report failed to go out (`problem`); none was made (`none`).
+ * How far the takedown of a site got: a liveness check confirmed the site is
+ * down (`TAKEN_DOWN_STATES`), or a host, registrar, CDN or platform acted on
+ * it (`taken_down`); only a blocklist did, so browsers warn but the site is
+ * up (`blocklisted`); a report reached a provider (`reported`); every report
+ * failed to go out (`problem`); none was made (`none`).
  */
 export type SiteTakedown = "taken_down" | "blocklisted" | "reported" | "problem" | "none";
 
 const REMOVING_ROLES: ReadonlySet<ProviderRole> = new Set(["registrar", "host", "cdn", "platform"]);
 
-export function siteTakedown(reports: readonly Pick<PublicSiteReport, "role" | "bucket">[]): SiteTakedown {
+export function siteTakedown(
+	reports: readonly Pick<PublicSiteReport, "role" | "bucket">[],
+	latestCheck?: { state: SiteCheckState; checkedAt: Date | string } | null,
+): SiteTakedown {
+	if (latestCheck && TAKEN_DOWN_STATES.includes(latestCheck.state)) return "taken_down";
 	const acted = reports.filter((report) => report.bucket === "action_taken");
 	if (acted.some((report) => REMOVING_ROLES.has(report.role))) return "taken_down";
 	if (acted.length) return "blocklisted";
@@ -92,6 +98,8 @@ export type PublicCampaignSite = {
 	reports: PublicSiteReport[];
 	evidence: Array<{ name: string; size: number; sha256: string; url: string }>;
 	takedown: SiteTakedown;
+	/** The site's latest liveness check, when at least one check has run. */
+	latestCheck?: { state: SiteCheckState; checkedAt: string };
 	/**
 	 * Where the site moved after it was reported, while it still serves what
 	 * was reported there and no provider acted since: said with `hostMoveText`,
@@ -266,6 +274,7 @@ export async function getPublicCampaign(campaignId: bigint, dependencies: Public
 		const loaded = siteReports.get(site.key) ?? [];
 		const reports = publicSiteReports(loaded);
 		const moved = publicSiteMove(loaded);
+		const siteCheck = loaded.find((report) => report.primary)?.latestCheck ?? loaded[0]?.latestCheck ?? null;
 		return {
 			key: site.key,
 			submissionId: site.submissionId,
@@ -288,7 +297,8 @@ export async function getPublicCampaign(campaignId: bigint, dependencies: Public
 			sent: site.dataDestinations.map((destination) => ({ ...destination, fields: destination.fields.map((field) => CANARY_FIELD_LABEL[field as CanaryField] ?? field) })),
 			reports,
 			evidence: evidence.map((file) => ({ name: file.name, size: file.size, sha256: file.sha256, url: artifactUrl(file.artifactId) })),
-			takedown: siteTakedown(reports),
+			takedown: siteTakedown(reports, moved ? null : siteCheck),
+			...(siteCheck ? { latestCheck: { state: siteCheck.state, checkedAt: new Date(siteCheck.checkedAt).toISOString() } } : {}),
 			...(moved ? { moved } : {}),
 		};
 	});

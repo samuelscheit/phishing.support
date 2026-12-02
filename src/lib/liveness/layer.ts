@@ -61,6 +61,29 @@ export function persistentlyUnreachable(checks: readonly Pick<SiteCheck, "state"
 	return run.length >= PERSISTENT_UNREACHABLE_CHECKS && run.at(-1)!.checkedAt.getTime() - run[0]!.checkedAt.getTime() >= PERSISTENT_UNREACHABLE_MS;
 }
 
+/**
+ * When a site whose latest check was `unreachable` (not yet
+ * `persistently_unreachable`) must be checked again so an unbroken outage can
+ * reach `PERSISTENT_UNREACHABLE_CHECKS` checks over `PERSISTENT_UNREACHABLE_MS`
+ * even in the sparse tail of the schedule or past its end. Undefined once the
+ * latest check is no longer `unreachable`.
+ */
+export function unreachableRecheckAt(
+	checks: readonly Pick<SiteCheck, "state" | "checkedAt">[],
+	reportedAt: Date,
+	minStepMs: number = HOUR_MS,
+): Date | undefined {
+	const relevant = checks.filter((check) => check.checkedAt.getTime() >= reportedAt.getTime());
+	const latest = relevant.at(-1);
+	if (!latest || latest.state !== "unreachable") return undefined;
+	const start = relevant.findLastIndex((check) => !isUnreachable(check.state)) + 1;
+	const run = relevant.slice(start);
+	const remainingChecks = Math.max(1, PERSISTENT_UNREACHABLE_CHECKS - run.length);
+	const remainingMs = run[0]!.checkedAt.getTime() + PERSISTENT_UNREACHABLE_MS - latest.checkedAt.getTime();
+	const step = remainingMs <= 0 ? minStepMs : Math.ceil(remainingMs / remainingChecks);
+	return new Date(latest.checkedAt.getTime() + step);
+}
+
 /** A first check this soon after the report dates a takedown it finds to within that time. */
 const EXACT_FIRST_CHECK_MS = 2 * 60 * 60_000;
 

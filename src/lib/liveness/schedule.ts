@@ -4,6 +4,7 @@ import { DAY_MS, HOUR_MS } from "../util/date_time";
 import { checkReportedSite } from "./reported_site";
 import type { SiteCheckDependencies } from "./check";
 import { attributeCheck, observeHostMove, type HostMoveDependencies } from "./host_move";
+import { unreachableRecheckAt } from "./layer";
 import { listLivenessTargets, listSiteChecksForTargets, livenessJobKey, recordSiteCheck, type LivenessTarget } from "./repository";
 import { scheduleEscalation } from "../abuse/escalation/run";
 import { TAKEN_DOWN_STATES } from "./schema";
@@ -64,35 +65,45 @@ export async function scheduleLivenessChecks(targetId: bigint): Promise<void> {
 }
 
 /**
- * Check the target's site within an hour of `changedAt`, when a provider
- * acted on it: its pending check is brought forward, or one is queued after
- * its schedule ended. The check after that returns to the schedule.
+ * Check the target's site within `delayMs` (default 1 h) of `changedAt`, when a
+ * provider acted on it or an escalation contacted a new provider: its pending
+ * check is brought forward, or one is queued after its schedule ended. The
+ * check after that returns to the schedule.
  */
-export async function checkSoonAfter(targetId: bigint, changedAt: Date): Promise<void> {
+export async function checkSoonAfter(targetId: bigint, changedAt: Date, options: { delayMs?: number; now?: Date } = {}): Promise<void> {
 	const [target] = await listLivenessTargets({ targetId });
 	if (!target) return;
-	const by = new Date(changedAt.getTime() + LIVENESS_RECHECK_AFTER_CHANGE_MS);
-	// A check already made after the change and its hour has seen what the change did.
+	const by = new Date(changedAt.getTime() + (options.delayMs ?? LIVENESS_RECHECK_AFTER_CHANGE_MS));
+	// A check already made after the change and its window has seen what the change did.
 	if (target.lastCheckedAt && target.lastCheckedAt >= by) return;
-	await queueLivenessCheck(target, { by: new Date(Math.max(by.getTime(), Date.now())) });
+	const now = options.now ?? new Date();
+	await queueLivenessCheck(target, { now, by: new Date(Math.max(by.getTime(), now.getTime())) });
 }
 
 /**
- * Queue the next check of every target whose schedule is not done and that
- * has none pending, so a target whose chain broke on a failed job is checked
- * again. Idempotent.
+ * Queue the next check of every target whose schedule is not done (or whose
+ * latest check was `unreachable`, waiting to confirm or clear an outage) and
+ * that has none pending, so a target whose chain broke on a failed job is
+ * checked again. Idempotent.
  */
 export async function ensureLivenessChecks(): Promise<void> {
 	const now = new Date();
-	for (const target of await listLivenessTargets({ withoutPendingCheck: true })) await queueLivenessCheck(target, { now });
+	const targets = await listLivenessTargets({ withoutPendingCheck: true });
+	if (!targets.length) return;
+	const checksByTarget = Map.groupBy(await listSiteChecksForTargets(targets.map((target) => target.targetId)), (check) => check.targetId);
+	for (const target of targets) {
+		const retry = unreachableRecheckAt(checksByTarget.get(target.targetId) ?? [], target.reportedAt, LIVENESS_RECHECK_AFTER_CHANGE_MS);
+		await queueLivenessCheck(target, { now, ...(retry ? { by: new Date(Math.max(retry.getTime(), now.getTime())) } : {}) });
+	}
 }
 
 /**
  * Check the target's site, attribute the addresses it resolved to their
  * networks, record whether it moved since the last check (or since it was
  * reported), record what the check found, and queue the next check on its
- * schedule: within the hour after a move, unless this check was itself the
- * recheck of one (a site flapping between hosts gets no hourly chain). A
+ * schedule: within the hour after a move (unless this check was itself the
+ * recheck of one, so a site flapping between hosts gets no hourly chain), or
+ * soon enough to confirm or clear an `unreachable` outage within 72 h. A
  * site not taken down (`TAKEN_DOWN_STATES`) is put on its escalation ladder
  * (abuse/escalation), which acts only once the site is confirmed to serve
  * what was reported; this is also what puts it back on the ladder after the
@@ -107,10 +118,13 @@ export async function runLivenessCheck(params: { jobId: bigint; targetId: bigint
 	const result = await attributeCheck(await checkReportedSite(target, dependencies), checks.at(-1), dependencies);
 	const { move, recheck } = await observeHostMove({ target, result, checks, jobId: params.jobId }, dependencies);
 	await recordSiteCheck(target, result);
+	const moveBy = move && !recheck ? new Date(result.checkedAt.getTime() + LIVENESS_RECHECK_AFTER_CHANGE_MS) : undefined;
+	const retryBy = unreachableRecheckAt([...checks, result], target.reportedAt, LIVENESS_RECHECK_AFTER_CHANGE_MS);
+	const by = moveBy && retryBy ? new Date(Math.min(moveBy.getTime(), retryBy.getTime())) : moveBy ?? retryBy;
 	await queueLivenessCheck({ ...target, lastCheckedAt: result.checkedAt }, {
 		successorOf: params.jobId,
 		now: result.checkedAt,
-		...(move && !recheck ? { by: new Date(result.checkedAt.getTime() + LIVENESS_RECHECK_AFTER_CHANGE_MS) } : {}),
+		...(by ? { by } : {}),
 	});
 	if (!TAKEN_DOWN_STATES.includes(result.state)) await scheduleEscalation(target, result.checkedAt);
 }

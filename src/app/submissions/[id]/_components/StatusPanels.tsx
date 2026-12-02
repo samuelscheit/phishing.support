@@ -3,6 +3,7 @@ import { Fragment, useState, type ReactNode } from "react";
 import { RotateCcw, ShieldAlert } from "lucide-react";
 import { BrandAddressCompare } from "@/components/case_page/BrandAddressCompare";
 import { TakedownProgressCard } from "@/components/case_page/TakedownProgressCard";
+import { SITE_STATE_LABEL } from "@/components/provider_stats/labels";
 import { BUCKET_STYLE } from "@/components/reports/standing";
 import { instructionsDraft, ReporterInstructionsFields, ReporterInstructionsView } from "@/components/ReporterInstructionsFields";
 import type { ReporterInstructions } from "@/lib/submissions/instructions";
@@ -12,7 +13,7 @@ import { findingLabel, routeLabel, type ConfirmedSite, type DeceptiveRoute } fro
 import { hostOf } from "@/lib/network/url";
 import { cn } from "@/lib/util/cn";
 import type { SubmissionReport } from "@/lib/submissions/details";
-import { routeBuckets, takedownSummary } from "@/lib/submissions/report_view";
+import { routeBuckets, shortUtc, takedownSummary } from "@/lib/submissions/report_view";
 import { FunnelVerdict } from "./FunnelVerdict";
 
 const PANEL = "rounded-lg border bg-muted/30 p-4";
@@ -100,6 +101,7 @@ export function VerdictPanel({ sites, funnels, routeCount, reports, caseId, subm
 }) {
 	// A single route needs no naming: every finding is on it.
 	const showRoute = routeCount > 1 ? onShowRoute : undefined;
+	const takenDown = reportCount ? takedownSummary(reports, caseId).takenDown : undefined;
 	return (
 		<section className="rounded-lg border border-destructive/30 bg-destructive/5 p-4">
 			{sites.map((confirmed, index) => (
@@ -122,7 +124,11 @@ export function VerdictPanel({ sites, funnels, routeCount, reports, caseId, subm
 			{/* A confirmed site with no report: its case was confirmed from evidence collected elsewhere, after the site was gone; its info says why. */}
 			{reportCount ? (
 				<div className="mt-3 flex items-center justify-between gap-2 border-t border-destructive/15 pt-3 text-xs">
-					<span className="text-muted-foreground">{joinedCases.length ? `Covered by the open report${reportCount === 1 ? "" : "s"} of case ${joinedCases.join(", ")}.` : "Being reported to the responsible providers."}</span>
+					{takenDown ? (
+						<span className="font-medium text-emerald-700">Taken down · {SITE_STATE_LABEL[takenDown.state]}</span>
+					) : (
+						<span className="text-muted-foreground">{joinedCases.length ? `Covered by the open report${reportCount === 1 ? "" : "s"} of case ${joinedCases.join(", ")}.` : "Being reported to the responsible providers."}</span>
+					)}
 					<button type="button" onClick={onShowReports} className="shrink-0 font-medium text-primary hover:underline">{reportCount} report{reportCount === 1 ? "" : "s"} →</button>
 				</div>
 			) : (
@@ -195,11 +201,19 @@ export function SubmissionTakedownCard({
 	}));
 	const subtitle = summary.moved
 		? summary.moved.text
-		: summary.counts.action_taken > 0
-			? `Action taken on ${summary.counts.action_taken} of ${summary.total} route${summary.total === 1 ? "" : "s"}.`
-			: joinedCases.length
-				? `Covered by the open report${reportCount === 1 ? "" : "s"} of case ${joinedCases.join(", ")}.`
-				: `Reported to ${summary.providers} provider${summary.providers === 1 ? "" : "s"}.`;
+		: summary.takenDown
+			? <span className="font-medium text-emerald-700">Taken down · {SITE_STATE_LABEL[summary.takenDown.state]} (checked {shortUtc(summary.takenDown.checkedAt)} UTC)</span>
+			: summary.counts.action_taken > 0
+				? `Action taken on ${summary.counts.action_taken} of ${summary.total} route${summary.total === 1 ? "" : "s"}.`
+				: joinedCases.length
+					? `Covered by the open report${reportCount === 1 ? "" : "s"} of case ${joinedCases.join(", ")}.`
+					: `Reported to ${summary.providers} provider${summary.providers === 1 ? "" : "s"}.`;
+	const footer = !summary.takenDown && summary.latestCheck ? (
+		<p className="mt-3 border-t pt-2.5 text-xs text-muted-foreground">
+			Last checked {shortUtc(summary.latestCheck.checkedAt)} UTC ·{" "}
+			<span className={cn("font-medium", summary.latestCheck.state === "online" ? "text-red-700" : "text-foreground")}>{SITE_STATE_LABEL[summary.latestCheck.state]}</span>
+		</p>
+	) : undefined;
 	return (
 		<TakedownProgressCard
 			title="Takedown"
@@ -207,6 +221,7 @@ export function SubmissionTakedownCard({
 			reportsLabel={`${reportCount} report${reportCount === 1 ? "" : "s"}`}
 			onShowReports={onShowReports}
 			segments={counts}
+			footer={footer}
 		/>
 	);
 }
