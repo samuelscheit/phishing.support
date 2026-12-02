@@ -59,6 +59,8 @@ type SiteVisitAgentOutcome = {
 	outcome: "completed" | "failed" | "timed_out";
 	report?: VisitAgentReport;
 	failure?: string;
+	/** The walk's final navigation ended on an unvisitable document (e.g. Chromium's `chrome-error://` error page), which was not snapshotted. */
+	endedOnError?: string;
 	/** The page had left the site before the walk: the walk loaded this address again and started there. */
 	reloadedFrom?: string;
 	actions: VisitAgentAction[];
@@ -310,9 +312,23 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 			if (steps.length >= maxSteps()) return false;
 			const tab = visitorTabs.active();
 			const state = tab.page ? await pageState(tab.page) : undefined;
-			if (!state) return false;
+			if (!state || !tab.page) return false;
 			if (isOwnServiceUrl(state.url)) {
 				walkAbort.abort();
+				return false;
+			}
+			// Never snapshot Chromium's own error page (chrome-error://) or an opaque document as a
+			// visited step: recording chrome-error:// as archiveUrl poisons retries and replaces the
+			// last real page with a browser error (production case 386571237746282512).
+			const doc = await tabDocument(tab.page);
+			const refused = unvisitableDocument(doc);
+			if (refused) {
+				if (isOwnServiceUrl(doc.url) || isOwnServiceUrl(doc.origin)) {
+					walkAbort.abort();
+				} else if (trigger === "force" && agentOutcome.outcome === "completed") {
+					agentOutcome.endedOnError = `The final navigation ended on ${refused}.`;
+				}
+				pending = undefined;
 				return false;
 			}
 			if (showsSame(state, recorded)) {

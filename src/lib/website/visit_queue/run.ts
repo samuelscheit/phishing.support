@@ -9,14 +9,15 @@ import { claimRetry, getRetryableSubmission, SubmissionRetryError } from "@/lib/
 import { analyzeWebsite, type AnalyzeWebsiteOptions } from "../analysis/ai";
 import { failWebsiteAnalysis } from "../analysis/failure";
 import { analyzedPage, latestArtifactNamed, navigationToPage, websiteCaptureFileNames } from "../visit/capture_files";
+import { isNetworkDocument } from "../visit/tab_recording";
 import { applySiblingDecision, decideSiblingVisit, isWebsiteCase, type WebsiteCase } from "./collect";
 import { enqueueWebsiteVisit, REPORTER_MHTML_NAME, visitJobKey, type VisitTrigger, type WebsiteVisitPayload } from "./queue";
 
-function readPayload(payload: Job["payload"]): { submissionId: bigint; trigger: VisitTrigger; fromStatus?: SubmissionStatus; revisit: boolean } {
-	const { submissionId, trigger, fromStatus, revisit } = (payload ?? {}) as Partial<WebsiteVisitPayload>;
+function readPayload(payload: Job["payload"]): { submissionId: bigint; trigger: VisitTrigger; fromStatus?: SubmissionStatus; revisit: boolean; freshVisit: boolean } {
+	const { submissionId, trigger, fromStatus, revisit, freshVisit } = (payload ?? {}) as Partial<WebsiteVisitPayload>;
 	if (typeof submissionId !== "string" || !/^\d+$/.test(submissionId)) throw new Error("A website visit job names no case.");
 	if (trigger !== "initial" && trigger !== "manual" && trigger !== "automatic") throw new Error(`A website visit job has an unknown trigger: ${String(trigger)}.`);
-	return { submissionId: BigInt(submissionId), trigger, ...(fromStatus ? { fromStatus } : {}), revisit: revisit === true };
+	return { submissionId: BigInt(submissionId), trigger, ...(fromStatus ? { fromStatus } : {}), revisit: revisit === true, freshVisit: freshVisit === true };
 }
 
 const reporterOf = (submission: Submission) => ({
@@ -48,7 +49,7 @@ async function initialAnalysisOptions(submission: WebsiteCase): Promise<AnalyzeW
  * A page of a rotating link's later route is not where the link leads a
  * first walk, which a retry starts again as.
  */
-export async function retryAnalysisOptions(submission: WebsiteCase, fromStatus: SubmissionStatus | undefined): Promise<AnalyzeWebsiteOptions> {
+export async function retryAnalysisOptions(submission: WebsiteCase, fromStatus: SubmissionStatus | undefined, freshVisit = false): Promise<AnalyzeWebsiteOptions> {
 	const websiteData = submission.data.website;
 	const { url, instructions } = websiteData;
 	const analyzed = analyzedPage(websiteData);
@@ -58,8 +59,10 @@ export async function retryAnalysisOptions(submission: WebsiteCase, fromStatus: 
 	const screenshotArtifact = latestArtifactNamed(artifactList, names.screenshot);
 	const trusted = Boolean(
 		fromStatus === "failed"
+		&& !freshVisit
 		&& analyzed
 		&& analyzed.page.route === 0
+		&& isNetworkDocument(analyzed.hop.url)
 		&& websiteData.cloaking?.outcome !== "unresolved"
 		&& !websiteData.unfinishedFlow,
 	);
@@ -75,8 +78,8 @@ export async function retryAnalysisOptions(submission: WebsiteCase, fromStatus: 
 		url,
 		...(instructions ? { instructions } : {}),
 		mhtmlSnapshot,
-		archivedUrl: analyzed?.hop.url,
-		navigationHops: analyzed ? navigationToPage(analyzed.hops, analyzed.hop) : undefined,
+		archivedUrl: mhtmlSnapshot ? analyzed?.hop.url : undefined,
+		navigationHops: mhtmlSnapshot && analyzed ? navigationToPage(analyzed.hops, analyzed.hop) : undefined,
 		trustMhtmlDocumentLocation: Boolean(mhtmlSnapshot),
 		verificationGate: mhtmlSnapshot ? websiteData.verificationGate : undefined,
 		kitResources: mhtmlSnapshot ? websiteData.kitResources : undefined,
@@ -125,7 +128,7 @@ export type WebsiteVisitDependencies = {
  * retry asked for by hand always visits.
  */
 export async function runWebsiteVisit(job: Pick<Job, "payload">, dependencies: WebsiteVisitDependencies = {}): Promise<void> {
-	const { submissionId, trigger, fromStatus, revisit } = readPayload(job.payload);
+	const { submissionId, trigger, fromStatus, revisit, freshVisit } = readPayload(job.payload);
 	const submission = await SubmissionsEntity.get(submissionId);
 	if (!isWebsiteCase(submission)) return;
 	if (submission.status === "running") {
@@ -156,7 +159,7 @@ export async function runWebsiteVisit(job: Pick<Job, "payload">, dependencies: W
 		options = await retryAnalysisOptions(submission, "failed");
 	} else {
 		if (submission.status !== "queued") return;
-		options = trigger === "manual" ? await retryAnalysisOptions(submission, fromStatus) : await initialAnalysisOptions(submission);
+		options = trigger === "manual" ? await retryAnalysisOptions(submission, fromStatus, freshVisit) : await initialAnalysisOptions(submission);
 	}
 	const analyze = dependencies.analyzeWebsite ?? analyzeWebsite;
 	await analyze(options, dependencies.signal ? { signal: dependencies.signal } : {});

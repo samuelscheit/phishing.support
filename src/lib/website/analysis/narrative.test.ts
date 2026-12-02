@@ -86,4 +86,28 @@ describe("the website case analysis", () => {
 		expect(evidence.length).toBeLessThan(5_000);
 		expect(visitNarrativeEvidence({ finding: "Phishing.", visit: { outcome: "completed", actions: [], accessSteps: [], dataSent: [], downloadFailures: [] } })).toContain("No request during the visit carried the synthetic values off the page.");
 	});
+
+	test("surfaces intermediate-hop evasion signals and anti-analysis script URLs attributed to their exact URL", () => {
+		const evidence = visitNarrativeEvidence({
+			finding: "Inconclusive.",
+			pages: [
+				{
+					url: "https://kundservv.meusitehostgator.com.br/bota/",
+					title: "Vérification",
+					text: "6 + 7 = ?",
+					evasion: ["loads anti-DevTools script (https://cdn.jsdelivr.net/npm/disable-devtool)"],
+				},
+			],
+			kitResources: [{ url: "https://cdn.jsdelivr.net/npm/disable-devtool", mimeType: "application/javascript", size: 12000, sha256: "b".repeat(64) }],
+			chain: [
+				hop(0, "https://trk.example.run/proceed2", { status: 200, redirectTo: "https://trk.example.run/campaign", contentCaptured: false }),
+				hop(1, "https://www.google.com/", { status: 200, contentCaptured: true }),
+			],
+			hopBodies: [{ hopIndex: 0, body: Buffer.from(`<html><meta name="referrer" content="no-referrer" /><meta http-equiv="refresh" content="0; url=/campaign"></html>`) }],
+		});
+		expect(evidence).toContain("Anti-analysis scripts observed in network traffic: https://cdn.jsdelivr.net/npm/disable-devtool.");
+		expect(evidence).toContain("https://kundservv.meusitehostgator.com.br/bota/");
+		expect(evidence).toContain("loads anti-DevTools script");
+		expect(evidence).toContain("uses a no-referrer meta-refresh redirector hop");
+	});
 });

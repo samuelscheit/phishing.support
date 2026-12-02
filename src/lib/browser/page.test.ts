@@ -51,6 +51,30 @@ test("a reporter's browser replaces the Windows default, on the same desktop win
 	expect(documentScripts).toEqual([]);
 });
 
+test("a Firefox on macOS reporter gets the running Chromium's Chrome version on macOS with matching client hints", async () => {
+	const { page, userAgents, cdpCalls, documentScripts } = fakePage();
+	const visitor = reporterBrowserIdentity({
+		"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0",
+		"accept-language": "pl,en-US;q=0.7",
+	})!;
+
+	const { userAgent, identity } = await getBrowserPage(page, "desktop", visitor);
+
+	expect(userAgent).toBe("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36");
+	expect(identity.override.platform).toBe("MacIntel");
+	expect(identity.override.acceptLanguage).toBe("pl,en-US");
+	expect(identity.override.userAgentMetadata).toMatchObject({
+		brands: chromeBrands(156, "156"),
+		fullVersionList: chromeBrands(156, "156.0.8078.73"),
+		fullVersion: "156.0.8078.73",
+		platform: "macOS",
+		mobile: false,
+	});
+	expect(userAgents).toEqual([{ userAgent, userAgentMetadata: identity.override.userAgentMetadata, platform: "MacIntel" }]);
+	expect(cdpCalls[0]).toEqual({ method: "Emulation.setUserAgentOverride", params: identity.override });
+	expect(documentScripts).toEqual([]);
+});
+
 test("a phone handoff presents the iPhone even when the reporter's browser is known", async () => {
 	const { page, cdpCalls, documentScripts } = fakePage();
 	const visitor = reporterBrowserIdentity({ "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36" })!;

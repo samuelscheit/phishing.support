@@ -848,6 +848,35 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 		}
 	}, 60_000);
 
+	test("a walk whose navigation ends on chrome-error:// never snapshots the error page and marks endedOnError", async () => {
+		// Production case 386571237746282512: clicking past the captcha navigated to a host
+		// that ended on Chromium's chrome-error://chromewebdata/ error page.
+		const deadServer = Bun.serve({ port: 0, fetch: () => new Response("gone") });
+		const deadUrl = `http://127.0.0.1:${deadServer.port}/dead`;
+		deadServer.stop(true);
+		const server = Bun.serve({
+			port: 0,
+			fetch: (request) => {
+				const { pathname } = new URL(request.url);
+				if (pathname === "/go") return Response.redirect(deadUrl, 302);
+				return html(`<h1>Verify</h1><button onclick="location.href='/go'">Continue</button>`, "Verify");
+			},
+		});
+		const canaries = createExfiltrationCanaries();
+		const model = new ScriptedModel([
+			(page) => ({ calls: [{ name: "click", arguments: { ref: refIn(page, 'button "Continue"') } }] }),
+			() => ({ calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "Navigation failed." }, summary: "Done." } }] }),
+		]);
+		try {
+			const { recording } = await walkSite(`http://127.0.0.1:${server.port}/`, { canaries, agent: taskAgentVisit(() => model) });
+			expect(recording.steps.some(({ step }) => step.url.startsWith("chrome-error:"))).toBeFalse();
+			expect(recording.agent).toMatchObject({ outcome: "completed" });
+			expect(recording.agent.endedOnError).toContain("Chromium's error page");
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
 	test("an agent that cannot start is a failed walk, not a broken visit", async () => {
 		const { server, url } = serveKit();
 		const canaries = createExfiltrationCanaries();

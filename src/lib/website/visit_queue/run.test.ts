@@ -8,12 +8,13 @@ import { getDb } from "@/lib/db";
 import { backfillSiteGroups } from "./site_group";
 import { laneFilter } from "@/lib/abuse/worker/jobs";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
+import { ArtifactsEntity } from "@/lib/db/entities/artifacts";
 import { useTemporaryDatabase } from "@/lib/db/test_helpers";
-import { createWebsiteSubmission } from "@/lib/submissions/website";
+import { createWebsiteSubmission, retryWebsiteAnalysis } from "@/lib/submissions/website";
 import { claimRetry } from "@/lib/submissions/retry";
 import { SubmissionRetriesEntity } from "@/lib/db/entities/submission_retries";
 import { enqueueWebsiteVisit, fairKeyOf } from "./queue";
-import { ensureWebsiteVisitJobs, runWebsiteVisit } from "./run";
+import { ensureWebsiteVisitJobs, retryAnalysisOptions, runWebsiteVisit } from "./run";
 import { queuedVisits, runQueuedVisits } from "./test_helpers";
 
 useTemporaryDatabase();
@@ -149,4 +150,44 @@ test("fair keys: the reporter's address, else the kind of source", () => {
 	expect(fairKeyOf({ reporterIp: "5.189.203.86", source: "https://x/" })).toBe("ip:5.189.203.86");
 	expect(fairKeyOf({ source: "kit-sibling:1:2" })).toBe("source:kit-sibling");
 	expect(fairKeyOf({ source: null })).toBe("source:unknown");
+});
+
+describe("retryAnalysisOptions", () => {
+	test("never reuses a stored chrome-error:// capture on retry, and freshVisit skips stored captures when instructions change", async () => {
+		// Production case 386571237746282512: a stored chrome-error://chromewebdata/ archive
+		// previously poisoned every retry into navigating to chrome-error://chromewebdata/.
+		const id = await website(99n, "failed", {
+			archiveUrl: "chrome-error://chromewebdata/",
+			routes: [{
+				analyzedHopIndex: 1,
+				hops: [
+					{ index: 0, url: "https://case-99.example/", hostname: "case-99.example", status: 302, redirectTo: "chrome-error://chromewebdata/", contentCaptured: false },
+					{ index: 1, url: "chrome-error://chromewebdata/", hostname: "chromewebdata", status: null, contentCaptured: true },
+				],
+			}],
+		});
+		await ArtifactsEntity.saveBuffer({ submissionId: id, name: "website.mhtml", kind: "website_mhtml", mimeType: "text/mhtml", buffer: Buffer.from("From: <Saved by Blink>\r\nSnapshot-Content-Location: chrome-error://chromewebdata/\r\n\r\n<html>error</html>") });
+		const sub = (await SubmissionsEntity.get(id))!;
+		const opts = await retryAnalysisOptions(sub as never, "failed");
+		expect(opts.mhtmlSnapshot).toBeUndefined();
+		expect(opts.archivedUrl).toBeUndefined();
+
+		// A valid failed capture is reused unless instructions were edited (freshVisit).
+		const validId = await website(100n, "failed", {
+			archiveUrl: "https://case-100.example/step",
+			routes: [{
+				analyzedHopIndex: 0,
+				hops: [{ index: 0, url: "https://case-100.example/step", hostname: "case-100.example", status: 200, contentCaptured: true }],
+			}],
+		});
+		await ArtifactsEntity.saveBuffer({ submissionId: validId, name: "website.mhtml", kind: "website_mhtml", mimeType: "text/mhtml", buffer: Buffer.from("From: <Saved by Blink>\r\nSnapshot-Content-Location: https://case-100.example/step\r\n\r\n<html>ok</html>") });
+		const validSub = (await SubmissionsEntity.get(validId))!;
+		expect((await retryAnalysisOptions(validSub as never, "failed", false)).mhtmlSnapshot).toBeDefined();
+		expect((await retryAnalysisOptions(validSub as never, "failed", true)).mhtmlSnapshot).toBeUndefined();
+
+		// Editing instructions via retryWebsiteAnalysis queues a freshVisit job.
+		await retryWebsiteAnalysis(validId, { instructions: { browser: "Stop at example.com/bota" } });
+		const [job] = await queuedVisits();
+		expect(job?.payload).toMatchObject({ submissionId: "100", trigger: "manual", fromStatus: "failed", freshVisit: true });
+	});
 });

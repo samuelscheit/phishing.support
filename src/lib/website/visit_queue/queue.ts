@@ -32,6 +32,11 @@ export type WebsiteVisitPayload = {
 	 * a collected host whose plain fetch showed other content than its report's.
 	 */
 	revisit?: true;
+	/**
+	 * Always open the submitted URL live instead of reusing a stored failed capture
+	 * (e.g. a manual retry that updated the reporter's instructions).
+	 */
+	freshVisit?: true;
 };
 
 /** The dedupe key of a case's visit: one waiting visit per case. */
@@ -100,6 +105,7 @@ export async function enqueueWebsiteVisit(params: {
 	trigger: VisitTrigger;
 	fromStatus?: SubmissionStatus;
 	revisit?: boolean;
+	freshVisit?: boolean;
 	/** Not before then (an automatic retry's backoff). */
 	notBefore?: Date;
 	/** The share it counts against; by default the case's own (`fairKeyOfCase`). */
@@ -111,6 +117,7 @@ export async function enqueueWebsiteVisit(params: {
 		trigger: params.trigger,
 		...(params.fromStatus ? { fromStatus: params.fromStatus } : {}),
 		...(params.revisit ? { revisit: true as const } : {}),
+		...(params.freshVisit ? { freshVisit: true as const } : {}),
 	};
 	return replaceQueuedJob({
 		jobType: WEBSITE_VISIT_JOB,

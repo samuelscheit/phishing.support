@@ -1,7 +1,7 @@
 import type { Protocol } from "rebrowser-puppeteer-core";
 
 import { getReporterHeader, getReporterUserAgent } from "../http/reporter_headers";
-import { IPHONE_SCREEN, type BrowserIdentity, type TouchScreen } from "./page";
+import { chromeBrands, IPHONE_SCREEN, type BrowserIdentity, type TouchScreen } from "./page";
 
 /**
  * The reporter's own browser, as the capture presents it: the User-Agent,
@@ -10,7 +10,14 @@ import { IPHONE_SCREEN, type BrowserIdentity, type TouchScreen } from "./page";
  * everyone else a decoy: macmorrow.app (production case 380697679325302795)
  * showed its `curl … | osascript` install command only to a Mac and told
  * the Windows capture "MacMorrow is made for Mac". The reporter saw the page
- * the kit meant for them, so their browser is the one to present.
+ * the kit meant for them, so their platform is the one to present.
+ *
+ * Non-Chromium desktop and Android reporters (Firefox, macOS Safari) are
+ * presented as Chrome on the same OS with matching client hints and languages:
+ * sending a Firefox/Safari User-Agent from Chromium produces a TLS/HTTP2/JS
+ * mismatch that cloakers and WAFs flag as automation (production cases
+ * 386572393528692764 and 386571237746282512). iOS reporters keep their iOS
+ * Safari User-Agent because iOS-only kits gate on iPhone/iPad WebKit strings.
  *
  * Undefined when the headers name no browser the capture can present:
  * none at all (a report by email or a background job), an automated client,
@@ -23,6 +30,35 @@ export function reporterBrowserIdentity(headers: Record<string, string> | undefi
 	const device = DEVICES.find((candidate) => candidate.matches.test(userAgent));
 	if (!device) return undefined;
 	const acceptLanguage = languageList(getReporterHeader(headers, "accept-language"));
+	const screen = device.screen(userAgent);
+	// Sending a Firefox or desktop Safari User-Agent from Chromium leaks a Chrome TLS/H2/DOM
+	// fingerprint under a non-Chrome UA. Keep the reporter's OS, screen and languages, but speak Chrome.
+	if (device.synthesizeChromeUa && !CHROMIUM_USER_AGENT.test(userAgent)) {
+		const mobile = screen !== "desktop" && screen.mobile;
+		const major = String(SYNTHESIZED_CHROME_MAJOR);
+		const version = `${major}.0.0.0`;
+		return {
+			override: {
+				userAgent: device.synthesizeChromeUa(major, mobile),
+				platform: device.navigatorPlatform,
+				...(acceptLanguage ? { acceptLanguage } : {}),
+				userAgentMetadata: {
+					brands: chromeBrands(SYNTHESIZED_CHROME_MAJOR, major),
+					fullVersionList: chromeBrands(SYNTHESIZED_CHROME_MAJOR, version),
+					fullVersion: version,
+					platform: device.clientHintPlatform,
+					platformVersion: device.platformVersion,
+					architecture: device.architecture,
+					bitness: device.bitness,
+					model: "",
+					mobile,
+					wow64: false,
+				},
+			},
+			screen,
+			matchBrowserChromeVersion: true,
+		};
+	}
 	const userAgentMetadata = clientHints(headers, device);
 	return {
 		override: {
@@ -31,12 +67,14 @@ export function reporterBrowserIdentity(headers: Record<string, string> | undefi
 			...(acceptLanguage ? { acceptLanguage } : {}),
 			...(userAgentMetadata ? { userAgentMetadata } : {}),
 		},
-		screen: device.screen(userAgent),
+		screen,
 	};
 }
 
 const MAX_USER_AGENT_LENGTH = 512;
 const AUTOMATED_CLIENT = /HeadlessChrome|PhantomJS|Lighthouse|\b(?:bot|crawler|spider)\b/i;
+const CHROMIUM_USER_AGENT = /\bChrome\/\d/;
+const SYNTHESIZED_CHROME_MAJOR = 141;
 
 type ReporterDevice = {
 	matches: RegExp;
@@ -49,6 +87,8 @@ type ReporterDevice = {
 	architecture: string;
 	bitness: string;
 	screen: (userAgent: string) => "desktop" | TouchScreen;
+	/** Chrome User-Agent to substitute when a non-Chromium browser reports from this OS (omitted for iOS). */
+	synthesizeChromeUa?: (major: string, mobile: boolean) => string;
 };
 
 const ANDROID_PHONE: TouchScreen = { width: 412, height: 915, deviceScaleFactor: 2.625, mobile: true };
@@ -59,10 +99,46 @@ const IPAD_SCREEN: TouchScreen = { width: 820, height: 1180, deviceScaleFactor: 
 const DEVICES: readonly ReporterDevice[] = [
 	{ matches: /\b(?:iPhone|iPod)\b/, navigatorPlatform: "iPhone", clientHintPlatform: "iOS", platformVersion: "18.6.2", architecture: "", bitness: "", screen: () => IPHONE_SCREEN },
 	{ matches: /\biPad\b/, navigatorPlatform: "iPad", clientHintPlatform: "iOS", platformVersion: "18.6.2", architecture: "", bitness: "", screen: () => IPAD_SCREEN },
-	{ matches: /\bAndroid\b/, navigatorPlatform: "Linux armv81", clientHintPlatform: "Android", platformVersion: "15.0.0", architecture: "", bitness: "", screen: (userAgent) => (/\bMobile\b/.test(userAgent) ? ANDROID_PHONE : ANDROID_TABLET) },
-	{ matches: /\bMacintosh\b/, navigatorPlatform: "MacIntel", clientHintPlatform: "macOS", platformVersion: "15.6.1", architecture: "arm", bitness: "64", screen: () => "desktop" },
-	{ matches: /\bWindows NT\b/, navigatorPlatform: "Win32", clientHintPlatform: "Windows", platformVersion: "19.0.0", architecture: "x86", bitness: "64", screen: () => "desktop" },
-	{ matches: /\bCrOS\b/, navigatorPlatform: "Linux x86_64", clientHintPlatform: "Chrome OS", platformVersion: "16328.65.0", architecture: "x86", bitness: "64", screen: () => "desktop" },
+	{
+		matches: /\bAndroid\b/,
+		navigatorPlatform: "Linux armv81",
+		clientHintPlatform: "Android",
+		platformVersion: "15.0.0",
+		architecture: "",
+		bitness: "",
+		screen: (userAgent) => (/\bMobile\b/.test(userAgent) ? ANDROID_PHONE : ANDROID_TABLET),
+		synthesizeChromeUa: (major, mobile) => `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 ${mobile ? "Mobile " : ""}Safari/537.36`,
+	},
+	{
+		matches: /\bMacintosh\b/,
+		navigatorPlatform: "MacIntel",
+		clientHintPlatform: "macOS",
+		platformVersion: "15.6.1",
+		architecture: "arm",
+		bitness: "64",
+		screen: () => "desktop",
+		synthesizeChromeUa: (major) => `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
+	},
+	{
+		matches: /\bWindows NT\b/,
+		navigatorPlatform: "Win32",
+		clientHintPlatform: "Windows",
+		platformVersion: "19.0.0",
+		architecture: "x86",
+		bitness: "64",
+		screen: () => "desktop",
+		synthesizeChromeUa: (major) => `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
+	},
+	{
+		matches: /\bCrOS\b/,
+		navigatorPlatform: "Linux x86_64",
+		clientHintPlatform: "Chrome OS",
+		platformVersion: "16328.65.0",
+		architecture: "x86",
+		bitness: "64",
+		screen: () => "desktop",
+		synthesizeChromeUa: (major) => `Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
+	},
 ];
 
 /**

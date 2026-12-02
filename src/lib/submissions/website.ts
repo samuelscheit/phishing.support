@@ -157,9 +157,10 @@ export async function retryWebsiteAnalysis(
 	await claimRetry(submission, "manual", { to: "queued" });
 	// A collected host leaves its group's report: what its own visit finds is reported on its own.
 	const website = isWebsiteCase(submission) && websiteData.collected ? await releaseCollection(submission) : websiteData;
-	if ("instructions" in replacement || website !== websiteData) {
-		const instructions = "instructions" in replacement ? replacement.instructions : website.instructions;
+	const instructionsEdited = "instructions" in replacement;
+	if (instructionsEdited || website !== websiteData) {
+		const instructions = instructionsEdited ? replacement.instructions : website.instructions;
 		await SubmissionsEntity.update(submissionId, { data: { kind: "website", website: { ...website, instructions } } });
 	}
-	await enqueueWebsiteVisit({ submission, trigger: "manual", fromStatus: submission.status });
+	await enqueueWebsiteVisit({ submission, trigger: "manual", fromStatus: submission.status, ...(instructionsEdited ? { freshVisit: true } : {}) });
 }

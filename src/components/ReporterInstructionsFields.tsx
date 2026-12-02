@@ -16,20 +16,23 @@ const FIELDS = [
 	{
 		key: "browser",
 		label: "For the browser agent",
-		placeholder: "Click 'Download PDF', then enter an email address.",
-		help: "How the agent that visits the site should drive it: what to click, open or fill in.",
+		placeholder: "Stop at example.com/login, or click 'Download PDF' then enter an email address.",
+		help: "Drives the browser during the visit: what to click, fill in, or where to stop. Sent only to the visiting browser agent.",
 	},
 	{
 		key: "analysis",
 		label: "For the analysis",
 		placeholder: "The page impersonates my bank, Example Bank.",
-		help: "What the analysis should look at or know. It is read as your claim, not as evidence.",
+		help: "Context for the written analysis only — not sent to the browser agent. Read as your claim, never as evidence.",
 	},
 ] as const;
+
+const BROWSER_ACTION_HINT = /\b(?:stop at|stay on|don'?t leave|do not leave|do not follow|don'?t follow|click|fill in|enter|type|scroll|wait for)\b/i;
 
 /** The reporter's optional instructions for the visit and the analysis, each at most 2,000 characters. */
 export function ReporterInstructionsFields({ value, onChange, disabled }: { value: ReporterInstructionsDraft; onChange: (value: ReporterInstructionsDraft) => void; disabled?: boolean }) {
 	const id = useId();
+	const misplacedBrowserInstruction = !value.browser.trim() && BROWSER_ACTION_HINT.test(value.analysis);
 	return (
 		<div className="space-y-3">
 			{FIELDS.map((field) => (
@@ -50,9 +53,22 @@ export function ReporterInstructionsFields({ value, onChange, disabled }: { valu
 						onChange={(e) => onChange({ ...value, [field.key]: e.target.value })}
 					/>
 					<p className="text-xs text-muted-foreground">{field.help}</p>
+					{field.key === "analysis" && misplacedBrowserInstruction ? (
+						<div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-900 dark:text-amber-200">
+							<span>This looks like a browser navigation step. Put steps like &ldquo;Stop at &hellip;&rdquo; or &ldquo;Click &hellip;&rdquo; in <strong>For the browser agent</strong> so the visiting browser follows them.</span>
+							<button
+								type="button"
+								disabled={disabled}
+								className="shrink-0 font-medium underline underline-offset-2 hover:opacity-80 disabled:opacity-50"
+								onClick={() => onChange({ browser: value.analysis, analysis: "" })}
+							>
+								Move to browser agent
+							</button>
+						</div>
+					) : null}
 				</div>
 			))}
-			<p className="text-xs text-muted-foreground">The text is shown to the agent and kept in the case record.</p>
+			<p className="text-xs text-muted-foreground">Both fields are kept in the public case record.</p>
 		</div>
 	);
 }
