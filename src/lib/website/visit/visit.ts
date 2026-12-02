@@ -148,7 +148,7 @@ export type WebsiteVisitResult = {
 };
 
 /** What each live visit of a walk presents and where it comes from, given what the walk asks for: a phone, a network. */
-export type WalkBrowser = (wanted: { device?: WebsiteDevice; egress?: FabricEgress }) => Pick<SiteVisitOptions, "visitor" | "device" | "egress" | "backoffMs">;
+export type WalkBrowser = (wanted: { device?: WebsiteDevice; egress?: FabricEgress; egressCountry?: string }) => Pick<SiteVisitOptions, "visitor" | "device" | "egress" | "egressCountry" | "backoffMs">;
 
 type WalkParams = {
 	submissionId: bigint;
@@ -262,7 +262,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	const pages = visitPages<WebsiteCapture>(first, recording, canaries);
 	const record = visitRecord(recording, pages);
 	// A visit that walked the live site is evidence of how the values were entered and where they went.
-	if (walk.recording) await saveVisitEvidence({ submissionId, route: params.route, url, device: first.device, egress: walk.egress ?? first.egress, recording, pages, canaries, dependencies });
+	if (walk.recording) await saveVisitEvidence({ submissionId, route: params.route, url, device: first.device, egress: walk.egress ?? first.egress, ...(first.egressCountry ? { egressCountry: first.egressCountry } : {}), recording, pages, canaries, dependencies });
 
 	// Each page with the navigation that led to it, what it sent, and the file it delivered.
 	const lookups = dependencies.downloadLookups;

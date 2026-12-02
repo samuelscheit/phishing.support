@@ -10,10 +10,12 @@ import {
 	configureFabricLeases,
 	connectThroughRelay,
 	fabricBrowserConfigFromEnvironment,
+	fabricEgressLabel,
 	fabricLeaseLimitFromEnvironment,
 	fabricLeaseUsage,
 	isBrowserUnavailable,
 	fabricRelayEndpoint,
+	residentialExitCountry,
 	type FabricBrowserConfig,
 } from "./fabric";
 
@@ -100,6 +102,21 @@ describe("Phishing Support Browser Fabric boundary", () => {
 		expect(() => fabricBrowserConfigFromEnvironment({
 			environment: environment({ FABRIC_REPORTING_EGRESS_POLICY_REF: "direct" }),
 		})).toThrow("FABRIC_REPORTING_EGRESS_POLICY_REF");
+	});
+
+	test("pins egressCountry only for Tor (phishing) sessions and formats labels/defaults", () => {
+		const config = fabricBrowserConfigFromEnvironment({ environment: environment() });
+		if (!config) throw new Error("test Fabric configuration is missing");
+		expect(buildFabricBrowserSessionCreatePayload(config, {}, "writer", "key-pl", "phishing", 1, "pl").egressCountry).toBe("PL");
+		expect(buildFabricBrowserSessionCreatePayload(config, {}, "writer", "key-res", "residential", 1, "PL").egressCountry).toBeUndefined();
+		expect(buildFabricBrowserSessionCreatePayload(config, {}, "writer", "key-rep", "reporting", 1, "PL").egressCountry).toBeUndefined();
+		expect(() => buildFabricBrowserSessionCreatePayload(config, {}, "writer", "key-bad", "phishing", 1, "POL")).toThrow("egress country");
+
+		expect(fabricEgressLabel("phishing", "pl")).toBe("Tor exit (PL)");
+		expect(fabricEgressLabel("phishing")).toBe("Tor exit");
+		expect(fabricEgressLabel("residential", "PL")).toBe("residential exit");
+		expect(residentialExitCountry({})).toBe("DE");
+		expect(residentialExitCountry({ FABRIC_RESIDENTIAL_COUNTRY: "nl" })).toBe("NL");
 	});
 
 	test("creates a scalar-only Fabric session payload without credentials, cookies, or proxy data", () => {

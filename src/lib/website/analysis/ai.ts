@@ -31,7 +31,7 @@ import { openLiveView, visitWebsite, type WebsiteChainSite, type WebsiteVisitRes
 import { firstWalkBrowser, ROTATION_EGRESS, sampleRotation, samplesRotation, type RotationBrowser } from "./rotation";
 import type { FunnelChain } from "../../abuse/funnel/chain";
 import type { DeceptiveFunnelFinding } from "../../abuse/funnel/classification";
-import { cloakedDestinationInfo, cloakingSuspectedInfo, harmlessScriptedDestination } from "../archive/cloaking";
+import { cloakedDestinationInfo, cloakingSuspectedInfo, harmlessScriptedDestination, targetCountryForGeoTor } from "../archive/cloaking";
 import { WebsiteTargetRefusedError } from "../archive/errors";
 import { BROWSER_BACKOFF_MS, failWebsiteAnalysis, recordWebsiteAnalysisFailure } from "./failure";
 import type { WebsiteAnalysisDependencies, WebsiteCapture } from "./analysis_types";
@@ -151,9 +151,10 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			const network = visited.archive.route;
 			return { route, visitor: { browser: browser.label, ...(network ? { network } : {}) }, visited, confirmed, funnelChain, funnel, deceptive };
 		};
+		const geoTorCountry = targetCountryForGeoTor(url, reporterCountry);
 		const firstBrowser = firstWalkBrowser(visitor);
 		const firstRoute = await walkRoute(0, firstBrowser, {
-			browser: (wanted) => ({ ...wanted, ...(visitor ? { visitor } : {}), backoffMs }),
+			browser: (wanted) => ({ ...wanted, ...(visitor ? { visitor } : {}), ...(geoTorCountry ? { egressCountry: geoTorCountry } : {}), backoffMs }),
 			...(stored ? { stored } : {}),
 			onInitialPage: recordFirstPage,
 			control,
@@ -163,6 +164,43 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		const walked = [firstRoute];
 		const visited = firstRoute.visited;
 		const { archive } = visited;
+		// When the operator's residential exit (e.g. DE) landed on a suspected decoy/cloaker,
+		// cross-site redirect, HTTP 4xx/5xx geo-block, or unfinished flow for a link reported
+		// from another country (e.g. PL), try a country-pinned Tor exit ({PL}) before giving up:
+		// geo-only filters pass where a DE exit is filtered out. (`visited.cloakedDestination`
+		// already retried Tor with `egressCountry` inside `visitWebsite`.)
+		const firstFound = firstRoute.confirmed.length > 0 || firstRoute.deceptive !== undefined;
+		const landedOtherSite = (() => {
+			try {
+				return websiteSite(archive.url) !== websiteSite(url);
+			} catch {
+				return false;
+			}
+		})();
+		const landedHttpError = visited.capturedHop.status !== null && visited.capturedHop.status >= 400;
+		const residentialDecoyed = !firstFound
+			&& !visited.cloakedDestination
+			&& archive.egress === "residential"
+			&& (archive.cloaking?.outcome === "scripted" || visited.inconclusive !== undefined || landedOtherSite || landedHttpError);
+		if (residentialDecoyed && geoTorCountry) {
+			try {
+				const geoRoute = await walkRoute(walked.length, firstBrowser, {
+					browser: (wanted) => ({ ...wanted, ...(visitor ? { visitor } : {}), egress: "phishing", egressCountry: geoTorCountry }),
+					networks: ["phishing"],
+					egress: "phishing",
+					onInitialPage: async (first) => {
+						await ArtifactsEntity.saveWebsiteArtifacts({ submissionId, archive: first, evidence: await websiteEvidence(submissionId, url, first, dependencies, walked.length) });
+						return true;
+					},
+				});
+				if (geoRoute && (geoRoute.confirmed.length > 0 || geoRoute.deceptive !== undefined)) {
+					walked.push(geoRoute);
+				}
+			} catch (error) {
+				if (dependencies.signal?.aborted) throw error;
+				console.warn(`Country-pinned Tor fallback (${geoTorCountry}) for ${url} failed: ${errorText(error)}`);
+			}
+		}
 		// A link whose first walk passed a tracking link may rotate: it is opened again, from the residential exit, as other browsers.
 		const rotation = firstRoute.funnel && samplesRotation(prior?.source) ? await sampleRotation({
 			routes: [visited.chain],
@@ -235,7 +273,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 					...(headlineRoute.route ? { analyzedRoute: headlineRoute.route } : {}),
 					...(rotation ? { rotation } : {}),
 					...(decoy ? { cloaking: decoy } : {}),
-					...(visited.cloakedDestination ? { cloakedDestination: visited.cloakedDestination } : {}),
+					...(!found && visited.cloakedDestination ? { cloakedDestination: visited.cloakedDestination } : {}),
 				},
 			},
 		});

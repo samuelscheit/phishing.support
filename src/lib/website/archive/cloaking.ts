@@ -1,7 +1,38 @@
-import type { FabricEgress } from "../../browser/fabric";
+import { residentialExitCountry, type FabricEgress } from "../../browser/fabric";
+import { normalizeCountryCode } from "../../http/reporter_headers";
 import { siteOf } from "../../network/registered_domain";
 import type { WebsiteCloakedDestination, WebsiteCloaking, WebsiteNavigationHop } from "../types";
 import type { WebsiteArchiveResult } from "./types";
+
+const GEO_QUERY_PARAMS = ["r_countrycode", "country_code", "country", "geo"] as const;
+
+/**
+ * The ISO-3166 alpha-2 country to pin Tor exits to when the operator's single
+ * residential exit (default `DE`) is in another country and gets decoyed or is
+ * unavailable. Reads `reporterCountry` first, then common URL geo parameters
+ * (e.g. `r_countrycode=PL`); returns undefined when unknown or identical to the
+ * residential exit's country.
+ */
+export function targetCountryForGeoTor(
+	url: string,
+	reporterCountry: string | undefined,
+	residentialCountry = residentialExitCountry(),
+): string | undefined {
+	let target = normalizeCountryCode(reporterCountry);
+	if (!target) {
+		try {
+			const params = new URL(url).searchParams;
+			for (const name of GEO_QUERY_PARAMS) {
+				target = normalizeCountryCode(params.get(name));
+				if (target) break;
+			}
+		} catch {
+			// Ignore unparseable URLs.
+		}
+	}
+	if (!target || target === residentialCountry) return undefined;
+	return target;
+}
 
 /**
  * Egress routes tried for a live capture, in order; the first that reaches the

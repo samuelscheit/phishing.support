@@ -58,6 +58,7 @@ export async function saveVisitEvidence(params: {
 	url: string;
 	device?: WebsiteDevice;
 	egress?: FabricEgress;
+	egressCountry?: string;
 	recording: SiteVisitRecording<WebsiteCapture>;
 	pages: ReadonlyArray<VisitPage<WebsiteCapture>>;
 	canaries: ExfiltrationCanaries;
@@ -66,8 +67,10 @@ export async function saveVisitEvidence(params: {
 	const { recording } = params;
 	const endedAt = new Date();
 	// The policy the visit's browser was actually leased with: residential, Tor, or direct reporting.
+	const egress = params.egress ?? "phishing";
 	const egressPolicies = fabricBrowserConfigFromEnvironment()?.egressPolicyRefs;
-	const egressPolicy = egressPolicies?.[params.egress ?? "phishing"];
+	const egressPolicy = egressPolicies?.[egress];
+	const countrySuffix = egress === "phishing" && params.egressCountry ? ` (exit country ${params.egressCountry})` : "";
 	const evidence = await buildVisitEvidence({
 		caseId: params.submissionId.toString(),
 		route: params.route,
@@ -76,7 +79,7 @@ export async function saveVisitEvidence(params: {
 		endedAt,
 		environment: {
 			device: WEBSITE_DEVICE_LABEL[params.device ?? "desktop"],
-			...(egressPolicy ? { egress: `Browser Fabric egress policy ${egressPolicy}` } : {}),
+			...(egressPolicy ? { egress: `Browser Fabric egress policy ${egressPolicy}${countrySuffix}` } : {}),
 			agent: "Browser Fabric task agent",
 			agentOutcome: recording.agent.outcome,
 		},
