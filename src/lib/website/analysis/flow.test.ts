@@ -102,7 +102,11 @@ const KIT_ANSWERS: ClassifierAnswers = {
 };
 
 /** Answers each classification by the page it is shown and writes a narrative for the analyzed page. */
-function kitModel(answers: ClassifierAnswers, calls: Array<{ kind: "classification" | "analysis"; url: string }> = []): AnalysisClient {
+function kitModel(
+	answers: ClassifierAnswers,
+	calls: Array<{ kind: "classification" | "analysis"; url: string }> = [],
+	prompts?: Array<{ kind: "classification" | "analysis"; url: string; prompt: string }>,
+): AnalysisClient {
 	let call = 0;
 	return {
 		responses: {
@@ -112,7 +116,9 @@ function kitModel(answers: ClassifierAnswers, calls: Array<{ kind: "classificati
 				const url = classification
 					? prompt.match(/Exact captured target URL: (\S+?)\\n/)![1]!
 					: prompt.match(/The analyzed page is (\S+?):\\n/)![1]!;
-				calls.push({ kind: classification ? "classification" : "analysis", url });
+				const kind = classification ? "classification" : "analysis";
+				calls.push({ kind, url });
+				prompts?.push({ kind, url, prompt });
 				const text = classification ? JSON.stringify(answers[url]) : `The page at ${url} asks for a MetaMask recovery phrase.`;
 				call++;
 				return (async function* () {
@@ -137,12 +143,13 @@ function dependencies(params: {
 	answers?: ClassifierAnswers;
 	captures: SiteVisitOptions[];
 	modelCalls?: Array<{ kind: "classification" | "analysis"; url: string }>;
+	modelPrompts?: Array<{ kind: "classification" | "analysis"; url: string; prompt: string }>;
 	/** The first page of each visit, with the walk it plays. */
 	capture?: (options: SiteVisitOptions) => ScriptedPage;
 }): WebsiteAnalysisDependencies {
 	return {
 		getInfo: async () => ({ ip_rdaps: [] }),
-		analysisClient: kitModel(params.answers ?? KIT_ANSWERS, params.modelCalls),
+		analysisClient: kitModel(params.answers ?? KIT_ANSWERS, params.modelCalls, params.modelPrompts),
 		domainRegistration: async () => undefined,
 		brandAffiliation: async () => undefined,
 		timestampEvidence: async () => undefined,
@@ -590,6 +597,53 @@ describe("the raw answers of a chain across the pages of a visit", () => {
 		}));
 
 		expect(calls.filter((call) => call.kind === "classification").map((call) => call.url)).toEqual([CONSENT, GET_STARTED]);
+	});
+
+	test("a later DOM-wiped blank snapshot on the same site does not overwrite an earlier non-empty capture or verdict", async () => {
+		// Production case 386642078861365249: step 1 captured macos-app.org intact, then an
+		// anti-DevTools check blanked the DOM (`<html style="display: none;"><body></body></html>`)
+		// on step 2. Step 1's page, screenshot, and verdict must survive, and documentHtml evasion signals are kept.
+		const TARGET = "https://macos-app.org/";
+		const antiDevToolsHtml = `<!DOCTYPE html><html lang="en"><head><title>Download for macOS</title></head><body><h1>Download for macOS</h1><button>Copy</button><script>
+			function checkDevTools() { if (window.outerWidth - window.innerWidth > 160) { document.documentElement.innerHTML = ''; document.documentElement.style.display = 'none'; } }
+		</script></body></html>`;
+		PAGES[TARGET] = antiDevToolsHtml;
+		const intact: WebsiteArchiveResult = { ...liveCapture(TARGET), documentHtml: antiDevToolsHtml };
+		const blankHtml = `<!DOCTYPE html><html lang="en" style="display: none;"><head></head><body></body></html>`;
+		const wiped: WebsiteArchiveResult = {
+			...intact,
+			screenshotPng: undefined,
+			documentHtml: blankHtml,
+			mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${TARGET}\r\n\r\n${blankHtml}`, "utf8"),
+			html: Buffer.from(blankHtml, "utf8"),
+			text: Buffer.from("", "utf8"),
+		};
+		const calls: Array<{ kind: "classification" | "analysis"; url: string }> = [];
+		const prompts: Array<{ kind: "classification" | "analysis"; url: string; prompt: string }> = [];
+		const id = await websiteSubmission(386642078861365249n, TARGET);
+		const answers: ClassifierAnswers = {
+			[TARGET]: { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false },
+		};
+
+		await analyzeWebsite({ submissionId: id, url: TARGET }, dependencies({
+			answers,
+			captures: [],
+			modelCalls: calls,
+			modelPrompts: prompts,
+			capture: () => visited(intact, { steps: [wiped] }).archive,
+		}));
+
+		// The blank wiped step 2 was neither re-classified nor chosen over step 1.
+		expect(calls.filter((call) => call.kind === "classification").map((call) => call.url)).toEqual([TARGET]);
+		const submission = await SubmissionsEntity.get(id);
+		const website = websiteData(submission);
+		expect(website?.routes?.[0]?.siteAssessments?.[0]?.judgedHopIndex).toBe(0);
+		// Step 1's real page text and documentHtml anti-DevTools evasion signal reach the analysis narrative.
+		const analysisPrompt = prompts.find((entry) => entry.kind === "analysis")?.prompt ?? "";
+		expect(analysisPrompt).toContain("Download for macOS");
+		expect(analysisPrompt).toContain("probes outerWidth/innerWidth or outerHeight/innerHeight for DevTools and wipes/hides the DOM");
+		const files = await ArtifactsEntity.listForSubmission(id);
+		expect(files.some((file) => file.name === "website-stamped.png")).toBe(true);
 	});
 });
 

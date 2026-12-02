@@ -149,7 +149,7 @@ export function buildWebsiteAnalysisInput(archive: WebsiteEvidenceArchive, conte
 	// The archive's hops end at its own page; the case's chain may go on past it.
 	const analyzedIndex = archive.navigationHops.find((hop) => hop.contentCaptured)?.index;
 	const hops = (context.chain ?? archive.navigationHops).map(({ index, url, status, redirectTo, visitorStep, revisit }) => ({ index, url, status, redirect_to: redirectTo, visitor_step: visitorStep ? (visitorStep.submitted.length ? `sent the synthetic ${canaryFieldList(visitorStep.submitted)}` : "moved on") : revisit ? `opened again ${revisitWording(revisit).opened}` : undefined, analyzed_page: index === analyzedIndex }));
-	const analyzedEvasion = detectPageEvasionSignals({ url: archive.url, html: archive.html.toString("utf-8"), kitResources: context.kitResources });
+	const analyzedEvasion = detectPageEvasionSignals({ url: archive.url, html: archive.documentHtml ?? archive.html.toString("utf-8"), kitResources: context.kitResources });
 	const narrativeContext = analyzedEvasion.length && !context.pages?.some((page) => page.url === archive.url && page.evasion?.length)
 		? { ...context, pages: [...(context.pages ?? []), { url: archive.url, text, evasion: analyzedEvasion }] }
 		: context;

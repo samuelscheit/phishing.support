@@ -253,6 +253,21 @@ async function walkLive(params: WalkParams): Promise<LiveWalk | undefined> {
 	}
 }
 
+/**
+ * Whether a captured snapshot holds observable page content or visitor-observed
+ * activity. An empty DOM-wiped snapshot (e.g. `<html style="display: none;"><body></body></html>`
+ * after an anti-DevTools kill-switch) has none and must never overwrite an earlier
+ * non-empty snapshot of the same site (production case 386642078861365249).
+ */
+function hasCapturedContent(archive: WebsiteCapture): boolean {
+	return archive.text.toString("utf-8").trim().length > 0
+		|| Boolean(archive.screenshotPng?.byteLength)
+		|| Boolean(archive.hiddenFrames?.length)
+		|| Boolean(archive.offeredDownload)
+		|| Boolean(archive.clipboardWrites?.length)
+		|| Boolean(archive.dataSent?.length);
+}
+
 /** Judge what one live walk recorded, and walk again (as a phone, from another network) when the site asks for it. */
 async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVisitResult> {
 	const { submissionId, url, dependencies } = params;
@@ -295,7 +310,9 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	const shownPages: WebsiteShownPage[] = [
 		...(params.revisit?.pages ?? []),
 		...archives.map((page) => {
-			const evasion = detectPageEvasionSignals({ url: page.url, html: page.html.toString("utf-8"), kitResources: page.kitResources });
+			// `page.html` comes from `capturedDocumentContent`, which strips `<script>` tags;
+			// scan `documentHtml` when available so inline anti-DevTools scripts are observed.
+			const evasion = detectPageEvasionSignals({ url: page.url, html: page.documentHtml ?? page.html.toString("utf-8"), kitResources: page.kitResources });
 			return {
 				url: page.url,
 				...(pageTitle(page.html) ? { title: pageTitle(page.html) } : {}),
@@ -320,6 +337,8 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		const site = websiteSite(capturedHop.url);
 		const known = verdicts.get(site);
 		if (known && isReportable(known.classification)) continue;
+		// Never let a later blank/DOM-wiped snapshot of the same site overwrite a captured page with content.
+		if (known && hasCapturedContent(archives[known.position]!) && !hasCapturedContent(archive)) continue;
 		const snapshotKey = `${site}\n${websiteClassificationFingerprint(capturedHop, archive)}`;
 		const cached = seenSnapshots.get(snapshotKey);
 		if (cached) {
@@ -365,8 +384,9 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		return { ...judged, archive: headline!.archive, capturedHop: headline!.capturedHop, classification: headline!.classification };
 	}
 
-	// Nothing reportable: the last page shown is the case's.
-	const archive = archives.at(-1)!;
+	// Nothing reportable: keep the last page that actually showed content so a
+	// trailing DOM-wiped snapshot does not replace the captured page.
+	const archive = archives.findLast(hasCapturedContent) ?? archives.at(-1)!;
 	const capturedHop = capturedArchiveHop(archive);
 	const { classification } = verdicts.get(websiteSite(capturedHop.url))!;
 	// A destination that answered empty and sent the visit back turned this network away:

@@ -12,11 +12,11 @@ async function nonBlankPng(): Promise<Uint8Array> {
 		.toBuffer();
 }
 
-function fakePage(screenshot: (options: { fullPage?: boolean }) => Promise<Uint8Array>): Page {
+function fakePage(screenshot: (options: { fullPage?: boolean; captureBeyondViewport?: boolean }) => Promise<Uint8Array>, fitsViewport = false): Page {
 	return {
 		url: () => "https://app.centripe.com/register",
 		screenshot: screenshot as Page["screenshot"],
-		evaluate: async () => false,
+		evaluate: async () => fitsViewport,
 	} as unknown as Page;
 }
 
@@ -49,5 +49,19 @@ describe("capturePaintedScreenshot", () => {
 			throw new Error("Protocol error (Page.captureScreenshot): Target closed");
 		});
 		await expect(capturePaintedScreenshot(page)).rejects.toThrow("Target closed");
+	});
+
+	test("uses viewport capture without captureBeyondViewport when the document already fits the viewport", async () => {
+		// Avoids Chromium's crbug.com/40727379 1×1 temporary resize and window resize event
+		// that trips anti-DevTools outerWidth - innerWidth checks (production cases 386642078861365249 & 385908436119851012).
+		const png = await nonBlankPng();
+		const calls: Array<{ fullPage?: boolean; captureBeyondViewport?: boolean }> = [];
+		const page = fakePage(async (options) => {
+			calls.push({ fullPage: options.fullPage, captureBeyondViewport: options.captureBeyondViewport });
+			return png;
+		}, true);
+		const captured = await capturePaintedScreenshot(page);
+		expect(calls).toEqual([{ fullPage: false, captureBeyondViewport: false }]);
+		expect(captured).toEqual(png);
 	});
 });

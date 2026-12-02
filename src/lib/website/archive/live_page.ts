@@ -212,7 +212,8 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 		// without a page to show, leaves Chromium's own error document
 		// (chrome-error://) in the main frame. That is not a site: the
 		// destination was unreachable.
-		const loadedUrl = visitorTab.loadedUrl = (scripted ?? navigationResponse)?.url() ?? url;
+		let currentDocumentResponse = scripted ?? navigationResponse;
+		let loadedUrl = visitorTab.loadedUrl = currentDocumentResponse?.url() ?? url;
 		const shownDocument = await tabDocument(page);
 		if (isOwnServiceUrl(loadedUrl) || isOwnServiceUrl(shownDocument.url) || isOwnServiceUrl(shownDocument.origin)) {
 			throw new WebsiteTargetRefusedError(loadedUrl, "The page led to Phishing Support's own site and cannot be visited.");
@@ -265,24 +266,51 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 		};
 
 		const captureInitial = () => snapshot(page, visitorTab, (capturedDocumentUrl) => documentNavigationHops(visitorTab.recording.documents, capturedDocumentUrl));
-		let initial: WebsiteArchiveResult;
-		try {
-			initial = await captureInitial();
-		} catch (error) {
-			signal?.throwIfAborted();
-			// A timed script redirect firing mid-snapshot destroys the previous page's execution context:
-			// follow the destination document and snapshot once more rather than blaming the browser service.
-			const navigatedMidSnapshot = /Execution context was destroyed|Cannot find context|Navigating frame was detached/i.test(errorText(error))
-				&& (latestDocumentResponse !== (scripted ?? navigationResponse) || page.url() !== loadedUrl);
-			if (!navigatedMidSnapshot) throw error;
-			const followed = await followScriptedDocument(page, latestDocumentResponse, scripted ?? navigationResponse, renderSettleMs);
+		const followMidSnapshot = async (): Promise<void> => {
+			const followed = await followScriptedDocument(page, latestDocumentResponse, currentDocumentResponse, renderSettleMs);
 			signal?.throwIfAborted();
 			await control?.follow();
-			const nextLoadedUrl = visitorTab.loadedUrl = (followed ?? latestDocumentResponse)?.url() ?? loadedUrl;
-			if (!documentAddress(await tabDocument(page), nextLoadedUrl)) {
+			currentDocumentResponse = followed ?? latestDocumentResponse ?? currentDocumentResponse;
+			loadedUrl = visitorTab.loadedUrl = currentDocumentResponse?.url() ?? loadedUrl;
+			const nextShown = await tabDocument(page);
+			if (isOwnServiceUrl(loadedUrl) || isOwnServiceUrl(nextShown.url) || isOwnServiceUrl(nextShown.origin)) {
+				throw new WebsiteTargetRefusedError(loadedUrl, "The page led to Phishing Support's own site and cannot be visited.");
+			}
+			if (!documentAddress(nextShown, loadedUrl)) {
 				throw new WebsiteUnreachableError(egress, "the page's own navigation failed before reaching a site");
 			}
-			initial = await captureInitial();
+			const turnedAfter = await turnedAway(page, currentDocumentResponse);
+			signal?.throwIfAborted();
+			if (turnedAfter) throw new WebsiteUnreachableError(egress, turnedAfter);
+		};
+		const MAX_MID_SNAPSHOT_FOLLOWS = 2;
+		let initial: WebsiteArchiveResult;
+		for (let follow = 0; ; follow++) {
+			try {
+				const captured = await captureInitial();
+				// A delayed script redirect (e.g. setTimeout) firing mid-snapshot can land on the
+				// destination without throwing: shownAddress !== capturedDocumentUrl drops the
+				// screenshot and the destination never got settleRendering (production case
+				// 386642078861365249: macstorehub.download -> macos-app.org). Follow, settle, and
+				// snapshot once more so the destination's dynamic data and screenshot are captured.
+				const driftedMidSnapshot = follow < MAX_MID_SNAPSHOT_FOLLOWS
+					&& ((latestDocumentResponse !== null && latestDocumentResponse !== currentDocumentResponse)
+						|| (!captured.screenshotPng && captured.url !== loadedUrl));
+				if (!driftedMidSnapshot) {
+					initial = captured;
+					break;
+				}
+				await followMidSnapshot();
+			} catch (error) {
+				signal?.throwIfAborted();
+				// A timed script redirect firing mid-snapshot destroys the previous page's execution context:
+				// follow the destination document and snapshot once more rather than blaming the browser service.
+				const navigatedMidSnapshot = follow < MAX_MID_SNAPSHOT_FOLLOWS
+					&& /Execution context was destroyed|Cannot find context|Navigating frame was detached/i.test(errorText(error))
+					&& (latestDocumentResponse !== currentDocumentResponse || page.url() !== loadedUrl);
+				if (!navigatedMidSnapshot) throw error;
+				await followMidSnapshot();
+			}
 		}
 		const walk: LivePage["walk"] = (params) => {
 			// Each step of a walk holds the documents its tab received since that tab's step before.

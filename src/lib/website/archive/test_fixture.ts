@@ -135,6 +135,8 @@ export function archiveBrowserFixture(options: {
 	/** Screenshots served in order; the last repeats. Defaults to a painted page. */
 	/** What each screenshot answers: an image, an error it throws, or "hang" for one that never answers. */
 	screenshots?: Array<Buffer | Error | "hang">;
+	/** Hook invoked right before each screenshot settles (e.g. to simulate a delayed script redirect firing mid-snapshot). */
+	onScreenshot?: (context: { count: number; replaceDocument: (response: HTTPResponse) => void; render: (body: string) => void }) => void;
 	/**
 	 * Hold every document response in the Fetch domain, as Chromium does for the capture's own session,
 	 * answering each address named here with that raw body; one not named has an empty body. A body is
@@ -177,6 +179,11 @@ export function archiveBrowserFixture(options: {
 		const responseListeners: Array<(response: HTTPResponse) => void> = [];
 		let currentUrl = options.pageUrl ?? "https://example.test/";
 		let body = "Captured page text";
+		let deliverDocument = (response: HTTPResponse) => {
+			holdDocument(response);
+			currentUrl = response.url();
+			for (const listener of responseListeners) listener(response);
+		};
 		// The Fetch domain of the tab: each session that enabled it holds every document response until it lets it go on.
 		const holding = new Set<FetchInterceptor>();
 		const holdDocument = (response: HTTPResponse) => {
@@ -220,6 +227,7 @@ export function archiveBrowserFixture(options: {
 					currentUrl = response.url();
 					for (const listener of responseListeners) listener(response);
 				};
+				deliverDocument = deliver;
 				const loadResource = (response: HTTPResponse) => {
 					for (const listener of responseListeners) listener(response);
 				};
@@ -238,8 +246,10 @@ export function archiveBrowserFixture(options: {
 			},
 			screenshot: async (screenshotOptions?: { fullPage?: boolean }) => {
 				screenshotFullPage.push(screenshotOptions?.fullPage === true);
+				const index = screenshotCount++;
+				options.onScreenshot?.({ count: index, replaceDocument: deliverDocument, render: (html) => { body = html; } });
 				const shots = options.screenshots ?? [PAINTED_PNG];
-				const shot = shots[Math.min(screenshotCount++, shots.length - 1)]!;
+				const shot = shots[Math.min(index, shots.length - 1)]!;
 				if (shot === "hang") return new Promise<Buffer>(() => undefined);
 				if (shot instanceof Error) throw shot;
 				return shot;

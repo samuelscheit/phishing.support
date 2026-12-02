@@ -88,8 +88,21 @@ export function detectPageEvasionSignals(page: {
 		signals.push("disables the right-click context menu");
 	}
 
+	// Inline DevTools dimension probes (outerWidth - innerWidth / outerHeight - innerHeight) and DOM wiping.
+	const probesWindowDimensions = /outerWidth\s*-\s*(?:window\.)?innerWidth|outerHeight\s*-\s*(?:window\.)?innerHeight/i.test(html);
+	const wipesDom = /documentElement\.innerHTML\s*=\s*["']{2}|document\.body\.innerHTML\s*=\s*["']{2}|documentElement\.style\.display\s*=\s*["']none["']/i.test(html);
+	if (probesWindowDimensions && wipesDom) {
+		signals.push("probes outerWidth/innerWidth or outerHeight/innerHeight for DevTools and wipes/hides the DOM");
+	} else if (probesWindowDimensions) {
+		signals.push("probes outerWidth/innerWidth or outerHeight/innerHeight for DevTools");
+	}
+
 	// Copy / selection blocking.
-	if (/onselectstart\s*=\s*[\s\S]{0,60}return\s+false/i.test(html) || /body\s*\{[^}]*user-select\s*:\s*none/i.test(html)) {
+	if (
+		/onselectstart\s*=\s*[\s\S]{0,60}return\s+false/i.test(html)
+		|| /selectstart[\s\S]{0,80}preventDefault/i.test(html)
+		|| /body\s*\{[^}]*user-select\s*:\s*none/i.test(html)
+	) {
 		signals.push("disables text selection");
 	}
 
@@ -121,16 +134,18 @@ export function detectHopBodyEvasionSignals(
 	const results: Array<{ url: string; signals: string[] }> = [];
 	for (const { hopIndex, body } of hopBodies) {
 		const hop = byIndex.get(hopIndex);
-		if (!hop || hop.contentCaptured) continue;
-		const html = body.toString("utf-8", 0, Math.min(body.byteLength, 16_384));
+		if (!hop) continue;
+		const html = body.toString("utf-8", 0, Math.min(body.byteLength, 32_768));
 		const signals: string[] = [];
-		const stripsReferrer = /<meta[^>]+name=["']referrer["'][^>]+content=["']no-referrer["']/i.test(html)
-			|| /<meta[^>]+content=["']no-referrer["'][^>]+name=["']referrer["']/i.test(html);
-		const metaRefresh = /<meta[^>]+http-equiv=["']refresh["'][^>]+content=["']\s*0\s*;/i.test(html);
-		if (stripsReferrer && metaRefresh) {
-			signals.push("uses a no-referrer meta-refresh redirector hop");
-		} else if (metaRefresh) {
-			signals.push("uses an instant meta-refresh redirector hop");
+		if (!hop.contentCaptured) {
+			const stripsReferrer = /<meta[^>]+name=["']referrer["'][^>]+content=["']no-referrer["']/i.test(html)
+				|| /<meta[^>]+content=["']no-referrer["'][^>]+name=["']referrer["']/i.test(html);
+			const metaRefresh = /<meta[^>]+http-equiv=["']refresh["'][^>]+content=["']\s*0\s*;/i.test(html);
+			if (stripsReferrer && metaRefresh) {
+				signals.push("uses a no-referrer meta-refresh redirector hop");
+			} else if (metaRefresh) {
+				signals.push("uses an instant meta-refresh redirector hop");
+			}
 		}
 		for (const signal of detectPageEvasionSignals({ url: hop.url, html })) {
 			if (!signals.includes(signal)) signals.push(signal);

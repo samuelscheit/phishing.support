@@ -111,20 +111,38 @@ export function resolveBrowserIdentity(identity: BrowserIdentity, product: strin
 const NO_CLIENT_HINTS = "delete Navigator.prototype.userAgentData;";
 
 /**
+ * Puppeteer's own primary CDP session for a page, falling back to a fresh
+ * session only for test fakes that do not expose `_client()`. Applying
+ * `Emulation.setDeviceMetricsOverride` on the primary session is critical:
+ * Chromium's `PageHandler::CaptureScreenshot` (`page.screenshot()`) reads
+ * `emulation_handler_->device_emulation_enabled()` from the session running
+ * the screenshot and restores that session's params in `ScreenshotCaptured`.
+ * If metrics were set only on a side session, `page.screenshot({ fullPage: true,
+ * captureBeyondViewport: true })` sees no emulation on the primary session and
+ * calls `DisableDeviceEmulation()`, reverting `innerWidth` to the raw Xvfb
+ * viewport inside the 1920×1050 window and tripping `outerWidth - innerWidth > 160`
+ * anti-DevTools DOM wipes (production cases 386642078861365249 & 385908436119851012).
+ */
+async function primaryPageSession(page: Page): Promise<CDPSession> {
+	const primary = (page as Page & { _client?: () => CDPSession })._client?.();
+	return primary ?? page.createCDPSession();
+}
+
+/**
  * Present an identity to the page. Puppeteer applies it to the page and to
  * every worker and out-of-process frame it attaches later, but through the
  * Network domain, whose platform Chrome ignores: navigator.platform stayed
  * "Linux x86_64". The same identity through the Emulation domain on the
- * page's session sets it. Dedicated workers keep their own
- * navigator.platform, which neither domain reaches. The overrides live as
- * long as the CDP session that set them, so the session stays attached.
+ * page's primary session sets both navigator.platform and the viewport
+ * override where `page.screenshot()` also sees it. Dedicated workers keep
+ * their own navigator.platform, which neither domain reaches.
  */
 async function presentIdentity(page: Page, identity: BrowserIdentity): Promise<string> {
-	const cdp = await page.createCDPSession();
+	const cdp = await primaryPageSession(page);
 	const { userAgent, userAgentMetadata, platform } = identity.override;
 	await page.setUserAgent({ userAgent, userAgentMetadata, platform });
 	await cdp.send("Emulation.setUserAgentOverride", identity.override);
-	// On the page's own session: a script added through the side session never runs.
+	// On the page's own session: a script added through a side session never runs.
 	if (!userAgentMetadata) await page.evaluateOnNewDocument(NO_CLIENT_HINTS);
 	await presentScreen(cdp, identity, (method, params) => cdp.send(method, params as never));
 	return userAgent;
@@ -136,7 +154,8 @@ async function presentIdentity(page: Page, identity: BrowserIdentity): Promise<s
  * do not carry over, and a new tab showing Linux Chromium gives the visit
  * away. Being the session the tab starts with, its script does run.
  * Once puppeteer has the tab's page, `presentIdentityToPage` covers the
- * workers and frames it attaches later.
+ * workers, frames, and Puppeteer's primary session (so screenshots preserve
+ * the viewport emulation).
  */
 export async function presentIdentityToNewTab(tab: { session: CDPSession; beforeFirstPage: Promise<unknown>[] }, identity: BrowserIdentity): Promise<void> {
 	const send = (...command: Parameters<CDPSession["send"]>) => { tab.beforeFirstPage.push(sendBeforeRun(tab.session, ...command)); };
@@ -149,30 +168,40 @@ export async function presentIdentityToNewTab(tab: { session: CDPSession; before
 	await presentScreen(tab.session, identity, async (method, params) => send(method, params as never));
 }
 
-/** The identity on puppeteer's page of a tab whose session already presents it, for its later workers and frames. */
+/**
+ * The identity on puppeteer's page of a tab whose raw session already presented
+ * it: covers later workers/frames and mirrors the Emulation overrides onto
+ * Puppeteer's primary CDP session so `page.screenshot()` preserves the viewport.
+ */
 export async function presentIdentityToPage(page: Page, identity: BrowserIdentity): Promise<void> {
 	const { userAgent, userAgentMetadata, platform } = identity.override;
 	await page.setUserAgent({ userAgent, userAgentMetadata, platform });
+	const primary = (page as Page & { _client?: () => CDPSession })._client?.();
+	if (!primary) return;
+	await primary.send("Emulation.setUserAgentOverride", identity.override);
+	await presentScreen(primary, identity, (method, params) => primary.send(method, params as never), { resizeWindow: false });
 }
 
 /** Sends a command the page itself answers: awaited on a running tab, only sent to a held one. */
 type PageCommand = (method: "Emulation.setDeviceMetricsOverride" | "Emulation.setTouchEmulationEnabled", params: Protocol.Emulation.SetDeviceMetricsOverrideRequest | Protocol.Emulation.SetTouchEmulationEnabledRequest) => Promise<unknown>;
 
-function presentScreen(cdp: CDPSession, identity: BrowserIdentity, send: PageCommand): Promise<void> {
-	return identity.screen === "desktop" ? useDesktopWindow(cdp, send) : useTouchScreen(send, identity.screen);
+function presentScreen(cdp: CDPSession, identity: BrowserIdentity, send: PageCommand, options: { resizeWindow?: boolean } = {}): Promise<void> {
+	return identity.screen === "desktop" ? useDesktopWindow(cdp, send, options.resizeWindow ?? true) : useTouchScreen(send, identity.screen);
 }
 
-async function useDesktopWindow(cdp: CDPSession, send: PageCommand): Promise<void> {
+async function useDesktopWindow(cdp: CDPSession, send: PageCommand, resizeWindow = true): Promise<void> {
 	// The window is the browser's own: it answers for a held tab too, except when a
 	// brand-new tab is not yet attached to a window. Never let a window-bounds error
 	// skip the viewport override, or the new tab falls back to the raw Xvfb viewport
 	// inside the 1920×1050 window and trips outerWidth - innerWidth DevTools checks
 	// (production case 385908436119851012: macorax.com blanked itself).
-	try {
-		const { windowId } = await cdp.send("Browser.getWindowForTarget");
-		await cdp.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal", ...DESKTOP_WINDOW } });
-	} catch {
-		// The opener tab already sized the browser window; still apply the viewport override.
+	if (resizeWindow) {
+		try {
+			const { windowId } = await cdp.send("Browser.getWindowForTarget");
+			await cdp.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal", ...DESKTOP_WINDOW } });
+		} catch {
+			// The opener tab already sized the browser window; still apply the viewport override.
+		}
 	}
 	await send("Emulation.setDeviceMetricsOverride", {
 		width: DESKTOP_WINDOW.width,
