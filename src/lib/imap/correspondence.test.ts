@@ -639,13 +639,14 @@ describe("delivery-status notifications", () => {
 			await classifyReply((await inboundMail(sent.reportId)).find((message) => message.kind === "bounce")!.id);
 		};
 
-		test("the upstream gets the report as the route found through the same address, told whose network it is and which mailbox bounced", async () => {
+		test("a BGP-connected fallback waits for operator approval instead of sending automatically, told whose network it is and which mailbox bounced", async () => {
 			const sent = await sentReport("zealous-upstream.example.com", DEAD, undefined, undefined, infrastructureProvenance("zealous-upstream.example.com", [
 				{ email: UPSTREAM, source: "upstream_asn_rdap", entityName: "IRT-TATACOMM-IN", organization: "Tata Communications Limited", transit },
 			]));
 			await bounceDead(sent);
 			const next = (await AbuseRepository.listRoutes(sent.reportId)).find((route) => route.verifiedEmail === UPSTREAM)!;
-			expect(next).toMatchObject({ status: "verified", providerDisplayName: "Tata Communications Limited" });
+			expect(next).toMatchObject({ status: "awaiting_approval", providerDisplayName: "Tata Communications Limited" });
+			expect(await sendJobs(next.id)).toEqual([]);
 			expect(next.resolverProvenance).toEqual({
 				source: "domain_infrastructure_ip",
 				originatingDomain: "zealous-upstream.example.com",
@@ -662,9 +663,11 @@ describe("delivery-status notifications", () => {
 			const [target] = await AbuseRepository.listTargets(sent.reportId);
 			const draft = await createAbuseEmailDraft({ report, target: target!, route: next, recipient: UPSTREAM }, { generateSummary: async () => undefined });
 			expect(draft.recipientLabel).toBe("Tata Communications Limited");
-			expect(draft.body).toContain("Why you: the reported address is in 14.194.136.0/21, announced by AS45820 (TTSL-ISP DIVISION), your downstream customer, whose traffic you carry as its upstream transit provider.");
-			expect(draft.body).toContain(`Its published abuse mailbox ${DEAD} rejects mail, so please pass this report to your customer or act on it.`);
+			expect(draft.body).toContain("Why you: the reported address is in 14.194.136.0/21, announced by AS45820 (TTSL-ISP DIVISION), and public BGP routing data shows your network directly connected to AS45820 on routes for this prefix.");
+			expect(draft.body).toContain(`Its published abuse mailbox ${DEAD} rejects mail.`);
+			expect(draft.body).toContain("If AS45820 is your downstream customer, please pass this report to them or take any appropriate mitigation action under your abuse policy.");
 			expect(draft.body).toContain(`Hosting IP address: ${IP}`);
+			expect(draft.body).not.toContain("your downstream customer, whose traffic you carry as its upstream transit provider");
 			expect(draft.body).not.toContain("Public resolver data lists this address as the abuse contact");
 		});
 
@@ -711,8 +714,9 @@ describe("delivery-status notifications", () => {
 
 				expect(await repairsOf(dependencies(), sent)).toEqual([{ routeId: sent.route.id.toString(), verifiedEmail: DEAD, ip: IP, result: "routed", nextContact: UPSTREAM }]);
 				const next = (await AbuseRepository.listRoutes(sent.reportId)).find((route) => route.verifiedEmail === UPSTREAM)!;
+				expect(next.status).toBe("awaiting_approval");
 				expect(next.resolverProvenance).toMatchObject({ originatingIp: IP, ipRouteProvenance: { transit: { customerAsn: 45820, upstreamAsn: 4755 }, bouncedEmails: [DEAD] } });
-				expect((await sendJobs(next.id)).map((job) => job.status)).toEqual(["queued"]);
+				expect(await sendJobs(next.id)).toEqual([]);
 
 				expect(await repairsOf(dependencies(), sent)).toEqual([{ routeId: sent.route.id.toString(), verifiedEmail: DEAD, ip: IP, result: "skipped", reason: "already_routed_on", nextContact: UPSTREAM }]);
 				expect(await contactsOf(sent.reportId)).toEqual([DEAD, UPSTREAM]);

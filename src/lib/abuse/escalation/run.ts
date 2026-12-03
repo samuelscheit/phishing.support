@@ -122,8 +122,9 @@ async function takeStep(step: EscalationStep, context: StepContext): Promise<Rec
 		case "next_contact":
 		case "upstream": {
 			const { route } = state!;
+			const action = step.step === "upstream" ? "drafted" : "reported";
 			const earlier = createdBy(route.id, step.level, await AbuseRepository.listRoutes(route.reportId));
-			if (earlier) return { action: "reported", routeId: earlier.id.toString(), to: earlier.verifiedEmail };
+			if (earlier) return { action, routeId: earlier.id.toString(), to: earlier.verifiedEmail };
 			const created = await routeToContact(route.id, {
 				choose: contactForStep(step.step),
 				why: (from) => ({
@@ -137,9 +138,10 @@ async function takeStep(step: EscalationStep, context: StepContext): Promise<Rec
 						verifiedAt: context.facts.verification.checkedAt,
 					},
 				}),
+				now: (context.dependencies.now ?? (() => new Date()))(),
 			});
 			const next = created === undefined ? undefined : await AbuseRepository.getRoute(created);
-			return next ? { action: "reported", routeId: next.id.toString(), to: next.verifiedEmail } : { action: "no_contact" };
+			return next ? { action, routeId: next.id.toString(), to: next.verifiedEmail } : { action: "no_contact" };
 		}
 		case "oversight":
 			return oversight(context);

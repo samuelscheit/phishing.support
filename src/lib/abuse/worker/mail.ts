@@ -9,12 +9,13 @@ import { contactRoute } from "../resolver/routes";
 import { deliveryRetryDelayMs } from "./retry";
 import { queueRouteDelivery } from "./schedule";
 import { recheckAfterProviderAction } from "./provider_action";
-import type { JsonRecord } from "../../util/values";
+import { asRecord, type JsonRecord } from "../../util/values";
 import { abuseCaseTag } from "../mail/correlation";
 import { deliveryReport } from "../mail/delivery_report";
 import { caseReferenceCandidates } from "../../referral/case_reference";
 import { queueRelayResend } from "./email";
 import { isAuthorityRoute } from "../../referral/routes";
+import { draftBgpContactRoute } from "../approval/drafted_mail";
 import { approvalDraftOf } from "../persistence/approvals";
 import type { AbuseMailMessage, AbuseProviderRoute } from "../schema";
 import { providerVerdict } from "../providers/message_decision";
@@ -266,6 +267,7 @@ export async function routeToContact(fromRouteId: bigint, options: {
 	contacts?: readonly JsonRecord[];
 	choose?: (contact: FallbackContact) => boolean;
 	why: (from: AbuseProviderRoute) => JsonRecord;
+	now?: Date;
 }): Promise<bigint | undefined> {
 	const from = await AbuseRepository.getRoute(fromRouteId);
 	if (!from || from.routeType !== "email") return undefined;
@@ -274,12 +276,27 @@ export async function routeToContact(fromRouteId: bigint, options: {
 	const next = remaining.find(options.choose ?? (() => true));
 	if (!next) return undefined;
 	const target = await AbuseRepository.getTarget(from.targetId);
+	const providerName = (typeof next.organization === "string" ? next.organization : undefined)
+		?? (typeof next.entityName === "string" ? next.entityName : undefined)
+		?? `Abuse contact for ${target?.normalizedTarget ?? "the target"}`;
+	const provenance = withRouteContact(from.resolverProvenance, { ...next, ...options.why(from) }, remaining.filter((contact) => contact !== next));
+	// BGP-connected networks require operator approval before anything goes out.
+	if (asRecord(next.transit)) {
+		const drafted = await draftBgpContactRoute({
+			reportId: from.reportId,
+			targetId: from.targetId,
+			email: next.email,
+			providerName,
+			provenance,
+			snapshot: from.resolutionSnapshot,
+			...(options.now ? { now: options.now } : {}),
+		});
+		return drafted?.id;
+	}
 	const routeInput = contactRoute({
 		email: next.email,
-		providerName: (typeof next.organization === "string" ? next.organization : undefined)
-			?? (typeof next.entityName === "string" ? next.entityName : undefined)
-			?? `Abuse contact for ${target?.normalizedTarget ?? "the target"}`,
-		provenance: withRouteContact(from.resolverProvenance, { ...next, ...options.why(from) }, remaining.filter((contact) => contact !== next)),
+		providerName,
+		provenance,
 		snapshot: from.resolutionSnapshot,
 	});
 	const route = await AbuseRepository.upsertResolvedRoute(from.targetId, routeInput);

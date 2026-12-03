@@ -1,6 +1,9 @@
 import { queueCaseSiteLinks } from "../../campaign/queue";
 import { scheduleLivenessChecks } from "../../liveness/schedule";
+import { asRecord } from "../../util/values";
+import { draftBgpContactRoute } from "../approval/drafted_mail";
 import { AbuseRepository } from "../repository";
+import { routeContact } from "../resolver/contact_chain";
 import { queueRouteDelivery } from "./schedule";
 import type { AbuseTargetResolver } from "./shared";
 import type { ResolvedAbuseTarget } from "../resolver";
@@ -70,6 +73,17 @@ export async function saveResolvedTarget(reportId: bigint, targetId: bigint, res
 	});
 	if (resolved.status === "resolved") await scheduleLivenessChecks(targetId);
 	for (const routeInput of resolved.routes) {
+		if (routeInput.verifiedEmail && asRecord(routeContact(routeInput.resolverProvenance).transit)) {
+			await draftBgpContactRoute({
+				reportId,
+				targetId,
+				email: routeInput.verifiedEmail,
+				providerName: routeInput.providerDisplayName,
+				provenance: routeInput.resolverProvenance,
+				snapshot: routeInput.resolutionSnapshot,
+			});
+			continue;
+		}
 		await queueRouteDelivery(await AbuseRepository.upsertResolvedRoute(targetId, routeInput));
 	}
 }

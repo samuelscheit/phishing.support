@@ -333,7 +333,7 @@ describe("a planned step in words", () => {
 		expect(plannedStepText(step({ to: { name: "Eranet", address: "Eranet's supplement form" } }), "Eranet").sentence).toBe("We'll write to Eranet again through Eranet's supplement form, on its own report, with proof that the site still serves the reported content.");
 		expect(plannedStepText(step({ to: { name: "Cloudflare", address: "abusereply@cloudflare.com" } }), "Cloudflare").sentence).toBe("We'll write to Cloudflare again at abusereply@cloudflare.com, on its own report, with proof that the site still serves the reported content.");
 		expect(plannedStepText(step({ step: "next_contact", key: "route:1:2", to: { name: "Parent Net", address: "abuse@parent.example" } }), "Host")).toMatchObject({ label: "Escalate", heading: "Escalation planned", condition: "if Host hasn't acted", sentence: "We'll report the site to Parent Net (abuse@parent.example), the next abuse contact Host publishes for its network." });
-		expect(plannedStepText(step({ step: "upstream", key: "route:1:3", to: { name: "Transit", address: "noc@transit.example" } }), "Host").sentence).toBe("We'll report the site to Transit (noc@transit.example), the upstream transit provider of Host's network, naming Host as its customer.");
+		expect(plannedStepText(step({ step: "upstream", key: "route:1:3", to: { name: "Transit", address: "noc@transit.example" } }), "Host").sentence).toBe("We'll draft a report to Transit (noc@transit.example), which appears adjacent to Host's network in public BGP routing data; our team reviews it before it goes out.");
 		expect(plannedStepText(step({ step: "exhausted", key: "site:5", routeId: undefined }))).toMatchObject({ label: "Review", condition: "if the site is still up" });
 	});
 

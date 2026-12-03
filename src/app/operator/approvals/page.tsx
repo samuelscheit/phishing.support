@@ -14,7 +14,7 @@ export default async function ApprovalsPage() {
 		<div className="space-y-6">
 			<div className="space-y-1">
 				<h1 className="text-2xl font-semibold tracking-tight">Approvals</h1>
-				<p className="text-sm text-muted-foreground">Download-based malware reports without a third-party malicious verdict wait here until a scanner confirms them or you bypass the gate; mails to authorities and oversight bodies wait until you approve them, steps only you can take wait until you settle them, and upcoming escalation steps can be sent early or skipped.</p>
+				<p className="text-sm text-muted-foreground">Download-based malware reports without a third-party malicious verdict wait here until a scanner confirms them or you bypass the gate; mails to authorities, oversight bodies and BGP-connected networks wait until you approve them, steps only you can take wait until you settle them, and upcoming escalation steps can be sent early or skipped.</p>
 			</div>
 			{malwareHolds.length === 0 && mails.length === 0 && steps.length === 0 && upcoming.length === 0
 				? <Card><CardContent className="py-10 text-center text-sm text-muted-foreground">Nothing waits for you.</CardContent></Card>

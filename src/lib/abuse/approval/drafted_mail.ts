@@ -1,17 +1,21 @@
 import { serviceIdentity } from "../../network/service_identity";
-import { checkCaseAvailability } from "./case_availability";
-import { readVerifiedEmailDraft, verifiedEmailProviderPayload } from "../mail/draft";
+import { asRecord, text } from "../../util/values";
+import { reportAccessSteps } from "../access_steps";
+import { attachmentsAsText, refusesAttachedFiles } from "../mail/attachment_policy";
+import { createAbuseEmailDraft, readVerifiedEmailDraft, verifiedEmailProviderPayload, type AbuseEmailDraftDependencies } from "../mail/draft";
 import { approvalDraftOf, type ApprovalDraft } from "../persistence/approvals";
 import { reportHref } from "../report_href";
 import { AbuseRepository } from "../repository";
+import { routeContact } from "../resolver/contact_chain";
 import type { AbuseProviderRoute } from "../schema";
+import { checkCaseAvailability } from "./case_availability";
 
 /**
  * Mails nothing sends on its own: criminal referrals, preservation notices,
- * and escalations to oversight bodies (`abuse/escalation`). Each is a route
- * of its report that waits in `awaiting_approval` with its draft; the
- * operator edits, approves or discards it, and an approved draft is sent
- * exactly as approved by the route's normal mail delivery.
+ * escalations to BGP-connected networks and oversight bodies (`abuse/escalation`).
+ * Each is a route of its report that waits in `awaiting_approval` with its
+ * draft; the operator edits, approves or discards it, and an approved draft is
+ * sent exactly as approved by the route's normal mail delivery.
  */
 
 /** An operator action the mail's state refuses; the operator page shows its message as it is. */
@@ -55,10 +59,90 @@ export async function draftMailRoute(params: {
 	return route;
 }
 
+function bgpApprovalReason(provenance: Record<string, unknown>, recipientLabel: string): string {
+	const contact = routeContact(provenance);
+	const transit = asRecord(contact.transit);
+	const upstreamAsn = Number(transit?.upstreamAsn);
+	const customerAsn = Number(transit?.customerAsn);
+	const customerOrg = text(transit?.customerOrganization);
+	const prefix = text(transit?.customerPrefix);
+	const origin = Number.isSafeInteger(customerAsn)
+		? `AS${customerAsn}${customerOrg ? ` (${customerOrg})` : ""}`
+		: "the hosting network";
+	const network = Number.isSafeInteger(upstreamAsn) ? `AS${upstreamAsn} (${recipientLabel})` : recipientLabel;
+	const escalation = asRecord(contact.escalation);
+	const fromProvider = text(escalation?.fromProvider);
+	const fromEmail = text(escalation?.fromEmail);
+	const bounced = Array.isArray(contact.bouncedEmails)
+		? contact.bouncedEmails.filter((email): email is string => typeof email === "string")
+		: [];
+	const trigger = fromProvider
+		? `${fromProvider}${fromEmail ? ` (${fromEmail})` : ""} has not acted`
+		: bounced.length
+			? `the published abuse ${bounced.length === 1 ? "mailbox" : "mailboxes"} (${bounced.join(", ")}) bounced`
+			: "no published abuse contact was found on the allocation or origin ASN";
+	return `${network} appeared adjacent to ${origin} in public BGP routing data${prefix ? ` for ${prefix}` : ""}, and ${trigger}. Confirm that ${recipientLabel} is an upstream transit provider rather than a BGP peer before approving.`;
+}
+
+/**
+ * Draft a report to a BGP-connected network and hold it in `awaiting_approval`.
+ * Public BGP AS-path adjacency cannot distinguish transit providers from peers,
+ * so these reports are never sent automatically.
+ */
+export async function draftBgpContactRoute(params: {
+	reportId: bigint;
+	targetId: bigint;
+	email: string;
+	providerName: string;
+	provenance: Record<string, unknown>;
+	snapshot: Record<string, unknown>;
+	now?: Date;
+	draftDependencies?: AbuseEmailDraftDependencies;
+}): Promise<AbuseProviderRoute | undefined> {
+	const input = await AbuseRepository.getReportInput(params.reportId);
+	const target = input?.targets.find((candidate) => candidate.id === params.targetId);
+	if (!input || !target) return undefined;
+	const evidence = input.evidenceArtifacts
+		.slice(0, 15)
+		.map((artifact) => ({ filename: artifact.name, mimeType: artifact.mimeType, content: artifact.blob }));
+	const attachments = refusesAttachedFiles(params.email) ? attachmentsAsText(evidence) : evidence;
+	const accessSteps = await reportAccessSteps(input.report.submissionId, target.observedUrls);
+	const draft = await createAbuseEmailDraft({
+		report: input.report,
+		target,
+		route: {
+			providerDisplayName: params.providerName,
+			resolverProvenance: params.provenance,
+			resolutionSnapshot: params.snapshot,
+			createdAt: params.now ?? new Date(),
+		},
+		recipient: params.email,
+		attachmentNames: attachments.map((attachment) => attachment.filename),
+		attachmentMimeTypes: attachments.map((attachment) => attachment.mimeType),
+		evidence: attachments,
+		...(accessSteps.length ? { accessSteps } : {}),
+	}, params.draftDependencies);
+	const domain = params.email.slice(params.email.lastIndexOf("@") + 1);
+	return draftMailRoute({
+		targetId: params.targetId,
+		routeKey: `email:${params.email}`,
+		registryKey: `email:${domain}`,
+		recipient: params.email,
+		recipientLabel: draft.recipientLabel,
+		draft: { subject: draft.subject, body: draft.body },
+		provenance: params.provenance,
+		snapshot: {
+			...params.snapshot,
+			escalationKind: "upstream",
+			escalationReason: bgpApprovalReason(params.provenance, draft.recipientLabel),
+		},
+	});
+}
+
 /** A drafted mail waiting for approval, as the approvals page shows it. */
 export type DraftedMailView = {
 	routeId: string;
-	/** What the mail is: an escalation's (`cert`, `dsa_notice`, `brand`) or a referral's (`complaint`, `supplement`, `preservation_notice`). */
+	/** What the mail is: an escalation's (`upstream`, `cert`, `dsa_notice`, `brand`) or a referral's (`complaint`, `supplement`, `preservation_notice`). */
 	kind: string;
 	recipient: string;
 	recipientLabel: string;
