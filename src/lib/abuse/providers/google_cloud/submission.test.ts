@@ -39,19 +39,29 @@ function payload(observedUrls = ["https://sites.google.com/view/revert-change"],
 }
 
 describe("Google Cloud abuse report payload", () => {
-	test("owns exactly the two Google Cloud abuse mailboxes, which now route to the form", () => {
+	test("owns Google's IP abuse mailboxes (including RIPE/LACNIC IPv6 contacts), which route to the form and deduplicate", () => {
 		expect(providerDefinitionHasValidHash(GOOGLE_CLOUD_PROVIDER)).toBeTrue();
-		expect(GOOGLE_CLOUD_PROVIDER.exactMailboxes).toEqual(["network-abuse@google.com", "google-cloud-compliance@google.com"]);
+		expect(GOOGLE_CLOUD_PROVIDER.exactMailboxes).toEqual([
+			"network-abuse@google.com",
+			"google-cloud-compliance@google.com",
+			"ripe-contact@google.com",
+			"lacnic-contact@google.com",
+		]);
+		const routeKeys = new Set<string>();
 		for (const mailbox of GOOGLE_CLOUD_PROVIDER.exactMailboxes) {
 			expect(getProviderSubmissionProviderForMailbox(mailbox)?.definition.key).toBe("google_cloud");
-			expect(contactRoute({ email: mailbox, providerName: "Google LLC", provenance: {}, snapshot: {} })).toMatchObject({
+			const route = contactRoute({ email: mailbox, providerName: "Google LLC", provenance: {}, snapshot: {} });
+			expect(route).toMatchObject({
 				routeType: "provider_submission",
 				providerRegistryKey: "google_cloud",
 				verifiedEmail: mailbox,
 			});
+			routeKeys.add(route.routeKey);
 		}
-		// Google's RIPE contact for its IP space stays a plain email route.
-		expect(contactRoute({ email: "ripe-contact@google.com", providerName: "Google LLC", provenance: {}, snapshot: {} }).routeType).toBe("email");
+		// Dual-stack Google hosts (e.g. ARIN IPv4 network-abuse@ + RIPE IPv6 ripe-contact@) merge into one route.
+		expect([...routeKeys]).toEqual(["provider_submission:google_cloud:contact"]);
+		// Unrelated mailboxes on google.com are not matched by domain inference.
+		expect(contactRoute({ email: "other-contact@google.com", providerName: "Google LLC", provenance: {}, snapshot: {} }).routeType).toBe("email");
 	});
 
 	test("infers the Cloud product from the host, and leaves other Google hosts to Google's triage", () => {

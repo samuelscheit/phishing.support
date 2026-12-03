@@ -7,15 +7,23 @@ export type GoogleCloudService = (typeof GOOGLE_CLOUD_SERVICES)[number];
 
 /**
  * Code-owned contract for Google's "Report suspected abuse on Google Cloud
- * Platform" form. Both Google Cloud abuse mailboxes send reporters there:
- * network-abuse@ auto-replies with the form link, and
- * google-cloud-compliance@ asks for the date and address the form collects.
+ * Platform" form. Google's IP abuse mailboxes route here: network-abuse@
+ * auto-replies with the form link, google-cloud-compliance@ asks for the date
+ * and address the form collects, and ripe-contact@ / lacnic-contact@ are
+ * Google's regional RIR abuse-c contacts on its IPv6 blocks (e.g.
+ * 2a00:1450:4000::/37 for script.google.com), which do not act on abuse mail
+ * and otherwise open a duplicate email route beside the IPv4 form route.
  */
 export const GOOGLE_CLOUD_PROVIDER = definePinned({
 	key: "google_cloud",
 	displayName: "Google Cloud Abuse Report",
-	version: "2026-11-22.1",
-	exactMailboxes: ["network-abuse@google.com", "google-cloud-compliance@google.com"],
+	version: "2026-12-03.1",
+	exactMailboxes: [
+		"network-abuse@google.com",
+		"google-cloud-compliance@google.com",
+		"ripe-contact@google.com",
+		"lacnic-contact@google.com",
+	],
 	supplemental: false,
 	reportPageUrl: "https://support.google.com/code/contact/cloud_platform_report?hl=en",
 	/** The help-center endpoint the form posts to; its JSON response says whether a case was created. */
