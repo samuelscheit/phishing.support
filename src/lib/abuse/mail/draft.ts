@@ -402,8 +402,10 @@ export function hostingAddressLine(route: DraftInput["route"]): string | undefin
 }
 
 /**
- * Why an upstream gets the report: the network it carries is its customer's,
- * and that customer's own abuse mailboxes reject mail.
+ * Why a BGP-connected network gets the report: public BGP paths show it
+ * directly adjacent to the origin AS for this prefix. BGP adjacency alone
+ * cannot prove a transit-customer relationship (it may be peering), so never
+ * claim the origin AS is a downstream customer.
  */
 function upstreamTransitLine(route: DraftInput["route"]): string | undefined {
 	const contact = routeContact(route.resolverProvenance);
@@ -413,10 +415,11 @@ function upstreamTransitLine(route: DraftInput["route"]): string | undefined {
 	const organization = valueAt(transit, ["customerOrganization"]);
 	const prefix = valueAt(transit, ["customerPrefix"]);
 	const bounced = Array.isArray(contact.bouncedEmails) ? contact.bouncedEmails.filter((email): email is string => typeof email === "string") : [];
-	const customer = `AS${customerAsn}${organization ? ` (${organization})` : ""}`;
+	const origin = `AS${customerAsn}${organization ? ` (${organization})` : ""}`;
+	const asn = `AS${customerAsn}`;
 	return [
-		`Why you: the reported address is in ${prefix ? `${prefix}, announced by ` : ""}${customer}, your downstream customer, whose traffic you carry as its upstream transit provider.`,
-		bounced.length ? `Its published abuse ${bounced.length === 1 ? "mailbox" : "mailboxes"} ${bounced.join(", ")} ${bounced.length === 1 ? "rejects" : "reject"} mail, so please pass this report to your customer or act on it.` : undefined,
+		`Why you: the reported address is in ${prefix ? `${prefix}, announced by ` : ""}${origin}, and public BGP routing data shows your network directly connected to ${asn}${prefix ? " on routes for this prefix" : ""}.`,
+		bounced.length ? `Its published abuse ${bounced.length === 1 ? "mailbox" : "mailboxes"} ${bounced.join(", ")} ${bounced.length === 1 ? "rejects" : "reject"} mail.` : undefined,
 	].filter(Boolean).join(" ");
 }
 
@@ -464,6 +467,8 @@ function bodyFor(params: {
 	legalBrandUrl?: string | null;
 	caseUrl?: string;
 	reporterAttribution?: string;
+	/** When writing to a BGP-connected network: the origin AS announcing the reported address. */
+	bgpOriginAsn?: number;
 	/** True when the attached original message was sent from the target. */
 	sentPhishingEmail: boolean;
 	recipientLabel: string;
@@ -501,9 +506,11 @@ function bodyFor(params: {
 		params.summary,
 		"",
 		attachments,
-		params.sentPhishingEmail
-			? "Please investigate the sending account or server and take any appropriate mitigation action under your abuse policy. Reply to this email if further information is required."
-			: "Please investigate the relevant domain or account and take any appropriate mitigation action under your abuse policy. Reply to this email if further information is required.",
+		params.bgpOriginAsn !== undefined
+			? `If AS${params.bgpOriginAsn} is your downstream customer, please pass this report to them or take any appropriate mitigation action under your abuse policy. Reply to this email if further information is required.`
+			: params.sentPhishingEmail
+				? "Please investigate the sending account or server and take any appropriate mitigation action under your abuse policy. Reply to this email if further information is required."
+				: "Please investigate the relevant domain or account and take any appropriate mitigation action under your abuse policy. Reply to this email if further information is required.",
 		"",
 		PRESERVATION_REQUEST,
 		"",
@@ -562,6 +569,8 @@ export async function createAbuseEmailDraft(input: DraftInput, dependencies: Abu
 		&& !containsUnapprovedUrl(summary, allowedSummaryUrls)
 		? summary
 		: fallbackSummary(category, legalBrandUrl, Boolean(observedUrls.length || attachmentNames.length));
+	const transit = asRecord(routeContact(input.route.resolverProvenance).transit);
+	const bgpOriginAsn = transit && Number.isSafeInteger(Number(transit.customerAsn)) ? Number(transit.customerAsn) : undefined;
 	return {
 		// The case tag survives helpdesks that answer without threading headers.
 		subject: `[${serviceIdentity.name}] [${abuseCaseTag(input.report.id)}] Abuse report for ${input.target.normalizedTarget}`,
@@ -570,6 +579,7 @@ export async function createAbuseEmailDraft(input: DraftInput, dependencies: Abu
 			target: input.target.normalizedTarget,
 			hostingAddress: hostingAddressLine(input.route),
 			upstreamTransit: [escalationLine(input.route), upstreamTransitLine(input.route)].filter(Boolean).join(" ") || undefined,
+			...(bgpOriginAsn !== undefined ? { bgpOriginAsn } : {}),
 			observedUrls,
 			...(groupHosts ? { groupHosts } : {}),
 			legalBrandUrl,

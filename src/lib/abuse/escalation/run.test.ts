@@ -77,11 +77,17 @@ describe("escalating a report nobody acts on", () => {
 		expect((parent.resolverProvenance.fallbackContacts as Array<{ email: string }>).map((contact) => contact.email)).toEqual(["noc@transit.example"]);
 		expect((await getDb()).select().from(jobs).where(eq(jobs.routeId, parent.id)).all().map((job) => job.jobType)).toContain("send_email");
 
-		// Day 5: the upstream transit provider, as a report that names its customer.
+		// Day 5: the BGP-connected network is drafted for operator approval, never sent automatically.
 		await work(targetId, dependencies(day(5)));
-		expect((await steps(reportId)).slice(4)).toEqual([`upstream@${host}:reported`]);
+		expect((await steps(reportId)).slice(4)).toEqual([`upstream@${host}:drafted`]);
 		const transit = (await routes(reportId)).find((route) => route.verifiedEmail === "noc@transit.example")!;
+		expect(transit.status).toBe("awaiting_approval");
 		expect(routeContact(transit.resolverProvenance)).toMatchObject({ transit: { upstreamAsn: 174, customerAsn: 64500 }, escalation: { level: 3 } });
+		expect((await getDb()).select().from(jobs).where(eq(jobs.routeId, transit.id)).all()).toEqual([]);
+		const transitDraft = approvalDraftOf(transit)!;
+		expect(transitDraft.body).toContain("public BGP routing data shows your network directly connected to AS64500");
+		expect(transitDraft.body).toContain("If AS64500 is your downstream customer, please pass this report to them");
+		expect(transitDraft.body).not.toContain("your downstream customer, whose traffic you carry as its upstream transit provider");
 
 		// Day 7: drafts to the Dutch CERT, a DSA notice to the EU host and PayPal, none sent; the ICANN complaint is prepared for the operator.
 		await work(targetId, dependencies(day(7)));
@@ -89,7 +95,7 @@ describe("escalating a report nobody acts on", () => {
 		expect(oversight.data).toMatchObject({ level: 4, action: "drafted", country: "NL", manual: [{ kind: "icann_complaint", formUrl: "https://www.icann.org/compliance/complaint", registrar: "NameSilo" }] });
 		expect(countries).toEqual([64500]);
 		const drafts = (await routes(reportId)).filter((route) => route.status === "awaiting_approval");
-		expect(drafts.map((route) => `${route.providerRegistryKey} ${route.verifiedEmail}`).sort()).toEqual(["escalation:brand phishing@paypal.com", "escalation:cert cert@ncsc.nl", "escalation:dsa_notice abuse@hosting.example"]);
+		expect(drafts.map((route) => `${route.providerRegistryKey} ${route.verifiedEmail}`).sort()).toEqual(["email:transit.example noc@transit.example", "escalation:brand phishing@paypal.com", "escalation:cert cert@ncsc.nl", "escalation:dsa_notice abuse@hosting.example"]);
 		const dsa = approvalDraftOf(drafts.find((route) => route.providerRegistryKey === "escalation:dsa_notice")!)!;
 		expect(dsa.subject).toContain("Article 16 Regulation (EU) 2022/2065");
 		expect(dsa.body).toContain("2. Exact location (Art. 16(2)(b)): https://paypal-verify-account.com/signin, served from 203.0.113.10 (AS64500 EXAMPLE-HOSTING)");
@@ -115,8 +121,9 @@ describe("escalating a report nobody acts on", () => {
 		// The operator sees the drafts still waiting and the steps only a person can take, and settles each once.
 		const { listDraftedMails } = await import("../approval/drafted_mail");
 		const waiting = (await listDraftedMails()).filter((mail) => mail.target === DOMAIN);
-		expect(waiting.map((mail) => `${mail.kind} ${mail.recipient}`).sort()).toEqual(["brand phishing@paypal.com", "dsa_notice abuse@hosting.example"]);
+		expect(waiting.map((mail) => `${mail.kind} ${mail.recipient}`).sort()).toEqual(["brand phishing@paypal.com", "dsa_notice abuse@hosting.example", "upstream noc@transit.example"]);
 		// Each says why it goes to its recipient, and where its case is.
+		expect(waiting.find((mail) => mail.kind === "upstream")).toMatchObject({ reason: expect.stringContaining("Confirm that Transit Carrier is an upstream transit provider rather than a BGP peer before approving."), context: { label: "case", href: expect.stringMatching(/^\/submissions\/\d+$/) } });
 		expect(waiting.find((mail) => mail.kind === "dsa_notice")).toMatchObject({ reason: expect.stringContaining("AS64500 is registered in NL (EU/EEA)"), context: { label: "case", href: expect.stringMatching(/^\/submissions\/\d+$/) } });
 		expect(waiting.find((mail) => mail.kind === "brand")!.reason).toBe("The site impersonates PayPal, which takes reports of fake sites at phishing@paypal.com (https://www.paypal.com/us/security/report-suspicious-activity).");
 		const { openEscalationSteps, resolveEscalationStep } = await import("./manual");

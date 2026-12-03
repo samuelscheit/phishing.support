@@ -385,6 +385,34 @@ describe("a resolution whose lookups failed", () => {
 		const routes = await AbuseRepository.listRoutes(created.reportId);
 		expect(routes.map((route) => route.providerDisplayName)).toEqual(["Netcraft"]);
 	});
+
+	test("holds a BGP-connected primary route in awaiting_approval instead of queueing automatic delivery", async () => {
+		const created = await createReport("bgp-only.example.com");
+		await resolveReport(created.reportId, async () => ({
+			status: "resolved",
+			resolverSnapshot: { source: "bgp_resolution_test" },
+			routes: [{
+				routeKey: "email:abuse@he.net",
+				providerRegistryKey: "email:he.net",
+				providerDisplayName: "Hurricane Electric LLC",
+				routeType: "email",
+				verifiedEmail: "abuse@he.net",
+				resolverProvenance: {
+					email: "abuse@he.net",
+					source: "upstream_asn_rdap",
+					organization: "Hurricane Electric LLC",
+					transit: { upstreamAsn: 6939, customerAsn: 15169, customerOrganization: "Google LLC", customerPrefix: "2a00:1450:4001::/48" },
+				},
+				resolutionSnapshot: { source: "bgp_resolution_test" },
+				status: "verified",
+			}],
+		}));
+
+		const [route] = await AbuseRepository.listRoutes(created.reportId);
+		expect(route).toMatchObject({ status: "awaiting_approval", verifiedEmail: "abuse@he.net" });
+		const db = await getDb();
+		expect(db.select().from(jobs).where(eq(jobs.routeId, route!.id)).all()).toEqual([]);
+	});
 });
 
 describe("a resolved case report", () => {

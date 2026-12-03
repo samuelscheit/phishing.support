@@ -10,8 +10,9 @@ import { DAY_MS } from "../../util/date_time";
  *    proof that the site still serves the reported content.
  * 2. `next_contact` (4 days): the provider's next published abuse contact
  *    (a less specific network object, the network's AS), as a new report.
- * 3. `upstream` (5 days): a host's upstream transit provider, as a new report
- *    that names its customer.
+ * 3. `upstream` (5 days): a draft to a host's BGP-connected network for the
+ *    operator's approval (never sent automatically, as BGP adjacency alone
+ *    cannot distinguish transit providers from peers).
  * 4. `oversight` (7 days, once per site): drafts to the bodies above the
  *    providers (the national CERT of the hosting country, a DSA notice to an
  *    EU host, the impersonated brand) that the operator approves, and the

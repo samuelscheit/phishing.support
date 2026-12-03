@@ -274,4 +274,49 @@ describe("abuse email drafts", () => {
 			recipient: "abuse@example-host.test",
 		})).toBe("example-host.test");
 	});
+
+	test("BGP-connected network escalation states BGP adjacency without falsely claiming a downstream customer relationship", async () => {
+		const bgpRoute = {
+			createdAt: new Date("2026-12-03T12:00:00Z"),
+			providerDisplayName: "Hurricane Electric LLC",
+			resolverProvenance: {
+				source: "domain_infrastructure_ip",
+				originatingDomain: "script.google.com",
+				originatingIp: "2a00:1450:4001:c1f::66",
+				dnsResolution: { publicAddresses: ["2a00:1450:4001:c1f::66"] },
+				ipRouteProvenance: {
+					email: "abuse@he.net",
+					source: "upstream_asn_rdap",
+					organization: "Hurricane Electric LLC",
+					transit: {
+						upstreamAsn: 6939,
+						customerAsn: 15169,
+						customerOrganization: "Google LLC",
+						customerPrefix: "2a00:1450:4001::/48",
+					},
+					escalation: {
+						level: 3,
+						fromRouteId: "1",
+						fromProvider: "Google",
+						fromEmail: "ripe-contact@google.com",
+						reportedAt: "2026-11-28T10:00:00Z",
+						verifiedAt: "2026-12-03T10:00:00Z",
+					},
+				},
+			},
+			resolutionSnapshot: {},
+		};
+		const draft = await createAbuseEmailDraft({
+			report,
+			target: { normalizedTarget: "script.google.com", observedUrls: ["https://script.google.com/macros/s/abc/exec"] },
+			route: bgpRoute,
+			recipient: "abuse@he.net",
+		}, { generateSummary: async () => "The page harvests wallet recovery phrases." });
+
+		expect(draft.body).toContain("Escalation: we reported this to Google (ripe-contact@google.com) on 2026-11-28.");
+		expect(draft.body).toContain("Why you: the reported address is in 2a00:1450:4001::/48, announced by AS15169 (Google LLC), and public BGP routing data shows your network directly connected to AS15169 on routes for this prefix.");
+		expect(draft.body).toContain("If AS15169 is your downstream customer, please pass this report to them or take any appropriate mitigation action under your abuse policy.");
+		expect(draft.body).not.toContain("your downstream customer, whose traffic you carry as its upstream transit provider");
+		expect(draft.body).not.toContain("Please investigate the relevant domain or account");
+	});
 });

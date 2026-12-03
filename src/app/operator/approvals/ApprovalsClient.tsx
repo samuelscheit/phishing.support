@@ -18,6 +18,7 @@ import { DraftEditor, ErrorLine, useOperatorAction } from "../DraftedMail";
 import { UpcomingSteps } from "./UpcomingSteps";
 
 const KIND_LABEL: Record<string, string> = {
+	upstream: "BGP-connected network",
 	cert: "National CERT",
 	dsa_notice: "DSA notice to the host",
 	brand: "Impersonated brand",
