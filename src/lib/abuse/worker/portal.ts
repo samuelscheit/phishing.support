@@ -14,6 +14,7 @@ import { runFabricBrowserTask } from "../../browser/task/fabric";
 import { redactedErrorText } from "../../util/error_text";
 import { routeContext, storedBrowserTask, throwIfAborted, UnknownExternalStateError, type WorkerServices } from "./shared";
 import { asRecord } from "../../util/values";
+import { reportProductionError } from "../../monitoring";
 import { stableJson, sha256Hex } from "../../util/hash";
 
 /**
@@ -233,6 +234,14 @@ export async function runGenericProviderPortal(routeId: bigint, payload: Record<
 		if (!result) {
 			const message = "The generic provider-form run left its starting state before its browser task began.";
 			await worker.markUnknownExternal({ routeId: route.id, runId: run.id, error: message, reason: "browser_task_marker_conflict" });
+			void reportProductionError({
+				source: "provider",
+				category: "unknown_external_state",
+				providerKey: route.providerRegistryKey ?? "generic_portal",
+				fingerprintKey: "browser_task_marker_conflict",
+				error: message,
+				context: { routeId: route.id, runId: run.id, reportId: run.reportId },
+			});
 			throw new UnknownExternalStateError(message);
 		}
 		// An aborted run stopped mid-task: the worker fences it as unknown.
@@ -249,7 +258,23 @@ export async function runGenericProviderPortal(routeId: bigint, payload: Record<
 			buffer: Buffer.from(stableJson(taskRecord(result)), "utf8"),
 			metadata: { providerKey: route.providerRegistryKey, status: result.status, model: model.id },
 		});
-		await AbuseRepository.settleProviderRun({ runId: run.id, ...settlement(result, settledPayload) });
+		const outcome = settlement(result, settledPayload);
+		await AbuseRepository.settleProviderRun({ runId: run.id, ...outcome });
+		if (outcome.routeStatus === "needs_human" || outcome.routeStatus === "failed") {
+			void reportProductionError({
+				source: "provider",
+				category: outcome.routeStatus,
+				providerKey: route.providerRegistryKey ?? "generic_portal",
+				error: outcome.failureReason ?? String(outcome.routeData?.reason ?? result.status),
+				context: {
+					routeId: route.id,
+					runId: run.id,
+					reportId: run.reportId,
+					taskStatus: result.status,
+					reason: outcome.routeData?.reason,
+				},
+			});
+		}
 	} finally {
 		clearInterval(lockHeartbeat);
 		await AbuseRepository.releaseLock(lockKey, lockOwner);
