@@ -266,6 +266,8 @@ type BrowserFormRequest = {
 	headers?: Readonly<Record<string, string>>;
 	/** Sent as the JSON body of a POST. */
 	json?: unknown;
+	/** Sent as the raw binary body of a POST (e.g. Zendesk `/api/v2/uploads.json`). */
+	binary?: { base64: string; mimeType: string };
 	timeoutMs?: number;
 };
 
@@ -288,12 +290,20 @@ function clickAllProbe(selector: string): number {
 
 async function requestProbe(argument: BrowserFormRequest & { timeoutMs: number }): Promise<{ status: number; text: string; headers: Record<string, string> }> {
 	const headers: Record<string, string> = { accept: "application/json, text/plain, */*", ...argument.headers };
-	if (argument.json !== undefined) headers["content-type"] = "application/json";
+	let body: BodyInit | undefined;
+	if (argument.binary !== undefined) {
+		headers["content-type"] = argument.binary.mimeType;
+		const bytes = Uint8Array.from(atob(argument.binary.base64), (character) => character.charCodeAt(0));
+		body = new Blob([bytes], { type: argument.binary.mimeType });
+	} else if (argument.json !== undefined) {
+		headers["content-type"] = "application/json";
+		body = JSON.stringify(argument.json);
+	}
 	const response = await fetch(argument.url, {
 		method: argument.method,
 		credentials: "include",
 		headers,
-		...(argument.json !== undefined ? { body: JSON.stringify(argument.json) } : {}),
+		...(body !== undefined ? { body } : {}),
 		signal: AbortSignal.timeout(argument.timeoutMs),
 	});
 	const received: Record<string, string> = {};

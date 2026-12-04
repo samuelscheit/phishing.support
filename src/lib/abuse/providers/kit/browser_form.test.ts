@@ -444,6 +444,27 @@ describe("clickAll and request (in-page controls and header-aware requests)", ()
 		expect(seen[1]!.init.body).toBeUndefined();
 	});
 
+	test("request sends a raw binary body with its content type and caller headers", async () => {
+		const session = await opened({});
+		const seen: Array<{ url: string; init: RequestInit }> = [];
+		globalThis.fetch = (async (url: string, init: RequestInit) => {
+			seen.push({ url, init });
+			return new Response('{"upload":{"token":"tok123"}}', { status: 201 });
+		}) as never;
+		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+		const answer = await session.request({
+			method: "POST",
+			url: "https://example.test/api/v2/uploads.json?filename=shot.png",
+			headers: { "x-csrf-token": "csrf" },
+			binary: { base64: png.toString("base64"), mimeType: "image/png" },
+		});
+		expect(answer).toMatchObject({ status: 201, json: { upload: { token: "tok123" } } });
+		expect(seen[0]!.init).toMatchObject({ method: "POST", credentials: "include", headers: { accept: "application/json, text/plain, */*", "x-csrf-token": "csrf", "content-type": "image/png" } });
+		const body = seen[0]!.init.body as Blob;
+		expect(body.type).toBe("image/png");
+		expect(Buffer.from(await body.arrayBuffer())).toEqual(png);
+	});
+
 	test("a failing request names the request stage", async () => {
 		const session = await opened({});
 		globalThis.fetch = (async () => { throw new TypeError("Failed to fetch"); }) as never;

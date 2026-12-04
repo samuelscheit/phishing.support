@@ -101,7 +101,8 @@ export type ProviderReportProfile =
 	| "newfold"
 	| "godaddy"
 	| "dynadot"
-	| "digitalocean";
+	| "digitalocean"
+	| "squarespace";
 
 type ProviderReportNarrativeInput = {
 	provider?: ProviderReportProfile;
@@ -328,6 +329,12 @@ function profileCopy(provider: ProviderReportProfile, target: string, observedUr
 			return {
 				lead: `A suspected ${allegation} domain report is being submitted to Name.com for ${target}.`,
 				action: "Please investigate the captured evidence and suspend the domain under your registrar abuse policy.",
+				urlContext,
+			};
+		case "squarespace":
+			return {
+				lead: `A suspected ${allegation} site or domain registered or hosted with Squarespace is being reported for ${target}.`,
+				action: "Please investigate the captured evidence and suspend the site or domain under your Terms of Service and Acceptable Use Policy.",
 				urlContext,
 			};
 		default:
