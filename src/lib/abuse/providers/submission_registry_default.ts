@@ -20,6 +20,7 @@ import type { ProviderSubmissionProvider } from "./submission_contracts";
 import { tencentProvider } from "./tencent";
 import { newfoldProvider } from "./newfold";
 import { publicDomainRegistryProvider } from "./publicdomainregistry";
+import { squarespaceProvider } from "./squarespace";
 import { tucowsProvider } from "./tucows";
 
 /**
@@ -48,6 +49,7 @@ const registry = createProviderSubmissionRegistry([
 	nameComProvider,
 	dynadotProvider,
 	digitalOceanProvider,
+	squarespaceProvider,
 ]);
 
 export function listProviderSubmissionProviders(): readonly ProviderSubmissionProvider[] {
