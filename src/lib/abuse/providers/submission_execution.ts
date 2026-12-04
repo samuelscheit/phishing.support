@@ -17,6 +17,7 @@ import {
 } from "./submission_contracts";
 import { throwIfAborted } from "../worker/shared";
 import { nextCorrespondencePollDelayMs, nextReceiptLookupDelayMs, queueCorrespondencePoll, queueReceiptLookup } from "../worker/schedule";
+import { reportProductionError } from "../../monitoring";
 import { boundedErrorText } from "../../util/error_text";
 import { isRecord } from "../../util/values";
 import { hashStableJson } from "../../util/hash";
@@ -72,8 +73,16 @@ async function disposePreflight(preflight: ProviderSubmissionPreflight | undefin
 	}
 }
 
-async function markUnknownExternal(params: { routeId: bigint; runId?: bigint; error: string; reason: string }): Promise<never> {
+async function markUnknownExternal(params: { routeId: bigint; runId?: bigint; providerKey?: string; error: string; reason: string }): Promise<never> {
 	await AbuseRepository.markUnknownExternalState(params);
+	void reportProductionError({
+		source: "provider",
+		category: "unknown_external_state",
+		...(params.providerKey ? { providerKey: params.providerKey } : {}),
+		fingerprintKey: params.reason,
+		error: params.error,
+		context: { routeId: params.routeId, runId: params.runId, reason: params.reason },
+	});
 	throw new ProviderSubmissionUnknownExternalStateError(params.error);
 }
 
@@ -86,10 +95,21 @@ type KnownFailureStatus = "provider_rejected" | "needs_human" | "insufficient_ev
 async function settleKnownFailure(params: {
 	routeId: bigint;
 	runId?: bigint;
+	providerKey?: string;
 	status: KnownFailureStatus;
 	reason: string;
 }): Promise<ProviderSubmissionExecutionResult> {
 	const { status } = params;
+	const notify = () => {
+		if (status !== "provider_rejected" && status !== "needs_human") return;
+		void reportProductionError({
+			source: "provider",
+			category: status,
+			...(params.providerKey ? { providerKey: params.providerKey } : {}),
+			error: params.reason,
+			context: { routeId: params.routeId, runId: params.runId, status },
+		});
+	};
 	const result: ProviderSubmissionExecutionResult = status === "insufficient_evidence" || params.runId === undefined
 		? { outcome: status, reason: params.reason }
 		: { outcome: status, runId: params.runId, reason: params.reason };
@@ -100,6 +120,7 @@ async function settleKnownFailure(params: {
 			to: status,
 			data: { reason: params.reason },
 		});
+		if (changed) notify();
 		return changed || (await AbuseRepository.getRoute(params.routeId))?.status === status ? result : { outcome: "not_eligible" };
 	}
 
@@ -116,14 +137,17 @@ async function settleKnownFailure(params: {
 		return markUnknownExternal({
 			routeId: params.routeId,
 			runId: params.runId,
+			...(params.providerKey ? { providerKey: params.providerKey } : {}),
 			error: `Provider ${status} could not be durably settled: ${boundedErrorText(error)}`,
 			reason: `${status}_settlement_failed`,
 		});
 	}
+	if (settled) notify();
 	if (settled || (await AbuseRepository.getRoute(params.routeId))?.status === status) return result;
 	return markUnknownExternal({
 		routeId: params.routeId,
 		runId: params.runId,
+		...(params.providerKey ? { providerKey: params.providerKey } : {}),
 		error: `A provider ${status} result was received after this route could no longer be settled.`,
 		reason: `${status}_settlement_conflict`,
 	});
@@ -146,7 +170,13 @@ async function prepareDraft(
 	provider: ProviderSubmissionProvider,
 	context: ProviderSubmissionContext,
 ): Promise<{ payload: Record<string, unknown> } | ProviderSubmissionExecutionResult> {
-	const settle = (status: KnownFailureStatus, reason: string) => settleKnownFailure({ routeId: context.routeId, ...(context.runId === undefined ? {} : { runId: context.runId }), status, reason });
+	const settle = (status: KnownFailureStatus, reason: string) => settleKnownFailure({
+		routeId: context.routeId,
+		...(context.runId === undefined ? {} : { runId: context.runId }),
+		providerKey: provider.definition.key,
+		status,
+		reason,
+	});
 	let preparation: ProviderSubmissionPreparation;
 	try {
 		preparation = await provider.prepareSubmission(context);
@@ -196,12 +226,22 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 		route.providerDefinitionVersion,
 		route.providerDefinitionHash,
 	)) {
-		await AbuseRepository.transitionRouteStatus({
+		const changed = await AbuseRepository.transitionRouteStatus({
 			routeId: route.id,
 			from: ["queued", "verified", "running"],
 			to: "needs_human",
 			data: { reason: "provider_definition_pin_mismatch" },
 		});
+		if (changed) {
+			void reportProductionError({
+				source: "provider",
+				category: "needs_human",
+				providerKey: params.provider.definition.key,
+				fingerprintKey: "provider_definition_pin_mismatch",
+				error: `Provider ${params.provider.definition.key} route pin mismatch`,
+				context: { routeId: route.id, routeVersion: route.providerDefinitionVersion, expectedVersion: params.provider.definition.version },
+			});
+		}
 		return { outcome: "not_eligible" };
 	}
 
@@ -227,10 +267,12 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 	const run = execution.run;
 	const durablePayload = run.providerPayload;
 	throwIfAborted(params.signal);
+	const providerKey = params.provider.definition.key;
 	if (!isRecord(durablePayload)) {
 		return markUnknownExternal({
 			routeId: route.id,
 			runId: run.id,
+			providerKey,
 			error: "The persisted provider-submission payload is malformed; automatic submission is blocked.",
 			reason: "provider_submission_payload_invalid",
 		});
@@ -239,6 +281,7 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 		return markUnknownExternal({
 			routeId: route.id,
 			runId: run.id,
+			providerKey,
 			error: "Provider submission was interrupted after its durable pre-call marker; it will not be replayed automatically.",
 			reason: "provider_submission_interrupted",
 		});
@@ -247,6 +290,7 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 		return markUnknownExternal({
 			routeId: route.id,
 			runId: run.id,
+			providerKey,
 			error: `Provider-submission run is not eligible from ${run.executionStatus}.`,
 			reason: "provider_submission_run_state_invalid",
 		});
@@ -292,7 +336,7 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 			// An explicit auth/session failure happens before the marker, so no
 			// complaint was filed; settle it for a person instead of retrying.
 			if (error instanceof ProviderSubmissionNeedsHumanError) {
-				return settleKnownFailure({ routeId: route.id, runId: run.id, status: "needs_human", reason: boundedErrorText(error) });
+				return settleKnownFailure({ routeId: route.id, runId: run.id, providerKey, status: "needs_human", reason: boundedErrorText(error) });
 			}
 			throw error;
 		}
@@ -316,6 +360,7 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 		return markUnknownExternal({
 			routeId: route.id,
 			runId: run.id,
+			providerKey,
 			error: "Provider submission could not acquire its durable pre-call marker.",
 			reason: "provider_submission_marker_conflict",
 		});
@@ -330,14 +375,22 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 		// Refused for now and not filed: the run is one that never reached the provider again, and its job waits.
 		if (error instanceof ProviderSubmissionRetryLaterError && await AbuseRepository.releaseProviderSubmission(run.id, boundedErrorText(error))) throw error;
 		const status = knownFailureStatus(error);
-		if (status) return settleKnownFailure({ routeId: route.id, runId: run.id, status, reason: boundedErrorText(error) });
-		await AbuseRepository.markUnknownExternalState({ routeId: route.id, runId: run.id, error: boundedErrorText(error), reason: "provider_submission_ambiguous" });
+		if (status) return settleKnownFailure({ routeId: route.id, runId: run.id, providerKey, status, reason: boundedErrorText(error) });
+		const errorText = boundedErrorText(error);
+		await AbuseRepository.markUnknownExternalState({ routeId: route.id, runId: run.id, error: errorText, reason: "provider_submission_ambiguous" });
+		void reportProductionError({
+			source: "provider",
+			category: "unknown_external_state",
+			providerKey,
+			error,
+			context: { routeId: route.id, runId: run.id, reason: "provider_submission_ambiguous" },
+		});
 		// The provider may have filed it anyway; its own records settle that later.
 		if (params.provider.findSubmission) {
 			await queueReceiptLookup(route, run.id, { delayMs: nextReceiptLookupDelayMs(0)! })
 				.catch((queueError: unknown) => console.warn(`Queueing the receipt lookup for route ${route.id.toString()} failed:`, queueError));
 		}
-		throw new ProviderSubmissionUnknownExternalStateError(boundedErrorText(error));
+		throw new ProviderSubmissionUnknownExternalStateError(errorText);
 	}
 	await disposePreflight(preflight);
 	return settleSuccess(route, run, params.provider, success);
@@ -350,10 +403,12 @@ async function settleSuccess(
 	provider: ProviderSubmissionProvider,
 	success: ProviderSubmissionSuccess,
 ): Promise<ProviderSubmissionExecutionResult> {
+	const providerKey = provider.definition.key;
 	if (!isSubmissionSuccess(success)) {
 		return markUnknownExternal({
 			routeId: route.id,
 			runId: run.id,
+			providerKey,
 			error: "Provider submission returned an invalid confirmed-success payload.",
 			reason: "provider_submission_success_invalid",
 		});
@@ -374,6 +429,7 @@ async function settleSuccess(
 		return markUnknownExternal({
 			routeId: route.id,
 			runId: run.id,
+			providerKey,
 			error: `Provider submission completed but its durable settlement failed: ${boundedErrorText(error)}`,
 			reason: "provider_submission_settlement_failed",
 		});
@@ -385,6 +441,7 @@ async function settleSuccess(
 	return markUnknownExternal({
 		routeId: route.id,
 		runId: run.id,
+		providerKey,
 		error: "Provider submission completed but its durable settlement could not be recorded.",
 		reason: "provider_submission_settlement_conflict",
 	});

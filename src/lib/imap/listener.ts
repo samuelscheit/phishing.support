@@ -1,6 +1,7 @@
 import { ImapFlow, type FetchMessageObject } from "imapflow";
 
 import { imapConfig, replyDomain, type ImapConfig } from "../mail/config";
+import { reportProductionError } from "../monitoring";
 import { ingestFetchedMail } from "./ingest";
 import { sleep } from "../util/sleep";
 
@@ -94,13 +95,27 @@ class MailboxListener {
 							if (!message.uid) continue;
 							const result = await ingestFetchedMail(message, { mailbox: this.config.mailbox, uidValidity, intakeAddress: this.config.intakeAddress });
 							if (result.disposition === "terminal") seen.add(message.uid);
-							else if (result.disposition === "retry") console.error(`IMAP message ${message.uid} will be retried: ${result.reason}`);
+							else if (result.disposition === "retry") {
+								console.error(`IMAP message ${message.uid} will be retried: ${result.reason}`);
+								void reportProductionError({
+									source: "imap",
+									category: "message_retry",
+									error: result.reason,
+									context: { mailbox: this.config.mailbox, uid: message.uid },
+								});
+							}
 						}
 						for (const uid of seen) {
 							try {
 								await client.messageFlagsAdd(uid, ["\\Seen"], { uid: true });
 							} catch (error) {
 								console.error(`Failed to mark IMAP UID ${uid} as seen:`, error);
+								void reportProductionError({
+									source: "imap",
+									category: "mark_seen_failed",
+									error,
+									context: { mailbox: this.config.mailbox, uid },
+								});
 							}
 						}
 					};
@@ -123,7 +138,15 @@ class MailboxListener {
 					// a FETCH breaks IDLE, so new mail is processed promptly and serially.
 					const onExists = () => {
 						void requestProcessing().catch((error) => {
-							if (!this.stopped) console.error("IMAP processing failed:", error);
+							if (!this.stopped) {
+								console.error("IMAP processing failed:", error);
+								void reportProductionError({
+									source: "imap",
+									category: "processing_failed",
+									error,
+									context: { mailbox: this.config.mailbox },
+								});
+							}
 						});
 					};
 					// Subscribe before the initial scan so mail arriving during it is not missed.
@@ -142,7 +165,15 @@ class MailboxListener {
 					lock.release();
 				}
 			} catch (error) {
-				if (!this.stopped && !noConnection(error)) console.error("IMAP listener session error:", error);
+				if (!this.stopped && !noConnection(error)) {
+					console.error("IMAP listener session error:", error);
+					void reportProductionError({
+						source: "imap",
+						category: "session_error",
+						error,
+						context: { mailbox: this.config.mailbox },
+					});
+				}
 				if (!this.stopped) await sleep(2_000);
 			} finally {
 				this.activeClient = undefined;

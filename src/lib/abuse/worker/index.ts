@@ -29,6 +29,8 @@ import { SubmissionsEntity } from "../../db/entities/submissions";
 import { ensureWebsiteVisitJobs } from "../../website/visit_queue/run";
 import { backfillSiteGroups } from "../../website/visit_queue/site_group";
 import { ensureMalwareProofChecks } from "../approval/malware_proof";
+import { ProviderSubmissionUnknownExternalStateError } from "../providers/submission_execution";
+import { reportProductionError } from "../../monitoring";
 import { withdrawnJobReason } from "./withdrawn";
 
 const RETRY_EXHAUSTED: JobGiveUp = { routeStatus: "failed", reason: "retry_exhausted" };
@@ -281,6 +283,15 @@ export class AbuseWorker {
 		const message = boundedErrorText(error);
 		if (job.unknownExternalState || (error as { unknownExternalState?: unknown })?.unknownExternalState === true) {
 			await AbuseRepository.markJobUnknownExternalState({ jobId: job.id, owner: this.owner, error: message });
+			if (!(error instanceof ProviderSubmissionUnknownExternalStateError) && (error as { name?: string })?.name !== "UnknownExternalStateError") {
+				void reportProductionError({
+					source: "worker",
+					category: "unknown_external_state",
+					jobType: job.jobType,
+					error,
+					context: { jobId: job.id, reportId: job.reportId, routeId: job.routeId, runId: job.runId },
+				});
+			}
 		} else if (jobWaitOf(error, Date.now() - job.createdAt.getTime())) {
 			// The job did nothing and waits for what it needs, so the wait spends none of its attempts; it is bounded by the job's age instead.
 			const waitedMs = Date.now() - job.createdAt.getTime();
@@ -378,6 +389,14 @@ export class AbuseWorker {
 				owner: this.owner,
 				error: `${message} The external operation was fenced; reconciliation is required before any retry.`,
 			});
+			void reportProductionError({
+				source: "worker",
+				category: reason,
+				jobType: job.jobType,
+				...(route.providerRegistryKey ? { providerKey: route.providerRegistryKey } : {}),
+				error: `${message} The external operation was fenced; reconciliation is required before any retry.`,
+				context: { jobId: job.id, routeId: route.id, runId: run?.id, reason },
+			});
 			return;
 		}
 		// A timeout before a durable provider boundary is a normal retryable
@@ -393,6 +412,20 @@ export class AbuseWorker {
 	}
 
 	private async failRetryExhaustedJob(job: Job, error: string, giveUp: JobGiveUp = RETRY_EXHAUSTED): Promise<void> {
+		void reportProductionError({
+			source: "worker",
+			category: giveUp.reason,
+			jobType: job.jobType,
+			error,
+			context: {
+				jobId: job.id,
+				reportId: job.reportId,
+				routeId: job.routeId,
+				runId: job.runId,
+				retryCount: job.retryCount,
+				supplementary: JOB_POLICY[job.jobType].supplementary,
+			},
+		});
 		if (JOB_POLICY[job.jobType].supplementary) {
 			// Evidence gathering, infrastructure, campaigns, kit discovery and site checks are supplementary:
 			// their failure must not turn a successfully submitted phishing report into a reporting failure.

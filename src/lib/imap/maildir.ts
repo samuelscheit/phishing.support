@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { imapConfig, relayBounceMaildir } from "../mail/config";
 import { sleep } from "../util/sleep";
+import { reportProductionError } from "../monitoring";
 import { ingestFetchedMail } from "./ingest";
 import { sha256Hex } from "../util/hash";
 
@@ -37,6 +38,12 @@ export async function ingestMaildir(dir: string, intakeAddress: string): Promise
 		const result = await ingestFetchedMail({ uid: maildirUid(name), source: await readFile(file) }, { mailbox: MAILBOX, uidValidity: UID_VALIDITY, intakeAddress });
 		if (result.disposition === "retry") {
 			console.error(`Relay bounce ${name} will be retried: ${result.reason}`);
+			void reportProductionError({
+				source: "imap",
+				category: "relay_bounce_retry",
+				error: result.reason,
+				context: { mailbox: MAILBOX, file: name },
+			});
 			continue;
 		}
 		await rename(file, path.join(dir, "cur", `${name}:2,S`));
@@ -58,6 +65,12 @@ export function startRelayBounceIntake(): boolean {
 				await ingestMaildir(dir, intakeAddress);
 			} catch (error) {
 				console.error("Relay bounce intake failed:", error);
+				void reportProductionError({
+					source: "imap",
+					category: "relay_bounce_intake_failed",
+					error,
+					context: { mailbox: MAILBOX, dir },
+				});
 			}
 			await sleep(POLL_MS, controller.signal);
 		}
