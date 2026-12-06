@@ -10,6 +10,7 @@ import {
 import {
 	ProviderSubmissionNeedsHumanError,
 	ProviderSubmissionRejectedError,
+	ProviderSubmissionNotSentError,
 	ProviderSubmissionRetryLaterError,
 	type ProviderSubmissionProvider,
 	type ProviderSubmissionSuccess,
@@ -304,6 +305,35 @@ describe("provider submission execution boundary", () => {
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "running" });
 
 		limited = false;
+		await expect(executeProviderSubmission({ routeId: route.id, provider })).resolves.toMatchObject({ outcome: "submitted" });
+		expect(submitted).toEqual([run!.id, run!.id]);
+		expect(await AbuseRepository.listProviderRunsForReport(route.reportId)).toHaveLength(1);
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "submitted" });
+	});
+
+	test("a request that provably never left releases the marker: the same run is retried and files once", async () => {
+		let sends = 0;
+		const submitted: bigint[] = [];
+		const provider = testProvider({
+			submit: async (context) => {
+				submitted.push(context.runId!);
+				expect(await AbuseRepository.getProviderRun(context.runId!)).toMatchObject({ executionStatus: "submission_started" });
+				sends += 1;
+				if (sends === 1) throw new ProviderSubmissionNotSentError("The form sent no request; nothing was filed.");
+				return { submittedTargets: ["example.com"], confirmationId: "CASE-2" };
+			},
+		});
+		const { route } = await createProviderRoute(provider);
+
+		const error = await executeProviderSubmission({ routeId: route.id, provider }).catch((caught) => caught);
+		expect(error).toBeInstanceOf(ProviderSubmissionNotSentError);
+		const [run] = await AbuseRepository.listProviderRunsForReport(route.reportId);
+		expect(run).toMatchObject({ executionStatus: "starting", failureReason: null });
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "running" });
+		const events = await AbuseRepository.listEvents(route.reportId);
+		expect(events.filter((event) => event.eventType === "provider_run.provider_submission_released")).toHaveLength(1);
+		expect(events.some((event) => event.eventType === "provider_run.unknown_external_state")).toBeFalse();
+
 		await expect(executeProviderSubmission({ routeId: route.id, provider })).resolves.toMatchObject({ outcome: "submitted" });
 		expect(submitted).toEqual([run!.id, run!.id]);
 		expect(await AbuseRepository.listProviderRunsForReport(route.reportId)).toHaveLength(1);

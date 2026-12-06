@@ -1,14 +1,15 @@
-import type { HTTPResponse, Page } from "rebrowser-puppeteer-core";
+import type { HTTPRequest, HTTPResponse, Page } from "rebrowser-puppeteer-core";
 
 import { getBrowser, getBrowserPage } from "../../../browser";
 import { CaptchaError, waitForCaptchaToken } from "../../../browser/captcha_state";
-import { raceAbort, throwIfOperationCanceled } from "../../worker/cancellation";
+import { OperationCanceledError, raceAbort, throwIfOperationCanceled } from "../../worker/cancellation";
 import { createDraft, reportAccessOf, type RouteData, type VerifiedOf } from "../kit/draft";
 import { preparedState, withPreflight } from "../kit/session";
 import { snippet } from "../../../util/text";
 import { emailOriginOf } from "../email_origin";
 import {
 	ProviderSubmissionNeedsHumanError,
+	ProviderSubmissionNotSentError,
 	ProviderSubmissionRejectedError,
 	type ProviderSubmissionContext,
 	type ProviderSubmissionPreflight,
@@ -31,6 +32,7 @@ const CONFIRMATION_TIMEOUT_MS = 20_000;
 const CHECKBOX_TIMEOUT_MS = 240_000;
 /** The checkbox widget's frame, which the form adds under its `.g-recaptcha-v2` container. */
 const CHECKBOX_WIDGET = ".g-recaptcha-v2 iframe";
+const SUBMIT_BUTTON = "button.submit-button";
 
 type GoogleCloudFormSession = { page: Page; close(): Promise<void> };
 type GoogleCloudTimeouts = { formReadyMs: number; submitResponseMs: number; confirmationMs: number; checkboxMs: number };
@@ -160,25 +162,89 @@ export async function readGoogleCloudSubmitResponse(response: Pick<HTTPResponse,
 }
 
 type SubmitAttempt = { answer: GoogleCloudSubmitAnswer; sentToken: "v3" | "v2" | undefined };
+type Step = <T>(operation: Promise<T>) => Promise<T>;
 
-/** Click Submit once and read the form's own request and Google's answer to it. */
-async function submitOnce(page: Page, step: <T>(operation: Promise<T>) => Promise<T>, timeoutMs: number): Promise<SubmitAttempt> {
-	const submitResponse = page.waitForResponse(
-		(response) => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith(GOOGLE_CLOUD_PROVIDER.submitEndpointPath),
-		{ timeout: timeoutMs },
-	);
+/**
+ * How Submit is clicked. The first send clicks as a person does, at the
+ * button's position: the invisible reCAPTCHA scores the page's input. The
+ * resend after the checkbox clicks the element itself. When Fabric's solver
+ * passes the checkbox only with its token fallback, the image challenge of its
+ * failed rounds stays open, and the challenge's page-wide overlay takes any
+ * click at the button's position (it only closes the challenge): the form
+ * sent nothing (2026-12-04/05).
+ */
+type SubmitClick = "pointer" | "element";
+
+async function clickSubmit(page: Page, click: SubmitClick): Promise<void> {
+	if (click === "pointer") return page.click(SUBMIT_BUTTON);
+	await page.$eval(SUBMIT_BUTTON, (button) => (button as HTMLButtonElement).click());
+}
+
+function isSubmitRequest(request: HTTPRequest): boolean {
+	return request.method() === "POST" && new URL(request.url()).pathname.endsWith(GOOGLE_CLOUD_PROVIDER.submitEndpointPath);
+}
+
+/** Whether `event` settles within `timeoutMs`. */
+async function settlesWithin(event: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<false>((resolve) => { timer = setTimeout(resolve, timeoutMs, false); });
+	try {
+		return await Promise.race([event.then(() => true), expired]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+/**
+ * Click Submit once and read the form's own request and Google's answer to it.
+ * The browser's request decides what the click did: none while the browser
+ * stayed connected means nothing reached Google (the browser is closed before
+ * that verdict, so none can leave later); a request without an answer is
+ * ambiguous.
+ */
+async function submitOnce(session: GoogleCloudFormSession, step: Step, timeoutMs: number, click: SubmitClick): Promise<SubmitAttempt> {
+	const { page } = session;
+	let issued = false;
+	const request = Promise.withResolvers<void>();
+	const onRequest = (sent: HTTPRequest) => {
+		if (!isSubmitRequest(sent)) return;
+		issued = true;
+		request.resolve();
+	};
+	page.on("request", onRequest);
+	const submitResponse = page.waitForResponse((response) => isSubmitRequest(response.request()), { timeout: timeoutMs });
 	// Swallow its rejection until it is awaited below, so an earlier failure cannot leave it unhandled.
 	submitResponse.catch(() => undefined);
-	await step(page.click("button.submit-button"));
-	const response = await step(submitResponse).catch(async (error: unknown) => {
-		const notification = await formNotification(page);
-		throw new Error(`Google Cloud abuse form sent no readable answer${notification ? ` ("${notification}")` : ""}: ${error instanceof Error ? error.message : String(error)}`);
-	});
+	try {
+		// A failed click (Puppeteer found no clickable point) may still have reached the page: only the request tells.
+		const clickFailure = await step(clickSubmit(page, click)).then(() => undefined, (error: unknown) => {
+			if (error instanceof OperationCanceledError) throw error;
+			return error;
+		});
+		if (!await step(settlesWithin(request.promise, timeoutMs))) {
+			const notification = await formNotification(page);
+			const watched = page.browser().connected && !page.isClosed();
+			await session.close();
+			const detail = `${clickFailure ? ` (the click failed: ${errorText(clickFailure)})` : ""}${notification ? ` ("${notification}")` : ""}`;
+			if (watched && !issued) {
+				throw new ProviderSubmissionNotSentError(`Google Cloud abuse form sent no request within ${timeoutMs / 1_000} s of the click${detail}; nothing reached Google.`);
+			}
+			throw new Error(`Google Cloud abuse form may have sent the report: ${watched ? "its request left as the wait ended" : "the browser was lost while waiting for its request"}${detail}.`);
+		}
+		const response = await step(submitResponse).catch(async (error: unknown) => {
+			const notification = await formNotification(page);
+			throw new Error(`Google Cloud abuse form sent the report but gave no readable answer${notification ? ` ("${notification}")` : ""}: ${errorText(error)}`);
+		});
 	const sent = parseJsonRecord(response.request().postData() ?? "");
 	const sentToken = typeof sent?.recaptcha_response === "string" && sent.recaptcha_response ? "v2"
 		: typeof sent?.recaptcha_response_v3 === "string" && sent.recaptcha_response_v3 ? "v3"
 			: undefined;
-	return { answer: await step(readGoogleCloudSubmitResponse(response)), sentToken };
+		return { answer: await step(readGoogleCloudSubmitResponse(response)), sentToken };
+	} finally {
+		page.off("request", onRequest);
+	}
 }
 
 /**
@@ -260,12 +326,12 @@ export async function submitGoogleCloudSubmission(context: ProviderSubmissionCon
 	const step = abortableStep(session, signal);
 	const { page } = session;
 	throwIfOperationCanceled(signal, CANCELED);
-	let attempt = await submitOnce(page, step, timeouts.submitResponseMs);
+	let attempt = await submitOnce(session, step, timeouts.submitResponseMs, "pointer");
 	if (attempt.answer.outcome === "captcha_required") {
 		// Google created no case and switched the form to its checkbox
 		// reCAPTCHA. The browser's solver passes it; send the same form once more.
 		await step(waitForCheckbox(page, timeouts.checkboxMs, signal));
-		attempt = await submitOnce(page, step, timeouts.submitResponseMs);
+		attempt = await submitOnce(session, step, timeouts.submitResponseMs, "element");
 		if (attempt.answer.outcome === "captcha_required") {
 			// Nothing was filed and the report itself is fine: a person can send it.
 			throw new ProviderSubmissionNeedsHumanError("Google Cloud abuse form asked for the reCAPTCHA again after the solved one; no case was created.");

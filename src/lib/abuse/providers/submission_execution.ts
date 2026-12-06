@@ -8,6 +8,7 @@ import {
 	ProviderSubmissionDuplicateError,
 	ProviderSubmissionNeedsHumanError,
 	ProviderSubmissionRejectedError,
+	ProviderSubmissionNotSentError,
 	ProviderSubmissionRetryLaterError,
 	type ProviderSubmissionContext,
 	type ProviderSubmissionPreflight,
@@ -372,8 +373,10 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 	} catch (error) {
 		await disposePreflight(preflight);
 		if (error instanceof ProviderSubmissionDuplicateError) return settleSuccess(route, run, params.provider, await duplicateReceipt(params.provider, error, run.id));
-		// Refused for now and not filed: the run is one that never reached the provider again, and its job waits.
-		if (error instanceof ProviderSubmissionRetryLaterError && await AbuseRepository.releaseProviderSubmission(run.id, boundedErrorText(error))) throw error;
+		// Provably not filed (refused for now at a limit, or never sent at all): the run is one that never
+		// reached the provider again, and its job waits for the limit or retries.
+		if ((error instanceof ProviderSubmissionRetryLaterError || error instanceof ProviderSubmissionNotSentError)
+			&& await AbuseRepository.releaseProviderSubmission(run.id, boundedErrorText(error))) throw error;
 		const status = knownFailureStatus(error);
 		if (status) return settleKnownFailure({ routeId: route.id, runId: run.id, providerKey, status, reason: boundedErrorText(error) });
 		const errorText = boundedErrorText(error);

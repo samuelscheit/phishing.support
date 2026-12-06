@@ -95,6 +95,21 @@ export class ProviderSubmissionRetryLaterError extends Error {
 }
 
 /**
+ * Provably nothing of the submission reached the provider after the marker:
+ * the provider's own observation shows the request never left (a browser
+ * form whose click issued no request while the browser stayed connected and
+ * watched). The executor takes the marker back and the job retries the same
+ * run like a failure before the marker, spending one of its attempts. Throw
+ * it only on that proof; a request that may have left stays ambiguous.
+ */
+export class ProviderSubmissionNotSentError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "ProviderSubmissionNotSentError";
+	}
+}
+
+/**
  * The provider refused the report as a duplicate of a recent one for the same
  * URLs ("You have already submitted this URL recently"): the URLs are reported,
  * usually by an earlier route of ours for the same site, so the route settles

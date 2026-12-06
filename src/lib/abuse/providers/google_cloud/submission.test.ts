@@ -25,7 +25,7 @@ import {
 	type GoogleCloudSubmissionDependencies,
 } from "./submission";
 import { defineProvider } from "../kit/provider";
-import { GOOGLE_CLOUD_BROWSER_NEVER_STARTED, requeueGoogleCloudRunsWhoseBrowserNeverStarted } from "./requeue_never_sent";
+import { GOOGLE_CLOUD_NEVER_SENT_FAILURES, requeueGoogleCloudRunsThatSentNothing } from "./requeue_never_sent";
 
 useTemporaryDatabase();
 
@@ -204,6 +204,13 @@ document.querySelector(".submit-button").addEventListener("click", async () => {
 				root.setAttribute("data-captcha-state", "solved");
 			};
 			if (!solver.afterFallback) return pass();
+			// The image rounds that failed left reCAPTCHA's challenge open: its page-wide overlay takes any
+			// click outside the challenge (and closes it), and Fabric's token fallback does not close it.
+			const overlay = document.createElement("div");
+			overlay.className = "challenge-overlay";
+			overlay.style.cssText = "width:100%;height:100%;position:fixed;top:0;left:0;z-index:2000000000;background-color:#fff;opacity:0.05";
+			overlay.addEventListener("click", () => overlay.remove());
+			document.body.append(overlay);
 			// As Fabric's guardian does once the image rounds are over: still solving while it buys a token, then solved with it.
 			root.setAttribute("data-captcha-detail", "recaptcha: token fallback");
 			root.setAttribute("data-captcha-state", "solving");
@@ -239,6 +246,22 @@ function launcher(browsers: Array<{ closed: boolean }> = [], onClose?: () => voi
 		browser.on("disconnected", () => { record.closed = true; onClose?.(); });
 		return { page: await browser.newPage(), close: () => browser.close() };
 	};
+}
+
+/** `open`, with `script` run in every document the page loads once its DOM is there. */
+function withPageScript(open: NonNullable<GoogleCloudSubmissionDependencies["openPage"]>, script: () => void): NonNullable<GoogleCloudSubmissionDependencies["openPage"]> {
+	return async () => {
+		const session = await open();
+		await session.page.evaluateOnNewDocument(`document.addEventListener("DOMContentLoaded", ${script.toString()})`);
+		return session;
+	};
+}
+
+/** A page-wide layer over the form, as reCAPTCHA's open challenge or a banner: it takes every click at the button. */
+function coverTheForm() {
+	const layer = document.createElement("div");
+	layer.style.cssText = "width:100%;height:100%;position:fixed;top:0;left:0;z-index:2000000000;background-color:#fff;opacity:0.05";
+	document.body.append(layer);
 }
 
 function browserProvider(
@@ -444,11 +467,12 @@ describe.skipIf(!chromiumAvailable)("Google Cloud abuse form, in a real browser"
 		}
 	}, 60_000);
 
-	test("when the image rounds give no token, Fabric's token fallback is waited for and its token sent", async () => {
+	test("when the image rounds give no token, Fabric's token fallback is waited for and its token sent past the challenge left open", async () => {
 		const form = googleCloudForm([CAPTCHA_REQUIRED, ACCEPTED], 300, { token: "bought-token", afterFallback: true });
 		try {
 			const { route } = await googleCloudRoute();
-			await expect(executeProviderSubmission({ routeId: route.id, provider: browserProvider(form) })).resolves.toMatchObject({ outcome: "submitted" });
+			// As on 2026-12-05: a click at the button's position would only close the challenge, and the form would send nothing.
+			await expect(executeProviderSubmission({ routeId: route.id, provider: browserProvider(form, { submitResponseMs: 5_000 }) })).resolves.toMatchObject({ outcome: "submitted" });
 			expect(form.posts).toHaveLength(2);
 			expect(form.posts[1]).toMatchObject({ recaptchaCheckbox: "bought-token" });
 		} finally {
@@ -475,10 +499,84 @@ describe.skipIf(!chromiumAvailable)("Google Cloud abuse form, in a real browser"
 		}
 	}, 60_000);
 
-	test("the one-off repair requeues only the routes whose browser provably never started, and their retry files once", async () => {
+	test("a click the page swallows sends nothing: the run is handed back with the browser closed, and its retry files once", async () => {
 		const form = googleCloudForm(ACCEPTED);
 		try {
-			// The old provider opened its browser after the marker: any failure there was "maybe filed".
+			const { created, route } = await googleCloudRoute();
+			const browsers: Array<{ closed: boolean }> = [];
+			const covered = browserProvider(form, { submitResponseMs: 1_500 }, withPageScript(launcher(browsers), coverTheForm));
+			const failure = await executeProviderSubmission({ routeId: route.id, provider: covered }).then(() => undefined, (error: unknown) => error);
+			expect(failure).toMatchObject({
+				name: "ProviderSubmissionNotSentError",
+				message: "Google Cloud abuse form sent no request within 1.5 s of the click; nothing reached Google.",
+			});
+			expect(form.posts).toHaveLength(0);
+			expect(browsers).toEqual([{ closed: true }]);
+			await expectRetryable(created.reportId, route.id);
+			const events = await AbuseRepository.listEvents(created.reportId);
+			expect(events.map((event) => event.eventType)).toContain("provider_run.provider_submission_released");
+			expect(events.map((event) => event.eventType)).not.toContain("provider_run.unknown_external_state");
+
+			// The worker's retry resumes the same run and files the report once.
+			await expect(executeProviderSubmission({ routeId: route.id, provider: browserProvider(form) })).resolves.toMatchObject({ outcome: "submitted" });
+			expect(form.posts).toHaveLength(1);
+			const runs = await AbuseRepository.listProviderRunsForReport(created.reportId);
+			expect(runs.map((run) => run.executionStatus)).toEqual(["completed"]);
+		} finally {
+			form.server.stop(true);
+		}
+	}, 60_000);
+
+	test("a Submit button with no clickable point sends nothing, and says why the click failed", async () => {
+		const form = googleCloudForm(ACCEPTED);
+		try {
+			const { created, route } = await googleCloudRoute();
+			const browsers: Array<{ closed: boolean }> = [];
+			const hidden = browserProvider(form, { submitResponseMs: 1_000 }, withPageScript(launcher(browsers), () => {
+				(document.querySelector(".submit-button") as HTMLElement).style.display = "none";
+			}));
+			const failure = await executeProviderSubmission({ routeId: route.id, provider: hidden }).then(() => undefined, (error: unknown) => error);
+			expect(failure).toMatchObject({ name: "ProviderSubmissionNotSentError" });
+			expect((failure as Error).message).toStartWith("Google Cloud abuse form sent no request within 1 s of the click (the click failed: ");
+			expect(form.posts).toHaveLength(0);
+			expect(browsers).toEqual([{ closed: true }]);
+			await expectRetryable(created.reportId, route.id);
+		} finally {
+			form.server.stop(true);
+		}
+	}, 60_000);
+
+	test("a browser lost while waiting for the form's request is ambiguous: nobody watched whether it left", async () => {
+		const form = googleCloudForm(ACCEPTED);
+		try {
+			const { created, route } = await googleCloudRoute();
+			let close: (() => Promise<void>) | undefined;
+			const open = withPageScript(launcher(), coverTheForm);
+			const provider = browserProvider(form, { submitResponseMs: 2_000 }, async () => {
+				const session = await open();
+				close = session.close;
+				return session;
+			});
+			const losing = (async () => {
+				while ((await AbuseRepository.listProviderRunsForReport(created.reportId))[0]?.executionStatus !== "submission_started") await Bun.sleep(25);
+				await Bun.sleep(300);
+				await close!();
+			})();
+			await expect(executeProviderSubmission({ routeId: route.id, provider })).rejects.toMatchObject({
+				name: "ProviderSubmissionUnknownExternalStateError",
+				message: expect.stringContaining("the browser was lost while waiting for its request"),
+			});
+			await losing;
+			expect((await AbuseRepository.getRoute(route.id))?.status).toBe("unknown_external_state");
+		} finally {
+			form.server.stop(true);
+		}
+	}, 60_000);
+
+	test("the one-off repair requeues only the routes whose failure provably sent nothing, and their retry files once", async () => {
+		const form = googleCloudForm(ACCEPTED);
+		try {
+			// Before the provider watched its request, any failure after the marker was "maybe filed".
 			const stuck = async (failure: string) => {
 				const created = await googleCloudRoute();
 				const job = await AbuseRepository.enqueueJob({ jobType: "submit_provider", reportId: created.created.reportId, routeId: created.route.id, dedupeKey: `provider-submit:${created.route.id.toString()}` });
@@ -488,29 +586,38 @@ describe.skipIf(!chromiumAvailable)("Google Cloud abuse form, in a real browser"
 				await AbuseRepository.markJobUnknownExternalState({ jobId: job.id, owner: "worker", error: failure });
 				return { ...created, job };
 			};
-			const neverStarted = await stuck(GOOGLE_CLOUD_BROWSER_NEVER_STARTED);
-			const afterClick = await stuck(`Google Cloud abuse form sent no readable answer: ${GOOGLE_CLOUD_BROWSER_NEVER_STARTED}`);
-			const otherLaunch = await stuck("Protocol error (Target.getBrowserContexts): Target closed after navigation");
+			const [resend, unclickable] = GOOGLE_CLOUD_NEVER_SENT_FAILURES;
+			const resendNeverLeft = await stuck(resend.failure);
+			const clickNeverDispatched = await stuck(unclickable.failure);
+			// A request that left without an answer, and a look-alike failure, stay for a person.
+			const answerLost = await stuck("Google Cloud abuse form sent the report but gave no readable answer: Timed out after waiting 60000ms");
+			const lookAlike = await stuck(`${resend.failure} (after the confirmation)`);
 
-			expect(await requeueGoogleCloudRunsWhoseBrowserNeverStarted()).toEqual([neverStarted.route.id]);
-			expect((await AbuseRepository.getRoute(neverStarted.route.id))?.status).toBe("queued");
-			const [run] = await AbuseRepository.listProviderRunsForReport(neverStarted.created.reportId);
-			expect(run).toMatchObject({ executionStatus: "starting", failureReason: null });
-			for (const other of [afterClick, otherLaunch]) {
+			expect(await requeueGoogleCloudRunsThatSentNothing()).toEqual([resendNeverLeft.route.id, clickNeverDispatched.route.id]);
+			const requeuedRuns = new Map<bigint, bigint>();
+			for (const requeued of [resendNeverLeft, clickNeverDispatched]) {
+				expect((await AbuseRepository.getRoute(requeued.route.id))?.status).toBe("queued");
+				const [run] = await AbuseRepository.listProviderRunsForReport(requeued.created.reportId);
+				expect(run).toMatchObject({ executionStatus: "starting", failureReason: null });
+				requeuedRuns.set(requeued.job.id, run!.id);
+			}
+			for (const other of [answerLost, lookAlike]) {
 				expect((await AbuseRepository.getRoute(other.route.id))?.status).toBe("unknown_external_state");
 				const [otherRun] = await AbuseRepository.listProviderRunsForReport(other.created.reportId);
 				expect(otherRun?.executionStatus).toBe("unknown_external_state");
 			}
 			// Running it again changes nothing.
-			expect(await requeueGoogleCloudRunsWhoseBrowserNeverStarted()).toEqual([]);
+			expect(await requeueGoogleCloudRunsThatSentNothing()).toEqual([]);
 
-			// The queued job is the one the worker claims, and its run files the report once.
-			const claimed = await AbuseRepository.claimNextJob("worker-2", 60_000, { jobTypes: ["submit_provider"] });
-			expect(claimed?.id).toBe(neverStarted.job.id);
-			await expect(executeProviderSubmission({ routeId: neverStarted.route.id, provider: browserProvider(form) })).resolves.toMatchObject({ outcome: "submitted" });
-			expect(form.posts).toHaveLength(1);
-			const runs = await AbuseRepository.listProviderRunsForReport(neverStarted.created.reportId);
-			expect(runs.map((stored) => [stored.id, stored.executionStatus])).toEqual([[run!.id, "completed"]]);
+			// The queued jobs are the ones the worker claims, and each run files its report once.
+			for (const _ of requeuedRuns) {
+				const claimed = await AbuseRepository.claimNextJob("worker-2", 60_000, { jobTypes: ["submit_provider"] });
+				expect(requeuedRuns.has(claimed!.id)).toBeTrue();
+				await expect(executeProviderSubmission({ routeId: claimed!.routeId!, provider: browserProvider(form) })).resolves.toMatchObject({ outcome: "submitted" });
+				const runs = await AbuseRepository.listProviderRunsForReport(claimed!.reportId!);
+				expect(runs.map((stored) => [stored.id, stored.executionStatus])).toEqual([[requeuedRuns.get(claimed!.id)!, "completed"]]);
+			}
+			expect(form.posts).toHaveLength(2);
 		} finally {
 			form.server.stop(true);
 		}
@@ -535,7 +642,10 @@ describe.skipIf(!chromiumAvailable)("Google Cloud abuse form, in a real browser"
 		try {
 			const { created, route } = await googleCloudRoute();
 			const run = () => executeProviderSubmission({ routeId: route.id, provider: browserProvider(form, { submitResponseMs: 1_500 }) });
-			await expect(run()).rejects.toMatchObject({ name: "ProviderSubmissionUnknownExternalStateError" });
+			await expect(run()).rejects.toMatchObject({
+				name: "ProviderSubmissionUnknownExternalStateError",
+				message: "Google Cloud abuse form sent the report but gave no readable answer: Timed out after waiting 1500ms",
+			});
 			expect(form.posts).toHaveLength(1);
 			const [stored] = await AbuseRepository.listProviderRunsForReport(created.reportId);
 			expect(stored?.executionStatus).toBe("unknown_external_state");

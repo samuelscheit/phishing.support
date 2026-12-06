@@ -532,10 +532,12 @@ export async function reconcileProviderRunRejection(params: {
  */
 
 /**
- * Take back the pre-call marker of a run whose provider refused it, explicitly
- * and without filing it, until a limit lifts (`ProviderSubmissionRetryLaterError`):
- * the run is `starting` again, as one that never reached the provider, and the
- * same run files it later. False when the run is not past its marker.
+ * Take back the pre-call marker of a run that provably filed nothing: its
+ * provider refused it explicitly until a limit lifts
+ * (`ProviderSubmissionRetryLaterError`), or its request never left
+ * (`ProviderSubmissionNotSentError`). The run is `starting` again, as one that
+ * never reached the provider, and the same run files it later. False when the
+ * run is not past its marker.
  */
 export async function releaseProviderSubmission(runId: bigint, reason: string): Promise<boolean> {
 	const db = await getDb();
