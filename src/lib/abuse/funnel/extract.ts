@@ -1,4 +1,5 @@
-import { businessSite, isPlatformHost, parsedUrl, type FunnelChain } from "./chain";
+import { businessSite, parsedUrl, type FunnelChain } from "./chain";
+import { isPlatformHost } from "../../network/registered_domain";
 import {
 	confidenceRank,
 	identifierValue,

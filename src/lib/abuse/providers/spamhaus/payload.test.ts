@@ -1,10 +1,49 @@
 import { describe, expect, test } from "bun:test";
 
 import { SPAMHAUS_PROVIDER } from "./definition";
-import { buildSpamhausSubmissionPayload, spamhausReason, spamhausSameObject, spamhausSourceKey, spamhausWebSource, storedSpamhausSubmissionPayload } from "./payload";
+import { buildSpamhausSubmissionPayload, spamhausReason, spamhausSameObject, spamhausSourceKey, spamhausUrl, spamhausWebSource, storedSpamhausSubmissionPayload } from "./payload";
 import { sha256Hex } from "../../../util/hash";
 
 const DESCRIPTION = "The page asks visitors for a password, sign-in details, a verification code, or identity details.";
+
+/** A real victim's address in a personalised lure, and a GET collector carrying our canaries, as observed URLs hold them. */
+const VICTIM = "svitek.pavel@gmail.com";
+const HINT = Buffer.from(VICTIM).toString("base64");
+const LURE = `https://secure-login.examplebank-verify.com/verify/start?email=svitek.pavel%40gmail.com&hint=${encodeURIComponent(HINT)}#step2`;
+const COLLECTOR = "https://kit.onrender.com/login/check?login=probe.0123456789abcdef@probe-canary.invalid&pass=A9!psprobe_0123456789abcdef!qZ";
+const LEAKS = [VICTIM, "svitek", "gmail", HINT.slice(0, 12), "probe-canary", "psprobe_", "probe.0123456789abcdef", "?", "#"];
+
+describe("what Spamhaus may publish of an observed URL", () => {
+	test("scheme, host and path only: never the query or fragment", () => {
+		expect(spamhausUrl(LURE)).toBe("https://secure-login.examplebank-verify.com/verify/start");
+		expect(spamhausUrl(COLLECTOR)).toBe("https://kit.onrender.com/login/check");
+		expect(spamhausUrl("https://kit.onrender.com/")).toBe("https://kit.onrender.com/");
+		expect(spamhausUrl("https://kit.onrender.com/a/b/")).toBe("https://kit.onrender.com/a/b/");
+	});
+
+	test("the path stops before a segment naming someone: an address plain, percent-encoded or base64, or a canary", () => {
+		expect(spamhausUrl(`https://kit.onrender.com/u/${VICTIM}/start`)).toBe("https://kit.onrender.com/u");
+		expect(spamhausUrl("https://kit.onrender.com/u/svitek.pavel%40gmail.com")).toBe("https://kit.onrender.com/u");
+		expect(spamhausUrl(`https://kit.onrender.com/r/${HINT}`)).toBe("https://kit.onrender.com/r");
+		expect(spamhausUrl(`https://kit.onrender.com/r/${Buffer.from(VICTIM).toString("base64url")}/x`)).toBe("https://kit.onrender.com/r");
+		expect(spamhausUrl("https://kit.onrender.com/done/psprobe_0123456789abcdef")).toBe("https://kit.onrender.com/done");
+		expect(spamhausUrl(`https://kit.onrender.com/${VICTIM}`)).toBe("https://kit.onrender.com/");
+		// Ordinary segments, long ones too, stay.
+		expect(spamhausUrl("https://kit.onrender.com/verification-page/secure-login")).toBe("https://kit.onrender.com/verification-page/secure-login");
+		// A path tenant's page cut to the platform would name the platform: no URL at all.
+		expect(spamhausUrl(`https://sites.google.com/view/kit/${VICTIM}`)).toBeUndefined();
+		expect(spamhausUrl("https://sites.google.com/view/kit/home?email=x%40gmail.com")).toBe("https://sites.google.com/view/kit/home");
+	});
+
+	test("neither the submitted object nor the reason carries the victim or a canary", () => {
+		for (const [target, urls] of [["secure-login.examplebank-verify.com", [LURE]], ["kit.onrender.com", [COLLECTOR, `https://kit.onrender.com/r/${HINT}`]]] as const) {
+			const payload = buildSpamhausSubmissionPayload({ target, observedUrls: urls, description: DESCRIPTION, allegationCategory: "phishing", caseUrl: "https://phishing.support/c/1", source: "page", popular: false })!;
+			const text = JSON.stringify([payload.source, payload.report.reason.replace("https://phishing.support/c/1", "")]);
+			for (const leak of LEAKS) expect(text, `${target}: ${leak}`).not.toContain(leak);
+		}
+		expect(spamhausWebSource("kit.onrender.com", [COLLECTOR], false)).toEqual({ kind: "url", object: "https://kit.onrender.com/login/check" });
+	});
+});
 
 describe("what a web target is submitted as", () => {
 	test("an attacker-registered host goes as its registrable domain, whatever subdomain the kit sits on", () => {
@@ -26,6 +65,14 @@ describe("what a web target is submitted as", () => {
 			["kit.github.io", "https://kit.github.io/wallet/"],
 			["kit.weebly.com", "https://kit.weebly.com/"],
 			["kit-default-rtdb.firebaseio.com", "https://kit-default-rtdb.firebaseio.com/x"],
+			["kit.surge.sh", "https://kit.surge.sh/"],
+			["kit.my.canva.site", "https://kit.my.canva.site/"],
+			["shop.flazio.online", "https://shop.flazio.online/"],
+			["app.up.railway.app", "https://app.up.railway.app/"],
+			// Bare platform hosts the public suffix list names, or misses.
+			["onrender.com", "https://onrender.com/kit"],
+			["up.railway.app", "https://up.railway.app/kit"],
+			["weebly.com", "https://weebly.com/kit"],
 			["sites.google.com", "https://sites.google.com/view/kit-login"],
 			// The platform host itself is no party either.
 			["pages.dev", "https://pages.dev/kit"],
@@ -141,6 +188,7 @@ describe("matching a listed submission to what was sent", () => {
 		expect(spamhausSameObject(source, crlf)).toBe(true);
 		expect(spamhausSameObject(source, crlf.replace(/\r\n/g, "\n"))).toBe(true);
 		expect(spamhausSameObject(source, `${crlf}!`)).toBe(false);
-		expect(spamhausSourceKey(source)).toBe(`email:sha256:${source.sha256}`);
+		// The digest, as the stored payload spells it: an earlier run is found by it.
+		expect(spamhausSourceKey(source)).toBe(source.sha256);
 	});
 });

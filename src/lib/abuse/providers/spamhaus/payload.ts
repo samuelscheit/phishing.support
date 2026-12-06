@@ -1,9 +1,10 @@
 import { isIP } from "node:net";
 import { z } from "zod";
 
+import { CANARY_TEXT } from "../../../exfiltration/canaries";
 import { hostRegistration } from "../../../network/registered_domain";
-import { isPlatformHost } from "../../funnel/chain";
-import { normalizeDomain, normalizePublicHost } from "../../security/security";
+import { hasPathTenants } from "../../../website/info/site";
+import { normalizeDomain, normalizePublicHost, normalizePublicHttpUrl } from "../../security/security";
 import { field, payloadEnvelope, storedReader } from "../kit/stored";
 import { composeFreeText, reportUrls, urlBlock } from "../kit/text";
 import { normalizeObservedUrlForTarget } from "../kit/report_payload";
@@ -39,6 +40,53 @@ export type SpamhausWebSource = Extract<SpamhausSubmissionPayload["source"], { k
 
 export const storedSpamhausSubmissionPayload = storedReader(payloadSchema);
 
+const EMAIL_ADDRESS = /[^\s/@]+@[^\s/@]+\.[a-z]{2,}/i;
+const BASE64ISH = /^[A-Za-z0-9+/_-]{12,}={0,2}$/;
+
+function decoded(segment: string): string {
+	try {
+		return decodeURIComponent(segment);
+	} catch {
+		return segment;
+	}
+}
+
+/** A path segment naming a person or one of our canaries: an email address or canary, plain, percent-encoded or base64. */
+function namesSomeone(segment: string): boolean {
+	const texts = [decoded(segment)];
+	if (BASE64ISH.test(segment)) texts.push(Buffer.from(segment.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf-8"));
+	return texts.some((text) => EMAIL_ADDRESS.test(text) || CANARY_TEXT.test(text));
+}
+
+/**
+ * An observed URL as Spamhaus may publish it: scheme, host and path, never
+ * the query or fragment, and the path only up to a segment that names
+ * someone. Observed URLs include a kit's GET collector with our canaries
+ * (`…/login/check?login=probe.…@probe-canary.invalid`) and personalised lures
+ * with a victim's address (`?email=…%40gmail.com`, a base64 `hint=`); a feed
+ * is read by far more parties than a provider's desk. Undefined when what is
+ * left no longer names the site: a path tenant's (`sites.google.com/view/…`)
+ * page cut to the platform.
+ */
+export function spamhausUrl(value: string): string | undefined {
+	const url = normalizePublicHttpUrl(value);
+	if (!url) return undefined;
+	const parsed = new URL(url);
+	const segments = parsed.pathname.split("/").slice(1);
+	const kept = segments.findIndex(namesSomeone);
+	if (kept >= 0 && hasPathTenants(parsed.hostname)) return undefined;
+	const path = kept < 0 ? parsed.pathname : `/${segments.slice(0, kept).join("/")}`;
+	return normalizePublicHttpUrl(`${parsed.origin}${path}`);
+}
+
+/** The target's observed URLs, each as Spamhaus may see it, none twice. */
+function spamhausUrls(host: string, observedUrls: readonly string[]): string[] {
+	return [...new Set(observedUrls.flatMap((value) => {
+		const url = normalizeObservedUrlForTarget(value, host);
+		return (url && spamhausUrl(url)) ?? [];
+	}))];
+}
+
 /**
  * What a web target is submitted as. A domain listing (DBL) blocks every
  * host under the domain, so only a domain the attacker registered goes as a
@@ -50,9 +98,10 @@ export const storedSpamhausSubmissionPayload = storedReader(payloadSchema);
  */
 export function spamhausWebSource(target: string, observedUrls: readonly string[], popular: boolean): SpamhausWebSource | undefined {
 	const host = normalizePublicHost(target);
-	const url = host && observedUrls.map((value) => normalizeObservedUrlForTarget(value, host)).find((value) => value !== undefined && value.length <= URL_MAXIMUM_LENGTH);
+	const url = host && spamhausUrls(host, observedUrls).find((value) => value.length <= URL_MAXIMUM_LENGTH);
 	if (!host || !url) return undefined;
-	const registration = isIP(host) || isPlatformHost(host) || popular ? undefined : hostRegistration(host);
+	// `hostRegistration` names a domain only for an operator's registration: never a platform or its tenant.
+	const registration = isIP(host) || popular ? undefined : hostRegistration(host);
 	return registration && "domain" in registration ? { kind: "domain", object: registration.domain } : { kind: "url", object: url };
 }
 
@@ -75,7 +124,7 @@ export type SpamhausReasonInput = {
  */
 export function spamhausReason(input: SpamhausReasonInput): string | undefined {
 	const host = input.source === "page" ? normalizePublicHost(input.target) : undefined;
-	const urls = host ? reportUrls(host, input.observedUrls, REASON_URL_RULES) : [];
+	const urls = host ? reportUrls(host, spamhausUrls(host, input.observedUrls), REASON_URL_RULES) : [];
 	return composeFreeText({
 		provider: "spamhaus",
 		input: {
@@ -124,11 +173,12 @@ export function spamhausAllegationRefusal(source: "page" | "email", allegationCa
 
 /**
  * What a payload reported, for duplicate adoption: the submitted domain or
- * URL, or the message by digest. An earlier run that reported the same
- * object holds the receipt a 208 adopts.
+ * URL, or the message's digest. An earlier run that reported the same
+ * object holds the receipt a 208 adopts; it is found by this value as its
+ * stored payload spells it.
  */
 export function spamhausSourceKey(source: SpamhausSubmissionPayload["source"]): string {
-	return source.kind === "email" ? `email:sha256:${source.sha256}` : source.object;
+	return source.kind === "email" ? source.sha256 : source.object;
 }
 
 /** How a confirmation names what was submitted; a message is never quoted. */

@@ -489,6 +489,28 @@ describe("provider submission execution boundary", () => {
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "unknown_external_state" });
 	});
 
+	test("a run found interrupted after its marker is looked up at a provider that lists its reports, without waiting for a restart", async () => {
+		const lookupJobs = async (routeId: bigint) => (await getDb()).select().from(jobs).where(and(eq(jobs.routeId, routeId), eq(jobs.jobType, "find_provider_receipt"))).all();
+		for (const [provider, expected] of [
+			[testProvider({ submit: async () => ({ submittedTargets: ["example.com"] }), findSubmission: async () => undefined }), 1],
+			[testProvider({ submit: async () => ({ submittedTargets: ["example.com"] }) }), 0],
+		] as const) {
+			const { route } = await createProviderRoute(provider);
+			const execution = await AbuseRepository.beginProviderExecution({
+				routeId: route.id,
+				providerPayload: { adapter: "test_provider" },
+				correlationKey: `provider-submission:${provider.definition.key}:${route.id.toString()}`,
+				expectedStatus: "verified",
+			});
+			expect(await AbuseRepository.prepareProviderSubmission(execution!.run.id)).toBeTrue();
+			await expect(executeProviderSubmission({ routeId: route.id, provider })).rejects.toBeInstanceOf(ProviderSubmissionUnknownExternalStateError);
+			expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "unknown_external_state" });
+			const queued = await lookupJobs(route.id);
+			expect(queued).toHaveLength(expected);
+			if (expected) expect(queued[0]).toMatchObject({ status: "queued", runId: execution!.run.id });
+		}
+	});
+
 	test("fails closed on a resumed run that already crossed the durable marker or has a mismatched definition", async () => {
 		let submitted = false;
 		const provider = testProvider({ submit: async () => { submitted = true; return { submittedTargets: ["example.com"] }; } });

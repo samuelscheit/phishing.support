@@ -87,6 +87,17 @@ async function markUnknownExternal(params: { routeId: bigint; runId?: bigint; pr
 	throw new ProviderSubmissionUnknownExternalStateError(params.error);
 }
 
+/**
+ * An ambiguous run may have filed anyway: the provider's own records settle
+ * it, read on the lookup schedule from the run's start (`findSubmission`).
+ */
+async function lookForReceipt(provider: ProviderSubmissionProvider, route: { id: bigint; reportId: bigint }, run: { id: bigint; createdAt: Date }): Promise<void> {
+	const delayMs = nextReceiptLookupDelayMs(Date.now() - run.createdAt.getTime());
+	if (!provider.findSubmission || delayMs === undefined) return;
+	await queueReceiptLookup(route, run.id, { delayMs })
+		.catch((queueError: unknown) => console.warn(`Queueing the receipt lookup for route ${route.id.toString()} failed:`, queueError));
+}
+
 type KnownFailureStatus = "provider_rejected" | "needs_human" | "insufficient_evidence";
 
 /**
@@ -279,13 +290,17 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 		});
 	}
 	if (run.executionStatus === "submission_started") {
-		return markUnknownExternal({
-			routeId: route.id,
-			runId: run.id,
-			providerKey,
-			error: "Provider submission was interrupted after its durable pre-call marker; it will not be replayed automatically.",
-			reason: "provider_submission_interrupted",
-		});
+		try {
+			return await markUnknownExternal({
+				routeId: route.id,
+				runId: run.id,
+				providerKey,
+				error: "Provider submission was interrupted after its durable pre-call marker; it will not be replayed automatically.",
+				reason: "provider_submission_interrupted",
+			});
+		} finally {
+			await lookForReceipt(params.provider, route, run);
+		}
 	}
 	if (run.executionStatus !== "starting") {
 		return markUnknownExternal({
@@ -388,11 +403,7 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 			error,
 			context: { routeId: route.id, runId: run.id, reason: "provider_submission_ambiguous" },
 		});
-		// The provider may have filed it anyway; its own records settle that later.
-		if (params.provider.findSubmission) {
-			await queueReceiptLookup(route, run.id, { delayMs: nextReceiptLookupDelayMs(0)! })
-				.catch((queueError: unknown) => console.warn(`Queueing the receipt lookup for route ${route.id.toString()} failed:`, queueError));
-		}
+		await lookForReceipt(params.provider, route, run);
 		throw new ProviderSubmissionUnknownExternalStateError(errorText);
 	}
 	await disposePreflight(preflight);

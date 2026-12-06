@@ -1,4 +1,4 @@
-import { parse } from "tldts";
+import { getPublicSuffix, parse } from "tldts";
 
 import { registrableDomain } from "../abuse/security/security";
 import { hasPathTenants, websiteSite } from "../website/info/site";
@@ -24,6 +24,10 @@ const UNLISTED_PLATFORMS = [
 	"ukit.me",
 	"webnode.page",
 	"glitch.me",
+	// Canva's published sites (<site>.my.canva.site) and Surge's static sites (<site>.surge.sh); `my.canva.site` first, so a site is not taken for `my`.
+	"my.canva.site",
+	"canva.site",
+	"surge.sh",
 	// Hosting: Host.it's free development sites (<site>.sviluppo.host), Contabo's object storage endpoints.
 	"sviluppo.host",
 	"contabostorage.com",
@@ -78,12 +82,30 @@ export function isSameOwnedSite(a: string, b: string): boolean {
 	return !hasPathTenants(first) && !hasPathTenants(second) && siteOf(first).site === siteOf(second).site;
 }
 
-/** Undefined for an IP or a name under no public suffix. */
+/**
+ * A host that is a platform itself rather than one business: a host whose
+ * tenants sit under a path (`sites.google.com`), a private suffix of the
+ * public suffix list (`myshopify.com`, `pages.dev`, `onrender.com`,
+ * `up.railway.app`), or a platform the list misses (`weebly.com`). It never
+ * is a party, and its registration is never an operator's.
+ */
+export function isPlatformHost(hostname: string): boolean {
+	const host = canonicalHost(hostname);
+	return hasPathTenants(host) || UNLISTED_PLATFORMS.includes(host) || getPublicSuffix(host, { allowPrivateDomains: true }) === host;
+}
+
+/**
+ * Undefined for an IP or a name under no public suffix. `domain` is the one
+ * answer to "a registrable domain some operator registered": a platform's
+ * tenant and a platform host itself are `platformTenant`, never a domain.
+ */
 export function hostRegistration(hostname: string): HostRegistration | undefined {
 	const host = canonicalHost(hostname);
 	if (hasPathTenants(host)) return { platformTenant: host };
 	const domain = registrableDomain(host);
 	if (!domain) return undefined;
+	// `up.railway.app` is registered under railway.app, `onrender.com` is Render's own: neither is an operator's domain.
+	if (isPlatformHost(host)) return { platformTenant: host };
 	const { site, platform } = siteOf(host);
 	return platform ? { platformTenant: site } : { domain };
 }

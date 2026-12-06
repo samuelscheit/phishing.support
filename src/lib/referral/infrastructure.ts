@@ -7,6 +7,7 @@ import { countryName, countryRoutes, directComplaint, type Bilingual } from "./c
 import { plural, record, text } from "../util/values";
 import { providerLead, type ProviderLead } from "./provider_leads";
 import { unescapeHtml } from "../util/html";
+import { organisationOf } from "../provider_stats/organisation";
 
 /**
  * The campaign's infrastructure as investigators need it: every provider
@@ -41,8 +42,6 @@ export type InfrastructureNode = {
 /** What one takedown route says about the infrastructure, before country lookups. */
 export type InfrastructureClaim = Omit<InfrastructureNode, "lead" | "country" | "serverCountry" | "via" | "originHost" | "sites" | "contacts"> & { contact?: string };
 
-/** Services that only warn or block; they hold no records about the operator. */
-const NOT_INFRASTRUCTURE = /^(?:netcraft|netcraft_mail|google_safe_browsing|manual_unroutable)/;
 const REGISTRAR_SOURCES = new Set(["domain_rdap", "registrar_rdap"]);
 const NETWORK_SOURCES = new Set(["domain_infrastructure_ip", "ip_rdap"]);
 const COUNTRY_CODE = /^[A-Z]{2}$/;
@@ -67,7 +66,8 @@ const unescaped = (value: string | undefined) => value === undefined ? undefined
 /** The infrastructure one takedown route was addressed to, or undefined for warning services. */
 export function routeInfrastructure(route: Pick<AbuseProviderRoute, "providerRegistryKey" | "providerDisplayName" | "verifiedEmail" | "resolverProvenance" | "resolutionSnapshot">): InfrastructureClaim | undefined {
 	const key = route.providerRegistryKey;
-	if (NOT_INFRASTRUCTURE.test(key)) return undefined;
+	// A blocklist only warns or blocks, and an unroutable target reached nobody: neither holds records about the operator.
+	if (key === "manual_unroutable" || organisationOf(route).role === "blocklist") return undefined;
 	const contact = route.verifiedEmail ?? undefined;
 	const snapshot = record(route.resolutionSnapshot);
 	const source = text(record(route.resolverProvenance).source);

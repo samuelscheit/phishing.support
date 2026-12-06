@@ -103,6 +103,44 @@ describe("Spamhaus submissions", () => {
 		}
 	});
 
+	test("a personalised lure and a canary collector reach Spamhaus without their query, so without the victim and our canaries", async () => {
+		const victim = "svitek.pavel@gmail.com";
+		const hint = Buffer.from(victim).toString("base64");
+		const { route } = await webRoute("kit.onrender.com", [
+			`https://kit.onrender.com/verify?email=svitek.pavel%40gmail.com&hint=${encodeURIComponent(hint)}`,
+			"https://kit.onrender.com/login/check?login=probe.0123456789abcdef@probe-canary.invalid",
+		]);
+		const api = spamhausApi(echo(ID("7")));
+		await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) })).resolves.toMatchObject({ outcome: "submitted" });
+		expect(api.requests[0]!.body!.source.object).toBe("https://kit.onrender.com/verify");
+		expect(api.requests[0]!.body!.reason).toContain("- https://kit.onrender.com/login/check");
+		const sent = JSON.stringify(api.requests[0]!.body);
+		for (const leak of [victim, "svitek", "gmail", hint.slice(0, 12), "probe-canary", "probe.0123456789abcdef"]) expect(sent).not.toContain(leak);
+	});
+
+	test("a domain draft whose site became popular before the marker is rebuilt as a URL submission, never listed whole", async () => {
+		const { route } = await webRoute("login.rising-site.com", ["https://login.rising-site.com/a"]);
+		const api = spamhausApi(echo(ID("8")));
+		const provider = providerWith(api.fetch);
+		const prepared = await provider.prepareSubmission({ routeId: route.id, payload: {} });
+		expect(prepared.outcome === "ready" && storedSpamhausSubmissionPayload(prepared.payload)?.source).toEqual({ kind: "domain", object: "rising-site.com" });
+		const execution = await AbuseRepository.beginProviderExecution({
+			routeId: route.id,
+			providerPayload: prepared.outcome === "ready" ? prepared.payload : {},
+			correlationKey: `provider-submission:spamhaus:${route.id.toString()}`,
+			expectedStatus: "verified",
+		});
+		expect(execution).toBeDefined();
+		await primePopularDomains([POPULAR, "rising-site.com"]);
+		try {
+			await expect(provider.verifyDraft({ routeId: route.id, payload: execution!.run.providerPayload as Record<string, unknown> })).rejects.toThrow("no longer matches the report");
+			await expect(executeProviderSubmission({ routeId: route.id, provider })).resolves.toMatchObject({ outcome: "submitted" });
+		} finally {
+			await primePopularDomains([POPULAR]);
+		}
+		expect(api.requests.map((request) => [request.url.split("/").pop(), request.body?.source.object])).toEqual([["url", "https://login.rising-site.com/a"]]);
+	});
+
 	test("an answer of 'already reported' settles as submitted and adopts the receipt of our earlier run for the same domain", async () => {
 		const first = await webRoute("a.examplebank-verify.com", ["https://a.examplebank-verify.com/"]);
 		const api = spamhausApi((_request, index) => index === 0 ? echo(ID("c"))(_request) : new Response(JSON.stringify({ status: 208, message: "submission already reported" }), { status: 208 }));
@@ -233,6 +271,17 @@ describe("Spamhaus email submissions", () => {
 		expect(result).toMatchObject({ status: "submitted", confirmationId: ID("2") });
 		// The draft pins the message; its bytes stay in the evidence artifact.
 		expect(JSON.stringify(result.payload)).not.toContain("Verify your account");
+	});
+
+	test("'already reported' for a message adopts the receipt of our earlier submission of the same message", async () => {
+		const eml = "From: Bank <notice@examplebank-verify.com>\r\nTo: [redacted]\r\nSubject: Same lure\r\n\r\nbody\r\n";
+		const first = await emailRoute(eml, 371157972019056903n);
+		const api = spamhausApi((request, index) => index === 0 ? echo(ID("4"))(request) : new Response(JSON.stringify({ status: 208, message: "submission already reported" }), { status: 208 }));
+		await executeProviderSubmission({ routeId: first.id, provider: providerWith(api.fetch) });
+		const second = await emailRoute(eml, 371157972019056904n);
+		await expect(executeProviderSubmission({ routeId: second.id, provider: providerWith(api.fetch) })).resolves.toMatchObject({ outcome: "submitted" });
+		expect(await settled(second.id)).toMatchObject({ status: "submitted", confirmationId: ID("4") });
+		expect(api.posts()).toHaveLength(2);
 	});
 
 	test("a message above Spamhaus's 150 KB is not submitted", async () => {

@@ -54,11 +54,10 @@ export const spamhausDraft = createDraft({
 			const message = artifact && spamhausMessageText(artifact.blob);
 			return { ...common, source: "email", message: artifact && message ? { artifactId: artifact.id.toString(), sha256: message.sha256, bytes: message.bytes } : undefined };
 		}
-		// The ranking is read only where it decides (a domain submission otherwise), and once, when the draft is made:
-		// a later Tranco list must not turn a prepared domain submission into a URL one.
-		const popular = stored ? stored.source.kind !== "domain"
-			: spamhausWebSource(target.normalizedTarget, target.observedUrls, false)?.kind === "domain"
-				&& isPopularSite(target.normalizedTarget, await (dependencies.popularDomains ?? loadPopularDomains)());
+		// The ranking is read only where it decides (a domain submission otherwise), at every build: a site that
+		// became popular since the draft was made is rebuilt as a URL submission before the marker, never listed whole.
+		const popular = spamhausWebSource(target.normalizedTarget, target.observedUrls, false)?.kind === "domain"
+			&& isPopularSite(target.normalizedTarget, await (dependencies.popularDomains ?? loadPopularDomains)());
 		return { ...common, source: "page", popular };
 	},
 	admit: (_data, input) => spamhausAllegationRefusal(input.source, input.allegationCategory) ?? (input.source === "email"

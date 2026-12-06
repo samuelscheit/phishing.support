@@ -23,6 +23,9 @@ export function fictionalPhone(lineIndex: number): string {
 	return `+1${FICTIONAL_AREA_CODE}555${line}`;
 }
 
+/** Text that holds a canary `createExfiltrationCanaries` makes: its marker (in the password too) or its email's domain. */
+export const CANARY_TEXT = /psprobe_[0-9a-f]{16}|probe-canary\.invalid/i;
+
 export function createExfiltrationCanaries(random: (size: number) => Buffer = randomBytes): ExfiltrationCanaries {
 	const suffix = random(8).toString("hex");
 	const marker = `psprobe_${suffix}`;

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { hostRegistration, siteGroupOf, siteOf } from "./registered_domain";
+import { hostRegistration, isPlatformHost, siteGroupOf, siteOf } from "./registered_domain";
 
 describe("siteOf", () => {
 	test("hosts of one registered domain are one site, each platform tenant a site of its own", () => {
@@ -43,6 +43,24 @@ describe("hostRegistration", () => {
 		expect(hostRegistration("signin.amazonaws-us-gov.com")).toEqual({ domain: "amazonaws-us-gov.com" });
 		expect(hostRegistration("forms.office.com")).toEqual({ domain: "office.com" });
 		expect(hostRegistration("www.youtube.com")).toEqual({ domain: "youtube.com" });
+	});
+
+	test("a platform host itself is never an operator's domain, whether the public suffix list names it or not", () => {
+		for (const host of ["onrender.com", "up.railway.app", "trycloudflare.com", "pages.dev", "weebly.com", "webnode.page", "flazio.online", "surge.sh", "canva.site", "my.canva.site", "sites.google.com"]) {
+			expect(hostRegistration(host), host).toEqual({ platformTenant: host });
+			expect(isPlatformHost(host), host).toBe(true);
+			expect(siteGroupOf(`https://${host}/x`).domain, host).toBeUndefined();
+		}
+		// Its tenants are tenants, and a lookalike or a brand's own domain stays an operator's domain.
+		expect(hostRegistration("app.up.railway.app")).toEqual({ platformTenant: "app.up.railway.app" });
+		expect(hostRegistration("kit.surge.sh")).toEqual({ platformTenant: "kit.surge.sh" });
+		expect(hostRegistration("www.kit.surge.sh")).toEqual({ platformTenant: "kit.surge.sh" });
+		expect(hostRegistration("kit.my.canva.site")).toEqual({ platformTenant: "kit.my.canva.site" });
+		expect(hostRegistration("kit.canva.site")).toEqual({ platformTenant: "kit.canva.site" });
+		for (const host of ["kit.onrender.com", "kit.surge.sh", "kit.weebly.com", "x.trycloudflare.com"]) expect(isPlatformHost(host), host).toBe(false);
+		expect(hostRegistration("login.notsurge.sh")).toEqual({ domain: "notsurge.sh" });
+		expect(hostRegistration("railway.app")).toEqual({ domain: "railway.app" });
+		expect(isPlatformHost("railway.app")).toBe(false);
 	});
 
 	test("an IP or a bare public suffix has no registration", () => {

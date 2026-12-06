@@ -64,7 +64,7 @@ function fakeLookup(registered: Record<string, string>, located: Record<string, 
 
 describe("routeInfrastructure", () => {
 	test("warning services hold no records and are left out", () => {
-		for (const key of ["netcraft", "netcraft_mail", "google_safe_browsing", "manual_unroutable"]) {
+		for (const key of ["netcraft", "netcraft_mail", "spamhaus", "apwg_report_mail", "google_safe_browsing", "manual_unroutable"]) {
 			expect(routeInfrastructure(route({ providerRegistryKey: key }))).toBeUndefined();
 		}
 	});
