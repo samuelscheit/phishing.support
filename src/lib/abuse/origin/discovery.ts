@@ -7,6 +7,7 @@ import { siteChecks, TAKEN_DOWN_STATES, type SiteCheck } from "../../liveness/sc
 import { cdnOfAsn } from "../../network/cdn";
 import { censysHost, type CensysLookup } from "../../network/censys";
 import { resolveHostAddresses } from "../../network/host_addresses";
+import { hostRegistration } from "../../network/registered_domain";
 import { ipNetwork } from "../../network/ripestat";
 import { HOUR_MS } from "../../util/date_time";
 import { AbuseRepository } from "../repository";
@@ -61,7 +62,10 @@ export type OriginDiscoveryDependencies = {
 };
 
 export function isProxyPlatformHost(domain: string): boolean {
-	return CLOUDFLARE_PLATFORM_SUFFIXES.some((suffix) => domain === suffix || domain.endsWith(`.${suffix}`));
+	const normalized = normalizeDomain(domain) ?? domain.toLowerCase();
+	if (CLOUDFLARE_PLATFORM_SUFFIXES.some((suffix) => normalized === suffix || normalized.endsWith(`.${suffix}`))) return true;
+	const registration = hostRegistration(normalized);
+	return registration !== undefined && "platformTenant" in registration;
 }
 
 async function resolvedProxy(domain: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -255,7 +259,7 @@ export async function scheduleOriginDiscovery(target: { reportId: bigint; target
  */
 export async function ensureOriginDiscoveries(): Promise<number> {
 	const db = await getDb();
-	const rows = db.select({ targetId: siteChecks.targetId, reportId: siteChecks.reportId, state: siteChecks.state, hosting: siteChecks.hosting })
+	const rows = db.select({ targetId: siteChecks.targetId, reportId: siteChecks.reportId, normalizedTarget: abuseTargets.normalizedTarget, state: siteChecks.state, hosting: siteChecks.hosting })
 		.from(siteChecks)
 		.innerJoin(abuseTargets, and(eq(abuseTargets.id, siteChecks.targetId), inArray(abuseTargets.targetType, ["domain"])))
 		.orderBy(siteChecks.targetId, desc(siteChecks.checkedAt))
@@ -265,7 +269,7 @@ export async function ensureOriginDiscoveries(): Promise<number> {
 	for (const row of rows) {
 		if (seen.has(row.targetId)) continue;
 		seen.add(row.targetId);
-		if (!hiddenBehindProxy(row)) continue;
+		if (isProxyPlatformHost(row.normalizedTarget) || !hiddenBehindProxy(row)) continue;
 		await scheduleOriginDiscovery(row, row);
 		queued++;
 	}

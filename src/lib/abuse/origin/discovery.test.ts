@@ -239,8 +239,12 @@ describe("origin discovery", () => {
 		const { calls, dependencies } = world();
 		expect(await discoverOriginHost({ reportId: tunnel.reportId, targetId: tunnel.targetId }, dependencies)).toBe("proxy_platform");
 		expect(calls).toEqual([]);
-		for (const host of ["a.trycloudflare.com", "kit.workers.dev", "kit.pages.dev", "pub-1.r2.dev"]) expect(isProxyPlatformHost(host)).toBeTrue();
-		expect(isProxyPlatformHost("trycloudflare.com.evil.com")).toBeFalse();
+		for (const host of ["a.trycloudflare.com", "kit.workers.dev", "kit.pages.dev", "pub-1.r2.dev", "roblox2365.github.io", "kit.vercel.app", "kit.weebly.com", "sites.google.com"]) expect(isProxyPlatformHost(host)).toBeTrue();
+		for (const host of ["trycloudflare.com.evil.com", "github.io.evil.com", "evil-kit.com", "sub.evil-kit.com"]) expect(isProxyPlatformHost(host)).toBeFalse();
+
+		const githubPages = await reportedSite("roblox2365.github.io");
+		expect(await discoverOriginHost({ reportId: githubPages.reportId, targetId: githubPages.targetId }, dependencies)).toBe("proxy_platform");
+		expect(calls).toEqual([]);
 
 		const direct = await reportedSite("direct-kit.com");
 		const notProxied = world({ proxy: undefined });
@@ -296,6 +300,7 @@ describe("origin discovery scheduling", () => {
 		const db = await getDb();
 		const behind = await reportedSite("behind-kit.com");
 		const moved = await reportedSite("moved-kit.com");
+		const platform = await reportedSite("roblox2365.github.io");
 		const check = (site: Awaited<ReturnType<typeof reportedSite>>, addresses: Array<{ ip: string; asn?: number; cdn?: string }>, at: string) => db.insert(siteChecks).values({
 			id: generateId(), reportId: site.reportId, targetId: site.targetId, url: `https://${site.target.normalizedTarget}/`, state: "online", resolvedAddresses: addresses.map(({ ip }) => ip), hosting: { addresses }, domainStatuses: [], checkedAt: new Date(at),
 		}).run();
@@ -303,6 +308,8 @@ describe("origin discovery scheduling", () => {
 		// Behind Cloudflare once, on its own server since: its latest check decides.
 		check(moved, [cloudflare], "2026-11-01T00:00:00Z");
 		check(moved, [own], "2026-12-01T00:00:00Z");
+		// Shared-platform tenant behind a CDN: no operator origin server to find.
+		check(platform, [cloudflare], "2026-12-01T00:00:00Z");
 
 		expect(await ensureOriginDiscoveries()).toBe(1);
 		await scheduleOriginDiscovery(behind, { state: "online", hosting: { addresses: [cloudflare] } });
