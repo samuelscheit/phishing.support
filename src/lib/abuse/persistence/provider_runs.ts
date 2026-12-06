@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import { and, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 
 import { getDb } from "../../db";
+import { idList } from "../../db/ids";
 import { isFabricBrowserSessionId } from "../../browser/fabric_session";
 import {
 	jobs,
@@ -47,9 +48,9 @@ export async function getProviderRunByCorrelationKey(correlationKey: string): Pr
 	return db.select().from(abuseProviderRuns).where(eq(abuseProviderRuns.correlationKey, correlationKey)).get();
 }
 
-export async function listProviderRunsForReport(reportId: bigint) {
+export async function listProviderRunsForReport(reportId: bigint | readonly bigint[]) {
 	const db = await getDb();
-	return db.select().from(abuseProviderRuns).where(eq(abuseProviderRuns.reportId, reportId)).orderBy(desc(abuseProviderRuns.createdAt)).all();
+	return db.select().from(abuseProviderRuns).where(inArray(abuseProviderRuns.reportId, idList(reportId))).orderBy(desc(abuseProviderRuns.createdAt)).all();
 }
 
 export async function getLatestProviderRunForRoute(routeId: bigint): Promise<AbuseProviderRun | undefined> {

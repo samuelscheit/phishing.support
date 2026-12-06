@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
 
 import { getDb } from "../../db";
+import { idList } from "../../db/ids";
 import { readBlob } from "../../db/blobs";
 import { abuseArtifacts, type AbuseArtifact, type AbuseArtifactRecord } from "../schema";
 import { insertArtifact, type ArtifactValuesParams } from "./shared";
@@ -53,12 +54,12 @@ export async function listRouteArtifacts(routeId: bigint, kinds?: string[]): Pro
 }
 
 /** Artifact listing for read models; never loads the stored bytes. */
-export async function listArtifactMetadata(reportId: bigint) {
+export async function listArtifactMetadata(reportId: bigint | readonly bigint[]) {
 	const db = await getDb();
 	return db
-		.select({ id: abuseArtifacts.id, name: abuseArtifacts.name, kind: abuseArtifacts.kind, mimeType: abuseArtifacts.mimeType, size: abuseArtifacts.size, sha256: abuseArtifacts.sha256 })
+		.select({ id: abuseArtifacts.id, reportId: abuseArtifacts.reportId, name: abuseArtifacts.name, kind: abuseArtifacts.kind, mimeType: abuseArtifacts.mimeType, size: abuseArtifacts.size, sha256: abuseArtifacts.sha256 })
 		.from(abuseArtifacts)
-		.where(eq(abuseArtifacts.reportId, reportId))
+		.where(inArray(abuseArtifacts.reportId, idList(reportId)))
 		.orderBy(asc(abuseArtifacts.createdAt), asc(abuseArtifacts.id))
 		.all();
 }

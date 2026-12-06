@@ -5,6 +5,7 @@ import { buildProviderReportNarrative, reportAccess, type ReportAccess } from "@
 import { websiteAccessSteps } from "@/lib/abuse/access_steps";
 import { abuseEmailCaseUrl } from "@/lib/abuse/mail/draft";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
+import type { Submission } from "@/lib/db/schema";
 import type { JobType, AbuseMailClassification, AbuseProviderRoute, AbuseReport } from "@/lib/abuse/schema";
 import { describeDecisionFollowUp, type DecisionFollowUpSummary } from "@/lib/abuse/followup/describe";
 import { asRecord } from "../util/values";
@@ -207,20 +208,61 @@ function providerReportBody(params: {
 	};
 }
 
-async function hydrateSubmissionReport(report: AbuseReport, now: Date): Promise<SubmissionReport> {
+/**
+ * The reports with their routes and correspondence, in their order: every
+ * table is read once for all of them, so a page or feed of many reports
+ * costs a fixed number of queries.
+ */
+async function hydrateReports(reports: readonly AbuseReport[], now: Date): Promise<SubmissionReport[]> {
+	if (!reports.length) return [];
+	const ids = reports.map((report) => report.id);
 	const [targets, routes, runs, messages, artifacts, events, joinedCases, queuedJobs, checks] = await Promise.all([
-		AbuseRepository.listTargets(report.id),
-		AbuseRepository.listRoutes(report.id),
-		AbuseRepository.listProviderRunsForReport(report.id),
-		AbuseRepository.listMailForReport(report.id),
-		AbuseRepository.listArtifactMetadata(report.id),
-		AbuseRepository.listEvents(report.id),
-		AbuseRepository.listJoinedCases(report.id),
-		AbuseRepository.listQueuedJobsForReport(report.id),
-		listSiteChecksForReport(report.id),
+		AbuseRepository.listTargets(ids),
+		AbuseRepository.listRoutes(ids),
+		AbuseRepository.listProviderRunsForReport(ids),
+		AbuseRepository.listMailForReport(ids),
+		AbuseRepository.listArtifactMetadata(ids),
+		AbuseRepository.listEvents(ids),
+		Promise.all(ids.map((id) => AbuseRepository.listJoinedCases(id))),
+		AbuseRepository.listQueuedJobsForReport(ids),
+		listSiteChecksForReport(ids),
 	]);
+	const byReport = <T extends { reportId: bigint | null }>(rows: readonly T[]) => Map.groupBy(rows, (row) => row.reportId);
+	const rows = { targets: byReport(targets), routes: byReport(routes), runs: byReport(runs), messages: byReport(messages), artifacts: byReport(artifacts), events: byReport(events), queuedJobs: byReport(queuedJobs), checks: byReport(checks) };
 	// A provider's draft preview tells the reviewer how the case's walk reached the content.
-	const submission = report.submissionId !== null && routes.some((route) => route.routeType === "provider_submission") ? await SubmissionsEntity.get(report.submissionId) : undefined;
+	const previewed = new Set(routes.filter((route) => route.routeType === "provider_submission").map((route) => route.reportId));
+	const submissions = new Map((await SubmissionsEntity.getMany([...new Set(reports.flatMap((report) => (report.submissionId !== null && previewed.has(report.id) ? [report.submissionId] : [])))])).map((submission) => [submission.id, submission]));
+	const icons = await FaviconStore.iconsFor(routes.flatMap((route) => organisationOf(route).site ?? []));
+	return reports.map((report, index) => hydrateSubmissionReport(report, now, {
+		targets: rows.targets.get(report.id) ?? [],
+		routes: rows.routes.get(report.id) ?? [],
+		runs: rows.runs.get(report.id) ?? [],
+		messages: rows.messages.get(report.id) ?? [],
+		artifacts: (rows.artifacts.get(report.id) ?? []).map(({ reportId: _, ...artifact }) => artifact),
+		events: rows.events.get(report.id) ?? [],
+		joinedCases: joinedCases[index]!,
+		queuedJobs: rows.queuedJobs.get(report.id) ?? [],
+		checks: rows.checks.get(report.id) ?? [],
+		submission: report.submissionId === null ? undefined : submissions.get(report.submissionId),
+		icons,
+	}));
+}
+
+type ReportRows = {
+	targets: Awaited<ReturnType<typeof AbuseRepository.listTargets>>;
+	routes: Awaited<ReturnType<typeof AbuseRepository.listRoutes>>;
+	runs: Awaited<ReturnType<typeof AbuseRepository.listProviderRunsForReport>>;
+	messages: Awaited<ReturnType<typeof AbuseRepository.listMailForReport>>;
+	artifacts: Array<Omit<Awaited<ReturnType<typeof AbuseRepository.listArtifactMetadata>>[number], "reportId">>;
+	events: Awaited<ReturnType<typeof AbuseRepository.listEvents>>;
+	joinedCases: bigint[];
+	queuedJobs: Awaited<ReturnType<typeof AbuseRepository.listQueuedJobsForReport>>;
+	checks: Awaited<ReturnType<typeof listSiteChecksForReport>>;
+	submission: Submission | undefined;
+	icons: Map<string, string>;
+};
+
+function hydrateSubmissionReport(report: AbuseReport, now: Date, { targets, routes, runs, messages, artifacts, events, joinedCases, queuedJobs, checks, submission, icons }: ReportRows): SubmissionReport {
 	const website = submission?.data.kind === "website" ? submission.data.website : undefined;
 	const caseUrl = abuseEmailCaseUrl(report.submissionId);
 	const followUpsByRoute = new Map<bigint, DecisionFollowUpSummary[]>();
@@ -239,7 +281,6 @@ async function hydrateSubmissionReport(report: AbuseReport, now: Date): Promise<
 		const organisation = organisationOf(route);
 		return [route.id, { organisation, name: organisationName(route, organisation) }];
 	}));
-	const icons = await FaviconStore.iconsFor([...organisations.values()].flatMap(({ organisation }) => organisation.site ?? []));
 
 	/** A stored message as the case page shows it: its text cleaned, a review state told apart, and the decision it states. */
 	const messageView = (route: AbuseProviderRoute, message: (typeof messages)[number]): SubmissionReportMessage => {
@@ -356,8 +397,8 @@ async function hydrateSubmissionReport(report: AbuseReport, now: Date): Promise<
 
 /** The given reports with their provider routes and correspondence, in the order asked for; unknown ids are left out. Planned steps are told as of `now`. */
 export async function getReportsByIds(reportIds: readonly bigint[], now = new Date()): Promise<SubmissionReport[]> {
-	const reports = await Promise.all(reportIds.map((id) => AbuseRepository.getReport(id)));
-	return Promise.all(reports.filter((report) => report !== undefined).map((report) => hydrateSubmissionReport(report, now)));
+	const found = new Map((await AbuseRepository.listReportsByIds(reportIds)).map((report) => [report.id, report]));
+	return hydrateReports([...new Set(reportIds)].flatMap((id) => found.get(id) ?? []), now);
 }
 
 /**
@@ -372,5 +413,5 @@ export async function getReportsForSubmission(submissionId: bigint, now = new Da
 		AbuseRepository.listJoinedReportsForSubmission(submissionId),
 	]);
 	const ordered = [...owned.filter((report) => !report.idempotencyKey), ...owned.filter((report) => report.idempotencyKey), ...joined];
-	return Promise.all(ordered.map((report) => hydrateSubmissionReport(report, now)));
+	return hydrateReports(ordered, now);
 }

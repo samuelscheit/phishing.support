@@ -499,7 +499,9 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 	});
 	const done: RouteRetraction[] = toCancel.map((context) => ({ ...describe(context), action: withdrawn.inFlight.includes(context.route.id) ? "in_flight" : "canceled" }));
 
-	for (const campaignId of await CampaignRepository.removeRetractedCases(cases.map((item) => item.id))) {
+	// A retraction of some sites leaves the case reported: the members of its withdrawn reports go by name.
+	const withdrawnMembers = scope ? [...loaded, ...left].map(({ report }) => ({ submissionId: submission.id, reportId: report.id })) : [];
+	for (const campaignId of await CampaignRepository.removeRetracted({ submissionIds: cases.map((item) => item.id), members: withdrawnMembers })) {
 		const current = await CampaignRepository.currentCampaignId(campaignId);
 		if (current !== undefined) await AbuseRepository.enqueueJob({ jobType: "describe_campaign", payload: { campaignId: current.toString() }, dedupeKey: `campaign-describe:${current.toString()}` });
 	}

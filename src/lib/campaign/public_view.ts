@@ -1,6 +1,7 @@
 import { getDomain } from "tldts";
 
 import { withoutBackendSecrets } from "../exfiltration/secrets";
+import { publicUrl } from "../network/public_url";
 import { defangCommand } from "../malware/defang";
 import { buildDossier, type Dossier, type DossierDependencies, type DossierSite } from "../referral/dossier";
 import { record, text } from "../util/values";
@@ -217,15 +218,17 @@ function count<T>(items: readonly T[], key: (item: T) => string[]): Array<[strin
 	return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 }
 
+const publicEndpoint = (value: unknown) => (text(value) ? publicUrl(text(value)!) : undefined);
+
 function backendDetails(evidence: Record<string, unknown>, value: string): { kind: string; label: string; details: Array<[string, string]> } {
 	if (evidence.backendKind === "telegram_bot") {
 		const telegram = record(evidence.telegram);
-		const details: Array<[string, string | undefined]> = [["Bot ID", value.replace(/^telegram-bot:/, "")], ["Bot username", text(telegram.username) && `@${telegram.username}`], ["Chat ID", text(telegram.chatId)], ["Token", text(telegram.token)], ["Endpoint", text(evidence.endpointUrl)]];
+		const details: Array<[string, string | undefined]> = [["Bot ID", value.replace(/^telegram-bot:/, "")], ["Bot username", text(telegram.username) && `@${telegram.username}`], ["Chat ID", text(telegram.chatId)], ["Token", text(telegram.token)], ["Endpoint", publicEndpoint(evidence.endpointUrl)]];
 		return { kind: "telegram_bot", label: "Telegram bot", details: details.filter((entry): entry is [string, string] => Boolean(entry[1])) };
 	}
 	if (evidence.backendKind === "discord_webhook") {
 		const discord = record(evidence.discord);
-		const details: Array<[string, string | undefined]> = [["Webhook ID", value.replace(/^discord-webhook:/, "")], ["Server ID", text(discord.guildId)], ["Channel ID", text(discord.channelId)], ["Webhook name", text(discord.name)], ["Token", text(discord.token)], ["Endpoint", text(evidence.endpointUrl)]];
+		const details: Array<[string, string | undefined]> = [["Webhook ID", value.replace(/^discord-webhook:/, "")], ["Server ID", text(discord.guildId)], ["Channel ID", text(discord.channelId)], ["Webhook name", text(discord.name)], ["Token", text(discord.token)], ["Endpoint", publicEndpoint(evidence.endpointUrl)]];
 		return { kind: "discord_webhook", label: "Discord webhook", details: details.filter((entry): entry is [string, string] => Boolean(entry[1])) };
 	}
 	const roles = operatorServerRoles(evidence);
@@ -233,9 +236,9 @@ function backendDetails(evidence: Record<string, unknown>, value: string): { kin
 	const details: Array<[string, string | undefined]> = [
 		["Host", value.replace(/^host:/, "")],
 		["Receives", roles.includes("receives_data") ? "what visitors enter" : undefined],
-		["Endpoint", text(evidence.endpointUrl)],
+		["Endpoint", publicEndpoint(evidence.endpointUrl)],
 		["Delivers", roles.includes("delivers_malware") ? `malware visitors are made to ${delivered.via === "offered_download" ? "download" : "run"}` : undefined],
-		["Malware URL", text(delivered.url)],
+		["Malware URL", publicEndpoint(delivered.url)],
 		["Malware SHA-256", text(delivered.sha256)],
 	];
 	return { kind: "server", label: "Server", details: details.filter((entry): entry is [string, string] => Boolean(entry[1])) };
@@ -304,7 +307,7 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 		return {
 			key: site.key,
 			submissionId: site.submissionId,
-			url: site.url,
+			url: publicUrl(site.url),
 			host: site.host,
 			firstSeenAt: site.firstSeenAt,
 			...(facts?.language ? { language: facts.language } : {}),
@@ -320,7 +323,7 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 				...(site.verdict.impersonates ? { impersonates: site.verdict.impersonates.name } : {}),
 				fields: site.verdict.fields,
 			} } : {}),
-			sent: site.dataDestinations.map((destination) => ({ ...destination, fields: destination.fields.map((field) => CANARY_FIELD_LABEL[field as CanaryField] ?? field) })),
+			sent: site.dataDestinations.map((destination) => ({ ...destination, url: publicUrl(destination.url), fields: destination.fields.map((field) => CANARY_FIELD_LABEL[field as CanaryField] ?? field) })),
 			reports,
 			evidence: evidence.map((file) => ({ name: file.name, size: file.size, sha256: file.sha256, url: artifactUrl(file.artifactId) })),
 			takedown: siteTakedown(reports, moved ? null : siteCheck),
@@ -337,10 +340,10 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 	for (const site of dossier.sites) {
 		// The campaign's own endpoints, which defenders block: the brand's own API a kit relays to is not one.
 		for (const destination of site.dataDestinations.filter((each) => !each.brandOwned)) {
-			let endpoint = destination.url;
+			let endpoint = publicUrl(destination.url);
 			if (destination.sameSite) {
 				try {
-					endpoint = `https://<site>${new URL(destination.url).pathname}`;
+					endpoint = `https://<site>${new URL(endpoint).pathname}`;
 				} catch {
 					// Keep the redacted URL as it is.
 				}
@@ -391,7 +394,7 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 				try {
 					path = indicator.evidence.fileKind === "page_document" ? "the page body (own address masked)"
 						: indicator.evidence.fileKind === "page_structure" ? "the page's template (its HTML elements in order)"
-						: new URL(path).pathname;
+						: new URL(publicUrl(path)).pathname;
 				} catch {
 					// Keep what was stored.
 				}

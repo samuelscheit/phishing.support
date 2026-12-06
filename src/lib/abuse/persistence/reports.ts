@@ -4,7 +4,7 @@ import { getDb, type DbExecutor, type Transaction } from "../../db";
 import { submissions } from "../../db/schema";
 import { siteGroupOf } from "../../network/registered_domain";
 import { isOwnServiceHost, isOwnServiceUrl } from "../../network/service_identity";
-import { generateId } from "../../db/ids";
+import { generateId, idList } from "../../db/ids";
 import type { ReporterMetadata } from "../../http/reporter_headers";
 import type { ValidatedAbuseReportRequest } from "../contracts";
 import {
@@ -678,6 +678,12 @@ export async function getReport(reportId: bigint): Promise<AbuseReport | undefin
 	return db.select().from(abuseReports).where(eq(abuseReports.id, reportId)).get();
 }
 
+/** The reports of these ids, in no particular order; unknown ids are left out. */
+export async function listReportsByIds(reportIds: readonly bigint[]): Promise<AbuseReport[]> {
+	const db = await getDb();
+	return db.select().from(abuseReports).where(inArray(abuseReports.id, [...reportIds])).all();
+}
+
 /**
  * The first report a case owns: an email case's only one, a website case's
  * first confirmed site's or funnel business's. A case may own several (one
@@ -689,9 +695,9 @@ export async function getReportForSubmission(submissionId: bigint): Promise<Abus
 	return db.select().from(abuseReports).where(eq(abuseReports.submissionId, submissionId)).orderBy(asc(abuseReports.createdAt)).get();
 }
 
-export async function listReportsForSubmission(submissionId: bigint): Promise<AbuseReport[]> {
+export async function listReportsForSubmission(submissionId: bigint | readonly bigint[]): Promise<AbuseReport[]> {
 	const db = await getDb();
-	return db.select().from(abuseReports).where(eq(abuseReports.submissionId, submissionId)).orderBy(asc(abuseReports.createdAt)).all();
+	return db.select().from(abuseReports).where(inArray(abuseReports.submissionId, idList(submissionId))).orderBy(asc(abuseReports.createdAt)).all();
 }
 
 /** Other cases' reports this case joined: the open report of a site it confirmed too, or of an affiliate its funnel led to. */
@@ -715,9 +721,9 @@ export async function listJoinedCases(reportId: bigint): Promise<bigint[]> {
 		.map(({ submissionId }) => submissionId);
 }
 
-export async function listTargets(reportId: bigint) {
+export async function listTargets(reportId: bigint | readonly bigint[]) {
 	const db = await getDb();
-	return db.select().from(abuseTargets).where(eq(abuseTargets.reportId, reportId)).orderBy(asc(abuseTargets.ordinal)).all();
+	return db.select().from(abuseTargets).where(inArray(abuseTargets.reportId, idList(reportId))).orderBy(asc(abuseTargets.ordinal)).all();
 }
 
 /** Add or refresh a code-derived target without duplicating it on job replay. */
@@ -777,9 +783,9 @@ export async function upsertDerivedTarget(params: {
 	}, { behavior: "immediate" });
 }
 
-export async function listRoutes(reportId: bigint) {
+export async function listRoutes(reportId: bigint | readonly bigint[]) {
 	const db = await getDb();
-	return db.select().from(abuseProviderRoutes).where(eq(abuseProviderRoutes.reportId, reportId)).orderBy(asc(abuseProviderRoutes.createdAt)).all();
+	return db.select().from(abuseProviderRoutes).where(inArray(abuseProviderRoutes.reportId, idList(reportId))).orderBy(asc(abuseProviderRoutes.createdAt)).all();
 }
 
 export async function getRoute(routeId: bigint): Promise<AbuseProviderRoute | undefined> {

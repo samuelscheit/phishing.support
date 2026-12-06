@@ -126,16 +126,19 @@ export type Dossier = {
 	requestedFields: string[];
 };
 
+/** A lookup by one id: what a repository lookup that also takes many does for one. */
+type ById<Lookup extends (ids: bigint | readonly bigint[]) => unknown> = (id: bigint) => ReturnType<Lookup>;
+
 export type DossierDependencies = {
 	listMembers?: (campaignId: bigint) => Promise<CampaignMemberView[]>;
 	loadSubmission?: (submissionId: bigint) => Promise<Submission | undefined>;
-	listReports?: typeof AbuseRepository.listReportsForSubmission;
-	listRoutes?: typeof AbuseRepository.listRoutes;
-	listTargets?: typeof AbuseRepository.listTargets;
-	listRuns?: typeof AbuseRepository.listProviderRunsForReport;
-	listArtifacts?: typeof ArtifactsEntity.listForSubmission;
-	listMail?: typeof AbuseRepository.listMailForReport;
-	listReportArtifacts?: typeof AbuseRepository.listArtifactMetadata;
+	listReports?: ById<typeof AbuseRepository.listReportsForSubmission>;
+	listRoutes?: ById<typeof AbuseRepository.listRoutes>;
+	listTargets?: ById<typeof AbuseRepository.listTargets>;
+	listRuns?: ById<typeof AbuseRepository.listProviderRunsForReport>;
+	listArtifacts?: ById<typeof ArtifactsEntity.listForSubmission>;
+	listMail?: ById<typeof AbuseRepository.listMailForReport>;
+	listReportArtifacts?: ById<typeof AbuseRepository.listArtifactMetadata>;
 	/** Network lookups for buildReferralDossier; RIPEstat and DNS by default. */
 	lookupNetwork?: NetworkLookup;
 	now?: () => Date;

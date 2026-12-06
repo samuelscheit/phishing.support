@@ -4,6 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { CampaignRepository } from "@/lib/campaign/repository";
 import { campaignIndicators, campaignMembers, campaignSiteFacts } from "@/lib/campaign/schema";
 import { enqueueCampaignSweep } from "@/lib/campaign/sweep";
+import { onPublicWithdrawal } from "@/lib/campaign/withdrawals";
 import { confirmedCase } from "@/lib/campaign/test_sites";
 import { submissionStatusLabel } from "@/components/SubmissionStatus";
 import { getDb } from "@/lib/db";
@@ -825,6 +826,42 @@ describe("a retracted case's campaigns", () => {
 		expect(await CampaignRepository.campaignForMember(retracted!)).toBeUndefined();
 		expect(await CampaignRepository.campaignForMember(viaCollector!)).toBe(collectorCampaign);
 		expect(await CampaignRepository.campaignForMember(viaPayment!)).toBe(paymentCampaign);
+	});
+
+	test("a retraction of one of its sites takes that site, and only it, out of the campaign at once; public renderings are told", async () => {
+		const [kept, withdrawn] = await confirmedCase(201n, { url: "https://kept-kit-test.com/" }, { sites: ["https://kept-kit-test.com/", "https://withdrawn-test.net/login"] });
+		const [other] = await confirmedCase(202n, { url: "https://other-kit-test.com/" });
+		for (const member of [kept!, withdrawn!, other!]) await CampaignRepository.recordIndicators(member, [collector("collector:shared-test.com")]);
+		await CampaignRepository.saveSiteFacts(withdrawn!, { language: "en", thumbnailArtifactId: null, blankCapture: false });
+		const campaign = (await CampaignRepository.campaignForMember(kept!))!;
+		expect(await CampaignRepository.memberCount(campaign)).toBe(3);
+		let told = 0;
+		onPublicWithdrawal(() => (told += 1));
+
+		await retractSubmission({ submissionId: 201n, reason: "withdrawn-test.net is the brand's own site.", sites: ["withdrawn-test.net"] });
+		expect((await AbuseRepository.getReport(withdrawn!.reportId))!.status).toBe("canceled");
+		expect((await SubmissionsEntity.get(201n))!.status).toBe("reported");
+		expect((await CampaignRepository.listMembers(campaign)).map((member) => member.url)).toEqual(["https://kept-kit-test.com/", "https://other-kit-test.com/"]);
+		const db = await getDb();
+		expect(db.select().from(campaignIndicators).where(eq(campaignIndicators.reportId, withdrawn!.reportId)).all()).toEqual([]);
+		expect(db.select().from(campaignSiteFacts).where(eq(campaignSiteFacts.reportId, withdrawn!.reportId)).all()).toEqual([]);
+		expect(told).toBe(1);
+		// A later link of the case records the withdrawn site's indicators again: a canceled report confirms no site.
+		await CampaignRepository.recordIndicators(withdrawn!, [collector("collector:shared-test.com")]);
+		expect(await CampaignRepository.campaignForMember(withdrawn!)).toBeUndefined();
+		expect((await CampaignRepository.listConfirmedSites()).map((member) => member.reportId)).not.toContain(withdrawn!.reportId);
+	});
+
+	test("a report canceled any other way (a dismissed malware report) leaves its campaign at the next regroup", async () => {
+		const [dismissed] = await confirmedCase(301n, { url: "https://dismissed-test.com/" });
+		const [standing] = await confirmedCase(302n, { url: "https://standing-test.com/" });
+		await CampaignRepository.recordIndicators(dismissed!, [collector("collector:pair-test.com")]);
+		const campaign = (await CampaignRepository.recordIndicators(standing!, [collector("collector:pair-test.com")]))!;
+		expect(await CampaignRepository.memberCount(campaign)).toBe(2);
+		(await getDb()).update(abuseReports).set({ status: "canceled" }).where(eq(abuseReports.id, dismissed!.reportId)).run();
+		await CampaignRepository.recordIndicators(standing!, [collector("collector:pair-test.com")]);
+		expect(await CampaignRepository.campaignForMember(dismissed!)).toBeUndefined();
+		expect(await CampaignRepository.campaignForMember(standing!)).toBe(campaign);
 	});
 });
 

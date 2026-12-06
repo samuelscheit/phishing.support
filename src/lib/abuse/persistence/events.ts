@@ -1,12 +1,13 @@
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, inArray } from "drizzle-orm";
 
 import { getDb } from "../../db";
+import { idList } from "../../db/ids";
 import { abuseEvents, type AbuseEvent } from "../schema";
 import { recordEvent } from "./shared";
 
-export async function listEvents(reportId: bigint): Promise<AbuseEvent[]> {
+export async function listEvents(reportId: bigint | readonly bigint[]): Promise<AbuseEvent[]> {
 	const db = await getDb();
-	return db.select().from(abuseEvents).where(eq(abuseEvents.reportId, reportId)).orderBy(asc(abuseEvents.createdAt)).all();
+	return db.select().from(abuseEvents).where(inArray(abuseEvents.reportId, idList(reportId))).orderBy(asc(abuseEvents.createdAt)).all();
 }
 
 /** Every event of one type, across reports, oldest first. */

@@ -1,8 +1,8 @@
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { getDb } from "../index";
 import { readBlob, writeBlob } from "../blobs";
 import { artifacts, type Artifact } from "../schema";
-import { generateId } from "../ids";
+import { generateId, idList } from "../ids";
 import { websiteEvidenceFiles, type WebsiteEvidencePackage } from "../../evidence/package";
 import { chainHopBodyFileName, latestArtifactNamed, websiteCaptureFileNames, type CapturePage } from "../../website/visit/capture_files";
 import { pagePreview } from "../../website/visit/page_preview";
@@ -42,11 +42,12 @@ export class ArtifactsEntity {
         return row!.id;
     }
 
-    static async listForSubmission(submissionId: bigint) {
+    static async listForSubmission(submissionId: bigint | readonly bigint[]) {
         const db = await getDb();
         return await db
             .select({
                 id: artifacts.id,
+                submissionId: artifacts.submissionId,
                 name: artifacts.name,
                 kind: artifacts.kind,
                 mimeType: artifacts.mimeType,
@@ -56,7 +57,7 @@ export class ArtifactsEntity {
                 sha256: artifacts.sha256,
             })
             .from(artifacts)
-            .where(eq(artifacts.submissionId, submissionId));
+            .where(inArray(artifacts.submissionId, idList(submissionId)));
     }
 
     /** The artifact with its bytes. */

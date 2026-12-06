@@ -299,6 +299,7 @@ export const abuseProviderRuns = sqliteTable(
 	(table) => [
 		uniqueIndex("abuse_provider_runs_correlation_key_unique").on(table.correlationKey),
 		index("abuse_provider_runs_route_created_idx").on(table.routeId, table.createdAt),
+		index("abuse_provider_runs_report_created_idx").on(table.reportId, table.createdAt),
 		index("abuse_provider_runs_status_updated_idx").on(table.executionStatus, table.updatedAt),
 	]
 );
@@ -374,6 +375,7 @@ export const abuseMailMessages = sqliteTable(
 	(table) => [
 		uniqueIndex("abuse_mail_messages_imap_uid_unique").on(table.imapMailbox, table.imapUidValidity, table.imapUid),
 		index("abuse_mail_messages_route_occurred_idx").on(table.routeId, table.occurredAt),
+		index("abuse_mail_messages_report_occurred_idx").on(table.reportId, table.occurredAt),
 		index("abuse_mail_messages_message_id_idx").on(table.messageId),
 		index("abuse_mail_messages_reply_address_idx").on(table.replyAddress),
 	]
@@ -417,6 +419,7 @@ export const jobs = sqliteTable(
 	(table) => [
 		index("jobs_claim_idx").on(table.status, table.nextAttemptAt, table.leaseExpiresAt),
 		index("jobs_route_status_idx").on(table.routeId, table.status),
+		index("jobs_report_status_idx").on(table.reportId, table.status, table.nextAttemptAt),
 		index("jobs_dedupe_idx").on(table.dedupeKey, table.status),
 		index("jobs_serial_status_idx").on(table.serialKey, table.status),
 		index("jobs_type_fair_status_idx").on(table.jobType, table.fairKey, table.status),

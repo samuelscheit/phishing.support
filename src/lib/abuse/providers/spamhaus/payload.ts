@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import { z } from "zod";
 
-import { CANARY_TEXT } from "../../../exfiltration/canaries";
+import { namesPerson } from "../../../network/public_url";
 import { hostRegistration } from "../../../network/registered_domain";
 import { hasPathTenants } from "../../../website/info/site";
 import { normalizeDomain, normalizePublicHost, normalizePublicHttpUrl } from "../../security/security";
@@ -40,24 +40,6 @@ export type SpamhausWebSource = Extract<SpamhausSubmissionPayload["source"], { k
 
 export const storedSpamhausSubmissionPayload = storedReader(payloadSchema);
 
-const EMAIL_ADDRESS = /[^\s/@]+@[^\s/@]+\.[a-z]{2,}/i;
-const BASE64ISH = /^[A-Za-z0-9+/_-]{12,}={0,2}$/;
-
-function decoded(segment: string): string {
-	try {
-		return decodeURIComponent(segment);
-	} catch {
-		return segment;
-	}
-}
-
-/** A path segment naming a person or one of our canaries: an email address or canary, plain, percent-encoded or base64. */
-function namesSomeone(segment: string): boolean {
-	const texts = [decoded(segment)];
-	if (BASE64ISH.test(segment)) texts.push(Buffer.from(segment.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf-8"));
-	return texts.some((text) => EMAIL_ADDRESS.test(text) || CANARY_TEXT.test(text));
-}
-
 /**
  * An observed URL as Spamhaus may publish it: scheme, host and path, never
  * the query or fragment, and the path only up to a segment that names
@@ -73,7 +55,7 @@ export function spamhausUrl(value: string): string | undefined {
 	if (!url) return undefined;
 	const parsed = new URL(url);
 	const segments = parsed.pathname.split("/").slice(1);
-	const kept = segments.findIndex(namesSomeone);
+	const kept = segments.findIndex(namesPerson);
 	if (kept >= 0 && hasPathTenants(parsed.hostname)) return undefined;
 	const path = kept < 0 ? parsed.pathname : `/${segments.slice(0, kept).join("/")}`;
 	return normalizePublicHttpUrl(`${parsed.origin}${path}`);

@@ -2,7 +2,7 @@ import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 
 import { serviceIdentity } from "../../network/service_identity";
 import { getDb, type Transaction } from "../../db";
-import { generateId } from "../../db/ids";
+import { generateId, idList } from "../../db/ids";
 import { abuseCaseTag, providerApiCorrelationKey, subjectRepeats } from "../mail/correlation";
 import { jobs, abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReports, type AbuseMailClassification, type AbuseProviderRoute } from "../schema";
 import { registrableDomain } from "../security/security";
@@ -167,12 +167,12 @@ export async function getOutboundMailForRun(runId: bigint) {
 }
 
 /** List all correspondence for one abuse report in timeline order. */
-export async function listMailForReport(reportId: bigint) {
+export async function listMailForReport(reportId: bigint | readonly bigint[]) {
 	const db = await getDb();
 	return db
 		.select()
 		.from(abuseMailMessages)
-		.where(eq(abuseMailMessages.reportId, reportId))
+		.where(inArray(abuseMailMessages.reportId, idList(reportId)))
 		.orderBy(asc(abuseMailMessages.occurredAt), asc(abuseMailMessages.createdAt))
 		.all();
 }

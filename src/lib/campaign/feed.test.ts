@@ -5,7 +5,11 @@ import { GET as eventRoute } from "@/app/feeds/misp/[file]/route";
 import { GET as csvRoute } from "@/app/feeds/phishing.csv/route";
 import { useTemporaryDatabase } from "../db/test_helpers";
 import { sha256Hex } from "../util/hash";
-import { currentPublicFeed, publicFeedsEnabled, resetPublicFeedForTesting } from "./feed";
+import { SubmissionsEntity } from "../db/entities/submissions";
+import { getDb } from "../db";
+import { currentPublicFeed, publicFeedsEnabled, resetPublicFeedForTesting, type PublicFeed } from "./feed";
+import { campaignIndicators, campaignMembers, campaigns } from "./schema";
+import { publicWithdrawal } from "./withdrawals";
 import { campaignEventUuid } from "./misp";
 import { CampaignRepository } from "./repository";
 import { confirmedCase } from "./test_sites";
@@ -45,6 +49,8 @@ describe("PUBLIC_FEEDS_ENABLED", () => {
 			for (const response of [await manifestRoute(request("/feeds/misp/manifest.json")), await csvRoute(request("/feeds/phishing.csv")), await event(`${campaignEventUuid(id)}.json`)]) {
 				expect(response.status).toBe(404);
 				expect(response.headers.get("etag")).toBeNull();
+				expect(response.headers.get("cache-control")).toBe("no-store");
+				expect(response.headers.get("x-content-type-options")).toBe("nosniff");
 			}
 		}
 	});
@@ -84,6 +90,8 @@ describe("the feed routes", () => {
 			const response = await event(file);
 			expect(response.status).toBe(404);
 			expect(await response.text()).toBe("Not found");
+			expect(response.headers.get("cache-control")).toBe("no-store");
+			expect(response.headers.get("x-content-type-options")).toBe("nosniff");
 		}
 	});
 
@@ -115,20 +123,83 @@ describe("the feed routes", () => {
 		expect((await csvRoute(request("/feeds/phishing.csv", { "if-modified-since": lastModified, "if-none-match": "\"stale\"" }))).status).toBe(200);
 	});
 
-	test("reuse one render for five minutes, then render the change with a new ETag", async () => {
+	test("reuse one render for five minutes, then serve it stale while one render replaces it in the background", async () => {
 		await campaign(1n, "kit-one-test.com");
 		const start = Date.now();
 		// Concurrent requests share the render in flight.
-		const pending = currentPublicFeed(start);
-		expect(currentPublicFeed(start)).toBe(pending);
-		const first = await pending;
+		const [first, same] = await Promise.all([currentPublicFeed(start), currentPublicFeed(start)]);
+		expect(same).toBe(first);
 		expect(await currentPublicFeed(start + 1000)).toBe(first);
 		const second = await campaign(2n, "other-test.org");
 		expect(await currentPublicFeed(start + 299_000)).toBe(first);
-		const later = await currentPublicFeed(start + 300_000);
-		expect(later).not.toBe(first);
+		// Stale: served at once, the render starts behind it.
+		expect(await currentPublicFeed(start + 300_000)).toBe(first);
+		const later = await replaced(first, start + 300_000);
 		expect(later.events.has(campaignEventUuid(second))).toBe(true);
 		expect(later.manifest.etag).not.toBe(first.manifest.etag);
 		expect(later.csv.etag).not.toBe(first.csv.etag);
+		// The new render is fresh from its own time on.
+		expect(await currentPublicFeed(start + 300_000 + 299_000)).toBe(later);
+	});
+
+	test("a withdrawal drops the rendered feed: the next request waits for a render without the site, and a render begun before it is never served", async () => {
+		const kept = await campaign(1n, "kit-one-test.com");
+		const withdrawn = await campaign(2n, "withdrawn-test.org");
+		const first = await currentPublicFeed();
+		expect(first.events.has(campaignEventUuid(withdrawn))).toBe(true);
+		await SubmissionsEntity.update(2n, { status: "retracted" });
+		await CampaignRepository.removeRetracted({ submissionIds: [2n], members: [] });
+		const after = await currentPublicFeed();
+		expect(after.events.has(campaignEventUuid(withdrawn))).toBe(false);
+		expect(after.events.has(campaignEventUuid(kept))).toBe(true);
+
+		// A render that read the record before a withdrawal answers whoever waited for it, then is dropped.
+		resetPublicFeedForTesting();
+		const early = currentPublicFeed();
+		publicWithdrawal();
+		const answered = await early;
+		expect(await currentPublicFeed()).not.toBe(answered);
+	});
+
+	test("changed content never goes back in Last-Modified, even when the data it is made of is older", async () => {
+		await campaign(1n, "kit-one-test.com");
+		const gone = await campaign(2n, "withdrawn-test.org");
+		const start = Date.now();
+		const first = await currentPublicFeed(start);
+		await SubmissionsEntity.update(2n, { status: "retracted" });
+		await CampaignRepository.removeRetracted({ submissionIds: [2n], members: [] });
+		// Every stored time put back before the first render's: the data alone would claim the change is older.
+		const db = await getDb();
+		db.update(campaigns).set({ updatedAt: new Date(0) }).run();
+		db.update(campaignMembers).set({ joinedAt: new Date(0) }).run();
+		db.update(campaignIndicators).set({ createdAt: new Date(0) }).run();
+		const next = await currentPublicFeed(start + 1000);
+		expect(next.events.has(campaignEventUuid(gone))).toBe(false);
+		expect(next.manifest.etag).not.toBe(first.manifest.etag);
+		expect(next.manifest.lastModified!.getTime()).toBeGreaterThanOrEqual(first.manifest.lastModified!.getTime() + 1000);
+		expect(next.csv.lastModified!.getTime()).toBeGreaterThanOrEqual(first.csv.lastModified!.getTime() + 1000);
+		// An If-Modified-Since from the first copy no longer matches.
+		expect((await manifestRoute(request("/feeds/misp/manifest.json", { "if-modified-since": first.manifest.lastModified!.toUTCString() }))).status).toBe(200);
+	});
+
+	test("the data alone moves Last-Modified forward when a retraction empties a campaign", async () => {
+		await campaign(1n, "kit-one-test.com");
+		await campaign(2n, "withdrawn-test.org");
+		const first = await currentPublicFeed();
+		await Bun.sleep(1100);
+		await SubmissionsEntity.update(2n, { status: "retracted" });
+		await CampaignRepository.removeRetracted({ submissionIds: [2n], members: [] });
+		const next = await currentPublicFeed();
+		expect(Math.floor(next.manifest.lastModified!.getTime() / 1000)).toBeGreaterThan(Math.floor(first.manifest.lastModified!.getTime() / 1000));
 	});
 });
+
+/** The feed once the background render replaced `stale`. */
+async function replaced(stale: PublicFeed, now: number): Promise<PublicFeed> {
+	for (let attempt = 0; attempt < 200; attempt += 1) {
+		const feed = await currentPublicFeed(now);
+		if (feed !== stale) return feed;
+		await Bun.sleep(5);
+	}
+	throw new Error("The background render never replaced the stale feed.");
+}

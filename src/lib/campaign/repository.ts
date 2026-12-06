@@ -1,10 +1,11 @@
 import type { CapturePage } from "../website/visit/capture_files";
-import { and, asc, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 
 import { getDb, type DbExecutor, type Transaction } from "../db";
 import { generateId } from "../db/ids";
 import { abuseReportCases, abuseReports, abuseTargets, submissions, type Submission } from "../db/schema";
 import { assignCampaigns } from "./cluster";
+import { publicWithdrawal } from "./withdrawals";
 import type { VisitorGuidance } from "./guidance";
 import type { ExtractedIndicator } from "./indicators";
 import { judgedSitePage, memberKey, reportSite, type CampaignMember, type CampaignSite } from "./members";
@@ -45,6 +46,8 @@ function siteReports(executor: DbExecutor, filter: { submissionId?: bigint; repo
 		eq(submissions.kind, "website"),
 		// A collected host stands in its site group's report like a case that joined it.
 		filter.reportedOnly ? inArray(submissions.status, ["reported", "collected"]) : undefined,
+		// A retracted (or dismissed) report confirms no site, whatever its case's status.
+		filter.reportedOnly ? ne(abuseReports.status, "canceled") : undefined,
 		filter.submissionId === undefined ? undefined : eq(submissions.id, filter.submissionId),
 	);
 	const owned = executor
@@ -90,10 +93,12 @@ function reportSites(executor: DbExecutor, reportIds: readonly bigint[]): Map<bi
  */
 function recluster(tx: Transaction): void {
 	const standing = and(eq(submissions.id, campaignIndicators.submissionId), ne(submissions.status, "retracted"));
+	const reportStanding = and(eq(abuseReports.id, campaignIndicators.reportId), ne(abuseReports.status, "canceled"));
 	const links = tx
 		.select({ submissionId: campaignIndicators.submissionId, reportId: campaignIndicators.reportId, kind: campaignIndicators.kind, value: campaignIndicators.value })
 		.from(campaignIndicators)
 		.innerJoin(submissions, standing)
+		.innerJoin(abuseReports, reportStanding)
 		.where(eq(campaignIndicators.links, true))
 		.all();
 	const existingRows = tx.select().from(campaignMembers).all();
@@ -101,7 +106,7 @@ function recluster(tx: Transaction): void {
 	// Every site a reported website case confirmed is a member, and every member with indicators on record was one.
 	const sites = [
 		...siteReports(tx, { reportedOnly: true }),
-		...tx.selectDistinct({ submissionId: campaignIndicators.submissionId, reportId: campaignIndicators.reportId }).from(campaignIndicators).innerJoin(submissions, standing).all(),
+		...tx.selectDistinct({ submissionId: campaignIndicators.submissionId, reportId: campaignIndicators.reportId }).from(campaignIndicators).innerJoin(submissions, standing).innerJoin(abuseReports, reportStanding).all(),
 	];
 	const members = new Map<string, CampaignMember>();
 	for (const member of [...existingRows, ...sites]) members.set(memberKey(member), { submissionId: member.submissionId, reportId: member.reportId });
@@ -302,15 +307,20 @@ export const CampaignRepository = {
 
 	/** Every member of a campaign with what it showed, oldest case first. */
 	async listMembers(campaignId: bigint): Promise<CampaignMemberView[]> {
+		return (await this.listMembersOf([campaignId])).get(campaignId) ?? [];
+	},
+
+	/** The members of each of these campaigns, as listMembers gives them, read in one pass. */
+	async listMembersOf(campaignIds: readonly bigint[]): Promise<Map<bigint, CampaignMemberView[]>> {
 		const db = await getDb();
 		const rows = db
 			.select({ member: campaignMembers, submission: submissions })
 			.from(campaignMembers)
 			.innerJoin(submissions, eq(submissions.id, campaignMembers.submissionId))
-			.where(eq(campaignMembers.campaignId, campaignId))
+			.where(inArray(campaignMembers.campaignId, [...campaignIds]))
 			.orderBy(asc(submissions.createdAt), asc(submissions.id), asc(campaignMembers.reportId))
 			.all();
-		if (!rows.length) return [];
+		if (!rows.length) return new Map();
 		const indicators = db
 			.select()
 			.from(campaignIndicators)
@@ -318,10 +328,12 @@ export const CampaignRepository = {
 			.orderBy(asc(campaignIndicators.kind), asc(campaignIndicators.value))
 			.all();
 		const sites = reportSites(db, rows.map((row) => row.member.reportId));
-		return rows.map(({ member, submission }) => {
+		const indicatorsOf = Map.groupBy(indicators, memberKey);
+		const members = new Map<bigint, CampaignMemberView[]>();
+		for (const { member, submission } of rows) {
 			const reported = sites.get(member.reportId) ?? { site: "", url: "" };
 			const page = submission.data.kind === "website" ? judgedSitePage(submission.data.website, reported.site) : undefined;
-			return {
+			members.set(member.campaignId, [...(members.get(member.campaignId) ?? []), {
 				submissionId: member.submissionId,
 				reportId: member.reportId,
 				site: reported.site,
@@ -330,9 +342,10 @@ export const CampaignRepository = {
 				...(page ? { page: { route: page.route, step: page.step } } : {}),
 				status: submission.status,
 				createdAt: submission.createdAt,
-				indicators: indicators.filter((indicator) => indicator.submissionId === member.submissionId && indicator.reportId === member.reportId),
-			};
-		});
+				indicators: indicatorsOf.get(memberKey(member)) ?? [],
+			}]);
+		}
+		return members;
 	},
 
 	/** Current campaigns with a site first seen at or after `since`, newest first. */
@@ -414,22 +427,30 @@ export const CampaignRepository = {
 	},
 
 	/**
-	 * Take retracted cases out of every campaign: their indicators and site
-	 * facts go, and campaigns are regrouped without them in the same
-	 * transaction (a campaign left empty stays, emptied, for its referrals).
-	 * Returns the campaigns they were members of.
+	 * Take retracted cases, and the members a retraction of some of a case's
+	 * sites withdrew (its canceled reports, the reports it left), out of
+	 * every campaign: their indicators and site facts go, and campaigns are
+	 * regrouped without them in the same transaction (a campaign left empty
+	 * stays, emptied, for its referrals). Returns the campaigns they were
+	 * members of.
 	 */
-	async removeRetractedCases(submissionIds: readonly bigint[]): Promise<bigint[]> {
-		if (!submissionIds.length) return [];
+	async removeRetracted(retracted: { submissionIds: readonly bigint[]; members: readonly CampaignMember[] }): Promise<bigint[]> {
+		if (!retracted.submissionIds.length && !retracted.members.length) return [];
 		const db = await getDb();
-		return db.transaction((tx) => {
-			const ids = [...submissionIds];
-			const held = tx.selectDistinct({ campaignId: campaignMembers.campaignId }).from(campaignMembers).where(inArray(campaignMembers.submissionId, ids)).all();
-			tx.delete(campaignIndicators).where(inArray(campaignIndicators.submissionId, ids)).run();
-			tx.delete(campaignSiteFacts).where(inArray(campaignSiteFacts.submissionId, ids)).run();
+		const ids = [...retracted.submissionIds];
+		const anyOf = (table: typeof campaignMembers | typeof campaignIndicators | typeof campaignSiteFacts) => or(
+			ids.length ? inArray(table.submissionId, ids) : undefined,
+			...retracted.members.map((member) => and(eq(table.submissionId, member.submissionId), eq(table.reportId, member.reportId))),
+		)!;
+		const held = db.transaction((tx) => {
+			const held = tx.selectDistinct({ campaignId: campaignMembers.campaignId }).from(campaignMembers).where(anyOf(campaignMembers)).all();
+			tx.delete(campaignIndicators).where(anyOf(campaignIndicators)).run();
+			tx.delete(campaignSiteFacts).where(anyOf(campaignSiteFacts)).run();
 			recluster(tx);
 			return held.map(({ campaignId }) => campaignId);
 		}, { behavior: "immediate" });
+		publicWithdrawal();
+		return held;
 	},
 
 	/** Drop a member whose case no longer stands in the report (a collected host visited on its own after all). */

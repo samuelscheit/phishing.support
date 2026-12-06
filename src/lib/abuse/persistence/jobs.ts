@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, inArray, like, lte, ne, notLike, or, sql, type SQL } from "drizzle-orm";
 
 import { getDb, type DbExecutor } from "../../db";
-import { generateId } from "../../db/ids";
+import { generateId, idList } from "../../db/ids";
 import {
 	jobs,
 	type Job,
@@ -170,12 +170,12 @@ export async function hasJob(dedupeKey: string): Promise<boolean> {
 }
 
 /** The report's jobs still waiting to run, soonest first: what the case page says happens next. */
-export async function listQueuedJobsForReport(reportId: bigint): Promise<Array<Pick<Job, "jobType" | "routeId" | "dedupeKey" | "nextAttemptAt">>> {
+export async function listQueuedJobsForReport(reportId: bigint | readonly bigint[]): Promise<Array<Pick<Job, "jobType" | "reportId" | "routeId" | "dedupeKey" | "nextAttemptAt">>> {
 	const db = await getDb();
 	return db
-		.select({ jobType: jobs.jobType, routeId: jobs.routeId, dedupeKey: jobs.dedupeKey, nextAttemptAt: jobs.nextAttemptAt })
+		.select({ jobType: jobs.jobType, reportId: jobs.reportId, routeId: jobs.routeId, dedupeKey: jobs.dedupeKey, nextAttemptAt: jobs.nextAttemptAt })
 		.from(jobs)
-		.where(and(eq(jobs.reportId, reportId), eq(jobs.status, "queued")))
+		.where(and(inArray(jobs.reportId, idList(reportId)), eq(jobs.status, "queued")))
 		.orderBy(asc(jobs.nextAttemptAt))
 		.all();
 }

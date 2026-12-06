@@ -93,6 +93,6 @@ export const siteChecks = sqliteTable(
 		detail: text("detail"),
 		checkedAt: sqliteTimestamp("checked_at").notNull(),
 	},
-	(table) => [index("site_checks_target_checked_idx").on(table.targetId, table.checkedAt)],
+	(table) => [index("site_checks_target_checked_idx").on(table.targetId, table.checkedAt), index("site_checks_report_checked_idx").on(table.reportId, table.checkedAt)],
 );
 export type SiteCheck = InferSelectModel<typeof siteChecks>;

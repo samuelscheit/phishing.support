@@ -302,6 +302,12 @@ export class SubmissionsEntity {
         return row;
     }
 
+	/** The cases of these ids, in no particular order; unknown ids are left out. */
+	static async getMany(ids: readonly bigint[]) {
+		const db = await getDb();
+		return db.select().from(submissions).where(inArray(submissions.id, [...ids])).all();
+	}
+
 	/** The website cases of a site group, oldest first. */
 	static async listSiteGroupCases(siteGroup: string) {
 		const db = await getDb();

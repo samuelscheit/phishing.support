@@ -2,7 +2,7 @@ import { and, asc, eq, inArray, ne, notExists, sql } from "drizzle-orm";
 
 import { jobs, abuseReports, abuseTargets } from "../abuse/schema";
 import { getDb } from "../db";
-import { generateId } from "../db/ids";
+import { generateId, idList } from "../db/ids";
 import type { SiteCheckResult } from "./check";
 import { siteChecks, type SiteCheck } from "./schema";
 
@@ -23,9 +23,9 @@ export async function listSiteChecksForTargets(targetIds: readonly bigint[]): Pr
 }
 
 /** The checks of one report's targets, in the order they were made. */
-export async function listSiteChecksForReport(reportId: bigint): Promise<SiteCheck[]> {
+export async function listSiteChecksForReport(reportId: bigint | readonly bigint[]): Promise<SiteCheck[]> {
 	const db = await getDb();
-	return db.select().from(siteChecks).where(eq(siteChecks.reportId, reportId)).orderBy(asc(siteChecks.checkedAt)).all();
+	return db.select().from(siteChecks).where(inArray(siteChecks.reportId, idList(reportId))).orderBy(asc(siteChecks.checkedAt)).all();
 }
 
 export async function recordSiteCheck(target: { reportId: bigint; targetId: bigint }, result: SiteCheckResult): Promise<SiteCheck> {

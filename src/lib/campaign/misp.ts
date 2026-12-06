@@ -1,6 +1,8 @@
 import { isIP } from "node:net";
 
+import { isPlatformHost } from "../network/registered_domain";
 import { withoutBackendSecrets } from "../exfiltration/secrets";
+import { publicUrl } from "../network/public_url";
 import { serviceIdentity } from "../network/service_identity";
 import type { DossierIndicator } from "../referral/dossier";
 import { plural, record, text } from "../util/values";
@@ -116,11 +118,12 @@ function operatorServer(attributes: Attributes, indicator: DossierIndicator) {
 	const does = [roles.includes("receives_data") && "receives what visitors enter", roles.includes("delivers_malware") && "delivers malware"].filter(Boolean).join(" and ");
 	attributes.add(isIP(host) ? "ip-dst" : "hostname", "Network activity", host, true, `Operator server that ${does || "serves the campaign"}, ${sitesOf(indicator)}`);
 	const endpoint = text(evidence.endpointUrl);
-	if (roles.includes("receives_data") && endpoint) attributes.add("url", "Network activity", endpoint, true, `Endpoint receiving what visitors enter (${text(evidence.method) ?? "POST"})`);
+	if (roles.includes("receives_data") && endpoint) attributes.add("url", "Network activity", publicUrl(endpoint), true, `Endpoint receiving what visitors enter (${text(evidence.method) ?? "POST"})`);
 	const delivered = record(evidence.delivered);
+	const malwareUrl = text(delivered.url) && publicUrl(text(delivered.url)!);
 	const via = delivered.via === "offered_download" ? "offered for download" : "fetched by the command visitors are made to paste";
-	if (text(delivered.url)) attributes.add("url", "Payload delivery", text(delivered.url)!, true, `Malware ${via}`);
-	if (text(delivered.sha256)) attributes.add("sha256", "Payload delivery", text(delivered.sha256)!, true, `Malware ${via}${text(delivered.url) ? ` from ${delivered.url}` : ""}`);
+	if (malwareUrl) attributes.add("url", "Payload delivery", malwareUrl, true, `Malware ${via}`);
+	if (text(delivered.sha256)) attributes.add("sha256", "Payload delivery", text(delivered.sha256)!, true, `Malware ${via}${malwareUrl ? ` from ${malwareUrl}` : ""}`);
 }
 
 const CRYPTO_CHAINS: Readonly<Record<string, string>> = { bitcoin: "Bitcoin", ethereum: "Ethereum", tron: "TRON" };
@@ -168,8 +171,10 @@ export function campaignMispEvent({ dossier, view, changedAt }: PublicCampaignSo
 		if (site.screenshotUrl && !site.blankCapture) attributes.add("link", "External analysis", absolute(site.screenshotUrl), false, `Screenshot of ${site.url}`);
 	}
 	for (const indicator of dossier.indicators) {
-		if (indicator.kind === "registered_domain") attributes.add("domain", "Network activity", indicator.value, true, `Domain registered for the campaign, ${sitesOf(indicator)}`);
-		else if (indicator.kind === "origin_ip") originIp(attributes, indicator);
+		// A platform's own domain (onrender.com, pages.dev) is every tenant's, never the operator's registration.
+		if (indicator.kind === "registered_domain") {
+			if (!isPlatformHost(indicator.value)) attributes.add("domain", "Network activity", indicator.value, true, `Domain registered for the campaign, ${sitesOf(indicator)}`);
+		} else if (indicator.kind === "origin_ip") originIp(attributes, indicator);
 		// Only what links sites is the operator's own: a shared platform host, a library or a platform-served file is not.
 		else if (!indicator.links) continue;
 		else if (indicator.kind === "operator_server") operatorServer(attributes, indicator);

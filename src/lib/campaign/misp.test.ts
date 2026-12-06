@@ -12,7 +12,9 @@ import { buildPublicFeed, PHISHING_CSV_HEADER, type PublicFeed } from "./feed";
 import type { ExtractedIndicator } from "./indicators";
 import type { CampaignSite } from "./members";
 import { campaignEventUuid, type MispEvent, type MispManifestEntry } from "./misp";
-import { loadPublicCampaign } from "./public_view";
+import { createExfiltrationCanaries } from "../exfiltration/canaries";
+import { buildDossier } from "../referral/dossier";
+import { getPublicCampaign, loadPublicCampaign } from "./public_view";
 import { CampaignRepository } from "./repository";
 import { confirmedCase } from "./test_sites";
 
@@ -32,8 +34,14 @@ function secrets() {
 		guildId: digits(18),
 		channelId: digits(18),
 		iban: `DE${digits(20)}`,
+		// What visitors' visits entered, and the address of a victim a lure link was made for.
+		canary: createExfiltrationCanaries(),
+		victim: `victim.${digits(6)}@mail-test.example`,
 	};
 }
+
+/** Every form a person's address or our canary takes in a URL. */
+const personForms = (secret: Secrets) => [secret.victim, encodeURIComponent(secret.victim), Buffer.from(secret.victim).toString("base64").replace(/=+$/, ""), secret.canary.email, encodeURIComponent(secret.canary.email), secret.canary.marker];
 type Secrets = ReturnType<typeof secrets>;
 
 const BTC = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
@@ -59,7 +67,7 @@ function everyIndicator(secret: Secrets, domain: string): ExtractedIndicator[] {
 		},
 		{
 			kind: "operator_server", value: "host:collector-test.net", links: true,
-			evidence: { roles: ["receives_data", "delivers_malware"], endpointUrl: "https://collector-test.net/gate.php", method: "POST", delivered: { url: "https://collector-test.net/stage2.exe", sha256: MALWARE, via: "pasted_command" } },
+			evidence: { roles: ["receives_data", "delivers_malware"], endpointUrl: `https://collector-test.net/gate.php?login=${encodeURIComponent(secret.canary.email)}&step=2`, method: "GET", delivered: { url: `https://collector-test.net/${Buffer.from(secret.victim).toString("base64url")}/stage2.exe`, sha256: MALWARE, via: "pasted_command" } },
 		},
 		// A public platform's host links nothing and is not the operator's.
 		{ kind: "operator_server", value: "host:script.google.com", links: false, evidence: { roles: ["receives_data"], endpointUrl: "https://script.google.com/macros/s/x/exec" } },
@@ -211,10 +219,10 @@ describe("a campaign's MISP event", () => {
 			{ type: "text", category: "Financial fraud", value: ETH, to_ids: false },
 			{ type: "text", category: "Financial fraud", value: TRON, to_ids: false },
 			{ type: "url", category: "Network activity", value: "http://203.0.113.77/post", to_ids: true },
-			{ type: "url", category: "Network activity", value: "https://collector-test.net/gate.php", to_ids: true },
-			{ type: "url", category: "Payload delivery", value: "https://collector-test.net/stage2.exe", to_ids: true },
+			{ type: "url", category: "Network activity", value: "https://collector-test.net/gate.php?login=redacted&step=redacted", to_ids: true },
+			{ type: "url", category: "Payload delivery", value: "https://collector-test.net/redacted/stage2.exe", to_ids: true },
 			{ type: "url", category: "Network activity", value: "https://kit-one-test.com/login", to_ids: true },
-			{ type: "url", category: "Network activity", value: "https://parcel-redirect.pages.dev/track?id=1", to_ids: true },
+			{ type: "url", category: "Network activity", value: "https://parcel-redirect.pages.dev/track?id=redacted", to_ids: true },
 		].sort((a, b) => `${a.type}${a.value}`.localeCompare(`${b.type}${b.value}`)));
 		const comment = (value: string) => event.Attribute.find((attribute) => attribute.value === value)!.comment;
 		expect(comment(secret.botId)).toBe("Telegram bot ID (@parcel_drop_bot) receiving what visitors enter, seen on 2 sites");
@@ -222,7 +230,7 @@ describe("a campaign's MISP event", () => {
 		expect(comment(ETH)).toBe("Ethereum wallet the pages ask visitors to pay, seen on 1 site");
 		expect(comment(TRON)).toBe("TRON wallet the pages ask visitors to pay, seen on 1 site");
 		expect(comment(KIT_SCRIPT)).toBe("Phishing kit script kit.js, seen on 1 site");
-		expect(comment(MALWARE)).toBe("Malware fetched by the command visitors are made to paste from https://collector-test.net/stage2.exe");
+		expect(comment(MALWARE)).toBe("Malware fetched by the command visitors are made to paste from https://collector-test.net/redacted/stage2.exe");
 		expect(comment("collector-test.net")).toBe("Operator server that receives what visitors enter and delivers malware, seen on 1 site");
 		expect(comment("198.51.100.23")).toBe("Server behind 1 site (EXAMPLE-NET, AS64500 Example Hosting, NL); may be shared hosting");
 		// Never a platform's registrable domain, a public platform's host, a library, our own page fingerprints or a command template.
@@ -302,7 +310,7 @@ describe("which sites and campaigns the feed holds", () => {
 		const lone = await site(3n, "https://lone-test.net/", [{ kind: "registered_domain", value: "lone-test.net", links: true, evidence: {} }]);
 		// As retraction does (abuse/retraction/retract.ts): the cases are retracted, then leave their campaigns.
 		for (const id of [2n, 3n]) await SubmissionsEntity.update(id, { status: "retracted" });
-		await CampaignRepository.removeRetractedCases([2n, 3n]);
+		await CampaignRepository.removeRetracted({ submissionIds: [2n, 3n], members: [] });
 		const feed = await buildPublicFeed();
 		expect(Object.keys(manifestOf(feed))).toEqual([campaignEventUuid(campaignId)]);
 		expect(feed.events.has(campaignEventUuid(lone.campaignId))).toBe(false);
@@ -371,7 +379,7 @@ describe("the CSV", () => {
 		expect(body.endsWith("\r\n")).toBe(true);
 		const rows = parseCsv(body);
 		expect(rows).toHaveLength(2);
-		expect(rows[1]![0]).toBe(url);
+		expect(rows[1]![0]).toBe("https://kit-one-test.com/a,b?q=redacted");
 		expect(rows[1]![4]).toBe(`https://phishing.support/campaigns/${campaignId}`);
 		expect(rows[1]![5]).toBe(BRAND.name);
 	});
@@ -386,7 +394,7 @@ describe("no token, chat ID, channel or server ID, or IBAN in any file", () => {
 			const domain = `kit-${index}-test.com`;
 			// The fixed wallets, hashes and servers would link every site into one campaign: the first shows them, the others only their own values.
 			const own = everyIndicator(secret, domain).filter((indicator) => index === 0 || !indicator.links || /^(?:telegram-bot|discord-webhook|iban):/.test(indicator.value) || indicator.kind === "registered_domain");
-			await site(BigInt(index + 1), `https://${domain}/login?session=${index}`, own);
+			await site(BigInt(index + 1), `https://${domain}/${Buffer.from(secret.victim).toString("base64url")}/login?email=${encodeURIComponent(secret.victim)}&session=${index}#${secret.victim}`, own);
 		}
 		// One merged campaign too, so closed events are covered.
 		await site(100n, "https://bridge-test.com/", [everyIndicator(published[0]!, "x")[0]!, everyIndicator(published[1]!, "x")[0]!]);
@@ -407,5 +415,44 @@ describe("no token, chat ID, channel or server ID, or IBAN in any file", () => {
 		expect(all).not.toContain("api.telegram.org");
 		expect(all).not.toContain("discord.com/api/webhooks");
 		expect(all.toLowerCase()).not.toContain("iban");
+		// No person's address or canary, in any form, in the feed or on the public pages.
+		const pages = JSON.stringify(await Promise.all((await CampaignRepository.listAllCampaigns()).map((campaign) => getPublicCampaign(campaign.id))));
+		for (const secret of published) {
+			for (const value of personForms(secret)) {
+				expect(all).not.toContain(value);
+				expect(pages).not.toContain(value);
+			}
+		}
+	});
+});
+
+describe("what the public sees of a site's address, and what its providers are told", () => {
+	test("the page, the event and the CSV show the lure link without the victim's address; the dossier and the report keep it exactly", async () => {
+		const secret = secrets();
+		const lure = `https://entry-msftportal-test.com/gmail.html?email=${encodeURIComponent(secret.victim)}&sessionId=abc#x`;
+		const { member, campaignId } = await site(1n, lure, everyIndicator(secret, "entry-msftportal-test.com"));
+		const shown = "https://entry-msftportal-test.com/gmail.html?email=redacted&sessionId=redacted";
+		const view = (await getPublicCampaign(campaignId))!;
+		expect(view.sites.map((each) => each.url)).toEqual([shown]);
+		const endpoints = view.technical.backends.flatMap((backend) => backend.details).filter(([label]) => label === "Endpoint" || label === "Malware URL");
+		expect(endpoints).toContainEqual(["Endpoint", "https://collector-test.net/gate.php?login=redacted&step=redacted"]);
+		expect(endpoints).toContainEqual(["Malware URL", "https://collector-test.net/redacted/stage2.exe"]);
+		const feed = await buildPublicFeed();
+		expect(eventOf(feed, campaignId).Attribute.filter((attribute) => attribute.type === "url").map((attribute) => attribute.value)).toContain(shown);
+		expect(parseCsv(feed.csv.body)[1]![0]).toBe(shown);
+		// What the authorities and the providers get is untouched.
+		expect((await buildDossier(campaignId)).sites[0]!.url).toBe(lure);
+		// The report normalizes away only the fragment, which never reaches a server.
+		expect((await AbuseRepository.listTargets(member.reportId))[0]!.observedUrls).toEqual([lure.replace(/#.*$/, "")]);
+	});
+
+	test("a platform's own domain is never a domain attribute, whatever the indicator says", async () => {
+		const { campaignId } = await site(1n, "https://kit.onrender.com/", [
+			{ kind: "registered_domain", value: "onrender.com", links: true, evidence: {} },
+			{ kind: "registered_domain", value: "pages.dev", links: true, evidence: {} },
+			{ kind: "registered_domain", value: "kit-one-test.com", links: true, evidence: {} },
+		]);
+		const domains = eventOf(await buildPublicFeed(), campaignId).Attribute.filter((attribute) => attribute.type === "domain").map((attribute) => attribute.value);
+		expect(domains).toEqual(["kit-one-test.com"]);
 	});
 });
