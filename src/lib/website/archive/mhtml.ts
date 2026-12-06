@@ -1,7 +1,5 @@
-import { convert } from "mhtml-to-html";
-
 import { isSameWebsite, websiteSite } from "../info/site";
-import { capturedDocumentContent } from "./text";
+import { mhtmlDocumentContent } from "./text";
 import type { MhtmlSnapshotOptions, WebsiteArchiveResult } from "./types";
 
 /** Read a top-level MHTML header; MIME-part headers must never override capture metadata. */
@@ -58,11 +56,7 @@ export async function parseMhtmlSnapshot(options: MhtmlSnapshotOptions): Promise
 						{ index: 0, url: options.url, hostname: requestedUrl.hostname, status: null, redirectTo: documentUrl, contentCaptured: false },
 						{ index: 1, url: documentUrl, hostname, status: null, contentCaptured: true },
 					];
-	const { data } = await convert(options.mhtmlSnapshot, {
-		enableScripts: false,
-		fetchMissingResources: false,
-	});
-	const { html, text } = capturedDocumentContent(data);
+	const { html, text } = mhtmlDocumentContent(options.mhtmlSnapshot);
 	return {
 		requestedUrl: options.url,
 		url: documentUrl,

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { capturedDocumentContent } from "./text";
+import { capturedDocumentContent, mhtmlDocumentContent } from "./text";
 
 test("captured page text includes what visitors read from attributes, but never hidden or entered values", () => {
 	const { html, text } = capturedDocumentContent(`<html><head><title>Microsoft</title><script>steal()</script></head><body>
@@ -63,4 +63,43 @@ test("captured page text shows each frame's document where the frame stands, how
 	expect(html).not.toContain("<iframe");
 	expect(html).not.toContain("srcdoc");
 	expect(html).toContain('type="password"');
+});
+
+test("mhtmlDocumentContent reads HTML and cid frames directly without inlining binary assets or looping on cycles", () => {
+	const mhtml = Buffer.from([
+		"From: <Saved by Blink>",
+		"Snapshot-Content-Location: https://example.test/login",
+		"Subject: Login",
+		"MIME-Version: 1.0",
+		'Content-Type: multipart/related; boundary="----=_Part_1"',
+		"",
+		"------=_Part_1",
+		"Content-Type: text/html; charset=utf-8",
+		"Content-Transfer-Encoding: 8bit",
+		"Content-Location: https://example.test/login",
+		"",
+		'<!DOCTYPE html><html><head><title>Portal</title></head><body><h1>Sign in</h1><img src="cid:img-1" alt="Logo"><iframe src="cid:frame-1@mhtml.blink"></iframe></body></html>',
+		"------=_Part_1",
+		"Content-Type: text/html; charset=utf-8",
+		"Content-Transfer-Encoding: 8bit",
+		"Content-ID: <frame-1@mhtml.blink>",
+		"",
+		'<html><body><p>Embedded frame text</p><iframe src="cid:frame-1@mhtml.blink"></iframe></body></html>',
+		"------=_Part_1",
+		"Content-Type: image/png",
+		"Content-Transfer-Encoding: base64",
+		"Content-ID: <img-1>",
+		"",
+		"iVBORw0KGgo=",
+		"------=_Part_1--",
+	].join("\r\n"));
+
+	const { html, text } = mhtmlDocumentContent(mhtml);
+
+	expect(text).toContain("Portal");
+	expect(text).toContain("Sign in");
+	expect(text).toContain("Logo");
+	expect(text).toContain("Embedded frame text");
+	expect(html).not.toContain("iVBORw0KGgo=");
+	expect(html).not.toContain("<iframe");
 });
