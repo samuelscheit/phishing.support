@@ -14,7 +14,11 @@ const MAX_DOMAINS_IN_BODY = 40;
 /** Certificate/registration details shown per domain before deferring to the evidence file. */
 const MAX_CERTIFICATES_IN_BODY = 10;
 
-type Certificate = OriginHostSnapshot["servers"][number]["certificate"];
+type Certificate = NonNullable<OriginHostSnapshot["servers"][number]["certificate"]>;
+type Server = OriginHostSnapshot["servers"][number];
+
+/** The proxy in front of the site, by name. */
+const proxyOf = (snapshot: OriginHostSnapshot) => snapshot.proxy ?? "Cloudflare";
 
 function line(value: string): string {
 	return value.normalize("NFKC").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
@@ -82,9 +86,37 @@ function historicalAddresses(snapshot: OriginHostSnapshot): string[] {
 	const hidden = snapshot.historicalResolutions.length - shown.length;
 	return [
 		"",
-		`Before it moved behind Cloudflare, the site resolved to ${shown.length === 1 ? "this address" : "these addresses"} in your network (passive DNS, ${andList(sources)}). ${shown.length === 1 ? "It no longer serves" : "They no longer serve"} the site, so this is unverified, but the customer who held ${shown.length === 1 ? "it" : "them"} then may be the one behind it:`,
+		`Before it moved behind ${proxyOf(snapshot)}, the site resolved to ${shown.length === 1 ? "this address" : "these addresses"} in your network (passive DNS, ${andList(sources)}). ${shown.length === 1 ? "It no longer serves" : "They no longer serve"} the site, so this is unverified, but the customer who held ${shown.length === 1 ? "it" : "them"} then may be the one behind it:`,
 		...shown.map((resolution) => `- ${resolution.ip} (${resolution.host}, last seen ${formatUtcDateTime(resolution.lastSeen)})`),
 		...(hidden ? [`- and ${hidden} more, listed in the attached evidence`] : []),
+	];
+}
+
+const MATCHED: Readonly<Record<NonNullable<Server["proof"]>["matches"][number]["kind"], string>> = {
+	page_body: "the phishing page we captured (same HTML, byte for byte apart from the domain name)",
+	page_structure: "the page template we captured (same HTML structure)",
+	kit_file: "a byte-identical captured kit file",
+	payload: "the reported payload",
+};
+
+const DISCOVERY: Readonly<Record<Server["discovery"], string>> = {
+	tls_sweep: "a sweep of your network",
+	dns_history: "the domain's DNS history (passive DNS)",
+	bypass_dns: "a DNS name of the domain that points past the proxy (mail, SPF)",
+	campaign_site: "another site of the same phishing campaign, served from it",
+};
+
+/** How we tied a server we found ourselves to the site: what it served when asked for the site directly. */
+function proofLinkage(snapshot: OriginHostSnapshot, server: Server & { proof: NonNullable<Server["proof"]> }): string[] {
+	const { proof } = server;
+	const matched = [...new Set(proof.matches.map(({ kind }) => MATCHED[kind]))];
+	const port = proof.scheme === "https" ? 443 : 80;
+	const path = new URL(proof.url).pathname + new URL(proof.url).search;
+	return [
+		`How the server is tied to ${snapshot.originalDomain} (checked ${formatUtcDateTime(proof.requestedAt)}): ${snapshot.originalDomain} is behind ${proxyOf(snapshot)}, which hides its server. Asked directly for ${snapshot.originalDomain}${path} on port ${port}, not through ${proxyOf(snapshot)}, ${server.ip} answered HTTP ${proof.status} with ${andList(matched)}.`,
+		...(server.certificate ? [`It presents a certificate for the domain from ${issuerName(server.certificate.issuer)}:`, ...certificateLine(snapshot.originalDomain, server.certificate, snapshot.originalDomainRegisteredAt)] : []),
+		`You can check this with: curl -sk --proto-default ${proof.scheme} --resolve ${snapshot.originalDomain}:${port}:${server.ip.includes(":") ? `[${server.ip}]` : server.ip} ${snapshot.originalDomain}${path}`,
+		`We found the server through ${DISCOVERY[server.discovery]}.`,
 	];
 }
 
@@ -92,14 +124,17 @@ function linkage(snapshot: OriginHostSnapshot): string[] {
 	const [first] = snapshot.servers;
 	// A sweep that found nothing proves nothing to the host; only a match is worth their time.
 	if (!first) return [];
-	const issuers = [...new Set([first.certificate, ...snapshot.siblings.map(({ certificate }) => certificate)].map(({ issuer }) => issuerName(issuer)))];
-	const shared = snapshot.servers.every(({ certificate }) => certificate.fingerprint256 === first.certificate.fingerprint256);
+	if (first.proof) return proofLinkage(snapshot, { ...first, proof: first.proof });
+	const certificate = first.certificate;
+	if (!certificate) return [];
+	const issuers = [...new Set([certificate, ...snapshot.siblings.map(({ certificate }) => certificate)].map(({ issuer }) => issuerName(issuer)))];
+	const shared = snapshot.servers.every((server) => server.certificate?.fingerprint256 === certificate.fingerprint256);
 	const where = snapshot.servers.length === 1 ? `${first.ip}:443` : shared ? `each of these servers on port 443` : "these servers on port 443";
 	const siblings = snapshot.siblings.slice(0, MAX_CERTIFICATES_IN_BODY - 1);
 	const deferred = snapshot.siblings.length - siblings.length;
 	return [
 		`How the ${snapshot.servers.length === 1 ? "server is" : "servers are"} tied to ${snapshot.siblings.length ? "these domains" : "this domain"} (observed ${formatUtcDateTime(snapshot.scan.completedAt)}): a request pinned to ${where} returned a byte-identical captured ${snapshot.kit.abuse === "malware" ? "site" : "phishing-kit"} file (same SHA-256), and the TLS endpoint presents a certificate for ${snapshot.siblings.length ? "each domain" : "the domain"} from ${andList(issuers)}:`,
-		...certificateLine(snapshot.originalDomain, first.certificate, snapshot.originalDomainRegisteredAt),
+		...certificateLine(snapshot.originalDomain, certificate, snapshot.originalDomainRegisteredAt),
 		...siblings.flatMap((sibling) => certificateLine(sibling.domain, sibling.certificate, sibling.registeredAt)),
 		...(deferred ? [`- the certificates of the other ${deferred} domains are in the attached evidence`] : []),
 		...(shared ? [] : ["The other servers present certificates for the same domain; the attached evidence lists each fingerprint."]),
@@ -149,6 +184,8 @@ function kitSection(snapshot: OriginHostSnapshot): string[] {
 function cloudflareContext(snapshot: OriginHostSnapshot): string[] {
 	const report = snapshot.cloudflareReportId ? ` (report ${snapshot.cloudflareReportId})` : "";
 	const siblings = snapshot.siblings.length;
+	// We found the server ourselves: the proof above is the whole story.
+	if (!snapshot.sourceMessageId) return siblings ? ["", `The other ${siblings === 1 ? "domain serves" : `${siblings} domains serve`} byte-identical kit files (same SHA-256 on urlscan.io) and answer on the same server.`] : [];
 	return [
 		"",
 		`${snapshot.originalDomain} is behind Cloudflare. Cloudflare processed our ${snapshot.kit.abuse === "malware" ? "malware" : "phishing"} report${report} and named ${snapshot.recipient} as the host.${siblings ? ` The other ${siblings === 1 ? "domain serves" : `${siblings} domains serve`} byte-identical kit files (same SHA-256 on urlscan.io).` : ""}`,
@@ -202,7 +239,7 @@ export function createOriginHostEmailDraft(input: {
 		...originIntro(snapshot, domains.length),
 		...(snapshot.servers.length
 			? [
-				...shownDomains.map((domain) => `- ${domain}${domain === snapshot.originalDomain ? " (behind Cloudflare)" : ""}`),
+				...shownDomains.map((domain) => `- ${domain}${domain === snapshot.originalDomain ? ` (behind ${proxyOf(snapshot)})` : ""}`),
 				...(hiddenDomains ? [`- and ${hiddenDomains} more, listed in the attached evidence`] : []),
 				"",
 			]

@@ -29,6 +29,8 @@ const SHARED_NETWORKS: ReadonlyArray<{ name: string; asns: readonly number[]; ki
 	{ name: "Microsoft", asns: [8075], kind: "cloud_edge" },
 	{ name: "bunny.net", asns: [200325], kind: "cdn" },
 	{ name: "DDoS-Guard", asns: [57724], kind: "cdn" },
+	{ name: "Qrator", asns: [200449], kind: "cdn" },
+	{ name: "StormWall", asns: [59796], kind: "cdn" },
 	{ name: "Imperva", asns: [19551], kind: "cdn" },
 	{ name: "Sucuri", asns: [30148], kind: "cdn" },
 	{ name: "StackPath", asns: [20446, 33438], kind: "cdn" },
@@ -104,6 +106,26 @@ const CDN_SERVERS: ReadonlyArray<[RegExp, string]> = [
 export function cdnOfServer(server: string | undefined): string | undefined {
 	const name = server?.trim();
 	return name ? CDN_SERVERS.find(([pattern]) => pattern.test(name))?.[1] : undefined;
+}
+
+/** Reverse proxies that hide a site's server, by the `Server` header they answer with. */
+const PROXY_SERVERS: ReadonlyArray<[RegExp, string]> = [
+	[/^cloudflare$/i, "Cloudflare"],
+	[/^qrator/i, "Qrator"],
+	[/^ddos-guard/i, "DDoS-Guard"],
+	[/^stormwall/i, "StormWall"],
+	[/^cloudfront$/i, "Amazon CloudFront"],
+];
+
+/**
+ * The reverse proxy that answered instead of a site's own server: its
+ * `cf-ray` header or `Server` name. A request sent straight to an address
+ * that comes back through a proxy did not reach an origin.
+ */
+export function proxyOfResponse(headers: Headers): string | undefined {
+	if (headers.has("cf-ray")) return "Cloudflare";
+	const server = headers.get("server")?.trim();
+	return server ? PROXY_SERVERS.find(([pattern]) => pattern.test(server))?.[1] : undefined;
 }
 
 /** Headers only a hosting platform's front end sets on the sites it serves. */

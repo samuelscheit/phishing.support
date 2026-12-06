@@ -49,6 +49,10 @@ services:
       # Malware payload lookups and opt-in public submissions (VirusTotal,
       # Hatching Triage, MalwareBazaar, URLhaus) plus protected sample storage.
       VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY:-}
+      # Censys host lookups of a proxied site's origin server; Censys refuses
+      # the server's own addresses, so they leave through a SOCKS5 exit.
+      CENSYS_API_TOKEN: ${CENSYS_API_TOKEN:-}
+      CENSYS_PROXY_URL: ${CENSYS_PROXY_URL:-}
       MALWAREBAZAAR_AUTH_KEY: ${MALWAREBAZAAR_AUTH_KEY:-}
       URLHAUS_AUTH_KEY: ${URLHAUS_AUTH_KEY:-}
       TRIAGE_API_KEY: ${TRIAGE_API_KEY:-}

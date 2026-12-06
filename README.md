@@ -228,6 +228,39 @@ unverified. A missing key, quota (4 requests a minute, 500 a day on the
 public key) or outage is recorded in the snapshot's errors and the sweep runs
 as before.
 
+Most proxied sites never get a host named (Cloudflare's checker is cloaked,
+or it forwards without naming one), so the worker also finds the server
+itself (`src/lib/abuse/origin/discovery.ts`, job `discover_origin_host`). It
+runs once per reported domain when a liveness check finds it served only
+from a proxy's addresses (Cloudflare, Qrator, DDoS-Guard, … as
+`src/lib/network/cdn.ts` names them), and at worker start for every such
+domain reported before. Cloudflare's own platforms (`trycloudflare.com`
+tunnels, `workers.dev`, `pages.dev`, `r2.dev`) have no server and are
+skipped. Candidates come from free sources only: passive DNS (VirusTotal,
+spaced to its 4 requests a minute; out of quota with nothing found, the run
+repeats after 6 hours, three times at most), the current DNS of names that
+skip the proxy (`mail.`, `cpanel.`, `direct.`, `origin.`, …, the MX hosts
+and SPF `ip4`/`ip6`/`a`/`mx`), and the addresses other sites of the same
+campaign are served from directly. A proxy's own and non-public addresses
+are never candidates. Each candidate is asked for the reported page directly
+(`Host` and SNI set, HTTPS then HTTP), from the server like liveness checks,
+and counts only when it answers itself, not through a proxy, with what the
+case captured: the page (masked body or template) or a distinctive kit file,
+byte for byte. A proven server is described by Censys, its host's abuse
+contact is resolved from its address, and it is reported exactly like a host
+Cloudflare named, with the request, response hash and matches in the mail and
+in `origin-host-evidence.txt`; its location becomes the server country in the
+referral dossier. Every run is kept as an `origin.discovery` event.
+
+Censys' host lookup (`CENSYS_API_TOKEN`, a Platform API token; the free tier
+answers only `GET /v3/global/asset/host/{ip}`, its searches are never used)
+gives the server's location, network, services and other names on it. Censys
+refuses the production server's addresses, so its requests leave through
+`CENSYS_PROXY_URL`, a SOCKS5 exit (`socks5://fabric-residential-exit:1055`,
+the Fabric residential exit). Without a token, or when Censys refuses or the
+exit is down, the snapshot records why and the server country comes from
+RIPEstat's geolocation instead.
+
 Account logins of providers (Cloudflare's dashboard, Alibaba Cloud's Reporting
 Center) share one session machine (`src/lib/abuse/providers/login_session`):
 sessions are stored in `provider_login_sessions`, one login runs at a time

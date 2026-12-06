@@ -5,6 +5,7 @@ import { z } from "zod";
 import { isPublicIp, normalizeDomain } from "../abuse/security/security";
 import { type FetchLike } from "../http/fetch";
 import { errorSummary } from "../util/error_text";
+import { spacedTurns } from "../util/spacing";
 import { fetchJson, RequestStatusError } from "./bounded_fetch";
 import { VIRUSTOTAL_API, virusTotalApiKey } from "./virustotal";
 
@@ -50,7 +51,20 @@ export type PassiveDnsHistory = {
 	records: PassiveDnsRecord[];
 	/** Why a source or a host could not be asked; the others still answer. */
 	errors: string[];
+	/** A source was out of quota: asking again later may answer more. */
+	quotaExhausted: boolean;
 };
+
+/** A source refused for its quota (HTTP 429): not an answer, only "not now". */
+export class PassiveDnsQuotaError extends Error {
+	constructor() {
+		super("quota exhausted (HTTP 429)");
+		this.name = "PassiveDnsQuotaError";
+	}
+}
+
+/** The public key's 4 requests a minute, kept by every lookup of the process. */
+const virusTotalTurn = spacedTurns(15_000);
 
 const MAX_RECORDS_PER_HOST = 40;
 
@@ -69,14 +83,15 @@ const resolutionsSchema = z.object({
  * the host was seen at, dated by its latest sighting. One page (40, the
  * maximum) per host keeps each lookup a single request of the daily quota.
  */
-export function virusTotalPassiveDns(options: { environment?: Readonly<Record<string, string | undefined>>; fetch?: FetchLike; timeoutMs?: number } = {}): PassiveDnsSource {
+export function virusTotalPassiveDns(options: { environment?: Readonly<Record<string, string | undefined>>; fetch?: FetchLike; timeoutMs?: number; turn?: (signal?: AbortSignal) => Promise<void> } = {}): PassiveDnsSource {
 	return {
 		name: "virustotal",
-		async resolutions(host) {
+		async resolutions(host, signal) {
 			const apiKey = virusTotalApiKey(options.environment);
 			if (!apiKey) throw new Error("VIRUSTOTAL_API_KEY is not set");
 			let response: unknown;
 			try {
+				await options.turn?.(signal);
 				response = await fetchJson<unknown>(
 					`${VIRUSTOTAL_API}/domains/${encodeURIComponent(host)}/resolutions?limit=${MAX_RECORDS_PER_HOST}`,
 					{ method: "GET", headers: { "x-apikey": apiKey, accept: "application/json" } },
@@ -84,7 +99,7 @@ export function virusTotalPassiveDns(options: { environment?: Readonly<Record<st
 					{ fetch: options.fetch, timeoutMs: options.timeoutMs ?? 15_000, attempts: 1, maxResponseBytes: 2 * 1024 * 1024 },
 				);
 			} catch (error) {
-				if (error instanceof RequestStatusError && error.status === 429) throw new Error("quota exhausted (HTTP 429)");
+				if (error instanceof RequestStatusError && error.status === 429) throw new PassiveDnsQuotaError();
 				if (error instanceof RequestStatusError && (error.status === 401 || error.status === 403)) throw new Error(`the API key was refused (HTTP ${error.status})`);
 				throw error;
 			}
@@ -124,8 +139,9 @@ function canonicalAddress(value: string): { ip: string; type: "A" | "AAAA" } | u
  */
 export async function passiveDnsHistory(domain: string, options: { sources?: readonly PassiveDnsSource[]; signal?: AbortSignal } = {}): Promise<PassiveDnsHistory> {
 	const hosts = passiveDnsHosts(domain);
-	const sources = options.sources ?? [virusTotalPassiveDns()];
+	const sources = options.sources ?? [virusTotalPassiveDns({ turn: virusTotalTurn })];
 	const errors: string[] = [];
+	let quotaExhausted = false;
 	const merged = new Map<string, PassiveDnsRecord>();
 	await Promise.all(sources.flatMap((source) => hosts.map(async (host) => {
 		let found: SourceRecord[];
@@ -133,6 +149,7 @@ export async function passiveDnsHistory(domain: string, options: { sources?: rea
 			found = await source.resolutions(host, options.signal);
 		} catch (error) {
 			options.signal?.throwIfAborted();
+			if (error instanceof PassiveDnsQuotaError) quotaExhausted = true;
 			errors.push(`passive DNS ${source.name} for ${host}: ${errorSummary(error)}`);
 			return;
 		}
@@ -161,5 +178,6 @@ export async function passiveDnsHistory(domain: string, options: { sources?: rea
 		sources: [...new Set(sources.map(({ name }) => name))],
 		records: [...merged.values()].sort((a, b) => b.lastSeen.localeCompare(a.lastSeen) || hostOrder(a.host) - hostOrder(b.host) || a.ip.localeCompare(b.ip, undefined, { numeric: true })),
 		errors: errors.sort(),
+		quotaExhausted,
 	};
 }

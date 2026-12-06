@@ -14,7 +14,8 @@ import { isKitSiblingSeed } from "./kit_job";
 import { containingNetworkPrefix, resolveOriginHostNetworks } from "./network";
 import { discoverSiblingDomains, type SiblingDiscoveryResult } from "./siblings";
 import { originVerificationTargets } from "./verification_targets";
-import { MAX_HISTORICAL_RESOLUTIONS, originSweepProgressSchema, readOriginHostSnapshot, type HistoricalResolution, type OriginHostSnapshot, type OriginSweepProgress } from "./snapshot";
+import { MAX_HISTORICAL_RESOLUTIONS, originSweepProgressSchema, readOriginHostSnapshot, type HistoricalResolution, type OriginDiscovery, type OriginHostSnapshot, type OriginSweepProgress } from "./snapshot";
+import type { OriginProof } from "./proof";
 import { findOriginServers, MAX_ORIGIN_RESULTS, originSweepAddresses, planOriginSweep, SWEEP_SLICE_ADDRESSES, type OriginSweepPlan, type OriginVerificationTarget } from "./sweep";
 import { passiveDnsHistory, passiveDnsSourceLabel, type PassiveDnsHistory } from "../../network/passive_dns";
 import { asHolderName } from "../../network/ripestat";
@@ -54,7 +55,7 @@ async function dnsHistoryProgress(params: {
 	signal?: AbortSignal;
 }, dependencies: OriginHostReportDependencies): Promise<OriginSweepProgress> {
 	const errors = [...params.errors];
-	let history: PassiveDnsHistory = { hosts: [], sources: [], records: [], errors: [] };
+	let history: PassiveDnsHistory = { hosts: [], sources: [], records: [], errors: [], quotaExhausted: false };
 	// Without a validated network no address could be attributed to the host; save the lookup quota.
 	if (params.networks.length) {
 		try {
@@ -127,16 +128,33 @@ function historicalSighting(resolution: HistoricalResolution): string {
 	return `${resolution.firstSeen ? `first seen ${resolution.firstSeen}, ` : ""}last seen ${resolution.lastSeen} (${resolution.sources.map(passiveDnsSourceLabel).join(", ")})`;
 }
 
+const ORIGIN_DISCOVERY_LABEL: Readonly<Record<OriginDiscovery, string>> = {
+	tls_sweep: "the TLS sweep",
+	dns_history: "the DNS history",
+	bypass_dns: "a DNS name that skips the proxy",
+	campaign_site: "another site of the same campaign",
+};
+
+const MATCH_LABEL: Readonly<Record<OriginProof["matches"][number]["kind"], string>> = {
+	page_body: "captured page",
+	page_structure: "captured page template",
+	kit_file: "captured kit file",
+	payload: "reported payload",
+};
+
 function originHostEvidence(snapshot: OriginHostSnapshot): Buffer {
-	const certificateLines = (certificate: OriginHostSnapshot["servers"][number]["certificate"]) => [
+	const certificateLines = (certificate: NonNullable<OriginHostSnapshot["servers"][number]["certificate"]>) => [
 		`  names: ${certificate.names.join(", ")}`,
 		`  issuer: ${certificate.issuer}`,
 		`  validity: ${certificate.notBefore} to ${certificate.notAfter}`,
 		`  SHA-256: ${certificate.fingerprint256}`,
 	];
+	const proxy = snapshot.proxy ?? "Cloudflare";
 	const lines = [
-		`Cloudflare origin-host evidence for ${snapshot.originalDomain}`,
-		`Source provider message: ${snapshot.sourceMessageId}`,
+		`${proxy} origin-host evidence for ${snapshot.originalDomain}`,
+		snapshot.sourceMessageId
+			? `Source provider message: ${snapshot.sourceMessageId}`
+			: `Found by us: ${snapshot.discovery?.candidatesChecked ?? 0} candidate addresses checked for the captured site (passive DNS, names that skip the proxy, the campaign's other sites)`,
 		`Observed: ${snapshot.observedAt}`,
 		`Hosting abuse contact: ${snapshot.recipient}`,
 		...(snapshot.cloudflareReportId ? [`Cloudflare report: ${snapshot.cloudflareReportId}`] : []),
@@ -146,20 +164,28 @@ function originHostEvidence(snapshot: OriginHostSnapshot): Buffer {
 		...(snapshot.networks.length
 			? snapshot.networks.map((network) => `AS${network.asn} ${network.holder} (${network.prefixes.length} announced IPv4/IPv6 prefixes; matched through ${network.discoverySources.join(", ")})`)
 			: ["No ASN was validated against the disclosed abuse mailbox."]),
+		...(snapshot.discovery?.censysUnavailable ? [`Censys: ${snapshot.discovery.censysUnavailable}`] : []),
 		"",
 		snapshot.dnsHistory.hosts.length
 			? `DNS history (passive DNS: ${snapshot.dnsHistory.sources.map(passiveDnsSourceLabel).join(", ")}) of ${snapshot.dnsHistory.hosts.join(", ")}: ${snapshot.dnsHistory.recordsFound} public addresses; those inside the validated networks were checked before any sweep`
 			: "DNS history: not consulted",
-		snapshot.servers.some(({ discovery }) => discovery === "dns_history")
-			? `TLS sweep: not run; the DNS history led to a verified origin server (${snapshot.scan.totalAddresses} public IPv4 addresses would have been swept)`
+		snapshot.servers.some(({ discovery }) => discovery !== "tls_sweep")
+			? `TLS sweep: not run; ${snapshot.sourceMessageId ? "the DNS history" : "our own discovery"} led to a verified origin server${snapshot.scan.totalAddresses ? ` (${snapshot.scan.totalAddresses} public IPv4 addresses would have been swept)` : ""}`
 			: `TLS sweep (completed ${snapshot.scan.completedAt}): ${snapshot.scan.addressesScanned} of ${snapshot.scan.totalAddresses} public IPv4 addresses${snapshot.scan.truncated ? " (capped)" : ""}`,
 		...snapshot.scan.selectedPrefixes.map(({ asn, prefix }) => `- AS${asn} ${prefix}`),
 		"",
-		"Servers returning exact captured kit bytes (and presenting the reported domain's certificate):",
+		"Servers that serve the captured site when asked for it directly (not through the proxy):",
 		...(snapshot.servers.length ? snapshot.servers.flatMap((server) => [
-			`- ${server.ip}${server.asn ? ` AS${server.asn}` : ""}${server.prefix ? ` ${server.prefix}` : ""}; found through ${server.discovery === "dns_history" ? "the DNS history" : "the TLS sweep"}`,
-			...certificateLines(server.certificate),
-			`  check: openssl s_client -connect ${server.ip}:443 -servername ${snapshot.originalDomain}`,
+			`- ${server.ip}${server.asn ? ` AS${server.asn}` : ""}${server.prefix ? ` ${server.prefix}` : ""}; found through ${ORIGIN_DISCOVERY_LABEL[server.discovery]}`,
+			...(server.host ? [`  located: ${[server.host.city, server.host.country ?? server.host.countryCode].filter(Boolean).join(", ") || "unknown"} (Censys, ${server.host.observedAt})${server.host.asName ? `; ${server.host.asName}` : ""}`] : []),
+			...(server.host?.services.length ? [`  services: ${server.host.services.map(({ port, protocol, software }) => `${port}/${protocol}${software.length ? ` (${software.join(", ")})` : ""}`).join("; ")}`] : []),
+			...(server.host?.names.length ? [`  other names on it (Censys): ${server.host.names.join(", ")}`] : []),
+			...(server.proof ? [
+				`  proof: GET ${server.proof.url} pinned to ${server.ip} at ${server.proof.requestedAt}: HTTP ${server.proof.status}${server.proof.server ? `, Server: ${server.proof.server}` : ""}, body SHA-256 ${server.proof.responseSha256}`,
+				...server.proof.matches.map((match) => `  matches the case's ${MATCH_LABEL[match.kind]} (SHA-256 ${match.sha256}) at ${match.url}`),
+				`  check: curl -sk ${server.proof.scheme === "https" ? `--resolve ${snapshot.originalDomain}:443:${server.ip}` : `--resolve ${snapshot.originalDomain}:80:${server.ip}`} ${server.proof.url}`,
+			] : ["  returned exact captured kit bytes"]),
+			...(server.certificate ? [...certificateLines(server.certificate), `  check: openssl s_client -connect ${server.ip}:443 -servername ${snapshot.originalDomain}`] : []),
 		]) : ["- none found"]),
 		...(snapshot.historicalResolutions.length ? [
 			"",
@@ -201,7 +227,7 @@ async function ensureDelivery(reportId: bigint, routeId: bigint, snapshot: Origi
 			kind: ORIGIN_EVIDENCE_KIND,
 			mimeType: "text/plain",
 			buffer: originHostEvidence(snapshot),
-			metadata: { source: "cloudflare_origin_disclosure", sourceMessageId: snapshot.sourceMessageId },
+			metadata: snapshot.sourceMessageId ? { source: "cloudflare_origin_disclosure", sourceMessageId: snapshot.sourceMessageId } : { source: "origin_discovery" },
 		});
 	}
 	const route = await AbuseRepository.getRoute(routeId);
@@ -301,14 +327,44 @@ export async function reportOriginHost(params: {
 		}
 		progress = next;
 	}
-	await completeOriginHostReport({ report, message, disclosure, sourceTarget, originalDomain, routeKey, reportRoutes, progress, sweepPlan, signal: params.signal }, dependencies);
+	const source: OriginHostSource = {
+		recipient: disclosure.recipient,
+		...(disclosure.providerLabel ? { providerLabel: disclosure.providerLabel } : {}),
+		message: { id: message.id, subject: message.subject },
+		observedAt: message.occurredAt,
+	};
+	await completeOriginHostReport({ report, source, sourceTarget, originalDomain, routeKey, reportRoutes, progress, sweepPlan, signal: params.signal }, dependencies);
 }
 
-async function completeOriginHostReport(params: {
-	report: NonNullable<Awaited<ReturnType<typeof AbuseRepository.getReport>>>;
-	message: NonNullable<Awaited<ReturnType<typeof AbuseRepository.getMailMessage>>>;
-	disclosure: NonNullable<ReturnType<typeof parseCloudflareOriginDisclosure>>;
-	sourceTarget: NonNullable<Awaited<ReturnType<typeof AbuseRepository.getTarget>>>;
+/**
+ * Who named the site's host, or how we found it: Cloudflare's reply naming
+ * its abuse mailbox (`message`), or our own discovery, which proved a server
+ * and took the mailbox from the server's address (`discovery`).
+ */
+export type OriginHostSource = {
+	recipient: string;
+	providerLabel?: string;
+	message?: { id: bigint; subject: string | null };
+	discovery?: NonNullable<OriginHostSnapshot["discovery"]>;
+	/** The proxy in front of the site, when not Cloudflare. */
+	proxy?: string;
+	observedAt: Date;
+};
+
+export type OriginHostReport = NonNullable<Awaited<ReturnType<typeof AbuseRepository.getReport>>>;
+export type OriginHostTarget = NonNullable<Awaited<ReturnType<typeof AbuseRepository.getTarget>>>;
+
+/**
+ * Turn what is known about the site's server into the report to its host:
+ * the kit's sibling domains on the same server, the immutable snapshot, the
+ * server's target and the route to the host's abuse mailbox with its
+ * evidence, delivered through the route's normal channel. A host already
+ * reported for the case is not reported again.
+ */
+export async function completeOriginHostReport(params: {
+	report: OriginHostReport;
+	source: OriginHostSource;
+	sourceTarget: OriginHostTarget;
 	originalDomain: string;
 	routeKey: string;
 	reportRoutes: Awaited<ReturnType<typeof AbuseRepository.listRoutes>>;
@@ -316,13 +372,13 @@ async function completeOriginHostReport(params: {
 	sweepPlan: OriginSweepPlan;
 	signal?: AbortSignal;
 }, dependencies: OriginHostReportDependencies): Promise<void> {
-	const { report, message, disclosure, sourceTarget, originalDomain, progress, sweepPlan } = params;
+	const { report, source, sourceTarget, originalDomain, progress, sweepPlan } = params;
 	const errors = [...progress.errors];
 	const servers = progress.servers;
 	// A staff-created or resolver-created route may already have reported this
 	// exact disclosed mailbox. Continue discovery so sibling cases are created,
 	// but never send a second complaint to the same recipient for one report.
-	const recipientAlreadyReported = params.reportRoutes.some((route) => route.verifiedEmail === disclosure.recipient);
+	const recipientAlreadyReported = params.reportRoutes.some((route) => route.verifiedEmail === source.recipient);
 
 	let siblingDiscovery: SiblingDiscoveryResult = { fingerprints: [], candidateCount: 0, confirmed: [], errors: [] };
 	if (report.submissionId && await isKitSiblingSeed(report.submissionId)) {
@@ -348,7 +404,7 @@ async function completeOriginHostReport(params: {
 			throwIfAborted(params.signal);
 			const { id: submissionId } = await createSibling({
 				url: sibling.url,
-				source: `origin-sibling:${report.submissionId?.toString() ?? "standalone"}:${message.id.toString()}`,
+				source: `origin-sibling:${report.submissionId?.toString() ?? "standalone"}:${source.message?.id.toString() ?? `discovery:${sourceTarget.id.toString()}`}`,
 				reporterIp: report.requesterIp ?? undefined,
 				reporterCountry: report.requesterCountry ?? undefined,
 				reporterHeaders: report.requesterHeaders ?? undefined,
@@ -373,18 +429,20 @@ async function completeOriginHostReport(params: {
 	}
 	originalDomainRegisteredAt ??= await registeredAt(originalDomain).catch(() => undefined);
 
-	const reportConfirmationId = cloudflareReportId(message.subject);
+	const reportConfirmationId = source.message ? cloudflareReportId(source.message.subject) : undefined;
 	const verified = new Set(servers.map(({ ip }) => ip));
 	const snapshot: OriginHostSnapshot = {
 		kind: "cloudflare_origin_host",
 		version: 3,
-		recipient: disclosure.recipient,
-		providerLabel: providerLabel(disclosure.providerLabel, progress.networks, disclosure.recipient),
+		recipient: source.recipient,
+		providerLabel: providerLabel(source.providerLabel, progress.networks, source.recipient),
 		originalDomain,
 		...(originalDomainRegisteredAt ? { originalDomainRegisteredAt } : {}),
-		sourceMessageId: message.id.toString(),
+		...(source.proxy ? { proxy: source.proxy } : {}),
+		...(source.message ? { sourceMessageId: source.message.id.toString() } : {}),
+		...(source.discovery ? { discovery: source.discovery } : {}),
 		...(reportConfirmationId ? { cloudflareReportId: reportConfirmationId } : {}),
-		observedAt: message.occurredAt.toISOString(),
+		observedAt: source.observedAt.toISOString(),
 		networks: progress.networks,
 		scan: {
 			addressesScanned: Math.min(progress.offset, sweepPlan.addressCount),
@@ -423,11 +481,9 @@ async function completeOriginHostReport(params: {
 		})
 		: sourceTarget;
 	if (routeTarget !== sourceTarget) await scheduleLivenessChecks(routeTarget.id);
-	const resolverProvenance = {
-		source: "cloudflare_origin_disclosure",
-		sourceMessageId: snapshot.sourceMessageId,
-		networkValidation: "ripestat_abuse_contact_exact_match",
-	};
+	const resolverProvenance = snapshot.sourceMessageId
+		? { source: "cloudflare_origin_disclosure", sourceMessageId: snapshot.sourceMessageId, networkValidation: "ripestat_abuse_contact_exact_match" }
+		: { source: "origin_discovery", serverValidation: "captured_content_served_directly" };
 	// A host whose mailbox a reviewed provider owns is reported through that provider (its form), like any resolved contact.
 	const provider = getProviderSubmissionProviderForMailbox(snapshot.recipient);
 	const route = await AbuseRepository.upsertResolvedRoute(routeTarget.id, provider

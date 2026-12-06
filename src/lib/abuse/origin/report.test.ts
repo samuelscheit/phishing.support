@@ -21,13 +21,13 @@ The host for the reported domain is:
 abuse@host.example
 You may use this information to follow up directly with the hosting provider.`;
 
-const noHistory = async (domain: string): Promise<PassiveDnsHistory> => ({ hosts: [domain], sources: ["virustotal"], records: [], errors: [] });
+const noHistory = async (domain: string): Promise<PassiveDnsHistory> => ({ hosts: [domain], sources: ["virustotal"], records: [], errors: [], quotaExhausted: false });
 
 function historyOf(records: Array<Partial<PassiveDnsRecord> & Pick<PassiveDnsRecord, "host" | "ip" | "lastSeen">>, errors: string[] = []) {
 	const calls: string[] = [];
 	const passiveDns = async (domain: string): Promise<PassiveDnsHistory> => {
 		calls.push(domain);
-		return { hosts: [domain], sources: ["virustotal"], records: records.map((record) => ({ type: record.ip.includes(":") ? "AAAA" : "A", sources: ["virustotal"], ...record })), errors };
+		return { hosts: [domain], sources: ["virustotal"], records: records.map((record) => ({ type: record.ip.includes(":") ? "AAAA" : "A", sources: ["virustotal"], ...record })), errors, quotaExhausted: false };
 	};
 	return { calls, passiveDns };
 }

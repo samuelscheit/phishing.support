@@ -10,6 +10,7 @@ import { ensureRelayRefusalResends } from "./email";
 import { ensureCorrespondencePolls } from "./correspondence";
 import { ensureReceiptLookups } from "./receipt";
 import { ensureOriginHostDisclosureJobs } from "../origin/disclosure";
+import { ensureOriginDiscoveries } from "../origin/discovery";
 import { boundedErrorText } from "../../util/error_text";
 import { randomOwner, type WorkerServices } from "./shared";
 import type { JobClaimFilter } from "../persistence/jobs";
@@ -200,6 +201,7 @@ export class AbuseWorker {
 		await ensureCorrespondencePolls();
 		await ensureReceiptLookups();
 		await ensureOriginHostDisclosureJobs();
+		await ensureOriginDiscoveries();
 		await ensureLivenessChecks();
 		await ensureRelayRefusalResends();
 		await ensureMalwareProofChecks();
