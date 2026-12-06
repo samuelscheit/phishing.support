@@ -40,6 +40,7 @@ const KNOWN: ReadonlyArray<Organisation & { role: ProviderRole; providerKeys?: r
 	{ slug: "tucows", name: "Tucows", role: "registrar", providerKeys: ["tucows_bullwark"], mailDomains: ["tucows.com", "enom.com"] },
 	{ slug: "ovhcloud", name: "OVHcloud", role: "host", mailDomains: ["ovh.net", "ovh.ca", "ovh.com", "ovhcloud.com"], site: "ovhcloud.com" },
 	{ slug: "godaddy", name: "GoDaddy", role: "registrar", providerKeys: ["godaddy"], mailDomains: ["godaddy.com", "secureserver.net"] },
+	{ slug: "squarespace", name: "Squarespace", role: "registrar", providerKeys: ["squarespace"], mailDomains: ["squarespace.com"] },
 	{ slug: "hostinger", name: "Hostinger", role: "host", mailDomains: ["hostinger.com"] },
 	{ slug: "render", name: "Render", role: "host", mailDomains: ["render.com"] },
 	{ slug: "vercel", name: "Vercel", role: "host", mailDomains: ["vercel.com"] },
