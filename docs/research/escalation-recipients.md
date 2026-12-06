@@ -186,15 +186,7 @@ Live:
 
 **RFC 9116** (verified, https://www.rfc-editor.org/rfc/rfc9116, published 2022-04): file at `/.well-known/security.txt` ("MUST place the "security.txt" file under the "/.well-known/" path"; legacy top-level `/security.txt` allowed, `/.well-known/` wins; HTTPS only). `Contact` is required: "This field MUST always be present"; ABNF `contact-field = "Contact" fs SP uri`; value is `mailto:`, `tel:` or `https://` URI; multiple entries ordered by preference. **It is for vulnerability reports, not phishing.** Verified examples: PayPal `Contact: https://hackerone.com/paypal` (https://www.paypal.com/.well-known/security.txt); Microsoft `Contact: https://msrc.microsoft.com/report/vulnerability/new` (https://www.microsoft.com/.well-known/security.txt). Neither is a phishing mailbox: do not use security.txt as the phishing channel; at best fallback after brand mailboxes.
 
-| Brand | Phishing mailbox | Source | Status |
-|---|---|---|---|
-| PayPal | phishing@paypal.com | https://www.paypal.com/us/security/report-suspicious-activity ("forward the entire email to phishing@paypal.com"; same for SMS) | Verified. `spoof@paypal.com` not on that page: legacy, don't use. |
-| Apple | reportphishing@apple.com | https://support.apple.com/en-us/102568 (page dated 2026-06-15) | Verified. Emails and SMS screenshots. |
-| Amazon | stop-spoofing@amazon.com | https://aws.amazon.com/security/report-suspicious-emails/ ; form https://support.aws.amazon.com/#/contacts/report-abuse | Verified. Amazon retail help page was not fetchable (blocked). `reportascam@amazon.com` only on third-party blog: ignore. |
-| Netflix | phishing@netflix.com | https://help.netflix.com/en/node/65674 | Verified. Also accepts links of fake sites/apps/phone numbers by email. |
-| DHL | phishing@dhl.com | https://www.dhl.com/global-en/home/footer/fraud-awareness.html ("dedicated Anti-Abuse Mailbox"; email as attachment with headers; URLs/screenshots) | Verified. No reply to personal inquiries. `abuse@dhl.com` not confirmed. |
-| Microsoft | phish@office365.microsoft.com (reported only) | https://support.microsoft.com/en-US/security/protect-yourself-from-phishing (search summary: attach phishing message to new mail; not forward) | Not confirmed by direct fetch (fetch returned a different Learn page). Learn page https://learn.microsoft.com/en-us/defender-office-365/submissions-outlook-report-messages (updated 2026-07-03) lists no address, only the Outlook Report button; Defender page lists `phishing-report@us-cert.gov` under APWG (legacy). Tech-support scams: https://msrc.microsoft.com/report/. Low confidence: use only as best-effort; `reportphishing@microsoft.com` reported to bounce. |
-| Banks | none verified | – | Each bank publishes its own; no generic mailbox. Resolve per brand via the bank's security page (not researched). |
+The brand mailboxes moved to the brand directory (`brand_owners`, seeded by migration 0044); the research behind each entry is in [brand-owner-reporting.md](../design/brand-owner-reporting.md), section 1. Brands are no longer an escalation step: each campaign is reported to its brands from day 0.
 
 ## Summary: most reliable channel per escalation step
 
@@ -203,7 +195,7 @@ Live:
 3. **ICANN Compliance (gTLD only):** web form https://www.icann.org/compliance/complaint after a "reasonable time" (no defined days; suggest ≥ 3-5 business days), on a different day than the registrar report, with the registrar correspondence attached. Not for ccTLD or hosting.
 4. **Upstream provider (RIPEstat `asn-neighbours`, `type: "left"`, highest `power`, skip `uncertain`):** abuse contact of that ASN via `abuse-contact-finder`; use for bulletproof hosters.
 5. **DSA Art. 16 notice:** use the §3 template when the host serves EU users; gives legal hook (actual knowledge, Art. 6) and a duty to confirm and decide.
-6. **Brand mailbox:** PayPal, Apple, Amazon, Netflix, DHL verified; Microsoft low confidence. Highest takedown speed for brand-owned reporting programs.
+6. **Brand mailbox:** no longer an escalation step; campaigns are reported to their brands from day 0 (brand-owner-reporting.md).
 7. **CERT cc:** automated-intake mailboxes first (CERT.at `reports@`, CSIRT.CZ `abuse@`, CERT.br `cert@` cc, antiphishing.ch `reports@`, CERT.LV, CERT-Bund via hoster notifications). Government-focused teams (CERT-FR, CERT-Bund, GovCERT.*, NCCCI) give little value for third-party reports. GB/US/CA/JP/SG/HK/PL prefer forms: use web forms where mail is not the stated channel.
 8. **Blocklists in parallel:** APWG `reportphishing@apwg.org` (verified), Google Safe Browsing / Microsoft SmartScreen web forms (not researched here).
 

@@ -1,6 +1,6 @@
 # Design: criminal referral and preservation
 
-Status: phases 1 and 2 implemented, 2026-11-17. Research basis: [criminal-referral-routes.md](../research/criminal-referral-routes.md).
+Status: phases 1 and 2 implemented, 2026-11-17. Research basis: [criminal-referral-routes.md](../research/criminal-referral-routes.md). The brand mailboxes of phase 3 are implemented as campaign-level brand-owner reports: [brand-owner-reporting.md](brand-owner-reporting.md).
 
 Decisions taken with the operator:
 

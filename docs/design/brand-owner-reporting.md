@@ -1,6 +1,6 @@
 # Design: reporting campaigns to the impersonated brand owners
 
-Status: plan with the user's decisions, 2026-12-06. Nothing implemented yet. An additional channel next to the criminal referral of [criminal-referral.md](criminal-referral.md), which stays.
+Status: implemented 2026-12-06 (see "Implementation notes" at the end). An additional channel next to the criminal referral of [criminal-referral.md](criminal-referral.md), which stays.
 
 ## Why
 
@@ -389,6 +389,29 @@ Each step lands green on its own.
 - `bun test` for the touched areas, typecheck and `knip`.
 - On production, a dry run of the matcher over all live campaigns, read-only: the share of sites with a directory brand, the top unmatched domains, and how many first reports the enabled job would send at once. If there is a backlog, it is spread under the daily cap.
 - After enabling, check the first real sends (PayPal, DHL) for delivery and bounces.
+
+## Implementation notes
+
+Where the code differs from the plan above, or adds to it:
+
+- **Modules:** `src/lib/brand_report/`:
+  - `schema.ts`, `directory.ts`, `match.ts`;
+  - `drafts.ts`, `service.ts`, `job.ts`, `routes.ts`;
+  - `bounces.ts`, `discovery.ts`, `overview.ts`.
+
+  The campaign report and its mail routes are shared with the referral in `campaign/mail.ts`. The guard against the campaign's own domains is in `campaign/brand_domain.ts`. The dossier stays in `referral/`, because the referral stays.
+- **Migrations:** 0043 converts campaign mail snapshots to member keys. 0044 creates the directory tables, seeds the 16 brands of section 1 (Microsoft as a form; Commerzbank and the Volksbanken without a channel) and indexes `provider_registry_key`. 0045 adds `official_url` to discoveries for "search again".
+- **Sending:** a brand mail is composed into a campaign-report route and approved by the service itself (`approveDraftedRoute(…, "sent_automatically")`), so delivery, reply correlation and the sender's URL checks are the same as for approved mails.
+- **Triggers:**
+  - `send_brand_reports` is queued 10 minutes after a site links, after the campaign description;
+  - it is swept over every current campaign once per `BRAND_SWEEP_VERSION` at worker start, which is the backlog;
+  - after a directory change it is re-queued for campaigns with a site seen in the last 30 days. Older campaigns that are still online are picked up by their next link or sweep.
+- **Escalation:** besides removing the day-7 brand mail, the CERT and DSA texts now name any impersonated brand by its official domain ("Impersonated brand: paypal.com"), instead of only the four brands of the old mailbox map.
+- **Automatic switch-off:** after 2 bounces in a row to the entry's current address. It is logged with actor `discovery` (the automation), not `operator`.
+- **Brands without a channel:**
+  - each campaign page lists its own, with site counts and discovery state;
+  - the directory page lists every discovery that found nothing or was rejected, with the reasons and "Search again", but without site counts across campaigns.
+- **Public page:** a "Brand owner" row per brand on the reports tab (state only), and one sentence in "What did you type in?" telling visitors that the brand was told.
 
 ## Further decisions
 
