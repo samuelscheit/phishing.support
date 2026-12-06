@@ -29,7 +29,8 @@ export class OperatorActionError extends Error {
 
 const URL_IN_TEXT = /https?:\/\/[^\s<>'"`]+/gi;
 
-function urlsIn(text: string): string[] {
+/** Every http(s) URL a mail text names, without trailing punctuation. */
+export function urlsIn(text: string): string[] {
 	return [...new Set((text.match(URL_IN_TEXT) ?? []).map((url) => url.replace(/[),.;!?]+$/, "")))];
 }
 
@@ -143,7 +144,7 @@ export async function draftBgpContactRoute(params: {
 /** A drafted mail waiting for approval, as the approvals page shows it. */
 export type DraftedMailView = {
 	routeId: string;
-	/** What the mail is: an escalation's (`upstream`, `cert`, `dsa_notice`, `brand`), a referral's (`complaint`, `supplement`, `preservation_notice`) or another campaign mail's (`sharing_report`, `sharing_supplement`). */
+	/** What the mail is: an escalation's (`upstream`, `cert`, `dsa_notice`), a referral's (`complaint`, `supplement`, `preservation_notice`) or another campaign mail's (`sharing_report`, `sharing_supplement`). */
 	kind: string;
 	recipient: string;
 	recipientLabel: string;

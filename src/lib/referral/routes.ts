@@ -52,18 +52,31 @@ export const LIVE_STATUSES: ReadonlySet<AbuseRouteStatus> = new Set<AbuseRouteSt
  * (`delivery_failed`) or was discarded reported nothing.
  */
 export async function reportedMembers(registryKey: string, routes?: readonly AbuseProviderRoute[]): Promise<Set<string>> {
-	const all = routes ?? await AbuseRepository.listCampaignRoutesByRegistryKey(registryKey);
-	return new Set(all.filter((route) => route.providerRegistryKey === registryKey && reports(route)).flatMap(reportedMemberKeys));
+	const all = (routes ?? await AbuseRepository.listCampaignRoutesByRegistryKey(registryKey)).filter((route) => route.providerRegistryKey === registryKey);
+	const resending = await resendingRoutes(all);
+	return new Set(all.filter((route) => reports(route, resending)).flatMap(reportedMemberKeys));
 }
 
-/** Whether a mail reports its members: sent or waiting for approval, and not undelivered. */
-export function reports(route: Pick<AbuseProviderRoute, "status">): boolean {
-	return LIVE_STATUSES.has(route.status) && route.status !== "delivery_failed";
+/**
+ * Of these mails, the bounced ones whose resend is queued (a temporary
+ * failure, our relay's refusal): still on their way, not undelivered.
+ */
+export async function resendingRoutes(routes: readonly Pick<AbuseProviderRoute, "id" | "status">[]): Promise<ReadonlySet<bigint>> {
+	return AbuseRepository.listRoutesWithPendingSend(routes.filter((route) => route.status === "delivery_failed").map((route) => route.id));
+}
+
+/**
+ * Whether a mail reports its members: sent or waiting for approval, and not
+ * undelivered. A bounced mail whose resend is queued (`resending`) is still
+ * on its way.
+ */
+export function reports(route: Pick<AbuseProviderRoute, "id" | "status">, resending: ReadonlySet<bigint> = new Set()): boolean {
+	return LIVE_STATUSES.has(route.status) && (route.status !== "delivery_failed" || resending.has(route.id));
 }
 
 /** The mails among `routes` that reported any of these members, oldest first. */
-export function mailsCarrying(routes: readonly AbuseProviderRoute[], keys: ReadonlySet<string>): AbuseProviderRoute[] {
+export function mailsCarrying(routes: readonly AbuseProviderRoute[], keys: ReadonlySet<string>, resending: ReadonlySet<bigint> = new Set()): AbuseProviderRoute[] {
 	return routes
-		.filter((route) => reports(route) && reportedMemberKeys(route).some((key) => keys.has(key)))
+		.filter((route) => reports(route, resending) && reportedMemberKeys(route).some((key) => keys.has(key)))
 		.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
 }

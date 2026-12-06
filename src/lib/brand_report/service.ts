@@ -7,12 +7,18 @@ import { draftCampaignMail, ensureCampaignReport, nextRouteKey } from "../campai
 import { CampaignRepository } from "../campaign/repository";
 import { listSiteChecksForTargets } from "../liveness/repository";
 import { buildDossier, type Dossier, type DossierDependencies, type DossierSite } from "../referral/dossier";
-import { mailsCarrying, reportedMembers } from "../referral/routes";
+import { mailsCarrying, reportedMembers, resendingRoutes } from "../referral/routes";
+import { publicCampaignUrl, publicEvidenceUrl } from "../campaign/urls";
+import { reportProductionError } from "../monitoring";
+import { serviceIdentity } from "../network/service_identity";
+import { record } from "../util/values";
+import { urlsIn } from "../abuse/approval/drafted_mail";
 import { DAY_MS } from "../util/date_time";
 import { loadDirectory, type BrandOwner } from "./directory";
 import { brandAttachments, brandReportDraft, brandSupplementDraft, type BrandMailKind } from "./drafts";
 import { campaignBrands, type MatchedBrand, type UnmatchedBrand } from "./match";
 import { brandRegistryKey } from "./routes";
+import { disableBrandAfterBounces } from "./bounces";
 
 /**
  * Brand-owner reports (docs/design/brand-owner-reporting.md): every campaign
@@ -34,6 +40,8 @@ export const SUPPLEMENT_INTERVAL_MS = 7 * DAY_MS;
 /** A campaign whose sites are all older than this, and none still online, is not reported any more. */
 export const ACTIVE_WINDOW_MS = 30 * DAY_MS;
 const DEFAULT_MAILS_PER_DAY = 20;
+/** How long one brand's mail composition may hold its lock. */
+const MAIL_LOCK_MS = 60_000;
 
 /** At most this many mails go to one brand in any 24 hours (`BRAND_MAILS_PER_DAY`, default 20). */
 export function brandMailsPerDay(env: Record<string, string | undefined> = process.env): number {
@@ -54,8 +62,8 @@ export type BrandOutcome =
 	| { brandId: string; kind: "sent"; route: AbuseProviderRoute }
 	| { brandId: string; kind: "up_to_date" }
 	| { brandId: string; kind: "not_by_mail" }
-	/** Waiting for the week since the last mail, or for the daily cap, until `until`. */
-	| { brandId: string; kind: "waiting"; reason: "weekly" | "daily_cap"; until: Date };
+	/** Waiting for the week since the last mail, for the daily cap, or for another composition of the brand's mail to finish (`busy`), until `until`. */
+	| { brandId: string; kind: "waiting"; reason: "weekly" | "daily_cap" | "busy"; until: Date };
 
 export type BrandReportRun = {
 	campaignId?: bigint;
@@ -97,14 +105,34 @@ async function sendToBrand(params: {
 	mailsPerDay: number;
 	force: boolean;
 }): Promise<BrandOutcome> {
+	const brandId = params.brand.owner.id;
+	// One brand's mails are composed one at a time, whichever campaign, job or operator asks: two campaigns that merged
+	// into one, or the operator's button during a job, would otherwise both see the members unreported.
+	const lockKey = `brand-mail:${brandId}`;
+	const owner = `brand-mail:${crypto.randomUUID()}`;
+	if (!await AbuseRepository.tryAcquireLock(lockKey, owner, MAIL_LOCK_MS)) {
+		if (params.force) throw new BrandReportError(`A mail to ${params.brand.owner.name} is being sent right now; try again in a minute.`);
+		return { brandId, kind: "waiting", reason: "busy", until: new Date(params.now.getTime() + MAIL_LOCK_MS) };
+	}
+	try {
+		// Mails that failed for good since the last check (a synchronous SMTP refusal) switch a dead mailbox off before another goes out.
+		if (await disableBrandAfterBounces({ providerRegistryKey: brandRegistryKey(brandId) })) return { brandId, kind: "not_by_mail" };
+		return await composeAndSend(params);
+	} finally {
+		await AbuseRepository.releaseLock(lockKey, owner);
+	}
+}
+
+async function composeAndSend(params: Parameters<typeof sendToBrand>[0]): Promise<BrandOutcome> {
 	const { brand, now } = params;
 	const brandId = brand.owner.id;
 	const registryKey = brandRegistryKey(brandId);
 	const routes = await AbuseRepository.listCampaignRoutesByRegistryKey(registryKey);
+	const resending = await resendingRoutes(routes);
 	const reported = await reportedMembers(registryKey, routes);
 	const newSites = brand.sites.filter((site) => !reported.has(site.key));
 	if (!newSites.length) return { brandId, kind: "up_to_date" };
-	const earlier = mailsCarrying(routes, new Set(brand.sites.map((site) => site.key)));
+	const earlier = mailsCarrying(routes, new Set(brand.sites.map((site) => site.key)), resending);
 	if (!params.force) {
 		const last = earlier.at(-1);
 		if (last && now.getTime() - last.createdAt.getTime() < SUPPLEMENT_INTERVAL_MS) {
@@ -112,7 +140,11 @@ async function sendToBrand(params: {
 		}
 		const today = routes.filter((route) => route.status !== "discarded" && now.getTime() - route.createdAt.getTime() < DAY_MS)
 			.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
-		if (today.length >= params.mailsPerDay) return { brandId, kind: "waiting", reason: "daily_cap", until: new Date(today[0]!.createdAt.getTime() + DAY_MS) };
+		if (today.length >= params.mailsPerDay) {
+			// More mails for one brand than any real campaign wave sends: likely a clustering error, worth a look.
+			void reportProductionError({ source: "worker", category: "brand_report_daily_cap", fingerprintKey: `brand-daily-cap:${brandId}`, error: new Error(`${brand.owner.name} reached its daily cap of ${params.mailsPerDay} brand mails; campaign ${params.campaignId.toString()} waits.`), context: { brandId, campaignId: params.campaignId.toString() } });
+			return { brandId, kind: "waiting", reason: "daily_cap", until: new Date(today[0]!.createdAt.getTime() + DAY_MS) };
+		}
 	}
 	const { reportId, targetId } = await ensureCampaignReport(params.campaignId);
 	const first = earlier[0];
@@ -121,6 +153,7 @@ async function sendToBrand(params: {
 	const draft = first
 		? brandSupplementDraft({ ...context, newSites, firstReportedAt: first.createdAt.toISOString() })
 		: brandReportDraft(context);
+	assertSendable(draft, params.dossier);
 	const ownRoutes = await AbuseRepository.listRoutes(reportId);
 	const route = await draftCampaignMail({
 		reportId,
@@ -137,6 +170,34 @@ async function sendToBrand(params: {
 	});
 	if (!await AbuseRepository.approveDraftedRoute(route.id, approvalDraftOf(route)!, "sent_automatically")) throw new Error(`The brand mail ${route.id.toString()} changed while it was queued.`);
 	return { brandId, kind: "sent", route: (await AbuseRepository.getRoute(route.id))! };
+}
+
+/** The longest body a brand mail may have; the sender refuses anything over 20,000 characters. */
+const MAX_BODY_LENGTH = 19_000;
+
+/** Every URL a brand mail may carry: the campaign's sites and the servers they send to, its indicators' endpoints, and our own pages. */
+function allowedUrls(dossier: Dossier): Set<string> {
+	const indicatorUrls = dossier.indicators.flatMap((indicator) => [indicator.evidence.endpointUrl, indicator.evidence.url, record(indicator.evidence.delivered).url]).filter((value): value is string => typeof value === "string");
+	return new Set([
+		...dossier.sites.flatMap((site) => [site.url, ...site.dataDestinations.map((destination) => destination.url)]),
+		...indicatorUrls,
+		publicCampaignUrl(dossier.campaignId),
+		publicEvidenceUrl(dossier.campaignId),
+		serviceIdentity.url,
+	]);
+}
+
+/**
+ * A mail nobody approves is checked before it is queued: every link in it is
+ * one of the campaign's own (a site, a server it sends to, an indicator's
+ * endpoint) or ours, and it is short enough for the sender. Text from the
+ * phishing pages cannot slip another link in.
+ */
+function assertSendable(draft: { body: string }, dossier: Dossier): void {
+	if (draft.body.length > MAX_BODY_LENGTH) throw new Error(`The brand mail of campaign ${dossier.campaignId} is ${draft.body.length} characters long, over ${MAX_BODY_LENGTH}.`);
+	const allowed = allowedUrls(dossier);
+	const foreign = urlsIn(draft.body).filter((url) => !allowed.has(url));
+	if (foreign.length) throw new Error(`The brand mail of campaign ${dossier.campaignId} links ${foreign.join(", ")}, which the campaign's records do not name.`);
 }
 
 type CampaignBrandState = { campaignId: bigint; dossier: Dossier; matched: MatchedBrand[]; unmatched: UnmatchedBrand[]; summary: string | null | undefined };

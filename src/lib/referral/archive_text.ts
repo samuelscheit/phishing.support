@@ -132,10 +132,23 @@ export function reportLine(report: DossierSite["reports"][number]): string {
 	return `${report.provider}${report.contact ? ` <${report.contact}>` : ""}: ${report.reportedAt ? `reported ${utc(report.reportedAt)}, ` : ""}${state}${report.confirmationId ? `, ticket ${report.confirmationId}` : ""}`;
 }
 
+/** The longest quote of a page a mail repeats. */
+const MAX_QUOTE_LENGTH = 300;
+
+/**
+ * A phishing page's own words as a mail repeats them: attacker text, so
+ * without the links it names (a mail links only what our records name),
+ * without control characters, and short.
+ */
+export function pageQuote(quote: string, maximum = MAX_QUOTE_LENGTH): string {
+	const clean = quote.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\b(?:https?|ftp|javascript|data|file|mailto):\S*/gi, "[link removed]").replace(/\s+/g, " ").trim();
+	return clean.length > maximum ? `${clean.slice(0, maximum - 1)}…` : clean;
+}
+
 /** One site as an English mail lists it: address, when we saw it, the page's own words and its takedown reports. Never the addresses its data goes to, which can carry tokens. */
 export function siteLineEnglish(site: DossierSite, index: number): string {
 	const registered = site.registeredAt ? `, registered ${site.registeredAt.slice(0, 10)}` : "";
-	const quote = site.verdict?.quote ? `\n   page says: "${site.verdict.quote}"` : "";
+	const quote = site.verdict?.quote ? `\n   page says: "${pageQuote(site.verdict.quote)}"` : "";
 	const reports = site.reports.length ? site.reports.map(reportLine).join("; ") : "not reported to a provider yet";
 	return `${index + 1}. ${site.url}\n   first seen ${utc(site.firstSeenAt)}${registered}${quote}\n   takedown reports: ${reports}`;
 }

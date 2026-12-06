@@ -1,6 +1,6 @@
 import { SIGNATURE } from "../abuse/host_move/notice";
 import { publicCampaignUrl, publicEvidenceUrl } from "../campaign/urls";
-import { describeIndicatorEnglish, fieldLabel, indicatorsCsv, reportLine, sitesCsv } from "../referral/archive_text";
+import { describeIndicatorEnglish, fieldLabel, indicatorsCsv, pageQuote, siteLineEnglish, sitesCsv } from "../referral/archive_text";
 import type { Dossier, DossierIndicator, DossierSite } from "../referral/dossier";
 import { utc } from "../referral/format";
 import { plural, record, text } from "../util/values";
@@ -39,12 +39,20 @@ function linkingIndicators(dossier: Dossier, sites: readonly DossierSite[]): Dos
 	return dossier.indicators.filter((indicator) => indicator.links && indicator.sites.some((url) => urls.has(url)));
 }
 
+/** The longest campaign summary a mail repeats. */
+const MAX_SUMMARY_LENGTH = 1_000;
+
+/** Indicators listed in a mail body; the attached indicators.csv has all of them. */
+const MAX_INDICATORS_IN_MAIL = 15;
+
+function indicatorLines(indicators: readonly DossierIndicator[]): string[] {
+	const listed = indicators.slice(0, MAX_INDICATORS_IN_MAIL).map((indicator) => `- ${describeIndicatorEnglish(indicator)}`);
+	const rest = indicators.length - listed.length;
+	return rest > 0 ? [...listed, `- … and ${rest} more in the attached indicators.csv.`] : listed;
+}
+
 function siteLines(sites: readonly DossierSite[]): string[] {
-	const listed = sites.slice(0, MAX_SITES_IN_MAIL).map((site, index) => {
-		const quote = site.verdict?.quote ? `\n   The page says: "${site.verdict.quote}"` : "";
-		const reports = site.reports.length ? site.reports.map(reportLine).join("; ") : "not reported to a provider yet";
-		return `${index + 1}. ${site.url}\n   First seen ${utc(site.firstSeenAt)}${site.registrar ? `, registrar ${site.registrar}` : ""}.${quote}\n   Takedown: ${reports}`;
-	});
+	const listed = sites.slice(0, MAX_SITES_IN_MAIL).map(siteLineEnglish);
 	const rest = sites.length - listed.length;
 	return rest > 0 ? [...listed, `… and ${rest} more in the attached sites.csv.`] : listed;
 }
@@ -57,7 +65,9 @@ function summaryLines(context: BrandDraftContext, sites: readonly DossierSite[])
 		? `We confirmed the site on ${utc(seen[0]!)}.`
 		: `We confirmed the ${sites.length} sites between ${utc(seen[0]!)} and ${utc(seen.at(-1)!)}.`;
 	const asks = fields.length ? ` They ask visitors for: ${fields.map(fieldLabel).join(", ")}.` : "";
-	return [context.summary?.trim() ? `${context.summary.trim()} ${when}${asks}` : `${when}${asks}`];
+	// The summary is a model's, written from the pages' text: cleaned like a page's quote.
+	const summary = context.summary ? pageQuote(context.summary, MAX_SUMMARY_LENGTH) : "";
+	return [summary ? `${summary} ${when}${asks}` : `${when}${asks}`];
 }
 
 /**
@@ -119,7 +129,7 @@ export function brandReportDraft(context: BrandDraftContext): BrandDraft {
 			...summaryLines(context, sites),
 			...othersLine(context),
 			"",
-			...(indicators.length ? ["What ties the sites to one operator", ...indicators.map((indicator) => `- ${describeIndicatorEnglish(indicator)}`), ""] : []),
+			...(indicators.length ? ["What ties the sites to one operator", ...indicatorLines(indicators), ""] : []),
 			...brandOwnedLines(sites),
 			sites.length === 1 ? "The site" : "The sites",
 			...siteLines(sites),
@@ -146,7 +156,7 @@ export function brandSupplementDraft(context: BrandDraftContext & { newSites: re
 			"",
 			...summaryLines(context, sites),
 			"",
-			...(indicators.length ? ["What ties the new sites to the campaign", ...indicators.map((indicator) => `- ${describeIndicatorEnglish(indicator)}`), ""] : []),
+			...(indicators.length ? ["What ties the new sites to the campaign", ...indicatorLines(indicators), ""] : []),
 			...brandOwnedLines(sites),
 			sites.length === 1 ? "The new site" : "The new sites",
 			...siteLines(sites),
@@ -160,11 +170,18 @@ export function brandSupplementDraft(context: BrandDraftContext & { newSites: re
 	};
 }
 
-/** The two tables a brand mail carries: its sites, and the indicators that touch them. */
+/**
+ * The two tables a brand mail carries: its sites, and the indicators that
+ * touch them, each naming only the brand's sites; another brand's sites
+ * never reach it.
+ */
 export function brandAttachments(dossier: Dossier, sites: readonly DossierSite[]): Array<{ name: string; mimeType: string; content: Buffer }> {
 	const urls = new Set(sites.map((site) => site.url));
+	const indicators = dossier.indicators
+		.filter((indicator) => indicator.sites.some((url) => urls.has(url)))
+		.map((indicator) => ({ ...indicator, sites: indicator.sites.filter((url) => urls.has(url)) }));
 	return [
 		{ name: "sites.csv", mimeType: "text/csv", content: Buffer.from(sitesCsv(sites), "utf8") },
-		{ name: "indicators.csv", mimeType: "text/csv", content: Buffer.from(indicatorsCsv(dossier.indicators.filter((indicator) => indicator.sites.some((url) => urls.has(url)))), "utf8") },
+		{ name: "indicators.csv", mimeType: "text/csv", content: Buffer.from(indicatorsCsv(indicators), "utf8") },
 	];
 }

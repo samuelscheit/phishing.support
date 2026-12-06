@@ -96,5 +96,8 @@ export async function deliver(routeId: bigint): Promise<string> {
 		markUnknownExternal: async (params) => { throw new Error(params.error); },
 		send: (params) => sendAbuseEmailRoute({ ...params, transport: { sendMail: async (message) => { raw = message.raw.toString("utf8"); return { messageId: `smtp-${routeId.toString()}` }; } } }),
 	});
+	// The worker completes the job it ran; a queued send job would read as a resend still on its way (`resendingRoutes`).
+	const db = await getDb();
+	db.update(jobs).set({ status: "completed" }).where(and(eq(jobs.routeId, routeId), eq(jobs.jobType, "send_email"), eq(jobs.status, "queued"))).run();
 	return raw;
 }

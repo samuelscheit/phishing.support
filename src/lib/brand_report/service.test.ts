@@ -84,6 +84,9 @@ async function deliver(routeId: bigint): Promise<string> {
 		markUnknownExternal: async (params) => { throw new Error(params.error); },
 		send: (params) => sendAbuseEmailRoute({ ...params, transport: { sendMail: async (message) => { raw = message.raw.toString("utf8"); return { messageId: "smtp-brand" }; } } }),
 	});
+	// The worker completes the job it ran; a queued send job would read as a resend still on its way.
+	const db = await getDb();
+	db.update(jobs).set({ status: "completed" }).where(and(eq(jobs.routeId, routeId), eq(jobs.jobType, "send_email"))).run();
 	return raw;
 }
 
@@ -208,6 +211,38 @@ describe("brand reports", () => {
 		expect(await AbuseRepository.getCampaignReport(campaignId)).toBeUndefined();
 	});
 
+	test("two runs for one brand at once send one mail: the other waits for the brand's lock or finds nothing new", async () => {
+		const campaignId = await confirmedSite(11n, "dhl-paket-zustellung.com", DHL, [kit("a".repeat(64))]);
+		const runs = await Promise.all([sendBrandReports(campaignId, offline), sendBrandReports(campaignId, offline), sendBrandReportNow(campaignId, "dhl", offline).catch((error: Error) => error.message)]);
+		const sent = runs.slice(0, 2).flatMap((run) => (run as Awaited<ReturnType<typeof sendBrandReports>>).outcomes).filter((outcome) => outcome.kind === "sent").length + (typeof runs[2] === "string" ? 0 : 1);
+		expect(sent).toBe(1);
+		const routes = await AbuseRepository.listCampaignRoutesByRegistryKey("brand:dhl");
+		expect(routes).toHaveLength(1);
+	});
+
+	test("a bounced mail whose resend is queued still counts: its sites are not sent again", async () => {
+		const campaignId = await confirmedSite(11n, "dhl-paket-zustellung.com", DHL, [kit("a".repeat(64))]);
+		const route = ((await sendBrandReports(campaignId, offline)).outcomes[0] as { route: { id: bigint; reportId: bigint } }).route;
+		await deliver(route.id);
+		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "delivery_failed" });
+		// A temporary failure queued the resend.
+		await AbuseRepository.enqueueJob({ jobType: "send_email", reportId: route.reportId, routeId: route.id, dedupeKey: `resend:${route.id}` });
+		expect((await sendBrandReports(campaignId, { ...offline, now: inDays(8) })).outcomes).toEqual([{ brandId: "dhl", kind: "up_to_date" }]);
+		// Its resend gave up: the site is sent again.
+		const db = await getDb();
+		db.update(jobs).set({ status: "failed" }).where(eq(jobs.dedupeKey, `resend:${route.id}`)).run();
+		expect((await sendBrandReports(campaignId, { ...offline, now: inDays(8) })).outcomes[0]?.kind).toBe("sent");
+	});
+
+	test("a campaign summary carrying a link is repeated without it", async () => {
+		const campaignId = await confirmedSite(11n, "dhl-paket-zustellung.com", DHL, [kit("a".repeat(64))]);
+		await CampaignRepository.saveDescription(campaignId, { title: "Fake DHL", summary: "Fake DHL pages, see https://evil.example/more for details.", siteCount: 1 });
+		const route = ((await sendBrandReports(campaignId, offline)).outcomes[0] as { route: { resolutionSnapshot: Record<string, unknown> } }).route;
+		const body = (route.resolutionSnapshot.approvalDraft as { body: string }).body;
+		expect(body).toContain("Fake DHL pages, see [link removed] for details.");
+		expect(body).not.toContain("evil.example");
+	});
+
 	test("the startup sweep queues every current campaign once per version, serialised with its own job", async () => {
 		const one = await confirmedSite(11n, "dhl-paket-zustellung.com", DHL, [kit("a".repeat(64))]);
 		const two = await confirmedSite(12n, "dhl-ganz-anders.net", DHL, [kit("b".repeat(64))]);
@@ -315,6 +350,30 @@ describe("answers to brand mails", () => {
 		await bounceOf(nextOutbound, 951);
 		await classifyBounce(next.reportId, next.id);
 		expect((await AbuseRepository.getRoute(next.id))?.status).toBe("delivery_failed");
+		expect((await loadDirectory()).byId("dhl")?.enabled).toBe(false);
+	});
+
+	test("bounces count in the order they settled: mails still queued behind them do not keep a dead mailbox on, and final SMTP refusals count too", async () => {
+		const routeOf = async (id: bigint, host: string, sha: string) => ((await sendBrandReports(await confirmedSite(id, host, DHL, [kit(sha)]), offline)).outcomes[0] as { route: { id: bigint } }).route;
+		const first = await routeOf(11n, "dhl-eins.net", "a".repeat(64));
+		const second = await routeOf(12n, "dhl-zwei.net", "b".repeat(64));
+		await routeOf(13n, "dhl-drei.net", "c".repeat(64));
+		for (const route of [first, second]) {
+			await deliver(route.id);
+			await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "delivery_failed" });
+		}
+		// The third is still queued: it says nothing about the mailbox yet.
+		expect(await disableBrandAfterBounces({ providerRegistryKey: "brand:dhl" })).toBe(true);
+		expect((await loadDirectory()).byId("dhl")?.enabled).toBe(false);
+	});
+
+	test("two final SMTP refusals switch the brand off before the next mail goes out", async () => {
+		const routeOf = async (id: bigint, host: string, sha: string) => ((await sendBrandReports(await confirmedSite(id, host, DHL, [kit(sha)]), offline)).outcomes[0] as { route: { id: bigint } }).route;
+		for (const route of [await routeOf(11n, "dhl-eins.net", "a".repeat(64)), await routeOf(12n, "dhl-zwei.net", "b".repeat(64))]) {
+			await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "verified", to: "failed" });
+		}
+		const third = await confirmedSite(13n, "dhl-drei.net", DHL, [kit("c".repeat(64))]);
+		expect((await sendBrandReports(third, offline)).outcomes).toEqual([{ brandId: "dhl", kind: "not_by_mail" }]);
 		expect((await loadDirectory()).byId("dhl")?.enabled).toBe(false);
 	});
 

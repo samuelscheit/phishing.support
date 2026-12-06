@@ -79,8 +79,8 @@ describe("brand report", () => {
 		expect(draft.body).toContain("Telegram bot 7001 (@dhl_paket_bot)");
 		expect(draft.body).toContain(`Identical kit file (script, 18000 bytes, SHA-256 ${"a".repeat(64)})`);
 		expect(draft.body).not.toContain("b".repeat(64));
-		expect(draft.body).toContain('The page says: "Ihre Sendung wartet. Bitte bestätigen Sie Ihre Daten."');
-		expect(draft.body).toContain("Takedown: Hostinger <abuse@hostinger.com>: reported 2026-12-02 09:00 UTC, confirmed by the provider, ticket T-1");
+		expect(draft.body).toContain('page says: "Ihre Sendung wartet. Bitte bestätigen Sie Ihre Daten."');
+		expect(draft.body).toContain("takedown reports: Hostinger <abuse@hostinger.com>: reported 2026-12-02 09:00 UTC, confirmed by the provider, ticket T-1");
 		expect(draft.body).toContain("Fake DHL parcel pages ask for a customs fee. We confirmed the 3 sites between");
 		expect(draft.body).toContain("They ask visitors for: email address, password.");
 	});
@@ -125,11 +125,32 @@ describe("brand report", () => {
 		expect(sitesCsv!.content.toString("utf8").trim().split("\r\n")).toHaveLength(31);
 	});
 
-	test("attachments carry only the brand's sites and the indicators that touch them", () => {
+	test("attachments carry only the brand's sites and the indicators that touch them, naming only the brand's sites", () => {
 		const [sitesCsv, indicatorsCsv] = brandAttachments(full, dhlSites);
 		expect(sitesCsv!.content.toString("utf8")).not.toContain("paypal-konto.top");
 		expect(indicatorsCsv!.content.toString("utf8")).toContain("telegram-bot:7001");
 		expect(indicatorsCsv!.content.toString("utf8")).not.toContain("b".repeat(64));
+		// The kit file is shared with the PayPal site, which the DHL table never names.
+		expect(indicatorsCsv!.content.toString("utf8")).toContain("a".repeat(64));
+		expect(indicatorsCsv!.content.toString("utf8")).not.toContain("paypal-konto.top");
+	});
+
+	test("a page's quote is repeated without the links, control characters or length an attacker put in it", () => {
+		const hostile = site(7, { verdict: { finding: "phishing", quote: `Click https://evil.example/x?a=1 or javascript:alert(1)\u0000 now ${"x".repeat(500)}`, impersonates: { name: "DHL", officialUrl: "https://www.dhl.de/" }, fields: [] } });
+		const draft = brandReportDraft({ dossier: dossier([hostile]), owner: { name: "DHL Group" }, brandSites: [hostile], caseTag: "PS-4" });
+		expect(draft.body).not.toContain("evil.example");
+		expect(draft.body).not.toContain("javascript:");
+		expect(draft.body).not.toContain("\u0000");
+		expect(draft.body).toContain('page says: "Click [link removed] or [link removed] now xxx');
+		expect(draft.body).not.toContain("x".repeat(300));
+	});
+
+	test("lists at most 15 indicators in the body and points to the CSV for the rest", () => {
+		const one = site(8);
+		const many = Array.from({ length: 18 }, (_, index) => ({ ...kit, value: index.toString(16).padStart(64, "0"), sites: [one.url] }));
+		const draft = brandReportDraft({ dossier: dossier([one], many), owner: { name: "DHL Group" }, brandSites: [one], caseTag: "PS-5" });
+		expect(draft.body.match(/Identical kit file/g)).toHaveLength(15);
+		expect(draft.body).toContain("- … and 3 more in the attached indicators.csv.");
 	});
 });
 

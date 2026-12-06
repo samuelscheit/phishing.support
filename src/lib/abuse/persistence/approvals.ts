@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull } from "drizzle-orm";
 
 import { getDb } from "../../db";
 import { generateId } from "../../db/ids";
@@ -112,6 +112,16 @@ export async function listCampaignRoutesByRegistryKey(registryKey: string): Prom
 		.orderBy(asc(abuseProviderRoutes.createdAt))
 		.all()
 		.map((row) => row.route);
+}
+
+/** Of these routes, those with a `send_email` job still queued or running: a resend after a temporary failure is on its way. */
+export async function listRoutesWithPendingSend(routeIds: readonly bigint[]): Promise<Set<bigint>> {
+	if (!routeIds.length) return new Set();
+	const db = await getDb();
+	return new Set(db.select({ routeId: jobs.routeId }).from(jobs)
+		.where(and(eq(jobs.jobType, "send_email"), inArray(jobs.status, ["queued", "running"]), inArray(jobs.routeId, [...routeIds])))
+		.all()
+		.flatMap((row) => (row.routeId === null ? [] : [row.routeId])));
 }
 
 /** The referral report of a campaign, if one was opened. */

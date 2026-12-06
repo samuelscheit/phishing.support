@@ -89,6 +89,12 @@ describe("campaignBrands", () => {
 		expect(unmatched.map((brand) => [brand.domain, brand.name, brand.sites.map((one) => one.host)])).toEqual([["volksbank-musterstadt.de", "Volksbank Musterstadt", ["vb-sicher.top", "vb-sicher2.top"]]]);
 	});
 
+	test("an official URL with an international domain matches in ASCII, as the directory keeps it", () => {
+		const buecher = owner("buecher");
+		const idn: Pick<Directory, "lookup" | "isDisabled"> = { lookup: (domain) => (domain === "xn--bcher-kva.de" ? { owner: buecher, via: "domain" } : undefined), isDisabled: () => false };
+		expect(campaignBrands({ sites: [site("buecher-login.top", { name: "Bücher", officialUrl: "https://www.bücher.de/" })] }, idn).matched.map((brand) => brand.owner.id)).toEqual(["buecher"]);
+	});
+
 	test("a campaign imitating several brands gives each its own sites, the brand with most sites first", () => {
 		const google = owner("google");
 		const multi: Pick<Directory, "lookup" | "isDisabled"> = {

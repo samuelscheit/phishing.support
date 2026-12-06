@@ -412,6 +412,30 @@ Where the code differs from the plan above, or adds to it:
   - each campaign page lists its own, with site counts and discovery state;
   - the directory page lists every discovery that found nothing or was rejected, with the reasons and "Search again", but without site counts across campaigns.
 - **Public page:** a "Brand owner" row per brand on the reports tab (state only), and one sentence in "What did you type in?" telling visitors that the brand was told.
+- **Hardening after the adversarial review:**
+  - **Sending:**
+    - one lock per brand (`brand-mail:<id>`): a job, a merged campaign's job and the operator's button never compose two mails for the same members;
+    - a bounced mail whose resend is queued still counts as reported;
+    - before a mail is queued, every link in its body must be one of the campaign's own (site, data destination, indicator endpoint) or ours, and the body stays under 19,000 characters;
+    - page quotes and the model-written summary lose their links and control characters, and quotes are cut to 300 characters;
+    - at most 15 indicators in the body;
+    - `indicators.csv` names only the brand's own sites;
+    - reaching the daily cap reports an incident.
+  - **Bounces:** only mails whose delivery is settled count, in the order they settled; a final SMTP refusal (`failed`) counts as a bounce; the check also runs before each mail is composed.
+  - **Discovery:**
+    - the brand's own domains are its official domain and where that domain's root redirects; the official URL's path from the phishing page is never followed, so an open redirect cannot make another domain the brand's;
+    - the quote must name the address as a whole (not `anti-phishing@…` for `phishing@…`, and not a footer address next to an unrelated warning);
+    - source and landing page must be https;
+    - a security.txt counts only by its landed path, and only if no line turns phishing reports away;
+    - the model gets only the domain and the cut name, with an untrusted-input instruction;
+    - an entry that is switched off is never joined;
+    - discovery writes only verified email or form channels on the brand's domains.
+  - **Directory:**
+    - a group pattern is matched as `^(?:…)$`, so a top-level `|` cannot escape the anchors;
+    - patterns matching unrelated probe domains, and nested quantifiers, are refused;
+    - domains are stored in ASCII (Punycode), and verdict domains are compared in ASCII too;
+    - "Add brand" refuses an existing id, and editing a form entry keeps its `maxUrls`.
+  - **Public view:** only mails the mail server settled are shown; queued ones are not yet news.
 
 ## Further decisions
 

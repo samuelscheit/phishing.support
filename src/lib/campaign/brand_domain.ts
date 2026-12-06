@@ -9,8 +9,23 @@ import { registrableDomain } from "../abuse/security/security";
 export function campaignOwnDomains(dossier: Pick<Dossier, "sites">): Set<string> {
 	return new Set(dossier.sites.flatMap((site) => [site.host, ...(site.dataDestinations ?? []).filter((destination) => !destination.brandOwned).map((destination) => destination.url)])
 		.filter((value): value is string => Boolean(value))
-		.map((value) => registrableDomain(value))
+		.map(asciiRegistrableDomain)
 		.filter((domain): domain is string => Boolean(domain)));
+}
+
+/**
+ * The registrable domain of a URL or host, in ASCII (Punycode) as a URL's
+ * hostname reads it, so `bücher.de` from a verdict and `xn--bcher-kva.de`
+ * from a fetched page are one domain.
+ */
+export function asciiRegistrableDomain(value: string): string | undefined {
+	let host = value;
+	try {
+		host = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}/`).hostname;
+	} catch {
+		// Not a URL or host: left to registrableDomain to refuse.
+	}
+	return registrableDomain(host);
 }
 
 /**
@@ -21,6 +36,6 @@ export function campaignOwnDomains(dossier: Pick<Dossier, "sites">): Set<string>
  */
 export function officialBrandDomain(site: Pick<DossierSite, "verdict">, own: ReadonlySet<string>): string | undefined {
 	const officialUrl = site.verdict?.impersonates?.officialUrl;
-	const domain = officialUrl ? registrableDomain(officialUrl) : undefined;
+	const domain = officialUrl ? asciiRegistrableDomain(officialUrl) : undefined;
 	return domain && !own.has(domain) ? domain : undefined;
 }

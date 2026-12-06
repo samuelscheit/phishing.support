@@ -4,7 +4,7 @@ import type { AbuseProviderRoute } from "../abuse/schema";
 import { ensureCampaignReport } from "../campaign/mail";
 import { CampaignRepository } from "../campaign/repository";
 import { buildDossier, type Dossier } from "../referral/dossier";
-import { LIVE_STATUSES, reportedMemberKeys, reportedMembers } from "../referral/routes";
+import { mailsCarrying, reportedMemberKeys, reportedMembers, resendingRoutes } from "../referral/routes";
 import { loadDirectory } from "./directory";
 import { listDiscoveries } from "./discovery";
 import { campaignBrands } from "./match";
@@ -43,11 +43,9 @@ function filedMembers(events: ReadonlyArray<{ eventType: string; data: Record<st
 		.flatMap((event) => (Array.isArray(event.data.memberKeys) ? event.data.memberKeys.filter((key): key is string => typeof key === "string") : [])));
 }
 
-function lastMailOf(routes: readonly AbuseProviderRoute[], keys: ReadonlySet<string>): AbuseProviderRoute | undefined {
-	return routes
-		.filter((route) => LIVE_STATUSES.has(route.status) && reportedMemberKeys(route).some((key) => keys.has(key)))
-		.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
-		.at(-1);
+/** The latest mail that counts for the campaign's members, by the rule sending uses (`mailsCarrying`): a bounced one does not. */
+async function lastMailOf(routes: readonly AbuseProviderRoute[], keys: ReadonlySet<string>): Promise<AbuseProviderRoute | undefined> {
+	return mailsCarrying(routes, keys, await resendingRoutes(routes)).at(-1);
 }
 
 /** The brand cards of a campaign: each matched brand with its mails, and the brands without a channel. */
@@ -69,7 +67,7 @@ export async function campaignBrandsView(dossier: Dossier): Promise<CampaignBran
 		const routes = await AbuseRepository.listCampaignRoutesByRegistryKey(brandRegistryKey(owner.id));
 		const reported = await reportedMembers(brandRegistryKey(owner.id), routes);
 		const unreportedCount = sites.filter((site) => !reported.has(site.key)).length;
-		const last = lastMailOf(routes, keys);
+		const last = await lastMailOf(routes, keys);
 		const due = last && unreportedCount > 0 ? new Date(last.createdAt.getTime() + SUPPLEMENT_INTERVAL_MS) : undefined;
 		brands.push({
 			...base,
@@ -108,6 +106,10 @@ export type PublicBrandReport = {
 };
 
 const ANSWERED = new Set(["acknowledged", "provider_rejected"]);
+/** The mail server took the mail. */
+const DELIVERED = new Set(["submitted", "awaiting_provider_reply", ...ANSWERED]);
+/** The mail never arrived. */
+const FAILED = new Set(["delivery_failed", "failed"]);
 
 /**
  * The brand owners a campaign's sites were reported to, by mail or the
@@ -126,17 +128,18 @@ export async function publicBrandReports(dossier: Pick<Dossier, "campaignId" | "
 			if (covered.length) views.push({ name: owner.name, firstSentAt: filed[0]!.createdAt.toISOString(), lastSentAt: filed.at(-1)!.createdAt.toISOString(), siteCount: covered.length, state: "sent" });
 			continue;
 		}
+		// Only what the mail server settled: a mail still queued or sending is not news for visitors yet.
 		const routes = (await AbuseRepository.listCampaignRoutesByRegistryKey(brandRegistryKey(owner.id)))
-			.filter((route) => LIVE_STATUSES.has(route.status) && route.status !== "awaiting_approval" && reportedMemberKeys(route).some((key) => keys.has(key)))
+			.filter((route) => (DELIVERED.has(route.status) || FAILED.has(route.status)) && reportedMemberKeys(route).some((key) => keys.has(key)))
 			.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
 		if (!routes.length) continue;
-		const delivered = routes.filter((route) => route.status !== "delivery_failed");
-		const siteCount = new Set(delivered.flatMap(reportedMemberKeys).filter((key) => keys.has(key))).size;
+		const delivered = routes.filter((route) => DELIVERED.has(route.status));
+		const counted = delivered.length ? delivered : routes;
 		views.push({
 			name: owner.name,
 			firstSentAt: routes[0]!.createdAt.toISOString(),
 			lastSentAt: routes.at(-1)!.createdAt.toISOString(),
-			siteCount,
+			siteCount: new Set(counted.flatMap(reportedMemberKeys).filter((key) => keys.has(key))).size,
 			state: !delivered.length ? "not_delivered" : delivered.some((route) => ANSWERED.has(route.status)) ? "answered" : "sent",
 		});
 	}

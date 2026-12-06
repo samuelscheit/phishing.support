@@ -37,9 +37,9 @@ export type BrandDirectoryView = {
 const DISCOVERY_STATUS: Record<string, string> = { none: "names no channel", rejected: "candidates failed verification", failed: "search failed" };
 
 /** The form's fields, as text. */
-type Draft = { id: string; name: string; domains: string; domainPattern: string; channelKind: BrandChannel["kind"]; channelValue: string; confidence: string; source: string; quote: string; transferBasis: string };
+type Draft = { id: string; name: string; domains: string; domainPattern: string; channelKind: BrandChannel["kind"]; channelValue: string; maxUrls: string; confidence: string; source: string; quote: string; transferBasis: string };
 
-const EMPTY: Draft = { id: "", name: "", domains: "", domainPattern: "", channelKind: "email", channelValue: "", confidence: "verified", source: "", quote: "", transferBasis: "" };
+const EMPTY: Draft = { id: "", name: "", domains: "", domainPattern: "", channelKind: "email", channelValue: "", maxUrls: "", confidence: "verified", source: "", quote: "", transferBasis: "" };
 
 function draftOf(owner: OwnerView): Draft {
 	return {
@@ -49,6 +49,7 @@ function draftOf(owner: OwnerView): Draft {
 		domainPattern: owner.domainPattern ?? "",
 		channelKind: owner.channel.kind,
 		channelValue: owner.channel.kind === "email" ? owner.channel.address : owner.channel.kind === "form" ? owner.channel.url : owner.channel.advice,
+		maxUrls: owner.channel.kind === "form" && owner.channel.maxUrls ? String(owner.channel.maxUrls) : "",
 		confidence: owner.confidence,
 		source: owner.source,
 		quote: owner.quote,
@@ -63,7 +64,9 @@ function entryOf(draft: Draft, enabled: boolean) {
 		name: draft.name,
 		domains: draft.domains.split(/[\s,]+/).filter(Boolean),
 		domainPattern: draft.domainPattern.trim() || null,
-		channel: draft.channelKind === "email" ? { kind: "email", address: value } : draft.channelKind === "form" ? { kind: "form", url: value } : { kind: "none", advice: value },
+		channel: draft.channelKind === "email"
+			? { kind: "email", address: value }
+			: draft.channelKind === "form" ? { kind: "form", url: value, ...(Number(draft.maxUrls) > 0 ? { maxUrls: Number(draft.maxUrls) } : {}) } : { kind: "none", advice: value },
 		confidence: draft.confidence,
 		source: draft.source.trim(),
 		quote: draft.quote,
@@ -94,7 +97,7 @@ function EntryForm({ initial, enabled, onDone }: { initial: Draft; enabled: bool
 			className="grid gap-3 rounded-lg border bg-background p-4 md:grid-cols-2"
 			onSubmit={async (event) => {
 				event.preventDefault();
-				if (await run("/api/operator/brands", { entry: entryOf(draft, enabled), reason: editing ? "edited by the operator" : "added by the operator" })) onDone();
+				if (await run("/api/operator/brands", { entry: entryOf(draft, enabled), create: !editing, reason: editing ? "edited by the operator" : "added by the operator" })) onDone();
 			}}
 		>
 			<Field label="Id (slug)"><Input value={draft.id} onChange={set("id")} disabled={editing} placeholder="kleine-bank" required /></Field>
@@ -109,6 +112,7 @@ function EntryForm({ initial, enabled, onDone }: { initial: Draft; enabled: bool
 				</select>
 			</Field>
 			<Field label={draft.channelKind === "email" ? "Address" : draft.channelKind === "form" ? "Form URL" : "What to do instead"}><Input value={draft.channelValue} onChange={set("channelValue")} required /></Field>
+			{draft.channelKind === "form" && <Field label="URLs the form takes at once (optional)"><Input type="number" min={1} value={draft.maxUrls} onChange={set("maxUrls")} /></Field>}
 			<Field label="Confidence">
 				<select value={draft.confidence} onChange={set("confidence")} className="h-9 w-full rounded-md border bg-background px-2 text-sm">
 					<option value="verified">verified on the brand's own page</option>

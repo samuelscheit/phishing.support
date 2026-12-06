@@ -90,15 +90,18 @@ describe("the public campaign page's brand owners", () => {
 		expect((await getPublicCampaign(campaignId))!.brandReports).toEqual([]);
 
 		const run = await sendBrandReports(campaignId, offline);
-		const paypal = run.outcomes.find((outcome) => outcome.brandId === "paypal") as { route: { id: bigint } };
-		await AbuseRepository.transitionRouteStatus({ routeId: paypal.route.id, from: "verified", to: "delivery_failed" });
+		// Queued mails are not news for visitors yet.
+		expect((await getPublicCampaign(campaignId))!.brandReports).toEqual([]);
+		const routeOf = (brandId: string) => (run.outcomes.find((outcome) => outcome.brandId === brandId) as { route: { id: bigint } }).route.id;
+		await AbuseRepository.transitionRouteStatus({ routeId: routeOf("paypal"), from: "verified", to: "delivery_failed" });
+		await AbuseRepository.transitionRouteStatus({ routeId: routeOf("dhl"), from: "verified", to: "awaiting_provider_reply" });
 		await markBrandFormFiled(campaignId, "microsoft");
 
 		const view = (await getPublicCampaign(campaignId))!;
 		expect(view.brandReports.map(({ name, siteCount, state }) => ({ name, siteCount, state })).sort((a, b) => a.name.localeCompare(b.name))).toEqual([
 			{ name: "DHL Group", siteCount: 1, state: "sent" },
 			{ name: "Microsoft", siteCount: 1, state: "sent" },
-			{ name: "PayPal", siteCount: 0, state: "not_delivered" },
+			{ name: "PayPal", siteCount: 1, state: "not_delivered" },
 		]);
 		expect(JSON.stringify(view.brandReports)).not.toContain("anti-phishing team");
 		expect(JSON.stringify(view)).not.toContain("phishing@dhl.com");

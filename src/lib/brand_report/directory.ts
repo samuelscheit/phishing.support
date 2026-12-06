@@ -32,7 +32,16 @@ export class BrandDirectoryError extends OperatorActionError {
 	}
 }
 
-const domainSchema = z.string().trim().toLowerCase().refine((domain) => registrableDomain(domain) === domain, "must be a registrable domain such as dhl.com");
+/** A domain as the directory keeps it: ASCII (Punycode), lower case, as a URL's hostname reads it. */
+export function asciiDomain(domain: string): string {
+	try {
+		return new URL(`https://${domain.trim()}/`).hostname;
+	} catch {
+		return domain.trim().toLowerCase();
+	}
+}
+
+const domainSchema = z.string().transform(asciiDomain).refine((domain) => registrableDomain(domain) === domain, "must be a registrable domain such as dhl.com");
 
 export const brandOwnerInput = z.object({
 	id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/, "a short slug such as dhl or sparkassen"),
@@ -57,13 +66,30 @@ export type BrandOwnerInput = z.input<typeof brandOwnerInput>;
 export type BrandOwner = BrandOwnerRow & { domains: string[] };
 
 /** A brand pattern is anchored at both ends, so it never matches inside an unrelated domain. */
+/**
+ * A group pattern as it is matched: the whole of it anchored, so a top-level
+ * alternation (`^a|b$`) cannot match inside an unrelated domain.
+ */
+function patternRegExp(pattern: string): RegExp {
+	return new RegExp(`^(?:${pattern.slice(1, -1)})$`);
+}
+
+/** Domains no brand group may cover: a pattern matching one is far too broad. */
+const UNRELATED_DOMAINS = ["example.com", "unrelated-brand.de", "unrelated-brand.com", "a.de", "evil.co.uk"];
+
 function compilePattern(pattern: string): RegExp {
 	if (!pattern.startsWith("^") || !pattern.endsWith("$")) throw new BrandDirectoryError("A domain pattern must start with ^ and end with $.");
+	// Nested quantifiers backtrack exponentially on a hostile domain.
+	if (/\([^)]*[+*][^)]*\)[+*{]/.test(pattern)) throw new BrandDirectoryError("A domain pattern may not nest quantifiers.");
+	let compiled: RegExp;
 	try {
-		return new RegExp(pattern);
+		compiled = patternRegExp(pattern);
 	} catch (error) {
 		throw new BrandDirectoryError(`The domain pattern does not compile: ${error instanceof Error ? error.message : String(error)}`);
 	}
+	const broad = UNRELATED_DOMAINS.find((domain) => compiled.test(domain));
+	if (broad) throw new BrandDirectoryError(`The domain pattern is too broad: it matches ${broad}.`);
+	return compiled;
 }
 
 const domainOf = (address: string) => address.slice(address.lastIndexOf("@") + 1);
@@ -117,6 +143,8 @@ export async function saveBrandOwner(input: BrandOwnerInput, actor: BrandActor, 
 		const writesChannel = !existing || JSON.stringify(existing.channel) !== JSON.stringify(entry.channel) || existing.source !== entry.source || (existing.domainPattern ?? null) !== (entry.domainPattern ?? null);
 		if (actor === "discovery" && writesChannel) {
 			if (entry.domainPattern) throw new BrandDirectoryError("Discovery never writes a domain pattern.");
+			if (entry.channel.kind === "none" || entry.confidence !== "verified") throw new BrandDirectoryError("Discovery writes only a channel it verified.");
+			if (entry.channel.kind === "form" && !domains.includes(urlDomain(entry.channel.url) ?? "")) throw new BrandDirectoryError(`The form ${entry.channel.url} is not on the brand's own domains.`);
 			if (entry.channel.kind === "email" && !domains.includes(registrableDomain(domainOf(entry.channel.address)) ?? "")) throw new BrandDirectoryError(`${entry.channel.address} is not on the brand's own domains.`);
 			if (!domains.includes(urlDomain(entry.source) ?? "")) throw new BrandDirectoryError(`The source ${entry.source} is not on the brand's own domains.`);
 		}
@@ -187,7 +215,7 @@ export async function loadDirectory(): Promise<Directory> {
 	const domains = db.select().from(brandOwnerDomains).all();
 	const owners = rows.map((row) => ({ ...row, domains: domains.filter((domain) => domain.ownerId === row.id).map((domain) => domain.domain).sort() }));
 	const byDomain = new Map(domains.map((row) => [row.domain, owners.find((owner) => owner.id === row.ownerId)!]));
-	const patterns = owners.filter((owner) => owner.enabled && owner.domainPattern).map((owner) => ({ owner, pattern: new RegExp(owner.domainPattern!) }));
+	const patterns = owners.filter((owner) => owner.enabled && owner.domainPattern).map((owner) => ({ owner, pattern: patternRegExp(owner.domainPattern!) }));
 	return {
 		owners,
 		byId: (id) => owners.find((owner) => owner.id === id),

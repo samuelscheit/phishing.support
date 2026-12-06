@@ -61,10 +61,15 @@ describe("brand channel discovery", () => {
 	test("rejects, writes nothing for, and searches again in 30 days: a quote not on the page, an address not on it, a foreign mailbox, a page off the brand's site, a page redirecting off it, and a quote about something else", async () => {
 		const cases: Array<[DiscoveryCandidate, string, Record<string, string | { redirect: string }>?]> = [
 			[{ ...good, quote: "Bitte schreiben Sie an phishing@kleine-bank.de, wir antworten sofort." }, "the quote is not on"],
-			[{ ...good, value: "phish@kleine-bank.de" }, "phish@kleine-bank.de is not on https://www.kleine-bank.de/sicherheit/phishing"],
+			[{ ...good, value: "phish@kleine-bank.de" }, "the quote does not name phish@kleine-bank.de"],
 			[{ ...good, value: "phishing@verbraucherzentrale.nrw" }, "is not on the brand's own domain"],
 			[{ ...good, sourceUrl: "https://ratgeber-blog.de/kleine-bank" }, "is not on the brand's own site"],
-			[{ ...good, sourceUrl: "https://www.kleine-bank.de/weiter" }, "redirects off the brand's site", { "https://www.kleine-bank.de/weiter": { redirect: "https://ratgeber-blog.de/x" }, "https://ratgeber-blog.de/x": `<p>${QUOTE}</p>` }],
+			[{ ...good, sourceUrl: "https://www.kleine-bank.de/weiter" }, "redirects off the brand's https site", { "https://www.kleine-bank.de/weiter": { redirect: "https://ratgeber-blog.de/x" }, "https://ratgeber-blog.de/x": `<p>${QUOTE}</p>` }],
+			[{ ...good, sourceUrl: "http://www.kleine-bank.de/sicherheit/phishing" }, "is not an https page"],
+			// The page warns of phishing in one place and names another mailbox elsewhere: the quote must name the address.
+			[{ ...good, value: "presse@kleine-bank.de" }, "the quote does not name presse@kleine-bank.de", { [SECURITY_PAGE]: `<p>${QUOTE}</p><footer>Presse: presse@kleine-bank.de</footer>` }],
+			// A longer address containing the proposed one is not it.
+			[{ ...good, quote: "Melden Sie Phishing an anti-phishing@kleine-bank.de.", value: "phishing@kleine-bank.de" }, "the quote does not name phishing@kleine-bank.de", { [SECURITY_PAGE]: "<p>Melden Sie Phishing an anti-phishing@kleine-bank.de.</p>" }],
 			[{ ...good, quote: "Kontakt: phishing@kleine-bank.de" }, "does not speak of phishing", { [SECURITY_PAGE]: "<p>Kontakt: phishing@kleine-bank.de</p>" }],
 		];
 		for (const [candidate, reason, pages] of cases) {
@@ -105,7 +110,7 @@ describe("brand channel discovery", () => {
 		const nord = { domain: "regiobank-nord.de", name: "Regiobank Nord", officialUrl: "https://www.regiobank-nord.de/" };
 		const discovery = await discoverBrandChannel(nord, deps({
 			findCandidates: proposes({ channel: "email", value: "phishing@regiobank.de", sourceUrl: "https://www.regiobank.de/phishing", quote: "Melden Sie Phishing an phishing@regiobank.de." }),
-			fetchPage: web({ [nord.officialUrl]: { redirect: "https://www.regiobank.de/nord" }, "https://www.regiobank.de/nord": "<p>Nord</p>", "https://www.regiobank.de/phishing": "<p>Melden Sie Phishing an phishing@regiobank.de.</p>" }),
+			fetchPage: web({ "https://regiobank-nord.de/": { redirect: "https://www.regiobank.de/nord" }, "https://www.regiobank.de/nord": "<p>Nord</p>", "https://www.regiobank.de/phishing": "<p>Melden Sie Phishing an phishing@regiobank.de.</p>" }),
 		}));
 		expect(discovery).toMatchObject({ status: "found", ownerId: "regiobank" });
 		const directory = await loadDirectory();
@@ -120,6 +125,40 @@ describe("brand channel discovery", () => {
 		expect(discovery?.status).toBe("rejected");
 		expect(discovery?.rejection).toContain("An entry kleine-bank-de exists already for other-bank.de");
 		expect((await loadDirectory()).byId("kleine-bank-de")).toMatchObject({ name: "Other", domains: ["other-bank.de"] });
+	});
+
+	test("an open redirect in the official URL the phishing page named never makes the attacker's domain the brand's", async () => {
+		const brand = { domain: "legit-bank.de", name: "Legit Bank", officialUrl: "https://legit-bank.de/out?url=https://attacker.example/" };
+		const discovery = await discoverBrandChannel(brand, deps({
+			findCandidates: proposes({ channel: "email", value: "collect@attacker.example", sourceUrl: "https://attacker.example/phishing", quote: "Report phishing to collect@attacker.example." }),
+			fetchPage: web({
+				"https://legit-bank.de/": "<p>Legit Bank</p>",
+				[brand.officialUrl]: { redirect: "https://attacker.example/" },
+				"https://attacker.example/": "<p>x</p>",
+				"https://attacker.example/phishing": "<p>Report phishing to collect@attacker.example.</p>",
+			}),
+		}));
+		expect(discovery?.status).toBe("rejected");
+		expect(discovery?.rejection).toContain("is not on the brand's own site");
+		expect((await loadDirectory()).lookup("legit-bank.de")).toBeUndefined();
+	});
+
+	test("a security.txt that turns phishing reports away does not count", async () => {
+		const securityTxt = "https://kleine-bank.de/.well-known/security.txt";
+		const discovery = await discoverBrandChannel(BRAND, deps({ findCandidates: proposes(), fetchPage: bankWeb({ [securityTxt]: "# Do not send phishing or abuse reports here.\nContact: mailto:security@kleine-bank.de\n" }) }));
+		expect(discovery?.status).toBe("none");
+	});
+
+	test("a new domain naming the channel of a switched-off entry does not revive it", async () => {
+		await saveBrandOwner({ id: "regiobank", name: "Regiobank", domains: ["regiobank.de"], channel: { kind: "email", address: "phishing@regiobank.de" }, confidence: "verified", source: "https://www.regiobank.de/phishing", quote: "Melden Sie Phishing an phishing@regiobank.de.", checkedAt: NOW, enabled: false }, "operator", "dead mailbox");
+		const nord = { domain: "regiobank-nord.de", name: "Regiobank Nord", officialUrl: "https://www.regiobank-nord.de/" };
+		const discovery = await discoverBrandChannel(nord, deps({
+			findCandidates: proposes({ channel: "email", value: "phishing@regiobank.de", sourceUrl: "https://www.regiobank.de/phishing", quote: "Melden Sie Phishing an phishing@regiobank.de." }),
+			fetchPage: web({ "https://regiobank-nord.de/": { redirect: "https://www.regiobank.de/nord" }, "https://www.regiobank.de/nord": "<p>Nord</p>", "https://www.regiobank.de/phishing": "<p>Melden Sie Phishing an phishing@regiobank.de.</p>" }),
+		}));
+		expect(discovery?.status).toBe("rejected");
+		expect(discovery?.rejection).toContain("switched off");
+		expect((await loadDirectory()).byId("regiobank")).toMatchObject({ enabled: false, domains: ["regiobank.de"] });
 	});
 
 	test("two searches of one brand at once write one entry", async () => {

@@ -99,6 +99,24 @@ describe("saveBrandOwner", () => {
 		expect(operator.channel).toEqual({ kind: "email", address: "warnung@sparkasse-gruppe.de" });
 	});
 
+	test("a group pattern is anchored as a whole, and one that is too broad or backtracks is refused", async () => {
+		// Without its parentheses this would be `(^sparkasse-…\.de)|(ksk-…\.de$)` and match inside other domains.
+		await saveBrandOwner(entry({ domainPattern: "^sparkasse-[a-z0-9-]+\\.example|ksk-[a-z0-9-]+\\.example$" }), "operator", "x");
+		const directory = await loadDirectory();
+		expect(directory.lookup("sparkasse-nord.example")?.owner.id).toBe("example-bank");
+		expect(directory.lookup("ksk-sued.example")?.owner.id).toBe("example-bank");
+		expect(directory.lookup("sparkasse-nord.example.evil.com")).toBeUndefined();
+		expect(directory.lookup("other-ksk-sued.example")).toBeUndefined();
+		await expect(saveBrandOwner(entry({ id: "broad", domains: ["broad.de"], domainPattern: "^.*$" }), "operator", "x")).rejects.toThrow("too broad: it matches example.com");
+		await expect(saveBrandOwner(entry({ id: "redos", domains: ["redos.de"], domainPattern: "^(a+)+\\.de$" }), "operator", "x")).rejects.toThrow("nest quantifiers");
+	});
+
+	test("an international domain is kept in ASCII, the form a fetched page's hostname has", async () => {
+		const saved = await saveBrandOwner(entry({ id: "buecher", domains: ["Bücher.de"], channel: { kind: "email", address: "phishing@xn--bcher-kva.de" }, source: "https://www.xn--bcher-kva.de/phishing" }), "operator", "x");
+		expect(saved.domains).toEqual(["xn--bcher-kva.de"]);
+		expect((await loadDirectory()).lookup("xn--bcher-kva.de")?.owner.id).toBe("buecher");
+	});
+
 	test("a disabled entry matches nothing and hides its domain from its group's pattern", async () => {
 		await saveBrandOwner(entry({ id: "vb-example", domains: ["volksbank-example.de"] }), "operator", "member bank");
 		expect((await loadDirectory()).lookup("volksbank-example.de")?.owner.id).toBe("vb-example");
