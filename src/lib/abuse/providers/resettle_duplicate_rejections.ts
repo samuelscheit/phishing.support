@@ -5,6 +5,9 @@ import { cloudflareProvider } from "./cloudflare";
 import { cloudflareApiConfig, cloudflareDuplicateOfRejection } from "./cloudflare/api";
 import { storedCloudflareSubmissionPayload } from "./cloudflare/submission";
 import { duplicateReceipt } from "./duplicate_reports";
+import { gnameProvider } from "./gname";
+import { storedGnameTarget } from "./gname/payload";
+import { gnameDuplicateOfRejection } from "./gname/submission";
 import { netcraftProvider } from "./netcraft";
 import { storedNetcraftSubmissionPayload } from "./netcraft/payload";
 import { netcraftDuplicateOfRejection } from "./netcraft/submission";
@@ -54,6 +57,13 @@ export async function resettleDuplicateRejections(
 			duplicateOf: (reason, payload) => {
 				const stored = storedNetcraftSubmissionPayload(payload);
 				return stored && netcraftDuplicateOfRejection(reason, stored);
+			},
+		},
+		[gnameProvider.definition.key]: {
+			provider: gnameProvider,
+			duplicateOf: (reason, payload) => {
+				const target = storedGnameTarget(payload);
+				return target && gnameDuplicateOfRejection(reason, target);
 			},
 		},
 	};

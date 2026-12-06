@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { useTemporaryDatabase } from "../../../db/test_helpers";
 
 import type { AbuseArtifact } from "../../schema";
-import { ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionNotSentError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { selectProviderEvidenceImageArtifact } from "../kit/evidence";
 import { mailedCodeFrom } from "../kit/mailed_code";
 import { ERANET_PROVIDER } from "./definition";
@@ -9,6 +10,9 @@ import { buildEranetSubmissionPayload, ERANET_EVIDENCE_CONTRACT, eranetSubTypes,
 import { prepareEranetExternalSubmission as rawPrepareEranetExternalSubmission, eranetDraft, submitEranetSubmission, type EranetDependencies, type EranetSession } from "./submission";
 import { sha256Hex } from "../../../util/hash";
 import { verifiedPrepare } from "../kit/testing";
+
+// Code mailbox leases and claimed code mails live in `abuse_locks`.
+useTemporaryDatabase();
 
 const prepareEranetExternalSubmission = verifiedPrepare(eranetDraft, rawPrepareEranetExternalSubmission);
 
@@ -105,9 +109,13 @@ describe("Eranet abuse form", () => {
 	test("a named Eranet error is a known rejection, and a code that never arrives stops before the marker", async () => {
 		const prepared = await eranetDraft.prepare({ routeId: 5n, payload: {} }, { loadRouteContext: routeContext() });
 		const payload = (prepared as { payload: Record<string, unknown> }).payload;
-		const rejecting = eranetApi({ CreateComplaint: () => ({ error: "VerifyCode.NotFound.Code" }) });
+		const rejecting = eranetApi({ CreateComplaint: () => ({ error: "InvaildAbuseDomain.PhoneEmpty" }) });
 		await expect(submitEranetSubmission({ routeId: 5n, payload }, { state: { session: rejecting.session, code: "123456", screenshots: [] } }))
-			.rejects.toBeInstanceOf(ProviderSubmissionRejectedError);
+			.rejects.toThrow(new ProviderSubmissionRejectedError("Eranet rejected the report: InvaildAbuseDomain.PhoneEmpty"));
+		// Its refusal of the code (production 2026-11-02) filed nothing: the run retries with a fresh one.
+		const refusedCode = eranetApi({ CreateComplaint: () => ({ error: "VerifyCode.NotFound.Code" }) });
+		await expect(submitEranetSubmission({ routeId: 5n, payload }, { state: { session: refusedCode.session, code: "123456", screenshots: [] } }))
+			.rejects.toThrow(new ProviderSubmissionNotSentError("Eranet refused its mailed code, so it filed nothing: VerifyCode.NotFound.Code"));
 		await expect(submitEranetSubmission({ routeId: 5n, payload }, { state: { code: "123456", screenshots: [] } }))
 			.rejects.toThrow("browser session");
 

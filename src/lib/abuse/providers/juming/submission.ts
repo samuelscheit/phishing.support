@@ -8,7 +8,8 @@ import { parseJsonRecord } from "../../../util/values";
 import { abuseEmailCaseUrl } from "../../mail/draft";
 import { createDraft, reportAccessOf, type RouteDeps, type VerifiedOf } from "../kit/draft";
 import { evidenceFileOf, evidenceReferenceOf, type EvidenceDependencies } from "../kit/evidence";
-import { mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
+import { databaseLeases, withExclusive, type Leases } from "../kit/exclusive";
+import { codeMailbox, codeRefusal, mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
 import { preparedState, withPreflight } from "../kit/session";
 import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, type ProviderSubmissionContext, type ProviderSubmissionPreflight, type ProviderSubmissionSuccess } from "../submission_contracts";
 import { JUMING_PROVIDER } from "./definition";
@@ -37,8 +38,17 @@ export type JumingDependencies = RouteDeps & {
 	readCode?: MailedCodeReader;
 	getArtifact?: EvidenceDependencies["getArtifact"];
 	now?: () => Date;
+	/** Who holds the code mailbox (`codeMailbox`). */
+	leases?: Leases;
 	environment?: Readonly<Record<string, string | undefined>>;
 };
+
+/**
+ * Juming's refusal of the code `tj_zxts` carried: "抱歉！邮箱验证码不正确或已失效"
+ * (code -1, production 2026-12-06: two runs requested codes two seconds
+ * apart and the second voided the first's), or "验证码错误".
+ */
+const CODE_REFUSAL = /验证码不正确|验证码已失效|验证码错误/;
 
 type JumingPreflightState = { session: JumingSession; code: string; files: string[] };
 
@@ -199,7 +209,7 @@ export const jumingDraft = createDraft({
  */
 export async function prepareJumingExternalSubmission(context: ProviderSubmissionContext, { payload, data }: VerifiedOf<typeof jumingDraft>, dependencies: JumingDependencies = {}): Promise<ProviderSubmissionPreflight> {
 	const { bytes } = await evidenceFileOf(JUMING_EVIDENCE_CONTRACT, "Juming", payload.evidence, data, dependencies);
-	return withPreflight(dependencies.openSession ?? openJumingBrowserSession, async (session) => {
+	return withExclusive(codeMailbox(JUMING_PROVIDER.codeMail, JUMING_PROVIDER.reporter.email), context, () => withPreflight(dependencies.openSession ?? openJumingBrowserSession, async (session) => {
 		const uploaded = await session.upload({ filename: payload.evidence.filename, mimeType: payload.evidence.mimeType, base64: bytes.toString("base64") });
 		if (!jumingSucceeded(uploaded) || typeof uploaded.data !== "string" || !uploaded.data) throw new Error(`Juming screenshot upload failed: ${failure(uploaded)}`);
 		const requestedAt = (dependencies.now ?? (() => new Date()))();
@@ -207,7 +217,7 @@ export async function prepareJumingExternalSubmission(context: ProviderSubmissio
 		if (!jumingSucceeded(sent)) throw new Error(`Juming did not send its verification code: ${failure(sent)}`);
 		const code = await (dependencies.readCode ?? mailedCodeReader(JUMING_PROVIDER.codeMail))(requestedAt, context.signal);
 		return { session, code, files: [uploaded.data] } satisfies JumingPreflightState;
-	});
+	}), dependencies.leases ?? databaseLeases);
 }
 
 /** `tj_zxts`'s fields, as the form's layui submit handler collects them (array fields numbered by their position on the page). */
@@ -235,7 +245,7 @@ export async function submitJumingSubmission(context: ProviderSubmissionContext,
 	const state = preparedState<JumingPreflightState>(preflight, (candidate) => !!candidate.session && typeof candidate.code === "string" && !!candidate.code && Array.isArray(candidate.files) && candidate.files.length > 0, "Juming submission requires a prepared verification code, an uploaded screenshot, and its browser session.");
 	const created = await state.session.post(COMPLAINT_PATH, jumingComplaintBody(payload, state.code, state.files));
 	// Juming names every refusal; a named refusal filed nothing.
-	if (!jumingSucceeded(created)) throw new ProviderSubmissionRejectedError(`Juming rejected the report: ${failure(created)}`);
+	if (!jumingSucceeded(created)) throw codeRefusal(JUMING_PROVIDER.codeMail, failure(created), CODE_REFUSAL) ?? new ProviderSubmissionRejectedError(`Juming rejected the report: ${failure(created)}`);
 	// "投诉案件回执编号<data>": the receipt number the complaint is tracked by.
 	const receipt = typeof created.data === "string" || typeof created.data === "number" ? String(created.data) : "";
 	return {

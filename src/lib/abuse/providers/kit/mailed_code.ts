@@ -1,9 +1,15 @@
+import { randomUUID } from "node:crypto";
+
 import { ImapFlow, type ImapFlowOptions } from "imapflow";
 import { simpleParser } from "mailparser";
 
 import { imapConfig, type ImapConfig } from "../../../mail/config";
 import { sleep as realSleep, type Sleep } from "../../../util/sleep";
 import { HIDE_MY_EMAIL_FIELD, hideMyEmailFieldsIn, mailSender } from "../../mail/sender";
+import { normalizeMailbox } from "../../mail/shared";
+import { deleteExpiredLocks, tryAcquireLock } from "../../persistence/locks";
+import { ProviderSubmissionNotSentError } from "../submission_contracts";
+import type { ExclusiveResource } from "./exclusive";
 
 /**
  * The verification-code mail a provider's form sends before it accepts a
@@ -32,6 +38,46 @@ export type MailedCodeReader = (requestedAt: Date, signal?: AbortSignal) => Prom
 
 const POLL_MS = 5_000;
 
+/**
+ * The mailbox a provider mails its codes to, held by one submission from its
+ * code request until its last request with the code (`withExclusive`), per
+ * provider: a second request meanwhile meets a cooldown (GNAME: "Email has
+ * been sent, please click send after N seconds") or voids the first code
+ * (Juming, production 2026-12-06: two runs requested codes for
+ * support@phishing.support two seconds apart, and both were refused
+ * "抱歉！邮箱验证码不正确或已失效"). Its lease outlives the external job's
+ * 10-minute deadline, so a crashed holder frees it on its own; a waiting job
+ * looks again after the lane's shortest wait.
+ */
+export function codeMailbox(spec: Pick<MailedCodeSpec, "provider">, address: string): ExclusiveResource {
+	const mailbox = normalizeMailbox(address) ?? address.trim().toLowerCase();
+	return { key: `mailed-code:${spec.provider}:${mailbox}`, describe: `${spec.provider}'s code mailbox ${mailbox}`, leaseMs: 15 * 60_000, retryAfterMs: 60_000 };
+}
+
+/**
+ * The provider's answer that the code it was given is wrong or expired, as
+ * `pattern` recognises it: it filed nothing, and a run with a fresh code may
+ * pass, so the executor takes the marker back and the job retries
+ * (`ProviderSubmissionNotSentError`), never a rejection.
+ */
+export function codeRefusal(spec: Pick<MailedCodeSpec, "provider">, answer: string, pattern: RegExp): ProviderSubmissionNotSentError | undefined {
+	return pattern.test(answer) ? new ProviderSubmissionNotSentError(`${spec.provider} refused its mailed code, so it filed nothing: ${answer}`) : undefined;
+}
+
+/** How long a read code mail stays claimed: well past the window any later request could find it in. */
+const CODE_CLAIM_MS = 60 * 60_000;
+const CODE_CLAIM_PREFIX = "mailed-code-used:";
+
+/**
+ * Claim a code mail for this read: false when another read already took it.
+ * A code is the answer to one request; a run whose code was voided, or the
+ * next holder of the mailbox, never reads it again.
+ */
+async function claimCodeMail(key: string): Promise<boolean> {
+	await deleteExpiredLocks(CODE_CLAIM_PREFIX);
+	return tryAcquireLock(`${CODE_CLAIM_PREFIX}${key}`, randomUUID(), CODE_CLAIM_MS);
+}
+
 function senderMatches(spec: MailedCodeSpec, from: string): boolean {
 	const separator = from.lastIndexOf("@");
 	if (separator < 0) return false;
@@ -56,12 +102,15 @@ export type MailedCodeIo = {
 	config?: () => ImapConfig | undefined;
 	imap?: (options: ImapFlowOptions) => Pick<ImapFlow, "connect" | "getMailboxLock" | "search" | "fetch" | "logout">;
 	sleep?: Sleep;
+	/** Takes a code mail for one read (`claimCodeMail`). */
+	claim?: (key: string) => Promise<boolean>;
 };
 
 /**
  * Wait for the code the provider mails after `requestedAt`. The mailbox is
  * opened read-only and searched by time only, so the IMAP listener's own
- * bookkeeping is untouched; the newest matching code wins. The sender is
+ * bookkeeping is untouched; the newest matching code no other read has
+ * claimed wins, and is claimed (`claimCodeMail`). The sender is
  * matched here, from the envelope: iCloud's IMAP FROM search matches only a
  * sender's full host, so a code from a subdomain (Alibaba Cloud's
  * system-sg@notice.alibabacloud.com) was never found by a search for its domain,
@@ -72,6 +121,7 @@ export function mailedCodeReader(spec: MailedCodeSpec, io: MailedCodeIo = {}): M
 	const openImap = io.imap ?? ((options) => new ImapFlow(options));
 	const sleep = io.sleep ?? realSleep;
 	const mailbox = io.config ?? imapConfig;
+	const claim = io.claim ?? claimCodeMail;
 	return async (requestedAt, signal) => {
 		const config = mailbox();
 		if (!config) throw new Error(`${spec.provider} reporting requires the IMAP mailbox to receive its verification code.`);
@@ -101,7 +151,7 @@ export function mailedCodeReader(spec: MailedCodeSpec, io: MailedCodeIo = {}): M
 							const sender = mailSender(message.envelope?.from?.[0]?.address ?? "", hideMyEmailFieldsIn(message.headers));
 							if (senderMatches(spec, sender)) candidates.set(message.uid, sender);
 						}
-						let newest: { at: number; code: string } | undefined;
+						const codes: { at: number; code: string; key: string }[] = [];
 						if (candidates.size > 0) for await (const message of client.fetch([...candidates.keys()], { envelope: true, source: true }, { uid: true })) {
 							const at = message.envelope?.date ? new Date(message.envelope.date).getTime() : 0;
 							if (!message.source) continue;
@@ -111,9 +161,11 @@ export function mailedCodeReader(spec: MailedCodeSpec, io: MailedCodeIo = {}): M
 								subject: message.envelope?.subject ?? "",
 								body: typeof parsed.html === "string" && parsed.html ? parsed.html : parsed.text ?? "",
 							});
-							if (code && (!newest || at > newest.at)) newest = { at, code };
+							if (code) codes.push({ at, code, key: `${spec.provider}:${message.envelope?.messageId ?? `${mailbox}:${message.uid}`}` });
 						}
-						if (newest) return newest.code;
+						for (const found of codes.sort((a, b) => b.at - a.at)) {
+							if (await claim(found.key)) return found.code;
+						}
 					} finally {
 						lock.release();
 					}

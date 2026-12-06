@@ -1,12 +1,18 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { useTemporaryDatabase } from "../../../db/test_helpers";
 
 import type { ImapConfig } from "../../../mail/config";
 
 import { ALIBABA_CLOUD_PROVIDER } from "../alibaba_cloud/definition";
 import { GNAME_PROVIDER } from "../gname/definition";
-import { mailedCodeFrom, mailedCodeReader, type MailedCodeIo, type MailedCodeSpec } from "./mailed_code";
+import { lockExpiry } from "../../persistence/locks";
+import { ProviderSubmissionNotSentError } from "../submission_contracts";
+import { codeMailbox, codeRefusal, mailedCodeFrom, mailedCodeReader, type MailedCodeIo, type MailedCodeSpec } from "./mailed_code";
 
-type FakeMessage = { uid: number; date?: Date; from: string; subject: string; html?: string; text?: string; hideMyEmail?: string[] };
+// Code mailbox leases and claimed code mails live in `abuse_locks`.
+useTemporaryDatabase();
+
+type FakeMessage = { uid: number; date?: Date; from: string; subject: string; html?: string; text?: string; hideMyEmail?: string[]; messageId?: string };
 
 /** The mailbox the fake IMAP server serves, and what the reader asked of it. */
 const server = {
@@ -54,7 +60,7 @@ class FakeImapFlow {
 			if (!uids.includes(message.uid)) continue;
 			// As imapflow answered for GNAME's relayed code in production: the named fields only, the name lower-cased, and a blank line.
 			const headers = query.headers ? Buffer.from(`${(message.hideMyEmail ?? []).map((value) => `x-icloud-hme: ${value}\r\n`).join("")}\r\n`) : undefined;
-			yield { uid: message.uid, envelope: { date: message.date, from: [{ address: message.from }], subject: message.subject }, ...(headers ? { headers } : {}), ...(query.source ? { source: rfc822(message) } : {}) };
+			yield { uid: message.uid, envelope: { date: message.date, from: [{ address: message.from }], subject: message.subject, ...(message.messageId ? { messageId: message.messageId } : {}) }, ...(headers ? { headers } : {}), ...(query.source ? { source: rfc822(message) } : {}) };
 		}
 	}
 }
@@ -277,5 +283,62 @@ describe("mailedCodeReader against the mailbox", () => {
 	test("a spec with several sender domains matches any of them", async () => {
 		server.folders.INBOX = [code(1, { from: "noreply@mail.other-sender.com", subject: "Verification code", html: "Please enter the code to verify your account. 777777" })];
 		await expect(mailedCodeReader({ ...spec, senderDomains: ["alibabacloud.com", "other-sender.com"] }, io)(requestedAt)).resolves.toBe("777777");
+	});
+});
+
+describe("a code is the answer to one request", () => {
+	const requestedAt = new Date("2026-12-06T10:46:00Z");
+	const at = (offsetMs: number) => new Date(requestedAt.getTime() + offsetMs);
+	const code = (uid: number, value: string, offsetMs: number, messageId?: string): FakeMessage => ({ uid, date: at(offsetMs), from: ALIBABA_FROM, subject: ALIBABA_SUBJECT, html: `Please enter the code to verify your account. ${value}`, ...(messageId ? { messageId } : {}) });
+	const spec: MailedCodeSpec = { ...ALIBABA_CLOUD_PROVIDER.codeMail, waitMs: 60 };
+
+	test("a code mail one read took is never another's: the next read takes the newest one left, or waits for its own", async () => {
+		server.folders.INBOX = [code(1, "111111", 2_000, "<a@mail>"), code(2, "222222", 4_000, "<b@mail>")];
+		await expect(mailedCodeReader(spec, io)(requestedAt)).resolves.toBe("222222");
+		await expect(mailedCodeReader(spec, io)(requestedAt)).resolves.toBe("111111");
+		await expect(mailedCodeReader(spec, io)(requestedAt)).rejects.toThrow("did not arrive in time");
+		// Its own code arriving later is read.
+		server.onSleep = () => { server.folders.INBOX!.push(code(3, "333333", 9_000, "<c@mail>")); };
+		await expect(mailedCodeReader({ ...spec, waitMs: 5_000 }, io)(requestedAt)).resolves.toBe("333333");
+		// The claim names the mail by its Message-ID, under the provider.
+		expect(await lockExpiry("mailed-code-used:Alibaba Cloud:<b@mail>")).toBeDefined();
+	}, 15_000);
+
+	test("a mail without a Message-ID is claimed by its folder and UID; the same Message-ID in two folders is one mail", async () => {
+		server.folders.INBOX = [code(7, "777777", 1_000)];
+		server.folders.Shared = [code(8, "888888", 2_000, "<same@mail>")];
+		await expect(mailedCodeReader(spec, io)(requestedAt)).resolves.toBe("777777");
+		expect(await lockExpiry("mailed-code-used:Alibaba Cloud:INBOX:7")).toBeDefined();
+		await expect(mailedCodeReader(spec, io)(requestedAt)).resolves.toBe("888888");
+		server.folders.INBOX = [code(9, "888888", 2_000, "<same@mail>")];
+		server.folders.Shared = [];
+		await expect(mailedCodeReader(spec, io)(requestedAt)).rejects.toThrow("did not arrive in time");
+	}, 15_000);
+
+	test("an injected claim decides; a refused claim never returns the code", async () => {
+		server.folders.INBOX = [code(1, "111111", 2_000, "<a@mail>"), code(2, "222222", 4_000, "<b@mail>")];
+		const asked: string[] = [];
+		const reader = mailedCodeReader(spec, { ...io, claim: async (key) => { asked.push(key); return key.endsWith("<a@mail>"); } });
+		await expect(reader(requestedAt)).resolves.toBe("111111");
+		// Newest first.
+		expect(asked).toEqual(["Alibaba Cloud:<b@mail>", "Alibaba Cloud:<a@mail>"]);
+	});
+});
+
+describe("the code mailbox and the provider's refusal of its code", () => {
+	test("one resource per provider and mailbox, however the address is written", () => {
+		const gname = codeMailbox(GNAME_PROVIDER.codeMail, " Chrome_Hedger.4F@iCloud.com ");
+		expect(gname).toEqual({ key: "mailed-code:GNAME:chrome_hedger.4f@icloud.com", describe: "GNAME's code mailbox chrome_hedger.4f@icloud.com", leaseMs: 15 * 60_000, retryAfterMs: 60_000 });
+		expect(codeMailbox({ provider: "Juming" }, "support@phishing.support").key).toBe("mailed-code:Juming:support@phishing.support");
+		expect(codeMailbox({ provider: "Eranet" }, "support@phishing.support").key).not.toBe(codeMailbox({ provider: "Juming" }, "support@phishing.support").key);
+		// The lease outlives the external job's 10-minute deadline.
+		expect(gname.leaseMs).toBeGreaterThan(10 * 60_000);
+	});
+
+	test("a refused code is a send that filed nothing, named with the provider's answer; any other answer is not", () => {
+		const refusal = codeRefusal({ provider: "Juming" }, "抱歉！邮箱验证码不正确或已失效 (code -1)", /验证码不正确/);
+		expect(refusal).toBeInstanceOf(ProviderSubmissionNotSentError);
+		expect(refusal?.message).toBe("Juming refused its mailed code, so it filed nothing: 抱歉！邮箱验证码不正确或已失效 (code -1)");
+		expect(codeRefusal({ provider: "Juming" }, "请上传举报截图 (code -1)", /验证码不正确/)).toBeUndefined();
 	});
 });

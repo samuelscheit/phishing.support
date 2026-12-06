@@ -93,9 +93,11 @@ function providerRoutes(tx: DbExecutor, provider: CurrentProviderDefinition, sta
 export type UnfiledSubmissionSelection = {
 	provider: CurrentProviderDefinition;
 	/** The status the failure left the route in. */
-	routeStatus: "failed" | "needs_human";
+	routeStatus: "failed" | "needs_human" | "provider_rejected";
 	/** Text the latest run's failure reason contains. */
 	failure: string;
+	/** Only these routes, when the failure's text also ended routes the repair must leave alone. */
+	routeIds?: readonly bigint[];
 	/**
 	 * Why nothing was filed. `before_marker`: the run failed before the
 	 * submission marker, so a route any of whose runs recorded the marker is
@@ -127,6 +129,7 @@ export async function requeueUnfiledSubmissions(selection: UnfiledSubmissionSele
 		(tx) => {
 			const requeued: bigint[] = [];
 			for (const route of providerRoutes(tx, selection.provider, selection.routeStatus)) {
+				if (selection.routeIds && !selection.routeIds.includes(route.id)) continue;
 				const run = latestRun(tx, route.id);
 				if (!run || run.executionStatus !== "failed" || !run.failureReason?.includes(selection.failure)) continue;
 				const markerReached = tx.select({ id: abuseEvents.id }).from(abuseEvents)

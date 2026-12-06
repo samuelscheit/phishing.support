@@ -3,7 +3,7 @@ import { z } from "zod";
 import { evidenceContract } from "../kit/evidence";
 import { field, payloadEnvelope, registrarTargetOf, storedReader } from "../kit/stored";
 import { storedProviderEvidenceImageReference } from "../kit/evidence";
-import { buildProviderReportNarrative, normalizeObservedUrlForTarget, reportAccess, type ReportAccess } from "../kit/report_payload";
+import { buildProviderReportNarrative, fitToMeasure, normalizeObservedUrlForTarget, reportAccess, type ReportAccess } from "../kit/report_payload";
 import { GNAME_PROVIDER, type GnameComplaintKind } from "./definition";
 
 export const GNAME_EVIDENCE_CONTRACT = evidenceContract("gname_report", GNAME_PROVIDER.evidence);
@@ -16,7 +16,7 @@ const payloadSchema = z.object({
 	target: field.registrarTargetWithUrl,
 	report: z.object({
 		kind: z.enum(["phishing", "malware"]),
-		description: field.text(GNAME_PROVIDER.maximumDescriptionLength),
+		description: field.text(GNAME_PROVIDER.maximumDescriptionLength).refine((text) => gnameDescriptionLength(text) <= GNAME_PROVIDER.maximumDescriptionLength),
 		/** The imitated brand's site, or the case page; only the complaint types that ask for it carry it. */
 		legalBrandUrl: z.string().min(1).optional(),
 	}),
@@ -32,9 +32,24 @@ export function gnameComplaintKind(allegationCategory: string | undefined): Gnam
 	return allegationCategory === "malware" ? "malware" : "phishing";
 }
 
-/** The complaint's `sm`. */
+const HTML_ESCAPES: Readonly<Record<string, string>> = { "&": "&amp;", "\"": "&quot;", "'": "&#039;", "<": "&lt;", ">": "&gt;" };
+
+/**
+ * The length GNAME holds `sm` to: its server escapes the text for HTML before
+ * it counts, unlike the form's own check (`maxlength`, `verify_xq`), and
+ * refuses it over 1000 with "Sorry,The description cannot exceed 1000
+ * characters" (code -1). Production 2026-12-06: 996 and 997 characters with
+ * three and four quotes were refused (1011 and 1017 escaped), 975 with three
+ * apostrophes (990) was filed. Counted in UTF-8 bytes: whether it counts
+ * bytes or characters is unproven, and bytes never undercount.
+ */
+export function gnameDescriptionLength(text: string): number {
+	return Buffer.byteLength(text.replace(/[&"'<>]/g, (character) => HTML_ESCAPES[character]!), "utf8");
+}
+
+/** The complaint's `sm`, within GNAME's count. */
 export function makeGnameDescription(params: { target?: string; observedUrl?: string; description: string; allegationCategory?: string; legalBrandUrl?: string } & ReportAccess): string | undefined {
-	return buildProviderReportNarrative({
+	return fitToMeasure((maximumLength) => buildProviderReportNarrative({
 		provider: "gname",
 		target: params.target,
 		observedUrls: params.observedUrl ? [params.observedUrl] : [],
@@ -42,8 +57,8 @@ export function makeGnameDescription(params: { target?: string; observedUrl?: st
 		...reportAccess(params),
 		...(params.allegationCategory ? { allegationCategory: params.allegationCategory } : {}),
 		...(params.legalBrandUrl ? { legalBrandUrl: params.legalBrandUrl } : {}),
-		maximumLength: GNAME_PROVIDER.maximumDescriptionLength,
-	});
+		maximumLength,
+	}), GNAME_PROVIDER.maximumDescriptionLength, gnameDescriptionLength);
 }
 
 /** The durable, secret-free GNAME draft: everything but the mailed code and the upload paths. */
@@ -77,6 +92,13 @@ export function buildGnameSubmissionPayload(params: {
 }
 
 export const storedGnameSubmissionPayload = storedReader(payloadSchema);
+
+/**
+ * The domain a stored GNAME draft complained about, under whichever
+ * definition it was pinned to: an earlier run's receipt is adopted, and a
+ * rejection read back, across pins.
+ */
+export const storedGnameTarget = storedReader(z.object({ adapter: envelope.shape.adapter, target: field.registrarTargetWithUrl }).transform(({ target }) => target));
 
 /** `ymlb`: each domain, with its URL base64-encoded after a bar, as the form joins them. */
 export function gnameDomainEntry(target: GnameSubmissionPayload["target"]): string {

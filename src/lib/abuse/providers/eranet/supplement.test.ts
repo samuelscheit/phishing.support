@@ -1,8 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { useTemporaryDatabase } from "../../../db/test_helpers";
 
-import { ProviderSubmissionRejectedError } from "../submission_contracts";
+import { acquireExclusive } from "../kit/exclusive";
+import { ProviderSubmissionRejectedError, ProviderSubmissionRetryLaterError } from "../submission_contracts";
+import { ERANET_CODE_MAILBOX } from "./submission";
 import type { EranetSession } from "./submission";
 import { submitEranetSupplement } from "./supplement";
+
+// Code mailbox leases and claimed code mails live in `abuse_locks`.
+useTemporaryDatabase();
 
 const PNG = Buffer.from("89504e470d0a1a0a", "hex");
 
@@ -58,6 +64,19 @@ describe("Eranet supplement", () => {
 		await expect(submitEranetSupplement({ ...answer, attachments: [answer.attachments[1]!] }, async () => {}, { openSession: async () => { opened = true; return form().session; } }))
 			.rejects.toThrow("requires a screenshot");
 		expect(opened).toBeFalse();
+	});
+
+	test("it shares the reporter's code mailbox with complaints: held by one, the supplement waits and opens nothing; done, it frees it", async () => {
+		const release = await acquireExclusive(ERANET_CODE_MAILBOX, "run:1");
+		let opened = false;
+		await expect(submitEranetSupplement(answer, async () => {}, { openSession: async () => { opened = true; return form().session; }, readCode: async () => "123456" }))
+			.rejects.toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect(opened).toBeFalse();
+		await release();
+		await submitEranetSupplement(answer, async () => {}, { openSession: async () => form().session, readCode: async () => "123456" });
+		// Freed again, also after a failure.
+		await expect(submitEranetSupplement(answer, async () => {}, { openSession: async () => form({ GetEmailCode: { error: "Frequent.Operation" } }).session, readCode: async () => "123456" })).rejects.toThrow("did not send its verification code");
+		await (await acquireExclusive(ERANET_CODE_MAILBOX, "run:2"))();
 	});
 
 	test("a failed code mail is a safe retry: nothing is recorded or filed", async () => {

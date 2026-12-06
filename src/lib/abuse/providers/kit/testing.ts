@@ -8,6 +8,7 @@ import type { BrowserFormDependencies, BrowserFormResponse } from "./browser_for
 import { launchTestPatchright } from "../../../browser/task/test_helpers";
 import type { ProviderSubmissionContext, ProviderSubmissionPreflight, ProviderSubmissionPreparation } from "../submission_contracts";
 import { sha256Hex } from "../../../util/hash";
+import type { Leases } from "./exclusive";
 
 /** Test support for the provider kit: fixtures every provider's tests share. */
 
@@ -27,6 +28,9 @@ export async function patchrightFormFixture(pages: Readonly<Record<string, strin
 	const acquire: NonNullable<BrowserFormDependencies["acquire"]> = async () => ({ context: context as never, release: async () => { released++; }, cancel: async () => undefined });
 	return { acquire, context, released: () => released, close: () => browser.close() };
 }
+
+/** Leases that are always free: for tests of one submission's steps, never of their exclusion. */
+export const grantingLeases: Leases = { tryAcquire: async () => true, release: async () => {} };
 
 export const TARGET = "login-example-phish.com";
 export const DESCRIPTION = "The page asks visitors for a password, sign-in details, a verification code, or identity details.";

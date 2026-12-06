@@ -3,13 +3,24 @@ import type { Page } from "rebrowser-puppeteer-core";
 import { getBrowser } from "../../../browser";
 import { waitForCaptchaOutcome } from "../../../browser/captcha_state";
 import { asRecord, parseJsonRecord } from "../../../util/values";
+import type { RegistrarTarget } from "../kit/stored";
 import { abuseEmailCaseUrl } from "../../mail/draft";
 import { createDraft, reportAccessOf, type VerifiedOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { preparedState, withPreflight } from "../kit/session";
 import { snippet } from "../../../util/text";
-import { mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, type ProviderSubmissionContext, type ProviderSubmissionPreflight, type ProviderSubmissionSuccess } from "../submission_contracts";
+import { sleep as realSleep, type Sleep } from "../../../util/sleep";
+import { databaseLeases, withExclusive, type Leases } from "../kit/exclusive";
+import { codeMailbox, codeRefusal, mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
+import {
+	ProviderSubmissionDuplicateError,
+	ProviderSubmissionNeedsHumanError,
+	ProviderSubmissionRejectedError,
+	ProviderSubmissionRetryLaterError,
+	type ProviderSubmissionContext,
+	type ProviderSubmissionPreflight,
+	type ProviderSubmissionSuccess,
+} from "../submission_contracts";
 import { GNAME_PROVIDER, gnameReporter, type GnameComplaintKind, type GnameReporter } from "./definition";
 import {
 	buildGnameSubmissionPayload,
@@ -47,6 +58,10 @@ export type GnameDependencies = RouteDeps & {
 	readCode?: MailedCodeReader;
 	getArtifact?: EvidenceDependencies["getArtifact"];
 	now?: () => Date;
+	/** Waits out GNAME's code cooldown. */
+	sleep?: Sleep;
+	/** Who holds the reporter mailbox (`codeMailbox`). */
+	leases?: Leases;
 	/** Where `GNAME_REPORTER_EMAIL` is read from. */
 	environment?: Readonly<Record<string, string | undefined>>;
 };
@@ -56,6 +71,57 @@ type GnamePreflightState = { session: GnameSession; code: string; pics: string[]
 
 /** How long `send_email` may take to answer, the browser's solver passing its slider (refused tracks included) on the way. */
 const CODE_RESPONSE_TIMEOUT_MS = 120_000;
+
+/**
+ * GNAME sends one code per mailbox a minute: a second request meanwhile is
+ * answered "Email has been sent, please click send after N seconds" or "The
+ * request operation is too frequent" (code -1). Production 2026-12-06: the
+ * external lane's two slots filed seven refiled routes at once through the
+ * one reporter mailbox, and five spent all their attempts on these answers.
+ * One submission at a time now holds the mailbox (`codeMailbox`); the cooldown
+ * left by the one before is waited out here, between at most this many requests.
+ */
+const CODE_REQUESTS = 3;
+/** GNAME names its cooldown in seconds, up to 60; a longer one waits in the queue, not in a browser. */
+const MAX_COOLDOWN_WAIT_MS = 2 * 60_000;
+/** Its cooldown runs by its own clock: a little more than it names. */
+const COOLDOWN_MARGIN_MS = 2_000;
+/** "Too frequent" names no time: the job waits in the queue. */
+const TOO_FREQUENT_RETRY_AFTER_MS = 10 * 60_000;
+
+/**
+ * GNAME's refusal to send a code for now: how long it asks to wait, when it
+ * names it, else `null` (it names no time). Undefined for any other answer.
+ */
+export function gnameCodeCooldownMs(response: GnameResponse): number | null | undefined {
+	if (gnameSucceeded(response)) return undefined;
+	const message = response.msg ?? "";
+	const seconds = /please click send after (\d{1,5}) seconds?/i.exec(message)?.[1];
+	if (seconds !== undefined) return Number(seconds) * 1_000 + COOLDOWN_MARGIN_MS;
+	return /request operation is too frequent/i.test(message) ? null : undefined;
+}
+
+/**
+ * Ask GNAME to mail its code, waiting out the cooldown it names (a code sent
+ * moments ago, to an earlier holder of the mailbox or this run's own earlier
+ * attempt). Returns when the request was sent: the code reader looks for a
+ * code from then on. A cooldown it names no time for, or one that outlasts
+ * the requests, waits in the queue and spends none of the job's attempts.
+ */
+async function requestGnameCode(session: GnameSession, email: string, context: ProviderSubmissionContext, now: () => Date, sleep: Sleep): Promise<Date> {
+	for (let request = 1; ; request++) {
+		const requestedAt = now();
+		const sent = await session.requestCode(email, context.signal);
+		if (gnameSucceeded(sent)) return requestedAt;
+		const cooldownMs = gnameCodeCooldownMs(sent);
+		if (cooldownMs === undefined) throw new Error(`GNAME did not send its verification code: ${failure(sent)}`);
+		if (cooldownMs === null || cooldownMs > MAX_COOLDOWN_WAIT_MS || request >= CODE_REQUESTS) {
+			throw new ProviderSubmissionRetryLaterError(`GNAME did not send its verification code yet: ${failure(sent)}`, cooldownMs ?? TOO_FREQUENT_RETRY_AFTER_MS);
+		}
+		await sleep(cooldownMs);
+		context.signal?.throwIfAborted();
+	}
+}
 
 function gnameSucceeded(response: GnameResponse): boolean {
 	return String(response.code) === "1";
@@ -188,16 +254,16 @@ export async function prepareGnameExternalSubmission(context: ProviderSubmission
 	if (!reporter) throw new ProviderSubmissionNeedsHumanError("GNAME mails its verification code only to a mainstream mail provider, and GNAME_REPORTER_EMAIL names none.");
 	const { bytes } = await evidenceFileOf(GNAME_EVIDENCE_CONTRACT, "GNAME", payload.evidence, data, dependencies);
 	const { lx } = GNAME_PROVIDER.complaintTypes[payload.report.kind];
-	return withPreflight(() => (dependencies.openSession ?? openGnameBrowserSession)(payload.report.kind), async (session) => {
+	const now = dependencies.now ?? (() => new Date());
+	const sleep = dependencies.sleep ?? ((ms: number) => realSleep(ms, context.signal));
+	return withExclusive(codeMailbox(GNAME_PROVIDER.codeMail, reporter.email), context, () => withPreflight(() => (dependencies.openSession ?? openGnameBrowserSession)(payload.report.kind), async (session) => {
 		const uploaded = await session.upload(lx, { filename: payload.evidence.filename, mimeType: payload.evidence.mimeType, base64: bytes.toString("base64") });
 		const path = asRecord(uploaded.data)?.path;
 		if (!gnameSucceeded(uploaded) || typeof path !== "string" || !path) throw new Error(`GNAME screenshot upload failed: ${failure(uploaded)}`);
-		const requestedAt = (dependencies.now ?? (() => new Date()))();
-		const sent = await session.requestCode(reporter.email, context.signal);
-		if (!gnameSucceeded(sent)) throw new Error(`GNAME did not send its verification code: ${failure(sent)}`);
+		const requestedAt = await requestGnameCode(session, reporter.email, context, now, sleep);
 		const code = await (dependencies.readCode ?? mailedCodeReader(GNAME_PROVIDER.codeMail))(requestedAt, context.signal);
 		return { session, code, pics: [path], reporter } satisfies GnamePreflightState;
-	});
+	}), dependencies.leases ?? databaseLeases);
 }
 
 /** `lyts_add`'s fields, as the form's submit handler sends them. */
@@ -216,11 +282,56 @@ export function gnameComplaintBody(payload: GnameSubmissionPayload, code: string
 	};
 }
 
-function domainRefusals(data: unknown): string {
-	if (!Array.isArray(data)) return "";
-	const refusals = data.map((entry) => asRecord(entry)).filter((entry): entry is Record<string, unknown> => Boolean(entry))
-		.map((entry) => `${String(entry.ym ?? "")}: ${String(entry.msg ?? "")}`);
-	return refusals.length ? ` (${refusals.join("; ")})` : "";
+type DomainRefusal = { domain: string; reason: string };
+
+/** `-2`'s per-domain refusals: `data` lists `{ ym, msg }`. */
+function domainRefusalsOf(data: unknown): DomainRefusal[] {
+	if (!Array.isArray(data)) return [];
+	return data.map((entry) => asRecord(entry)).filter((entry): entry is Record<string, unknown> => Boolean(entry))
+		.map((entry) => ({ domain: String(entry.ym ?? ""), reason: String(entry.msg ?? "") }));
+}
+
+function domainRefusalsText(refusals: readonly DomainRefusal[]): string {
+	return refusals.length ? ` (${refusals.map(({ domain, reason }) => `${domain}: ${reason}`).join("; ")})` : "";
+}
+
+/**
+ * GNAME's answer when it already has a complaint for the domain: "Sorry,The
+ * domain name complained is incorrect (code -2)" with `92haoyun.icu: The
+ * complaint domain name is under review, please do not submit it again`
+ * (production 2026-12-06, a second target on a domain an earlier route had
+ * reported minutes before). The domain is reported: the route settles as a
+ * duplicate, adopting that report's case number when it was ours.
+ */
+function gnameDuplicate({ domain, host }: RegistrarTarget, code: string, refusals: readonly DomainRefusal[]): ProviderSubmissionDuplicateError | undefined {
+	const underReview = code === "-2" && refusals.length > 0
+		&& refusals.every((refusal) => refusal.domain.toLowerCase() === domain && /under review/i.test(refusal.reason) && /do not submit it again/i.test(refusal.reason));
+	return underReview
+		? new ProviderSubmissionDuplicateError([domain], { confirmationText: `GNAME already has a complaint under review for ${domain}.`, submittedTargets: [host] })
+		: undefined;
+}
+
+const REJECTION_PREFIX = "GNAME rejected the report: ";
+
+/**
+ * GNAME's refusal of the code `lyts_add` carried. Not observed yet: its
+ * answers are English sentences ("Sorry,The description cannot exceed 1000
+ * characters"), and any refusal naming the code is about the code.
+ */
+const CODE_REFUSAL = /\b(?:verification|email) code\b|验证码/i;
+
+/**
+ * The duplicate a run settled `provider_rejected` with before GNAME's
+ * duplicate answer was recognised, read back from its failure reason.
+ */
+export function gnameDuplicateOfRejection(failureReason: string, target: RegistrarTarget): ProviderSubmissionDuplicateError | undefined {
+	const match = new RegExp(`^${REJECTION_PREFIX}.* \\(code (-?\\d+)\\) \\((.+)\\)$`).exec(failureReason);
+	if (!match) return undefined;
+	const refusals = match[2]!.split("; ").map((entry) => {
+		const separator = entry.indexOf(": ");
+		return separator < 0 ? { domain: "", reason: entry } : { domain: entry.slice(0, separator), reason: entry.slice(separator + 2) };
+	});
+	return gnameDuplicate(target, match[1]!, refusals);
 }
 
 /** The one irreversible call: `lyts_add` with the pinned draft and the preflight's code and upload. */
@@ -228,8 +339,13 @@ export async function submitGnameSubmission(context: ProviderSubmissionContext, 
 	const payload = gnameDraft.stored(context);
 	const state = preparedState<GnamePreflightState>(preflight, (candidate) => !!candidate.session && typeof candidate.code === "string" && !!candidate.code && Array.isArray(candidate.pics) && candidate.pics.length > 0 && !!candidate.reporter?.email, "GNAME submission requires a prepared verification code, an uploaded screenshot, the mailbox the code went to, and its browser session.");
 	const created = await state.session.post("/request/lyts_add", gnameComplaintBody(payload, state.code, state.pics, state.reporter));
-	// GNAME names every refusal; a named refusal filed nothing.
-	if (!gnameSucceeded(created)) throw new ProviderSubmissionRejectedError(`GNAME rejected the report: ${failure(created)}${domainRefusals(created.data)}`);
+	if (!gnameSucceeded(created)) {
+		const refusals = domainRefusalsOf(created.data);
+		throw codeRefusal(GNAME_PROVIDER.codeMail, failure(created), CODE_REFUSAL)
+			?? gnameDuplicate(payload.target, String(created.code ?? ""), refusals)
+			// GNAME names every refusal; a named refusal filed nothing.
+			?? new ProviderSubmissionRejectedError(`${REJECTION_PREFIX}${failure(created)}${domainRefusalsText(refusals)}`);
+	}
 	const caseNumber = typeof created.data === "string" || typeof created.data === "number" ? String(created.data) : "";
 	return {
 		...(caseNumber ? { confirmationId: caseNumber } : {}),

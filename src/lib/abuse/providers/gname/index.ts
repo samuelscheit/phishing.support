@@ -1,6 +1,6 @@
 import { defineProvider } from "../kit/provider";
 import { GNAME_PROVIDER, gnameReporter } from "./definition";
-import { makeGnameDescription } from "./payload";
+import { makeGnameDescription, storedGnameTarget } from "./payload";
 import { reportAccess } from "../kit/report_payload";
 import { gnameDraft, prepareGnameExternalSubmission, submitGnameSubmission } from "./submission";
 
@@ -24,6 +24,11 @@ export const gnameProvider = defineProvider({
 	}),
 	// The code lives in the preflight's browser session.
 	external: { prepare: prepareGnameExternalSubmission, submit: submitGnameSubmission },
+	// A complaint is about its domain: GNAME refuses a second one while the first is under review.
+	reportedUrls: (payload) => {
+		const target = storedGnameTarget(payload);
+		return target ? [target.domain] : [];
+	},
 	// GNAME mails its case number when it receives and when it settles a
 	// complaint, to the reporter alias, from its system senders (gname@gname.net
 	// sends its codes) or gname.com.

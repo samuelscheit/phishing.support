@@ -2,7 +2,8 @@ import { abuseEmailCaseUrl } from "../../mail/draft";
 import { createDraft, type VerifiedOf, type RouteDeps } from "../kit/draft";
 import { snippet } from "../../../util/text";
 import { preparedState, withPreflight } from "../kit/session";
-import { mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
+import { databaseLeases, withExclusive, type Leases } from "../kit/exclusive";
+import { codeMailbox, mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
 import {
 	ProviderSubmissionRejectedError,
 	type ProviderSubmissionContext,
@@ -17,6 +18,8 @@ export type DiscordDsaDependencies = RouteDeps & {
 	openSession?: () => Promise<DiscordDsaSession>;
 	readCode?: MailedCodeReader;
 	now?: () => Date;
+	/** Who holds the code mailbox (`codeMailbox`). */
+	leases?: Leases;
 	environment?: Readonly<Record<string, string | undefined>>;
 };
 
@@ -49,13 +52,13 @@ export const discordDsaDraft = createDraft({
  * here is a safe retry.
  */
 export async function prepareDiscordDsaExternalSubmission(context: ProviderSubmissionContext, { payload }: VerifiedOf<typeof discordDsaDraft>, dependencies: DiscordDsaDependencies = {}): Promise<ProviderSubmissionPreflight> {
-	return withPreflight(() => (dependencies.openSession ?? openDiscordDsaSession)(), async (session) => {
+	return withExclusive(codeMailbox(DISCORD_DSA_PROVIDER.codeMail, payload.report.reporter.email), context, () => withPreflight(() => (dependencies.openSession ?? openDiscordDsaSession)(), async (session) => {
 		const requestedAt = (dependencies.now ?? (() => new Date()))();
 		await session.requestCode(payload.report.reporter.email);
 		const code = await (dependencies.readCode ?? mailedCodeReader(DISCORD_DSA_PROVIDER.codeMail))(requestedAt, context.signal);
 		await session.fill(code, payload.report);
 		return session;
-	});
+	}), dependencies.leases ?? databaseLeases);
 }
 
 /** The one irreversible step: "Submit Report" on the filled summary. */

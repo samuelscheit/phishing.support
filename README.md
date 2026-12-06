@@ -316,7 +316,7 @@ captured requests is in `docs/providers/`.
 | Dynadot (`dynadot`) | abuse@dynadot.com; 472 | form behind Cloudflare + Turnstile, in a Fabric browser |
 | Juming (`juming`) | ymn@juming.com; 3758 | jubao_dyjb.htm in a Fabric browser: its own slider (captcha-sdk, passed by Fabric's `juming-slider` adapter) before a mailed code; the required contact phone is `ABUSE_REPORTER_PHONE` (E.164), without which the route waits for a person |
 | Name.com (`name_com`) | abuse@name.com; 625 | Zendesk form behind Cloudflare + Turnstile and a CSRF handshake, in a Fabric browser |
-| GNAME (`gname`) | complaint@gname.com; 1923 and its sibling accreditations | www.gname.com/abuse: slider passed by Fabric's solver, then a mailed code. GNAME mails codes only to mainstream mail providers, never to `support@phishing.support` or another custom domain, so the form runs only with `GNAME_REPORTER_EMAIL`; without it GNAME's domains get mail to complaint@gname.com |
+| GNAME (`gname`) | complaint@gname.com; 1923 and its sibling accreditations | www.gname.com/abuse: slider passed by Fabric's solver, then a mailed code. GNAME mails codes only to mainstream mail providers, never to `support@phishing.support` or another custom domain, so the form runs only with `GNAME_REPORTER_EMAIL`; without it GNAME's domains get mail to complaint@gname.com. GNAME's code cooldown ("send after N seconds") is waited out; the description fits 1000 as GNAME counts it (HTML-escaped); its "under review, please do not submit it again" answer settles as a duplicate |
 | DigitalOcean (`digitalocean`) | abuse@digitalocean.com | unauthenticated multipart POST `inbound.digitalocean.com/contact_forms/abuse_reports` (201 kept, 422 refused); Source IP only when known; XARF mail when the form does not file it |
 
 - Browser forms share `providers/kit/browser_form.ts`: a Fabric session on the
@@ -328,6 +328,13 @@ captured requests is in `docs/providers/`.
   page's JavaScript: only probes of the page's own script state (`readGlobal`,
   `evaluate`, e.g. GoDaddy's `grecaptcha`, PublicDomainRegistry's upload
   nonce) run in the page's world; DOM probes stay isolated.
+- Forms gated by a mailed code (`providers/kit/mailed_code.ts`) hold their
+  code mailbox, per provider, from the code request until the filing request
+  (`codeMailbox`, `providers/kit/exclusive.ts`): a second run meanwhile would
+  meet a cooldown or void the first code, so it waits in the queue without
+  spending an attempt. Each code mail is read by one run only (claimed in
+  `abuse_locks`), and a provider's refusal of the code it was given files
+  nothing: the run retries with a fresh code (`codeRefusal`).
 - Every report's free text starts with `Reference: PS-<case tag>-R<route id>`
   (`providers/report_reference.ts`); it is the receipt unless the provider
   returns its own case ID, so provider mail quoting it reaches its route as a

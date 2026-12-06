@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 // The registry first: imported from a provider module, the abuse package's import cycle reaches the registry before that provider is initialised.
 import "./submission_registry_default";
 import { and, eq } from "drizzle-orm";
@@ -17,6 +17,7 @@ import { NETCRAFT_PROVIDER } from "./netcraft/definition";
 import { netcraftDraft, submitNetcraftSubmission } from "./netcraft/submission";
 import { resettleDuplicateRejections } from "./resettle_duplicate_rejections";
 import { executeProviderSubmission } from "./submission_execution";
+import { GNAME_PROVIDER } from "./gname/definition";
 import type { FetchLike } from "../../http/fetch";
 
 useTemporaryDatabase();
@@ -198,6 +199,66 @@ describe("resettling routes rejected for a duplicate answer", () => {
 		expect(await latestRun(fixture.route.id)).toMatchObject({ executionStatus: "completed", confirmationText: `Cloudflare already had a recent report for ${URL_A}.`, submittedTargets: [TARGET] });
 		expect((await AbuseRepository.getRoute(other.route.id))?.status).toBe("provider_rejected");
 		expect(await resettleDuplicateRejections(environment)).toEqual([]);
+	});
+
+	describe("GNAME's 'under review' answer (production 2026-12-06)", () => {
+		const reporter = process.env.GNAME_REPORTER_EMAIL;
+		beforeAll(() => { process.env.GNAME_REPORTER_EMAIL = "gname-codes@icloud.example"; });
+		afterAll(() => {
+			if (reporter === undefined) delete process.env.GNAME_REPORTER_EMAIL;
+			else process.env.GNAME_REPORTER_EMAIL = reporter;
+		});
+
+		const UNDER_REVIEW = "GNAME rejected the report: Sorry,The domain name complained is incorrect (code -2) (92haoyun.icu: The complaint domain name is under review, please do not submit it again)";
+		/** A GNAME draft as the refiled routes stored it, pinned to the definition before this one. */
+		const draft = (host: string, observedUrl: string) => ({
+			adapter: "gname_abuse_complaint_v1",
+			definition: { version: "2026-12-06.1", contentHash: "6b5654a6f787359c5f2608d16663c4f7a3483f9fda60fada263340b0d7ef251f" },
+			target: { host, domain: host.split(".").slice(-2).join("."), observedUrl },
+			report: { kind: "malware", description: "x" },
+		});
+		async function gnameRun(host: string, observedUrl: string, outcome: { failureReason: string } | { confirmationId: string }) {
+			const fixture = await routeFixture({ mailbox: "complaint@gname.com", providerName: "GNAME", target: host, observedUrls: [observedUrl] });
+			expect(fixture.route.providerRegistryKey).toBe(GNAME_PROVIDER.key);
+			const run = await AbuseRepository.createProviderRun({ routeId: fixture.route.id, providerPayload: draft(host, observedUrl) });
+			const settled = "failureReason" in outcome
+				? { executionStatus: "failed" as const, routeStatus: "provider_rejected" as const, failureReason: outcome.failureReason, routeData: { reason: outcome.failureReason } }
+				: { executionStatus: "completed" as const, routeStatus: "submitted" as const, confirmationId: outcome.confirmationId, confirmationText: `GNAME accepted the complaint (case ${outcome.confirmationId}).`, finalUrl: GNAME_PROVIDER.complaintTypes.malware.pageUrl, submittedTargets: [host] };
+			expect(await AbuseRepository.settleProviderRun({ runId: run.id, ...settled })).toBeTrue();
+			return { routeId: fixture.route.id, reportId: fixture.created.reportId, runId: run.id };
+		}
+
+		test("a second target on the domain adopts the case our first route filed; the other refusals stay", async () => {
+			await gnameRun("92haoyun.icu", "https://92haoyun.icu/", { confirmationId: "GW2026120618085553" });
+			const second = await gnameRun("92haoyun.icu", "https://92haoyun.icu/pe_main.js", { failureReason: UNDER_REVIEW });
+			const subdomain = await gnameRun("cg1.92haoyun.icu", "https://cg1.92haoyun.icu/", { failureReason: UNDER_REVIEW });
+			const untouched = [
+				await gnameRun("jdaram.com", "https://jdaram.com/", { failureReason: "GNAME rejected the report: Sorry,The description cannot exceed 1000 characters (code -1)" }),
+				// GNAME names another domain than the draft's.
+				await gnameRun("hftnak.icu", "https://hftnak.icu/", { failureReason: UNDER_REVIEW }),
+				await gnameRun("92haoyun.icu", "https://92haoyun.icu/x", { failureReason: UNDER_REVIEW.replace("under review", "blocked") }),
+			];
+
+			const result = await resettleDuplicateRejections(environment);
+			expect(result).toEqual([
+				{ routeId: second.routeId, providerRegistryKey: GNAME_PROVIDER.key, confirmationId: "GW2026120618085553" },
+				{ routeId: subdomain.routeId, providerRegistryKey: GNAME_PROVIDER.key, confirmationId: "GW2026120618085553" },
+			]);
+			expect(await latestRun(second.routeId)).toMatchObject({
+				executionStatus: "completed",
+				confirmationId: "GW2026120618085553",
+				confirmationText: "GNAME already has a complaint under review for 92haoyun.icu. Its earlier report GW2026120618085553 is this route's receipt.",
+				failureReason: null,
+				submittedTargets: ["92haoyun.icu"],
+			});
+			expect(await latestRun(subdomain.routeId)).toMatchObject({ submittedTargets: ["cg1.92haoyun.icu"] });
+			expect((await AbuseRepository.getRoute(second.routeId))?.status).toBe("submitted");
+			for (const { routeId, runId } of untouched) {
+				expect((await AbuseRepository.getRoute(routeId))?.status).toBe("provider_rejected");
+				expect(await latestRun(routeId)).toMatchObject({ id: runId, executionStatus: "failed" });
+			}
+			expect(await resettleDuplicateRejections(environment)).toEqual([]);
+		});
 	});
 
 	test("only the route's latest run counts", async () => {

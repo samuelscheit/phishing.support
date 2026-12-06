@@ -20,6 +20,8 @@ import { getDb } from "../../db";
 import { jobs, abuseProviderRuns } from "../schema";
 import { and, eq } from "drizzle-orm";
 import { hashStableJson } from "../../util/hash";
+import { withExclusive } from "./kit/exclusive";
+import { lockExpiry } from "../persistence/locks";
 
 useTemporaryDatabase();
 
@@ -147,6 +149,45 @@ describe("provider submission execution boundary", () => {
 		expect(disposed).toBe(1);
 		const [run] = await AbuseRepository.listProviderRunsForReport(route.reportId);
 		expect(run?.providerPayload).not.toHaveProperty("token");
+	});
+
+	test("a shared resource is held from the preflight until the request settles: another route's run waits unmarked and files after", async () => {
+		const resource = { key: "code-mailbox:test", describe: "the test code mailbox", leaseMs: 60_000, retryAfterMs: 60_000 };
+		const filed: bigint[] = [];
+		let during: () => Promise<void> = async () => {};
+		let answer: () => ProviderSubmissionSuccess = () => ({ submittedTargets: ["example.com"] });
+		const provider = testProvider({
+			prepareExternalSubmission: (context) => withExclusive(resource, context, async () => ({ state: {} })),
+			submitPrepared: async (context) => {
+				filed.push(context.routeId);
+				await during();
+				return answer();
+			},
+		});
+		const first = await createProviderRoute(provider);
+		const second = await createProviderRoute(provider);
+		let waited: unknown;
+		during = async () => {
+			during = async () => {};
+			waited = await executeProviderSubmission({ routeId: second.route.id, provider }).catch((caught: unknown) => caught);
+		};
+		await expect(executeProviderSubmission({ routeId: first.route.id, provider })).resolves.toMatchObject({ outcome: "submitted" });
+		// The second run waited for the resource: nothing filed, no marker, the same run resumes.
+		expect(waited).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect(filed).toEqual([first.route.id]);
+		expect(await AbuseRepository.listProviderRunsForReport(second.route.reportId)).toMatchObject([{ executionStatus: "starting" }]);
+		expect(await lockExpiry(resource.key)).toBeUndefined();
+
+		// A request the provider rejects frees it too.
+		answer = () => { throw new ProviderSubmissionRejectedError("refused"); };
+		const third = await createProviderRoute(provider);
+		await expect(executeProviderSubmission({ routeId: third.route.id, provider })).resolves.toMatchObject({ outcome: "provider_rejected" });
+		expect(await lockExpiry(resource.key)).toBeUndefined();
+
+		answer = () => ({ submittedTargets: ["example.com"] });
+		await expect(executeProviderSubmission({ routeId: second.route.id, provider })).resolves.toMatchObject({ outcome: "submitted" });
+		expect(filed).toEqual([first.route.id, third.route.id, second.route.id]);
+		expect(await AbuseRepository.listProviderRunsForReport(second.route.reportId)).toHaveLength(1);
 	});
 
 	test("leaves a failed preflight retryable before the durable submission marker", async () => {

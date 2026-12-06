@@ -64,7 +64,7 @@ async function failedBeforeMarker(failure: string, provider: keyof typeof PROVID
 }
 
 /** A route whose run passed the submission marker and was refused by the provider, settled as production's executor settles a `ProviderSubmissionNeedsHumanError`. */
-async function refusedAfterMarker(failure: string, provider: keyof typeof PROVIDERS = "godaddy", routeStatus: "needs_human" | "failed" = "needs_human") {
+async function refusedAfterMarker(failure: string, provider: keyof typeof PROVIDERS = "godaddy", routeStatus: "needs_human" | "failed" | "provider_rejected" = "needs_human") {
 	sequence += 1;
 	const { created, route } = await routeFixture({ ...PROVIDERS[provider], target: `refused-${sequence}.example.com` });
 	const execution = await AbuseRepository.beginProviderExecution({
@@ -274,6 +274,37 @@ describe("requeueUnfiledSubmissions", () => {
 		// Idempotent.
 		expect(await requeueUnfiledSubmissions(CAPTCHA_REPAIR)).toEqual([]);
 		expect(await queuedJobs(refused.route.id)).toHaveLength(1);
+	});
+
+	test("a repair named by route resumes only those routes, also ones the provider rejected, under the current definition", async () => {
+		const LIMIT = "Tucows rejected the report: the description is too long";
+		const named = await refusedAfterMarker(LIMIT, "tucows", "provider_rejected");
+		const unnamed = await refusedAfterMarker(LIMIT, "tucows", "provider_rejected");
+		const before = await failedBeforeMarker("Tucows: the code request was refused for now", "tucows");
+		const beforeUnnamed = await failedBeforeMarker("Tucows: the code request was refused for now", "tucows");
+		const tucows = { key: "tucows_bullwark", version: "2099-01-01.1", contentHash: "f".repeat(64) };
+		const rejected: UnfiledSubmissionSelection = { provider: tucows, routeStatus: "provider_rejected", failure: LIMIT, proof: "provider_refused", reason: "description_limit", routeIds: [named.route.id, before.route.id] };
+		// A provider_rejected route never passes as before the marker.
+		expect(await requeueUnfiledSubmissions({ ...rejected, proof: "before_marker" })).toEqual([]);
+		expect(await requeueUnfiledSubmissions(rejected)).toEqual([named.route.id]);
+		expect(await AbuseRepository.getRoute(named.route.id)).toMatchObject({ status: "queued", providerDefinitionVersion: "2099-01-01.1", providerDefinitionHash: "f".repeat(64) });
+		expect(await AbuseRepository.getProviderRun(named.run.id)).toMatchObject({ executionStatus: "starting", failureReason: null });
+		expect(await queuedJobs(named.route.id)).toHaveLength(1);
+		expect((await routeEvents(named.route.id)).filter((event) => event.eventType === "route.status_changed").at(-1)?.data).toEqual({
+			from: "provider_rejected",
+			to: "queued",
+			reason: "description_limit_requeued",
+			repinned: { from: named.route.providerDefinitionVersion, to: "2099-01-01.1" },
+		});
+		const failed: UnfiledSubmissionSelection = { provider: tucows, routeStatus: "failed", failure: "the code request was refused for now", proof: "before_marker", reason: "code_cooldown", routeIds: [before.route.id] };
+		expect(await requeueUnfiledSubmissions(failed)).toEqual([before.route.id]);
+		for (const [untouched, status] of [[unnamed, "provider_rejected"], [beforeUnnamed, "failed"]] as const) {
+			expect(await AbuseRepository.getRoute(untouched.route.id)).toMatchObject({ status });
+			expect(await queuedJobs(untouched.route.id)).toHaveLength(0);
+		}
+		// Idempotent.
+		expect(await requeueUnfiledSubmissions(rejected)).toEqual([]);
+		expect(await requeueUnfiledSubmissions(failed)).toEqual([]);
 	});
 
 	test("a provider-refused repair leaves other refusals, other statuses and other providers alone", async () => {

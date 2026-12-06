@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { useTemporaryDatabase } from "../../../db/test_helpers";
 
 import { CaptchaError } from "../../../browser/captcha_state";
 import { serviceContactPhone } from "../../../network/service_identity";
@@ -6,7 +7,7 @@ import { sha256Hex } from "../../../util/hash";
 import type { AbuseArtifact } from "../../schema";
 import { mailedCodeFrom } from "../kit/mailed_code";
 import { verifiedPrepare } from "../kit/testing";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionNotSentError, ProviderSubmissionRejectedError, ProviderSubmissionRetryLaterError } from "../submission_contracts";
 import { getProviderSubmissionProviderForMailbox, getProviderSubmissionProviderForRegistrarId } from "../submission_registry_default";
 import { JUMING_PROVIDER } from "./definition";
 import { jumingProvider } from "./index";
@@ -22,6 +23,9 @@ import {
 	type JumingSession,
 	type JumingUpload,
 } from "./submission";
+
+// Code mailbox leases and claimed code mails live in `abuse_locks`.
+useTemporaryDatabase();
 
 const prepareJumingExternalSubmission = verifiedPrepare(jumingDraft, rawPrepareJumingExternalSubmission);
 
@@ -214,7 +218,11 @@ describe("Juming abuse complaint form", () => {
 	test("Juming's named refusals are known rejections; an accepted complaint without a receipt is still accepted", async () => {
 		const payload = await readyPayload();
 		const submit = (response: JumingResponse) => submitJumingSubmission({ routeId: 5n, payload }, { state: { session: jumingApi({ post: () => response }).session, code: "713315", files: ["a.png"] } });
-		await expect(submit({ code: -1, msg: "验证码错误" })).rejects.toThrow(new ProviderSubmissionRejectedError("Juming rejected the report: 验证码错误 (code -1)"));
+		// Its refusals of the code filed nothing: the run retries with a fresh one (production 2026-12-06, routes 387917613168070656 and 387917621690896389).
+		for (const msg of ["抱歉！邮箱验证码不正确或已失效", "验证码错误", "邮箱验证码已失效"]) {
+			await expect(submit({ code: -1, msg })).rejects.toThrow(new ProviderSubmissionNotSentError(`Juming refused its mailed code, so it filed nothing: ${msg} (code -1)`));
+		}
+		await expect(submit({ code: -1, msg: "请上传举报截图" })).rejects.toThrow(new ProviderSubmissionRejectedError("Juming rejected the report: 请上传举报截图 (code -1)"));
 		await expect(submit({ code: "0" })).rejects.toThrow(new ProviderSubmissionRejectedError("Juming rejected the report: no message (code 0)"));
 		expect(await submit({ code: "1", msg: "ok" })).toEqual({ confirmationText: "Juming accepted the complaint.", finalUrl: JUMING_PROVIDER.pageUrl, submittedTargets: ["investiamgo.cc"] });
 		expect((await submit({ code: 1, data: 20261206001 })).confirmationId).toBe("20261206001");
@@ -360,6 +368,33 @@ function jumingFormPage(steps: PageStep[], page: { jquery?: boolean; button?: bo
 		} as never,
 	};
 }
+
+describe("one Juming submission at a time holds the code mailbox", () => {
+	test("production 2026-12-06: a second run's code request waits until the first has filed, instead of voiding its code", async () => {
+		const payload = await readyPayload();
+		const prepare = (api: ReturnType<typeof jumingApi>, context: { routeId: bigint; runId: bigint }) => prepareJumingExternalSubmission({ ...context, payload }, {
+			openSession: api.openSession,
+			loadRouteContext: routeContext(),
+			environment: ENVIRONMENT,
+			getArtifact: async () => artifact,
+			readCode: async () => "713315",
+		});
+		const first = jumingApi({ upload: UPLOADED, code: CODE_SENT });
+		const held = await prepare(first, { routeId: 387917613168070656n, runId: 1n });
+		const second = jumingApi({ upload: UPLOADED, code: CODE_SENT });
+		const waiting = await prepare(second, { routeId: 387917621690896389n, runId: 2n }).catch((caught: unknown) => caught);
+		expect(waiting).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect(waiting).toMatchObject({ retryAfterMs: 60_000, message: `Another submission holds Juming's code mailbox ${JUMING_PROVIDER.reporter.email}; this one waits for it.` });
+		expect(second.opened()).toBe(0);
+		expect(second.calls).toEqual([]);
+
+		await held.dispose?.();
+		expect(first.closed()).toBe(1);
+		const next = await prepare(second, { routeId: 387917621690896389n, runId: 2n });
+		expect(second.calls.map((call) => call.kind)).toEqual(["upload", "code"]);
+		await next.dispose?.();
+	});
+});
 
 describe("Juming's code request on its form page", () => {
 	// Each look takes a second; the bound is the production one.

@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 
 import { getDb } from "../../../db";
 import { tamperBlob, useTemporaryDatabase } from "../../../db/test_helpers";
-import { routeFixture, verifiedPrepare } from "../kit/testing";
+import { grantingLeases, routeFixture, verifiedPrepare } from "../kit/testing";
 import { AbuseRepository } from "../../repository";
 import { abuseTargets } from "../../schema";
 import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, type ProviderSubmissionProvider } from "../submission_contracts";
@@ -129,6 +129,7 @@ const deps = (server: ReturnType<typeof wizard>, overrides: Partial<TucowsDepend
 	solveCaptcha: async () => server.expected.token,
 	readCode: async () => server.expected.code,
 	now: () => NOW,
+	leases: grantingLeases,
 	...overrides,
 });
 
@@ -199,7 +200,8 @@ describe("the wizard before the marker", () => {
 		const { context } = await readyContext();
 		const server = wizard();
 		const preflight = await prepareTucowsExternalSubmission(context, deps(server));
-		expect(preflight.dispose).toBeUndefined();
+		// Disposing it frees the code mailbox.
+		expect(preflight.dispose).toBeFunction();
 		expect(server.sent.map((request) => `${request.method} ${request.path}`)).toEqual([
 			"GET /report", "POST /report",
 			"GET /report/otp", "POST /report/otp", "GET /report/types",

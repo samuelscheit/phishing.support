@@ -428,6 +428,23 @@ function fitNarrativeParts(parts: NarrativeParts, maximumLength: number): string
 }
 
 /**
+ * Fit a text a provider counts its own way (`measure`, never less than the
+ * text's length) into `maximum`: build it for the whole field, then for less
+ * room by what the provider would count over, until it fits. The builder keeps
+ * what matters most first, so a shorter build drops the least of it.
+ */
+export function fitToMeasure(build: (maximumLength: number) => string | undefined, maximum: number, measure: (text: string) => number): string | undefined {
+	for (let room = maximum; room > 0;) {
+		const text = build(room);
+		if (text === undefined) return undefined;
+		const over = measure(text) - maximum;
+		if (over <= 0) return text;
+		room = Math.min(room, text.length) - over;
+	}
+	return undefined;
+}
+
+/**
  * Build a provider-specific report narrative from structured indicators. The
  * full analysis remains available in the Analysis tab, but is never pasted
  * into a direct provider's free-text field.

@@ -4,7 +4,8 @@ import { createDraft, reportAccessOf, type VerifiedOf, type RouteDeps } from "..
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { snippet } from "../../../util/text";
 import { preparedState, withPreflight } from "../kit/session";
-import { mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
+import { databaseLeases, withExclusive, type Leases } from "../kit/exclusive";
+import { codeMailbox, codeRefusal, mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
 import { ProviderSubmissionRejectedError, type ProviderSubmissionContext, type ProviderSubmissionPreflight, type ProviderSubmissionSuccess } from "../submission_contracts";
 import { ERANET_PROVIDER } from "./definition";
 import {
@@ -35,7 +36,15 @@ export type EranetDependencies = RouteDeps & {
 	readCode?: MailedCodeReader;
 	getArtifact?: EvidenceDependencies["getArtifact"];
 	now?: () => Date;
+	/** Who holds the code mailbox (`codeMailbox`). */
+	leases?: Leases;
 };
+
+/** The reporter mailbox Eranet mails its codes to, held by one submission or supplement at a time. */
+export const ERANET_CODE_MAILBOX = codeMailbox(ERANET_PROVIDER.codeMail, ERANET_PROVIDER.reporter.email);
+
+/** Eranet's refusal of the code a request carried: `VerifyCode.NotFound.Code` (production 2026-11-02). */
+const CODE_REFUSAL = /^VerifyCode\./;
 
 type EranetPreflightState = { session: EranetSession; code: string; screenshots: string[] };
 
@@ -110,11 +119,11 @@ export const eranetDraft = createDraft({
  */
 export async function prepareEranetExternalSubmission(context: ProviderSubmissionContext, { payload, data }: VerifiedOf<typeof eranetDraft>, dependencies: EranetDependencies = {}): Promise<ProviderSubmissionPreflight> {
 	const { bytes } = await evidenceFileOf(ERANET_EVIDENCE_CONTRACT, "Eranet", payload.evidence, data, dependencies);
-	return withPreflight(() => (dependencies.openSession ?? openEranetBrowserSession)(), async (session) => {
+	return withExclusive(ERANET_CODE_MAILBOX, context, () => withPreflight(() => (dependencies.openSession ?? openEranetBrowserSession)(), async (session) => {
 		const files = [{ filename: payload.evidence.filename, mimeType: payload.evidence.mimeType, content: bytes }];
 		const { screenshots, code } = await uploadAndRequestCode(session, ERANET_PROVIDER.evidence.uploadType, files, context.signal, dependencies);
 		return { session, code, screenshots } satisfies EranetPreflightState;
-	});
+	}), dependencies.leases ?? databaseLeases);
 }
 
 /**
@@ -174,7 +183,7 @@ export async function submitEranetSubmission(context: ProviderSubmissionContext,
 	const created = await state.session.call("CreateComplaint", { json: complaintBody(payload, state) });
 	const error = errorOf(created);
 	// Eranet names every rejection; a named error filed nothing.
-	if (error) throw new ProviderSubmissionRejectedError(`Eranet rejected the report: ${error}`);
+	if (error) throw codeRefusal(ERANET_PROVIDER.codeMail, error, CODE_REFUSAL) ?? new ProviderSubmissionRejectedError(`Eranet rejected the report: ${error}`);
 	const orderNo = created.Data?.OrderNo;
 	return {
 		...(typeof orderNo === "string" && orderNo ? { confirmationId: orderNo } : {}),

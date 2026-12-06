@@ -33,7 +33,7 @@ function range(start: number, end: number): number[] {
 export const GNAME_PROVIDER = definePinned({
 	key: "gname",
 	displayName: "GNAME Abuse Complaint",
-	version: "2026-12-06.1",
+	version: "2026-12-07.1",
 	exactMailboxes: ["complaint@gname.com"],
 	registrarIds: [...GNAME_REGISTRAR_IDS],
 	supplemental: false,
@@ -61,8 +61,9 @@ export const GNAME_PROVIDER = definePinned({
 		acceptedMimeTypes: ["image/png", "image/jpeg"] as const,
 		maximumBytes: 2 * 1024 * 1024,
 	},
-	/** `sm`: "1-1000 digits". */
+	/** `sm`: "1-1000 digits", as GNAME's server counts them (`gnameDescriptionLength`). */
 	maximumDescriptionLength: 1_000,
+	descriptionCount: "html_escaped_utf8_bytes" as const,
 });
 
 export type GnameReporter = { name: string; email: string };

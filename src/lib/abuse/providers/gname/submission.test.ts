@@ -1,16 +1,32 @@
 import { describe, expect, test } from "bun:test";
+import { useTemporaryDatabase } from "../../../db/test_helpers";
 
 import type { AbuseArtifact } from "../../schema";
 import { mailedCodeFrom } from "../kit/mailed_code";
 import { getProviderSubmissionProvider, getProviderSubmissionProviderForMailbox, getProviderSubmissionProviderForRegistrarId, providerReporterMailboxes } from "../submission_registry_default";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionDuplicateError, ProviderSubmissionNeedsHumanError, ProviderSubmissionNotSentError, ProviderSubmissionRejectedError, ProviderSubmissionRetryLaterError } from "../submission_contracts";
+import { lockExpiry } from "../../persistence/locks";
 import { GNAME_PROVIDER, gnameReporter } from "./definition";
 import { gnameProvider } from "./index";
 import { selectProviderEvidenceImageArtifact } from "../kit/evidence";
-import { buildGnameSubmissionPayload, GNAME_EVIDENCE_CONTRACT, gnameComplaintKind, gnameDomainEntry, storedGnameSubmissionPayload } from "./payload";
-import { gnameComplaintBody, prepareGnameExternalSubmission as rawPrepareGnameExternalSubmission, gnameDraft, submitGnameSubmission, type GnameDependencies, type GnameResponse, type GnameSession, type GnameUpload } from "./submission";
+import { buildGnameSubmissionPayload, GNAME_EVIDENCE_CONTRACT, gnameComplaintKind, gnameDescriptionLength, gnameDomainEntry, makeGnameDescription, storedGnameSubmissionPayload, storedGnameTarget } from "./payload";
+import {
+	gnameCodeCooldownMs,
+	gnameComplaintBody,
+	gnameDuplicateOfRejection,
+	prepareGnameExternalSubmission as rawPrepareGnameExternalSubmission,
+	gnameDraft,
+	submitGnameSubmission,
+	type GnameDependencies,
+	type GnameResponse,
+	type GnameSession,
+	type GnameUpload,
+} from "./submission";
 import { sha256Hex } from "../../../util/hash";
 import { verifiedPrepare } from "../kit/testing";
+
+// The reporter mailbox's lease lives in `abuse_locks`.
+useTemporaryDatabase();
 
 const prepareGnameExternalSubmission = verifiedPrepare(gnameDraft, rawPrepareGnameExternalSubmission);
 
@@ -263,7 +279,13 @@ describe("GNAME abuse complaint form", () => {
 			const api = gnameApi({ post: () => response });
 			return submit({ routeId: 5n, payload }, { state: { session: api.session, code: "a1b2c3", pics: ["/p.png"], reporter: REPORTER } });
 		};
-		await expect(reject({ code: -1, msg: "Verification code error" })).rejects.toThrow(new ProviderSubmissionRejectedError("GNAME rejected the report: Verification code error (code -1)"));
+		await expect(reject({ code: -1, msg: "Sorry,The description cannot exceed 1000 characters" })).rejects.toThrow(new ProviderSubmissionRejectedError("GNAME rejected the report: Sorry,The description cannot exceed 1000 characters (code -1)"));
+		// A refused code filed nothing and a fresh one may pass: the run retries, never a rejection.
+		for (const msg of ["Sorry,The verification code is incorrect", "Email code has expired", "邮箱验证码错误"]) {
+			const refused = await reject({ code: -1, msg }).catch((caught: unknown) => caught);
+			expect(refused).toBeInstanceOf(ProviderSubmissionNotSentError);
+			expect((refused as Error).message).toBe(`GNAME refused its mailed code, so it filed nothing: ${msg} (code -1)`);
+		}
 		await expect(reject({ code: -2, msg: "", data: [{ ym: "92haoyun.icu", msg: "The domain is not registered with GNAME" }] }))
 			.rejects.toThrow("GNAME rejected the report: no message (code -2) (92haoyun.icu: The domain is not registered with GNAME)");
 		await expect(reject({ code: -2, msg: "x", data: [{ ym: "92haoyun.icu", msg: "y" }] })).rejects.toBeInstanceOf(ProviderSubmissionRejectedError);
@@ -390,5 +412,258 @@ describe("mailed verification codes", () => {
 		expect(mailedCodeFrom(spec, { from: "a@gname.com", subject: "Verification code", body: "<td>Your code is:</td>&nbsp;<td>\n<b>482913</b></td>" })).toBe("482913");
 		expect(mailedCodeFrom(spec, { from: "a@gname.com", subject: "Newsletter", body: "Your code is: 482913" })).toBeUndefined();
 		expect(mailedCodeFrom(spec, { from: "a@gname.com", subject: "Verification", body: "Your code is: 4829" })).toBeUndefined();
+	});
+});
+
+/** GNAME's answers to a code request in production, 2026-11-19 and 2026-12-06. */
+const COOLDOWN = (seconds: number) => ({ code: -1, msg: `Email has been sent, please click send after ${seconds} seconds`, data: "" });
+const TOO_FREQUENT = () => ({ code: "-1", msg: "The request operation is too frequent. Please try again later", data: "" });
+const MAILBOX_KEY = `mailed-code:GNAME:${REPORTER_EMAIL}`;
+
+describe("one GNAME submission at a time holds the reporter mailbox, and GNAME's cooldown is waited out", () => {
+	/** A code request answered by each of `answers` in turn. */
+	function sequenced(...answers: (() => GnameResponse)[]) {
+		let index = 0;
+		return gnameApi({ upload: UPLOADED, code: () => answers[Math.min(index++, answers.length - 1)]!() });
+	}
+
+	async function preparing(api: ReturnType<typeof gnameApi>, context: { routeId: bigint; runId?: bigint }, overrides: Partial<GnameDependencies> = {}) {
+		const payload = await readyPayload();
+		return prepareGnameExternalSubmission({ ...context, payload }, {
+			openSession: api.openSession,
+			loadRouteContext: routeContext(),
+			getArtifact: async () => artifact,
+			readCode: async () => "a1b2c3",
+			sleep: async () => undefined,
+			environment: ENVIRONMENT,
+			...overrides,
+		});
+	}
+
+	test("GNAME's cooldown answers are recognised, with the wait they name and a margin; any other refusal is not one", () => {
+		expect(gnameCodeCooldownMs(COOLDOWN(57))).toBe(59_000);
+		expect(gnameCodeCooldownMs(COOLDOWN(3))).toBe(5_000);
+		expect(gnameCodeCooldownMs({ code: -1, msg: "Email has been sent, please click send after 1 second" })).toBe(3_000);
+		expect(gnameCodeCooldownMs(TOO_FREQUENT())).toBeNull();
+		for (const other of [{ code: -105001, msg: "Request parameter error" }, { code: -1, msg: "Email format error" }, { code: -1 }, CODE_SENT(), { code: 1, msg: "Email has been sent, please click send after 3 seconds" }]) {
+			expect(gnameCodeCooldownMs(other)).toBeUndefined();
+		}
+	});
+
+	test("a cooldown is waited out in the session and the code requested again; the code is read from the request GNAME accepted", async () => {
+		const api = sequenced(() => COOLDOWN(15), () => COOLDOWN(3), CODE_SENT);
+		const waits: number[] = [];
+		const clock = [new Date("2026-12-06T18:00:00Z"), new Date("2026-12-06T18:00:17Z"), new Date("2026-12-06T18:00:23Z")];
+		const codeRequests: Date[] = [];
+		const preflight = await preparing(api, { routeId: 5n, runId: 1n }, {
+			sleep: async (ms) => { waits.push(ms); },
+			now: () => clock.shift()!,
+			readCode: async (requestedAt) => { codeRequests.push(requestedAt); return "a1b2c3"; },
+		});
+		expect(waits).toEqual([17_000, 5_000]);
+		expect(api.calls.map((call) => call.kind)).toEqual(["upload", "code", "code", "code"]);
+		// Codes mailed for the refused requests (an earlier holder's) are never read as this one's.
+		expect(codeRequests).toEqual([new Date("2026-12-06T18:00:23Z")]);
+		expect(preflight.state).toMatchObject({ code: "a1b2c3", pics: ["/upload/lyts/20261108/abc.png"] });
+		await preflight.dispose?.();
+	});
+
+	test("a cooldown that outlasts the requests, or 'too frequent' with no time named, waits in the queue: no attempt spent, browser closed, mailbox freed", async () => {
+		const stubborn = sequenced(() => COOLDOWN(30));
+		const waits: number[] = [];
+		const error = await preparing(stubborn, { routeId: 5n, runId: 1n }, { sleep: async (ms) => { waits.push(ms); } }).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect(error).toMatchObject({ retryAfterMs: 32_000, message: "GNAME did not send its verification code yet: Email has been sent, please click send after 30 seconds (code -1)" });
+		expect(waits).toEqual([32_000, 32_000]);
+		expect(stubborn.calls.filter((call) => call.kind === "code")).toHaveLength(3);
+		expect(stubborn.closed()).toBe(1);
+		expect(await lockExpiry(MAILBOX_KEY)).toBeUndefined();
+
+		const frequent = sequenced(TOO_FREQUENT);
+		const refused = await preparing(frequent, { routeId: 5n, runId: 1n }).catch((caught: unknown) => caught);
+		expect(refused).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect(refused).toMatchObject({ retryAfterMs: 10 * 60_000 });
+		expect(frequent.calls.filter((call) => call.kind === "code")).toHaveLength(1);
+		expect(frequent.closed()).toBe(1);
+
+		// A wait longer than a browser should idle is not waited in it.
+		const long = sequenced(() => COOLDOWN(600));
+		await expect(preparing(long, { routeId: 5n, runId: 1n })).rejects.toMatchObject({ retryAfterMs: 602_000 });
+		expect(long.calls.filter((call) => call.kind === "code")).toHaveLength(1);
+		expect(await lockExpiry(MAILBOX_KEY)).toBeUndefined();
+	});
+
+	test("an abort during the wait ends the preflight without another request", async () => {
+		const api = sequenced(() => COOLDOWN(15), CODE_SENT);
+		const controller = new AbortController();
+		const payload = await readyPayload();
+		const attempt = prepareGnameExternalSubmission({ routeId: 5n, runId: 1n, payload, signal: controller.signal }, {
+			openSession: api.openSession,
+			loadRouteContext: routeContext(),
+			getArtifact: async () => artifact,
+			readCode: async () => "a1b2c3",
+			sleep: async () => { controller.abort(new Error("worker stopping")); },
+			environment: ENVIRONMENT,
+		});
+		await expect(attempt).rejects.toThrow("worker stopping");
+		expect(api.calls.filter((call) => call.kind === "code")).toHaveLength(1);
+		expect(api.closed()).toBe(1);
+		expect(await lockExpiry(MAILBOX_KEY)).toBeUndefined();
+	});
+
+	test("while one submission holds the mailbox, another waits in the queue before it opens a browser, until the first has filed", async () => {
+		const first = sequenced(CODE_SENT);
+		const held = await preparing(first, { routeId: 5n, runId: 1n });
+		const expiry = await lockExpiry(MAILBOX_KEY);
+		// Held past the external job's 10-minute deadline, never forever.
+		expect(expiry!.getTime() - Date.now()).toBeGreaterThan(14 * 60_000);
+		expect(expiry!.getTime() - Date.now()).toBeLessThanOrEqual(15 * 60_000);
+
+		const second = sequenced(CODE_SENT);
+		const waiting = await preparing(second, { routeId: 6n, runId: 2n }).catch((caught: unknown) => caught);
+		expect(waiting).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect(waiting).toMatchObject({ retryAfterMs: 60_000, message: `Another submission holds GNAME's code mailbox ${REPORTER_EMAIL}; this one waits for it.` });
+		expect(second.opened).toEqual([]);
+		expect(second.calls).toEqual([]);
+
+		// Another reporter mailbox is another resource.
+		const elsewhere = sequenced(CODE_SENT);
+		const other = await preparing(elsewhere, { routeId: 7n, runId: 3n }, { environment: { GNAME_REPORTER_EMAIL: "other-codes@icloud.example" } });
+		expect(elsewhere.calls.map((call) => call.kind)).toEqual(["upload", "code"]);
+		await other.dispose?.();
+
+		// The holder's own retry (its run resumed) holds it again.
+		const resumed = await preparing(sequenced(CODE_SENT), { routeId: 5n, runId: 1n });
+		await resumed.dispose?.();
+		expect(first.closed()).toBe(0);
+
+		// Disposed after its request, the first frees it, and the second files.
+		await held.dispose?.();
+		expect(first.closed()).toBe(1);
+		const next = await preparing(second, { routeId: 6n, runId: 2n });
+		expect(second.calls.map((call) => call.kind)).toEqual(["upload", "code"]);
+		await next.dispose?.();
+		expect(await lockExpiry(MAILBOX_KEY)).toBeUndefined();
+	});
+
+	test("a preflight that fails frees the mailbox at once; a run without an id holds it as its route", async () => {
+		const refused = gnameApi({ upload: () => ({ code: -1, msg: "The file is too large" }) });
+		await expect(preparing(refused, { routeId: 5n, runId: 1n })).rejects.toThrow("GNAME screenshot upload failed");
+		expect(await lockExpiry(MAILBOX_KEY)).toBeUndefined();
+		const lost = sequenced(CODE_SENT);
+		await expect(preparing(lost, { routeId: 5n, runId: 1n }, { readCode: async () => { throw new Error("GNAME's verification code did not arrive in time."); } })).rejects.toThrow("did not arrive in time");
+		expect(await lockExpiry(MAILBOX_KEY)).toBeUndefined();
+
+		const held = await preparing(sequenced(CODE_SENT), { routeId: 5n });
+		await expect(preparing(sequenced(CODE_SENT), { routeId: 6n })).rejects.toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		await (await preparing(sequenced(CODE_SENT), { routeId: 5n })).dispose?.();
+		expect(await lockExpiry(MAILBOX_KEY)).toBeUndefined();
+		await held.dispose?.();
+	});
+});
+
+/** GNAME's answer of 2026-12-06 to the second complaint for 92haoyun.icu (routes 387901751530885135 and 387901751577022484). */
+const UNDER_REVIEW = "The complaint domain name is under review, please do not submit it again";
+const UNDER_REVIEW_REJECTION = `GNAME rejected the report: Sorry,The domain name complained is incorrect (code -2) (92haoyun.icu: ${UNDER_REVIEW})`;
+
+describe("GNAME's 'under review' answer is a duplicate: the domain is reported", () => {
+	async function answered(response: GnameResponse) {
+		const payload = await readyPayload();
+		const api = gnameApi({ post: () => response });
+		return submit({ routeId: 5n, payload }, { state: { session: api.session, code: "a1b2c3", pics: ["/p.png"], reporter: REPORTER } }).catch((caught: unknown) => caught);
+	}
+
+	test("the production answer settles as a duplicate of the domain, with GNAME's own receipt when no earlier run of ours names it", async () => {
+		const duplicate = await answered({ code: -2, msg: "Sorry,The domain name complained is incorrect", data: [{ ym: "92haoyun.icu", msg: UNDER_REVIEW }] });
+		expect(duplicate).toBeInstanceOf(ProviderSubmissionDuplicateError);
+		expect(duplicate).toMatchObject({
+			urls: ["92haoyun.icu"],
+			receipt: { confirmationText: "GNAME already has a complaint under review for 92haoyun.icu.", submittedTargets: ["92haoyun.icu"] },
+		});
+		// GNAME's code may come as a string; the domain as GNAME capitalises it.
+		expect(await answered({ code: "-2", msg: "x", data: [{ ym: "92HAOYUN.icu", msg: UNDER_REVIEW }] })).toBeInstanceOf(ProviderSubmissionDuplicateError);
+	});
+
+	test("any other refusal, another domain under review, or a mixed answer stays a rejection", async () => {
+		for (const response of [
+			{ code: -2, msg: "Sorry,The domain name complained is incorrect", data: [{ ym: "92haoyun.icu", msg: "The domain is not registered with GNAME" }] },
+			{ code: -2, msg: "x", data: [{ ym: "other.icu", msg: UNDER_REVIEW }] },
+			{ code: -2, msg: "x", data: [{ ym: "92haoyun.icu", msg: UNDER_REVIEW }, { ym: "92haoyun.icu", msg: "Domain format error" }] },
+			{ code: -2, msg: "x", data: [] },
+			{ code: -1, msg: UNDER_REVIEW, data: [{ ym: "92haoyun.icu", msg: UNDER_REVIEW }] },
+			{ code: -2, msg: "x", data: [{ ym: "92haoyun.icu", msg: "The complaint domain name is under review" }] },
+		]) {
+			expect(await answered(response)).toBeInstanceOf(ProviderSubmissionRejectedError);
+		}
+	});
+
+	test("a run rejected with that answer before it was recognised is read back as the same duplicate; nothing else is", () => {
+		const target = { host: "92haoyun.icu", domain: "92haoyun.icu" };
+		expect(gnameDuplicateOfRejection(UNDER_REVIEW_REJECTION, target)).toMatchObject({ urls: ["92haoyun.icu"], receipt: { submittedTargets: ["92haoyun.icu"] } });
+		expect(gnameDuplicateOfRejection(UNDER_REVIEW_REJECTION, { host: "m.92haoyun.icu", domain: "92haoyun.icu" })).toMatchObject({ receipt: { submittedTargets: ["m.92haoyun.icu"] } });
+		for (const reason of [
+			"GNAME rejected the report: Sorry,The description cannot exceed 1000 characters (code -1)",
+			UNDER_REVIEW_REJECTION.replace("(code -2)", "(code -1)"),
+			`${UNDER_REVIEW_REJECTION} trailing`,
+			`GNAME rejected the report: Sorry,The domain name complained is incorrect (code -2) (92haoyun.icu: ${UNDER_REVIEW}; 92haoyun.icu: Domain format error)`,
+			`GNAME did not send its verification code: ${UNDER_REVIEW} (code -2) (92haoyun.icu: ${UNDER_REVIEW})`,
+		]) {
+			expect(gnameDuplicateOfRejection(reason, target)).toBeUndefined();
+		}
+		expect(gnameDuplicateOfRejection(UNDER_REVIEW_REJECTION, { host: "jdaram.com", domain: "jdaram.com" })).toBeUndefined();
+	});
+
+	test("a stored draft names its domain under any pin, so a duplicate adopts an earlier run's case across definitions", async () => {
+		const payload = await readyPayload();
+		const earlierPin = { ...payload, definition: { version: "2026-12-06.1", contentHash: "6b5654a6f787359c5f2608d16663c4f7a3483f9fda60fada263340b0d7ef251f" } };
+		expect(storedGnameSubmissionPayload(earlierPin)).toBeUndefined();
+		expect(storedGnameTarget(earlierPin)).toEqual({ host: "92haoyun.icu", domain: "92haoyun.icu", observedUrl: "https://92haoyun.icu/" });
+		expect(gnameProvider.reportedUrls!(earlierPin)).toEqual(["92haoyun.icu"]);
+		expect(gnameProvider.reportedUrls!({ ...earlierPin, adapter: "eranet_phishing_report_v1" })).toEqual([]);
+		expect(gnameProvider.reportedUrls!({ ...earlierPin, target: { host: "m.92haoyun.icu", domain: "m.92haoyun.icu", observedUrl: "https://m.92haoyun.icu/" } })).toEqual([]);
+	});
+});
+
+/** The `sm` of the routes GNAME refused as over 1000 characters on 2026-12-06, and of the one it filed. */
+const REFUSED_996 = "A suspected malware distribution domain report is being submitted to GNAME for 92haoyun.icu. This host serves malware: the page https://hftnak.icu/ runs an exploit loader in a frame no visitor can see (https://hftnak.icu/gooll/gooll.html), and that loader downloads this file from https://92haoyun.icu/pe_main.js as the next stage of its attack, without any action from the visitor. Downloaded at 2026-11-19T14:15:09.400Z with the User-Agent of the client that runs it: 782325 bytes, SHA-256 14aed1e0db772b13930d48e8bf53f1606b5cc5152abddcbc78971a20b42115e2, served as application/javascript. The host may serve the file only to that client. To see it, request the URL with the User-Agent \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36\", for example: curl -A \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Please investigate the captured evidence and suspend the domain under your registrar abuse policy.";
+const REFUSED_997 = "A suspected malware distribution domain report is being submitted to GNAME for jdaram.com. The page attacks its visitors' devices without any action from them (a drive-by exploit): a frame on it that no visitor can see runs an exploit loader, and what the visitor sees is only a decoy. It was captured with the browser of the person who reported it, User-Agent \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36\"; such pages show their content only to the platforms they target, so open it with that User-Agent to see what we saw. The hidden frame is https://jdaram.com/gooll/gooll.html (hidden by 0×0 size; its document is 11617 bytes, SHA-256 6934047abca5a1e0f789771df70e16fe18c5dcb88750cc6f37fae04e0552b152). Its code reads the visitor's operating system version from the browser (iPhone OS, CPU OS, Mac OS X) to choose what to Please investigate the captured evidence and suspend the domain under your registrar abuse policy.";
+const FILED_975 = "A suspected malware distribution domain report is being submitted to GNAME for 92haoyun.icu. The page attacks its visitors' devices without any action from them (a drive-by exploit): a frame on it that no visitor can see runs an exploit loader, and what the visitor sees is only a decoy. The page turns desktop visitors away to a phone; it was captured as Safari on an iPhone (iOS 18.6.2). Visitors reach the page through the site's own earlier pages: opening https://92haoyun.icu/ on a phone (Safari on an iPhone (iOS 18.6.2)), since it turns desktop visitors away. The hidden frame is hxxps://92haoyun[.]icu/gooll/gooll.html (hidden by 0×0 size; its document is 11631 bytes, SHA-256 c3c10a3170d652615c4a3b484181270277bae6b9724eae9955e4eadf3f939d22). Its code reads the visitor's operating system version from the browser (iPhone OS, CPU OS, Mac OS X) to choose what to load. Please investigate the captured evidence and suspend the domain under your registrar abuse policy.";
+
+describe("the description fits 1000 as GNAME counts it", () => {
+	test("GNAME counts the text HTML-escaped: the production texts it refused are over 1000, the one it filed is not", () => {
+		expect([REFUSED_996.length, REFUSED_997.length, FILED_975.length]).toEqual([996, 997, 975]);
+		expect(gnameDescriptionLength(REFUSED_996)).toBe(1011);
+		expect(gnameDescriptionLength(REFUSED_997)).toBe(1018);
+		expect(gnameDescriptionLength(FILED_975)).toBe(991);
+		expect(gnameDescriptionLength("a&b<c>d\"e'f")).toBe("a&amp;b&lt;c&gt;d&quot;e&#039;f".length);
+		// Counted in bytes: never under what GNAME counts.
+		expect(gnameDescriptionLength("ü×")).toBe(4);
+	});
+
+	const quoted = (count: number) => Array.from({ length: count }, (_, index) => `Sentence ${index} quotes the loader's "stage ${index}" & <script> it fetched from https://92haoyun.icu/pe_main.js?a=1&b=2.`).join("\n");
+
+	test("a description full of quotes, ampersands and brackets is cut by whole parts until GNAME's count fits, keeping the lead, the evidence first and the request", async () => {
+		for (const sentences of [1, 8, 12, 20, 60]) {
+			for (const allegationCategory of ["malware", "phishing"] as const) {
+				const description = makeGnameDescription({ target: "92haoyun.icu", observedUrl: "https://92haoyun.icu/", description: quoted(sentences), allegationCategory, legalBrandUrl: "https://www.okx.com/" })!;
+				expect(gnameDescriptionLength(description)).toBeLessThanOrEqual(1_000);
+				expect(description).toStartWith(`A suspected ${allegationCategory === "malware" ? "malware distribution" : "phishing"}`);
+				expect(description).toContain("Please investigate");
+				if (allegationCategory === "malware") expect(description).toContain("Sentence 0 quotes the loader's");
+			}
+		}
+		// What already fits is unchanged.
+		const plain = { target: "92haoyun.icu", observedUrl: "https://92haoyun.icu/", description: "The page runs an exploit loader in a hidden frame.", allegationCategory: "malware" };
+		expect(makeGnameDescription(plain)).toBe(gnameProvider.buildReportPreview!({ ...plain, observedUrls: [plain.observedUrl] })!);
+	});
+
+	test("the stored draft holds only a description within GNAME's count; the draft of the route GNAME refused is rebuilt to fit", async () => {
+		const payload = await readyPayload();
+		const over = { ...payload, report: { ...(payload.report as Record<string, unknown>), description: REFUSED_996 } };
+		expect(storedGnameSubmissionPayload(over)).toBeUndefined();
+		expect(storedGnameSubmissionPayload({ ...payload, report: { ...(payload.report as Record<string, unknown>), description: FILED_975 } })).toBeDefined();
+		const rebuilt = makeGnameDescription({ target: "92haoyun.icu", observedUrl: "https://92haoyun.icu/pe_main.js", description: REFUSED_996.replace(/^A suspected[^.]*\.\s*/, "").replace(/ Please investigate.*$/, ""), allegationCategory: "malware" })!;
+		expect(gnameDescriptionLength(rebuilt)).toBeLessThanOrEqual(1_000);
+		expect(rebuilt).toContain("SHA-256 14aed1e0db772b13930d48e8bf53f1606b5cc5152abddcbc78971a20b42115e2");
 	});
 });

@@ -98,7 +98,8 @@ export class ProviderSubmissionRetryLaterError extends Error {
  * Provably nothing of the submission reached the provider after the marker:
  * the provider's own observation shows the request never left (a browser
  * form whose click issued no request while the browser stayed connected and
- * watched). The executor takes the marker back and the job retries the same
+ * watched), or the provider refused the mailed code it carried and so read
+ * none of it (`codeRefusal`). The executor takes the marker back and the job retries the same
  * run like a failure before the marker, spending one of its attempts. Throw
  * it only on that proof; a request that may have left stays ambiguous.
  */
@@ -325,8 +326,9 @@ export type ProviderSubmissionProvider = ProviderSubmissionFiling & {
 	 */
 	findSubmission?(context: ProviderSubmissionContext & { sentAt: Date }): Promise<ProviderSubmissionSuccess | undefined>;
 	/**
-	 * The URLs a stored payload reported. A duplicate answer adopts the receipt
-	 * of an earlier run whose payload reported every duplicated URL.
+	 * The URLs a stored payload reported (or the domains, for a provider that
+	 * takes complaints per domain). A duplicate answer adopts the receipt of an
+	 * earlier run whose payload reported every duplicated one.
 	 */
 	reportedUrls?(payload: Record<string, unknown>): readonly string[];
 	readonly inboundMail?: ProviderInboundMail;

@@ -4,7 +4,8 @@ import { captchaTokenFromPage } from "../kit/captcha";
 import { createDraft, reportInputOf, type RouteDeps, type VerifiedOf } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { htmlText } from "../kit/text";
-import { mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
+import { databaseLeases, withExclusive, type Leases } from "../kit/exclusive";
+import { codeMailbox, mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
 import { reportReferencesIn } from "../kit/report_reference";
 import {
 	ProviderSubmissionNeedsHumanError,
@@ -28,6 +29,8 @@ export type TucowsDependencies = RouteDeps & {
 	/** The Turnstile token for the first step; defaults to the wizard's own page in a Fabric browser. */
 	solveCaptcha?: (signal?: AbortSignal) => Promise<string>;
 	readCode?: MailedCodeReader;
+	/** Who holds the code mailbox (`codeMailbox`). */
+	leases?: Leases;
 	getArtifact?: EvidenceDependencies["getArtifact"];
 	now?: () => Date;
 };
@@ -87,6 +90,11 @@ async function advance(session: TucowsSession, step: string, from: string, field
 export async function prepareTucowsExternalSubmission(context: ProviderSubmissionContext, { payload, data }: VerifiedOf<typeof tucowsDraft>, dependencies: TucowsDependencies = {}): Promise<ProviderSubmissionPreflight> {
 	if (!dependencies.readCode && !imapConfig()) throw new ProviderSubmissionNeedsHumanError("Tucows reporting requires the IMAP mailbox to receive its verification code.");
 	const { bytes: screenshot } = await evidenceFileOf(TUCOWS_EVIDENCE_CONTRACT, "Tucows", payload.evidence, data, dependencies);
+	return withExclusive(codeMailbox(TUCOWS_PROVIDER.codeMail, TUCOWS_PROVIDER.reporter.email), context, () => prepareWithCode(context, payload, screenshot, dependencies), dependencies.leases ?? databaseLeases);
+}
+
+/** The steps from Turnstile to the registrar check, holding the code mailbox. */
+async function prepareWithCode(context: ProviderSubmissionContext, payload: VerifiedOf<typeof tucowsDraft>["payload"], screenshot: Buffer, dependencies: TucowsDependencies): Promise<ProviderSubmissionPreflight> {
 	const session = createTucowsSession(dependencies.fetch, context.signal);
 
 	const first = await session.get("/report");

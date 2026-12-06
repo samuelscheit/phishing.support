@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, lte, sql } from "drizzle-orm";
 
 import { getDb } from "../../db";
 import { abuseLocks } from "../schema";
@@ -26,6 +26,12 @@ export async function tryAcquireLock(lockKey: string, owner: string, leaseMs: nu
 export async function releaseLock(lockKey: string, owner: string): Promise<void> {
 	const db = await getDb();
 	await db.delete(abuseLocks).where(and(eq(abuseLocks.lockKey, lockKey), eq(abuseLocks.owner, owner)));
+}
+
+/** Delete the locks under `prefix` whose lease ran out: claims nobody renews would pile up. */
+export async function deleteExpiredLocks(prefix: string): Promise<void> {
+	const db = await getDb();
+	await db.delete(abuseLocks).where(and(sql`substr(${abuseLocks.lockKey}, 1, ${prefix.length}) = ${prefix}`, lte(abuseLocks.leaseExpiresAt, now())));
 }
 
 /** When the lease of a lock someone holds runs out; undefined when no live lease holds it. */
