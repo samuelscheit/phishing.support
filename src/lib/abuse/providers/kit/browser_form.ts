@@ -1,5 +1,5 @@
 import { CaptchaError, waitForCaptchaToken, type CaptchaKind } from "../../../browser/captcha_state";
-import { acquireFabricPatchrightSession, type FabricPatchrightSession } from "../../../browser/fabric";
+import { acquireFabricPatchrightSession, type FabricEgress, type FabricPatchrightSession } from "../../../browser/fabric";
 import { errorSummary } from "../../../util/error_text";
 import { sleep, type Sleep } from "../../../util/sleep";
 import { OperationCanceledError, raceAbort, throwIfOperationCanceled } from "../../worker/cancellation";
@@ -51,6 +51,12 @@ export type BrowserFormOptions = {
 	url: string;
 	/** Present once the real form has rendered, i.e. the challenge is over. */
 	formSelector: string;
+	/**
+	 * The Fabric egress the browser leaves through; default `reporting` (the
+	 * server IP). `residential` is for a provider whose server scores a
+	 * datacenter visitor too low to accept its form (a reCAPTCHA v3 threshold).
+	 */
+	egress?: FabricEgress;
 	signal?: AbortSignal;
 	challengeTimeoutMs?: number;
 	loadTimeoutMs?: number;
@@ -77,7 +83,7 @@ export type BrowserFormChoiceSession = BrowserFormSession & {
 };
 
 export type BrowserFormDependencies = {
-	acquire?: (signal: AbortSignal | undefined) => Promise<Pick<FabricPatchrightSession, "context" | "release" | "cancel">>;
+	acquire?: (options: BrowserFormOptions) => Promise<Pick<FabricPatchrightSession, "context" | "release" | "cancel">>;
 	now?: () => number;
 	sleep?: Sleep;
 };
@@ -160,7 +166,7 @@ async function postProbe(argument: { url: string; fields: BrowserFormField[]; ti
 }
 
 async function acquireSession(options: BrowserFormOptions): Promise<Pick<FabricPatchrightSession, "context" | "release" | "cancel">> {
-	const launch = acquireFabricPatchrightSession({ operation: options.operation }, { egress: "reporting", leaseMode: "clone" });
+	const launch = acquireFabricPatchrightSession({ operation: options.operation }, { egress: options.egress ?? "reporting", leaseMode: "clone" });
 	return raceAbort(launch, options.signal, () => {
 		void launch.then((late) => late.cancel().catch(() => undefined)).catch(() => undefined);
 	}, `${options.provider} browser form was canceled.`).catch((error: unknown) => {
@@ -171,7 +177,7 @@ async function acquireSession(options: BrowserFormOptions): Promise<Pick<FabricP
 }
 
 /**
- * Open the form in a Fabric Chrome over the reporting egress and wait until
+ * Open the form in a Fabric Chrome over the chosen egress and wait until
  * Cloudflare's challenge is passed and the form has rendered. Throws a
  * `BrowserFormError` naming the stage; the browser is released on any failure.
  */
@@ -181,7 +187,7 @@ export async function openBrowserForm(options: BrowserFormOptions, dependencies:
 	const { provider, signal } = options;
 	const canceled = `${provider} browser form was canceled.`;
 	const step = <T>(operation: Promise<T>) => raceAbort(operation, signal, undefined, canceled);
-	const fabric = await (dependencies.acquire ? dependencies.acquire(signal) : acquireSession(options));
+	const fabric = await (dependencies.acquire ? dependencies.acquire(options) : acquireSession(options));
 	let page: BrowserFormPage | undefined;
 	let closed = false;
 	const close = async () => {

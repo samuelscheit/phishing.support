@@ -1,4 +1,4 @@
-import type { BrowserFormRequestSession, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
+import type { BrowserFormDependencies, BrowserFormRequestSession, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { formOpener, withPreflight } from "../kit/session";
 import {
@@ -21,6 +21,17 @@ export type GoDaddyDependencies = RouteDeps & {
 	environment?: Readonly<Record<string, string | undefined>>;
 	fetch?: AnswerFetch;
 };
+
+/**
+ * The Legal Portal form in a Fabric Chrome on the residential egress. The
+ * portal's server checks the reCAPTCHA v3 score before it reads the report,
+ * and since 2026-12-01 it refuses every token a browser on the server IP gets
+ * ("Captcha verification failed"), with or without real input, while tokens
+ * from the residential exit pass (docs/providers/godaddy.md, "Score").
+ */
+export function goDaddyPortalOpener(dependencies: BrowserFormDependencies = {}) {
+	return formOpener(PROVIDER, "godaddy-report", { url: PROVIDER.portal.formUrl, formSelector: PROVIDER.portal.formSelector, egress: "residential" }, dependencies);
+}
 
 /** The channel the preflight chose, with what its one filing request needs. Never persisted. */
 export type GoDaddyPreflightState =
@@ -55,7 +66,7 @@ export async function prepareGoDaddyExternalSubmission(context: ProviderSubmissi
 	if (payload.report.type !== "PHISHING") {
 		throw new ProviderSubmissionNeedsHumanError(`GoDaddy's Abuse API is not enabled for this reporter and its Legal Portal route files phishing only, not ${payload.report.type}.`);
 	}
-	return withPreflight(() => (dependencies.openForm ?? formOpener(PROVIDER, "godaddy-report", { url: PROVIDER.portal.formUrl, formSelector: PROVIDER.portal.formSelector }))(context.signal), async (session): Promise<GoDaddyPreflightState> => {
+	return withPreflight(() => (dependencies.openForm ?? goDaddyPortalOpener())(context.signal), async (session): Promise<GoDaddyPreflightState> => {
 		await session.clickAll(PROVIDER.portal.cookieBannerAccept);
 		const rendered = await session.readFormFields(PROVIDER.portal.renderedFieldPattern);
 		const renderedType = portalRenderedType(rendered);

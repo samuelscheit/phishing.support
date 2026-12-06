@@ -5,6 +5,7 @@ import { captchaTokenFromPage } from "./captcha";
 import { captchaGlobals } from "../../../browser/captcha_test_support";
 import { chromiumAvailable } from "../../../browser/task/test_helpers";
 import { OperationCanceledError } from "../../worker/cancellation";
+import { formOpener } from "./session";
 import { patchrightFormFixture } from "./testing";
 
 type FakeElement = { name?: string; type?: string; value?: string; scrolled?: boolean; scrollIntoView?: (options: unknown) => void };
@@ -151,6 +152,26 @@ describe("openBrowserForm", () => {
 		expect(failing.state.released).toBe(1);
 		const noBrowser = harness(undefined, { acquire: async () => { throw new Error("fabric down"); } });
 		await expect(noBrowser.open()).rejects.toThrow("fabric down");
+	});
+
+	test("the browser is leased with the form's options: its egress (none means the reporting default) and its signal", async () => {
+		const leased: Parameters<NonNullable<BrowserFormDependencies["acquire"]>>[0][] = [];
+		const page = new FakePage();
+		page.title = "Report form";
+		page.elements.set("form", {});
+		let clock = 0;
+		const acquire: NonNullable<BrowserFormDependencies["acquire"]> = async (options) => {
+			leased.push(options);
+			return { context: { newPage: async () => page } as never, release: async () => undefined, cancel: async () => undefined };
+		};
+		const controller = new AbortController();
+		const open = (egress?: "residential" | "reporting") => formOpener({ displayName: "PDR" }, "pdr-report", { url: "https://example.test/form/", formSelector: "form.f", ...(egress ? { egress } : {}) }, { acquire, now: () => clock, sleep: async (ms) => { clock += ms; } })(controller.signal);
+		await (await open("residential")).close();
+		await (await open()).close();
+		expect(leased).toEqual([
+			{ provider: "PDR", operation: "pdr-report", url: "https://example.test/form/", formSelector: "form.f", egress: "residential", signal: controller.signal },
+			{ provider: "PDR", operation: "pdr-report", url: "https://example.test/form/", formSelector: "form.f", signal: controller.signal },
+		]);
 	});
 
 	test("cancellation ends the wait, and the browser is released", async () => {

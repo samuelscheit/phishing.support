@@ -1,15 +1,17 @@
-import { openBrowserForm } from "./browser_form";
+import type { FabricEgress } from "../../../browser/fabric";
+import { openBrowserForm, type BrowserFormDependencies } from "./browser_form";
 import type { ProviderSubmissionPreflight } from "../submission_contracts";
 
 /** The default way a form provider opens its page: a real Chrome on the form with the challenge passed. */
-export function formOpener(definition: { displayName: string }, operation: string, page: { url: string; formSelector: string }) {
+export function formOpener(definition: { displayName: string }, operation: string, page: { url: string; formSelector: string; egress?: FabricEgress }, dependencies: BrowserFormDependencies = {}) {
 	return (signal: AbortSignal | undefined) => openBrowserForm({
 		provider: definition.displayName,
 		operation,
 		url: page.url,
 		formSelector: page.formSelector,
+		...(page.egress ? { egress: page.egress } : {}),
 		...(signal ? { signal } : {}),
-	});
+	}, dependencies);
 }
 
 /**

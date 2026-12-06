@@ -73,7 +73,10 @@ phishing pages (the default) use `FABRIC_PHISHING_EGRESS_POLICY_REF`, default
 dashboards (provider-form tasks, Cloudflare reporting) use
 `FABRIC_REPORTING_EGRESS_POLICY_REF`, default `egress_direct@1`. A page that
 cloaks Tor and datacenter visitors is captured again through
-`FABRIC_RESIDENTIAL_EGRESS_POLICY_REF`, default `egress_residential@1`.
+`FABRIC_RESIDENTIAL_EGRESS_POLICY_REF`, default `egress_residential@1`. A
+provider form whose server refuses datacenter visitors opens on the residential
+exit too (`egress` of `openBrowserForm`): GoDaddy's Legal Portal, whose
+reCAPTCHA v3 threshold refuses every token from the server IP.
 
 Fabric has no residential built-in: the residential exit is a policy of the
 Fabric deployment catalog (`FABRIC_CATALOG_FILE`, see Fabric's

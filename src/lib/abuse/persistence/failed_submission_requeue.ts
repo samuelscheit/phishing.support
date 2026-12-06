@@ -7,36 +7,47 @@ import { insertQueuedJob } from "./jobs";
 import { recomputeReportStatusInTransaction } from "./report_status";
 import { now, recordEvent } from "./shared";
 
-/** Which failed submissions an operator repair sends back: one provider, one failure its fix removed. */
-export type FailedSubmissionSelection = {
+/** Which unfiled submissions an operator repair sends back: one provider, one failure its fix removed. */
+export type UnfiledSubmissionSelection = {
 	providerRegistryKey: string;
+	/** The status the failure left the route in. */
+	routeStatus: "failed" | "needs_human";
 	/** Text the latest run's failure reason contains. */
 	failure: string;
+	/**
+	 * Why nothing was filed. `before_marker`: the run failed before the
+	 * submission marker, so a route any of whose runs recorded the marker is
+	 * skipped. `provider_refused`: the failure is the provider's own answer that
+	 * it took nothing (a captcha its server checks before it reads the report),
+	 * so a run past the marker is taken too.
+	 */
+	proof: "before_marker" | "provider_refused";
 	/** Names the repair in the events it records. */
 	reason: string;
 };
 
 /**
  * Operator repair, run once in production after the deploy that fixed the
- * cause: provider-submission routes the worker gave up on (`failed`) for a
- * failure that happened before the submission marker, so nothing was filed.
- * In one transaction the latest run goes back to `starting`, the route to
- * `queued`, and a `submit_provider` job is queued; the submission then
- * resumes from that run.
+ * cause: provider-submission routes that ended `failed` or `needs_human` on a
+ * failure that filed nothing. In one transaction the latest run goes back to
+ * `starting`, the route to `queued`, and a `submit_provider` job is queued;
+ * the submission then resumes from that run.
  *
- * A route is taken only when it belongs to the provider, is `failed`, its
- * latest run is `failed` with a reason containing `failure`, and no run of
- * the route ever recorded the submission marker. Idempotent: a requeued route
- * is no longer `failed`. Returns the IDs of the requeued routes.
+ * A route is taken only when it belongs to the provider, has `routeStatus`,
+ * its latest run is `failed` with a reason containing `failure`, and the
+ * `proof` holds. Idempotent: a requeued route no longer has `routeStatus`.
+ * Returns the IDs of the requeued routes. Invoke it from the container:
+ *
+ *     docker exec <phishingsupport-frontend> bun -e 'const m = await import("/app/src/lib/abuse/persistence/failed_submission_requeue.ts"); console.log(await m.requeueUnfiledSubmissions({ … }))'
  */
-export async function requeueFailedPreMarkerSubmissions(selection: FailedSubmissionSelection): Promise<bigint[]> {
+export async function requeueUnfiledSubmissions(selection: UnfiledSubmissionSelection): Promise<bigint[]> {
 	const db = await getDb();
 	return db.transaction(
 		(tx) => {
 			const requeued: bigint[] = [];
 			const routes = tx.select().from(abuseProviderRoutes)
 				.where(and(
-					eq(abuseProviderRoutes.status, "failed"),
+					eq(abuseProviderRoutes.status, selection.routeStatus),
 					eq(abuseProviderRoutes.routeType, "provider_submission"),
 					eq(abuseProviderRoutes.providerRegistryKey, selection.providerRegistryKey),
 				))
@@ -51,7 +62,7 @@ export async function requeueFailedPreMarkerSubmissions(selection: FailedSubmiss
 				const markerReached = tx.select({ id: abuseEvents.id }).from(abuseEvents)
 					.where(and(eq(abuseEvents.routeId, route.id), eq(abuseEvents.eventType, "provider_run.provider_submission_started")))
 					.get();
-				if (markerReached) continue;
+				if (markerReached && selection.proof === "before_marker") continue;
 
 				const timestamp = now();
 				tx.update(abuseProviderRuns)
@@ -64,7 +75,7 @@ export async function requeueFailedPreMarkerSubmissions(selection: FailedSubmiss
 					routeId: route.id,
 					runId: run.id,
 					eventType: "provider_run.requeued",
-					data: { from: "failed", to: "starting", reason: selection.reason, previousFailure: run.failureReason },
+					data: { from: "failed", to: "starting", reason: selection.reason, previousFailure: run.failureReason, proof: selection.proof },
 				});
 				tx.update(abuseProviderRoutes)
 					.set({ status: "queued", updatedAt: timestamp })
@@ -76,7 +87,7 @@ export async function requeueFailedPreMarkerSubmissions(selection: FailedSubmiss
 					routeId: route.id,
 					runId: run.id,
 					eventType: "route.status_changed",
-					data: { from: "failed", to: "queued", reason: `${selection.reason}_requeued` },
+					data: { from: route.status, to: "queued", reason: `${selection.reason}_requeued` },
 				});
 				insertQueuedJob(tx, { jobType: "submit_provider", reportId: route.reportId, routeId: route.id, payload: {}, dedupeKey: `provider-submit:${route.id.toString()}` });
 				recomputeReportStatusInTransaction(tx, route.reportId, { reason: `${selection.reason}_requeued`, routeId: route.id.toString() });
@@ -86,18 +97,6 @@ export async function requeueFailedPreMarkerSubmissions(selection: FailedSubmiss
 		},
 		{ behavior: "immediate" },
 	);
-}
-
-/**
- * The 2026-11-22 repair: GoDaddy's portal preflight read `grecaptcha` from
- * Patchright's isolated world, where the page's own script never is, and gave
- * up with "grecaptcha did not load" before its marker. Run once after the
- * deploy that reads it from the page's world, then delete:
- *
- *     docker exec <phishingsupport-frontend> bun -e 'const m = await import("/app/src/lib/abuse/persistence/failed_submission_requeue.ts"); console.log(await m.requeueGoDaddyRecaptchaPreflights())'
- */
-export function requeueGoDaddyRecaptchaPreflights(): Promise<bigint[]> {
-	return requeueFailedPreMarkerSubmissions({ providerRegistryKey: "godaddy", failure: "grecaptcha did not load", reason: "page_world_recaptcha" });
 }
 
 /** Route refusals a missing brand caused, by the `reason` `settleKnownFailure` recorded. */

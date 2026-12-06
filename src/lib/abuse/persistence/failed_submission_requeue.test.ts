@@ -6,17 +6,18 @@ import { useTemporaryDatabase } from "../../db/test_helpers";
 import { routeFixture } from "../providers/kit/testing";
 import { AbuseRepository } from "../repository";
 import { abuseEvents, abuseProviderRoutes, abuseProviderRuns, abuseReports, jobs } from "../schema";
-import {
-    requeueBrandRefusedLinkedRoutes,
-    requeueFailedPreMarkerSubmissions,
-    requeueGoDaddyRecaptchaPreflights,
-} from "./failed_submission_requeue";
+import { requeueBrandRefusedLinkedRoutes, requeueUnfiledSubmissions, type UnfiledSubmissionSelection } from "./failed_submission_requeue";
 
 useTemporaryDatabase();
 
 /** The text production stored on 2026-11-22 for the three GoDaddy routes. */
 const RECAPTCHA_FAILURE =
 	"GoDaddy: the page script failed (evaluate: Error: grecaptcha did not load at recaptchaTokenProbe (eval at evaluate (:337:30), <anonymous>:5:13) at async <anonymous>:361:30)";
+/** The 2026-11-22 repair: the preflight read `grecaptcha` from the isolated world and gave up before its marker. */
+const PAGE_WORLD_REPAIR: UnfiledSubmissionSelection = { providerRegistryKey: "godaddy", routeStatus: "failed", failure: "grecaptcha did not load", proof: "before_marker", reason: "page_world_recaptcha" };
+/** What GoDaddy's portal answered production's server-IP tokens from 2026-12-01 on. */
+const CAPTCHA_REFUSAL = "GoDaddy's Legal Portal did not accept the reCAPTCHA token: Captcha verification failed. Please try again.";
+const CAPTCHA_REPAIR: UnfiledSubmissionSelection = { providerRegistryKey: "godaddy", routeStatus: "needs_human", failure: "Captcha verification failed", proof: "provider_refused", reason: "godaddy_residential_recaptcha" };
 const PROVIDERS = {
 	godaddy: { mailbox: "abuse@godaddy.com", providerName: "GoDaddy" },
 	tucows: { mailbox: "domainabuse@tucows.com", providerName: "Tucows" },
@@ -57,6 +58,28 @@ async function failedBeforeMarker(failure: string, provider: keyof typeof PROVID
 	return { reportId: created.reportId, route, run: execution.run, job };
 }
 
+/** A route whose run passed the submission marker and was refused by the provider, settled as production's executor settles a `ProviderSubmissionNeedsHumanError`. */
+async function refusedAfterMarker(failure: string, provider: keyof typeof PROVIDERS = "godaddy", routeStatus: "needs_human" | "failed" = "needs_human") {
+	sequence += 1;
+	const { created, route } = await routeFixture({ ...PROVIDERS[provider], target: `refused-${sequence}.example.com` });
+	const execution = await AbuseRepository.beginProviderExecution({
+		routeId: route.id,
+		correlationKey: `provider-submission:${provider}:${route.id.toString()}`,
+		providerPayload: { draft: true },
+		expectedStatus: "verified",
+	});
+	if (!execution) throw new Error("Test route could not be claimed.");
+	expect(await AbuseRepository.prepareProviderSubmission(execution.run.id)).toBeTrue();
+	expect(await AbuseRepository.settleProviderRun({ runId: execution.run.id, executionStatus: "failed", routeStatus, failureReason: failure, routeData: { reason: failure } })).toBeTrue();
+	expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: routeStatus });
+	return { reportId: created.reportId, route, run: execution.run };
+}
+
+async function routeEvents(routeId: bigint) {
+	const db = await getDb();
+	return db.select().from(abuseEvents).where(eq(abuseEvents.routeId, routeId)).all();
+}
+
 async function queuedJobs(routeId: bigint) {
 	const db = await getDb();
 	return db
@@ -67,13 +90,13 @@ async function queuedJobs(routeId: bigint) {
 		.filter((job) => job.status === "queued");
 }
 
-describe("requeueFailedPreMarkerSubmissions", () => {
-	test("the GoDaddy repair takes only GoDaddy routes failed with the grecaptcha preflight, resumes their run, once", async () => {
+describe("requeueUnfiledSubmissions", () => {
+	test("a before-marker repair takes only the provider's routes failed with that failure, resumes their run, once", async () => {
 		const recaptcha = await failedBeforeMarker(RECAPTCHA_FAILURE);
 		const otherFailure = await failedBeforeMarker("GoDaddy's portal form is no longer the PHISHING form (it renders type MALWARE).");
 		const otherProvider = await failedBeforeMarker(`Tucows: ${RECAPTCHA_FAILURE}`, "tucows");
 
-		const requeued = await requeueGoDaddyRecaptchaPreflights();
+		const requeued = await requeueUnfiledSubmissions(PAGE_WORLD_REPAIR);
 		expect(requeued).toEqual([recaptcha.route.id]);
 		expect(await AbuseRepository.getRoute(recaptcha.route.id)).toMatchObject({ status: "queued" });
 		expect(await AbuseRepository.getProviderRun(recaptcha.run.id)).toMatchObject({ executionStatus: "starting", failureReason: null });
@@ -98,6 +121,7 @@ describe("requeueFailedPreMarkerSubmissions", () => {
 			to: "starting",
 			reason: "page_world_recaptcha",
 			previousFailure: RECAPTCHA_FAILURE,
+			proof: "before_marker",
 		});
 		expect(events.filter((event) => event.eventType === "route.status_changed").at(-1)?.data).toEqual({
 			from: "failed",
@@ -115,11 +139,11 @@ describe("requeueFailedPreMarkerSubmissions", () => {
 		expect(resumed?.run).toMatchObject({ id: recaptcha.run.id, executionStatus: "starting" });
 
 		// Idempotent: the route is no longer failed, so nothing is taken again.
-		expect(await requeueGoDaddyRecaptchaPreflights()).toEqual([]);
+		expect(await requeueUnfiledSubmissions(PAGE_WORLD_REPAIR)).toEqual([]);
 		expect(await queuedJobs(recaptcha.route.id)).toHaveLength(1);
 	});
 
-	test("never takes a route whose run reached the submission marker", async () => {
+	test("a before-marker repair never takes a route whose run reached the submission marker", async () => {
 		const marked = await failedBeforeMarker(RECAPTCHA_FAILURE);
 		const db = await getDb();
 		db.insert(abuseEvents)
@@ -132,7 +156,7 @@ describe("requeueFailedPreMarkerSubmissions", () => {
 				data: { from: "starting", to: "submission_started" },
 			})
 			.run();
-		expect(await requeueGoDaddyRecaptchaPreflights()).toEqual([]);
+		expect(await requeueUnfiledSubmissions(PAGE_WORLD_REPAIR)).toEqual([]);
 		expect(await AbuseRepository.getRoute(marked.route.id)).toMatchObject({ status: "failed" });
 		expect(db.select().from(abuseProviderRuns).where(eq(abuseProviderRuns.id, marked.run.id)).get()).toMatchObject({
 			executionStatus: "failed",
@@ -156,11 +180,64 @@ describe("requeueFailedPreMarkerSubmissions", () => {
 				createdAt: new Date(Date.now() + 60_000),
 			})
 			.run();
-		const selection = { providerRegistryKey: "godaddy", failure: "grecaptcha did not load", reason: "test" };
-		expect(await requeueFailedPreMarkerSubmissions(selection)).toEqual([]);
-		expect(await requeueFailedPreMarkerSubmissions({ ...selection, failure: "challenge was not passed" })).toEqual([fixture.route.id]);
+		const selection = { ...PAGE_WORLD_REPAIR, reason: "test" };
+		expect(await requeueUnfiledSubmissions(selection)).toEqual([]);
+		expect(await requeueUnfiledSubmissions({ ...selection, failure: "challenge was not passed" })).toEqual([fixture.route.id]);
 		// Now queued, it is no longer a candidate for any selection.
-		expect(await requeueFailedPreMarkerSubmissions({ ...selection, failure: "challenge was not passed" })).toEqual([]);
+		expect(await requeueUnfiledSubmissions({ ...selection, failure: "challenge was not passed" })).toEqual([]);
+	});
+
+	test("a provider-refused repair resumes needs_human routes the portal refused past the marker, and the run can file again", async () => {
+		const refused = await refusedAfterMarker(CAPTCHA_REFUSAL);
+		// The marker alone would bar it: only the provider's own refusal proves nothing was filed.
+		expect(await requeueUnfiledSubmissions({ ...CAPTCHA_REPAIR, proof: "before_marker" })).toEqual([]);
+
+		expect(await requeueUnfiledSubmissions(CAPTCHA_REPAIR)).toEqual([refused.route.id]);
+		expect(await AbuseRepository.getRoute(refused.route.id)).toMatchObject({ status: "queued" });
+		expect(await AbuseRepository.getProviderRun(refused.run.id)).toMatchObject({ executionStatus: "starting", failureReason: null });
+		expect(await queuedJobs(refused.route.id)).toEqual([expect.objectContaining({ jobType: "submit_provider", dedupeKey: `provider-submit:${refused.route.id.toString()}` })]);
+		expect((await AbuseRepository.getReport(refused.reportId))?.status).not.toBe("needs_human");
+		const events = await routeEvents(refused.route.id);
+		expect(events.find((event) => event.eventType === "provider_run.requeued")?.data).toEqual({
+			from: "failed",
+			to: "starting",
+			reason: "godaddy_residential_recaptcha",
+			previousFailure: CAPTCHA_REFUSAL,
+			proof: "provider_refused",
+		});
+		expect(events.filter((event) => event.eventType === "route.status_changed").at(-1)?.data).toEqual({
+			from: "needs_human",
+			to: "queued",
+			reason: "godaddy_residential_recaptcha_requeued",
+		});
+
+		// The executor resumes the same run from `starting` and may pass the marker again.
+		const resumed = await AbuseRepository.beginProviderExecution({
+			routeId: refused.route.id,
+			correlationKey: `provider-submission:godaddy:${refused.route.id.toString()}`,
+			providerPayload: { draft: true },
+			expectedStatus: "queued",
+		});
+		expect(resumed?.run).toMatchObject({ id: refused.run.id, executionStatus: "starting" });
+		expect(await AbuseRepository.prepareProviderSubmission(refused.run.id)).toBeTrue();
+
+		// Idempotent.
+		expect(await requeueUnfiledSubmissions(CAPTCHA_REPAIR)).toEqual([]);
+		expect(await queuedJobs(refused.route.id)).toHaveLength(1);
+	});
+
+	test("a provider-refused repair leaves other refusals, other statuses and other providers alone", async () => {
+		const apiNotEnabled = await refusedAfterMarker("GoDaddy's Abuse API is not enabled for this reporter and its Legal Portal route files phishing only, not MALWARE.");
+		const failedStatus = await refusedAfterMarker(CAPTCHA_REFUSAL, "godaddy", "failed");
+		const otherProvider = await refusedAfterMarker(`Tucows: ${CAPTCHA_REFUSAL}`, "tucows");
+		const target = await refusedAfterMarker(CAPTCHA_REFUSAL);
+
+		expect(await requeueUnfiledSubmissions(CAPTCHA_REPAIR)).toEqual([target.route.id]);
+		for (const [untouched, status] of [[apiNotEnabled, "needs_human"], [failedStatus, "failed"], [otherProvider, "needs_human"]] as const) {
+			expect(await AbuseRepository.getRoute(untouched.route.id)).toMatchObject({ status });
+			expect(await AbuseRepository.getProviderRun(untouched.run.id)).toMatchObject({ executionStatus: "failed" });
+			expect(await queuedJobs(untouched.route.id)).toHaveLength(0);
+		}
 	});
 });
 

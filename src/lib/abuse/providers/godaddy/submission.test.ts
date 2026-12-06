@@ -11,7 +11,7 @@ import { GODADDY_PROVIDER as PROVIDER } from "./definition";
 import { goDaddyConfirmationIds, goDaddyProvider } from "./index";
 import { storedGoDaddySubmissionPayload } from "./payload";
 import { fetchPortalCaseStatus, interpretPortalAnswer, portalFields, recaptchaTokenProbe } from "./portal";
-import { prepareGoDaddyExternalSubmission as rawPrepareGoDaddyExternalSubmission, goDaddyDraft, submitGoDaddySubmission, type GoDaddyDependencies, type GoDaddyFormSession, type GoDaddyPreflightState } from "./submission";
+import { prepareGoDaddyExternalSubmission as rawPrepareGoDaddyExternalSubmission, goDaddyDraft, goDaddyPortalOpener, submitGoDaddySubmission, type GoDaddyDependencies, type GoDaddyFormSession, type GoDaddyPreflightState } from "./submission";
 import { type AnswerFetch } from "../../../http/fetch";
 import { formAnswer, patchrightFormFixture, verifiedPrepare } from "../kit/testing";
 
@@ -148,6 +148,13 @@ describe("prepareGoDaddyExternalSubmission: the channel is chosen before the mar
 			await expect(prepareGoDaddyExternalSubmission({ routeId: 5n, payload }, { loadRouteContext, environment: ENV, fetch: apiFetch(answer).fetch, openForm: async () => { opened++; return fakeSession().session; } })).rejects.toThrow();
 		}
 		expect(opened).toBe(0);
+	});
+
+	test("the portal opens on the residential egress: the portal refuses every reCAPTCHA token a browser on the server IP gets", async () => {
+		const leased: unknown[] = [];
+		const opening = goDaddyPortalOpener({ acquire: async (options) => { leased.push(options); throw new Error("no browser in tests"); } })(undefined);
+		await expect(opening).rejects.toThrow("no browser in tests");
+		expect(leased).toEqual([{ provider: "GoDaddy", operation: "godaddy-report", url: "https://legalportal.godaddy.com/abuse/phishing", formSelector: "form:has(#source-field)", egress: "residential" }]);
 	});
 
 	test("every portal failure happens before the marker and closes the browser", async () => {

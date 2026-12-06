@@ -32,6 +32,8 @@ Researched 2026-11-20. Nothing was submitted: the one real submit request the br
 
 - No login/account/email verification required; anonymous. `Your Email Address` is optional.
 - Captcha: **reCAPTCHA v3** (invisible badge), sitekey `6Lcds5YsAAAAAOxWlnaB1W5e1KIAmk2AhXuUpe97`, page `https://legalportal.godaddy.com`, action `submit_abuse_report`. Script `https://www.google.com/recaptcha/api.js?render=<sitekey>`; token is sent as `captcha_code`. Server rejects without it: `400 {"error":"Captcha verification is required","success":[],"fail":[]}`. A real headless-Chrome run produced a ~1.9 KB token and the page submitted normally.
+- **Score** (measured 2026-12-06, with the safe probe below): the server checks the token before it reads anything else and enforces a v3 score threshold. From 2026-12-01 every production run on the reporting egress (Fabric Chrome on the server IP) got `400 {"error":"Captcha verification failed. Please try again."}`: 6 of 6 runs, after 10 of 10 accepted 2026-11-20..28. The probe on the same browser, server IP: 9/9 refused, at token ages of 4–28 s and also after trusted mouse/keyboard input into the form. The same Fabric Chrome on the residential egress: 3/3 accepted. A local headless Chrome: refused; a local headed Chrome: accepted. Sitekey, action, fields and header matched the live bundle. So the provider opens the portal on the `residential` egress (`goDaddyPortalOpener`).
+- **Safe token probe** (files nothing): `POST /api/v1/submit/abuse` with `type=NOPE`, `confirmed=false` and a fresh token. An accepted token answers `422 {"error":"Unknown abuse type: NOPE"}`, a refused one `400 Captcha verification failed`. Without a token the answer is `400 Captcha verification is required`. The endpoint rate-limits after a few requests per minute and IP (`Too many requests. Please try again shortly.`).
 - Server also requires header `X-Portal-Request: 1` (status call returns 403 HTML without it; submit without it not tested).
 - Cookie banner (`#pw_accept`) overlays the Send button; accept it first when driving the browser.
 - Akamai-fronted; submitted `source` with an invalid TLD is untested.
@@ -102,12 +104,11 @@ Implemented as a Browser Fabric page on the portal (reCAPTCHA v3 has no challeng
 4. Status: `/api/v1/case-status` with a throttle (<=3/min), mapping `status === "Closed"` -> actioned.
 5. Preferred long-term: apply for an Abuse API key (abuseapisupport@godaddy.com) as a reporter identity of phishing.support; then `POST /v2/abuse/tickets` (JSON, no captcha, `u_number`, `closeReason`) replaces everything above. Provider can support both: API when `GODADDY_ABUSE_API_KEY/SECRET` is configured, portal form otherwise.
 
-Risks: the reCAPTCHA v3 score of a datacenter browser may be too low (no solver can raise it); the response schema and case-ID mail are unverified until the first real submission (do that once with a true phishing URL and record it); one source per ticket and >5 URLs/domain counts as duplicate; Akamai bot rules on datacenter IPs; the portal is a Next.js app and the API is private (can change).
+Risks: the reCAPTCHA v3 score of a datacenter browser is too low since 2026-12-01 (see Score; no solver can raise it), so the portal depends on the residential exit being up; the response schema and case-ID mail are unverified until the first real submission (do that once with a true phishing URL and record it); one source per ticket and >5 URLs/domain counts as duplicate; Akamai bot rules on datacenter IPs; the portal is a Next.js app and the API is private (can change).
 
 ## Open questions
 
 - Success response JSON shape and case-ID format/name; confirmation mail sender, subject, whether it is sent when `contact_email` is empty.
-- Which reCAPTCHA v3 score the server requires, and whether the Fabric browser's tokens reach it.
 - Whether the server enforces `X-Portal-Request`/Origin on submit, and its rate limit.
 - Whether an Abuse API key can be granted to phishing.support (onboarding criteria undocumented; contact abuseapisupport@godaddy.com; expect questions about report quality/volume).
 - Behaviour for non-GoDaddy hosted/registered domains (rejection text?).
