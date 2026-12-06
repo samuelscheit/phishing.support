@@ -3,10 +3,12 @@ import { eq } from "drizzle-orm";
 
 import { getDb } from "../../db";
 import { useTemporaryDatabase } from "../../db/test_helpers";
-import { routeFixture } from "../providers/kit/testing";
+import { PNG, routeFixture } from "../providers/kit/testing";
 import { AbuseRepository } from "../repository";
 import { abuseEvents, abuseProviderRoutes, abuseProviderRuns, abuseReports, jobs } from "../schema";
-import { requeueBrandRefusedLinkedRoutes, requeueUnfiledSubmissions, type UnfiledSubmissionSelection } from "./failed_submission_requeue";
+import { requeueBrandRefusedLinkedRoutes, requeueUnfiledSubmissions, type UnfiledSubmissionSelection, requeueNameComCleanDnsRoutes } from "./failed_submission_requeue";
+import { NAME_COM_PROVIDER } from "../providers/name_com/definition";
+import { nameComDraft } from "../providers/name_com/submission";
 
 useTemporaryDatabase();
 
@@ -21,6 +23,7 @@ const CAPTCHA_REPAIR: UnfiledSubmissionSelection = { providerRegistryKey: "godad
 const PROVIDERS = {
 	godaddy: { mailbox: "abuse@godaddy.com", providerName: "GoDaddy" },
 	tucows: { mailbox: "domainabuse@tucows.com", providerName: "Tucows" },
+	name_com: { mailbox: "abuse@name.com", providerName: "Name.com", screenshot: PNG },
 } as const;
 
 let sequence = 0;
@@ -141,6 +144,41 @@ describe("requeueUnfiledSubmissions", () => {
 		// Idempotent: the route is no longer failed, so nothing is taken again.
 		expect(await requeueUnfiledSubmissions(PAGE_WORLD_REPAIR)).toEqual([]);
 		expect(await queuedJobs(recaptcha.route.id)).toHaveLength(1);
+	});
+
+	test("the Name.com repair pins its old-form routes to the CleanDNS definition, so their drafts are rebuilt under it", async () => {
+		const db = await getDb();
+		const OLD = { providerDefinitionVersion: "2026-11-21.1", providerDefinitionHash: "2aa129c1f1aac53bf5402c05313fb24dc0ff20628976fd984163f046f06b0ebc" };
+		const stale = async (failure: string) => {
+			const failed = await failedBeforeMarker(failure, "name_com");
+			db.update(abuseProviderRoutes).set(OLD).where(eq(abuseProviderRoutes.id, failed.route.id)).run();
+			db.update(abuseProviderRuns).set({ providerPayload: { adapter: "name_com_report_v1" } }).where(eq(abuseProviderRuns.id, failed.run.id)).run();
+			return failed;
+		};
+		const formGone = await stale("Name.com: the form (form:has(textarea)) did not appear within 60 s");
+		const csrf = await stale("Name.com's CSRF handshake gave no token (HTTP 204): ");
+		const godaddy = await failedBeforeMarker(RECAPTCHA_FAILURE);
+
+		expect((await requeueNameComCleanDnsRoutes()).sort()).toEqual([formGone.route.id, csrf.route.id].sort());
+		for (const requeued of [formGone, csrf]) {
+			const route = await AbuseRepository.getRoute(requeued.route.id);
+			expect(route).toMatchObject({ status: "queued", providerDefinitionVersion: NAME_COM_PROVIDER.version, providerDefinitionHash: NAME_COM_PROVIDER.contentHash });
+			expect(await AbuseRepository.getProviderRun(requeued.run.id)).toMatchObject({ executionStatus: "starting", failureReason: null });
+			expect(await queuedJobs(requeued.route.id)).toHaveLength(1);
+			const changed = db.select().from(abuseEvents).where(eq(abuseEvents.routeId, requeued.route.id)).all().filter((event) => event.eventType === "route.status_changed").at(-1);
+			expect(changed?.data).toEqual({ from: "failed", to: "queued", reason: "name_com_cleandns_form_requeued", repinned: { from: "2026-11-21.1", to: NAME_COM_PROVIDER.version } });
+			// The stale draft no longer reads; the route now drafts under the new definition.
+			await expect(nameComDraft.verify({ routeId: requeued.route.id, payload: { adapter: "name_com_report_v1" } })).rejects.toThrow("malformed");
+			expect(await nameComDraft.prepare({ routeId: requeued.route.id, payload: {} })).toMatchObject({ outcome: "ready", payload: { adapter: "name_com_cleandns_v1" } });
+		}
+		expect(await AbuseRepository.getRoute(godaddy.route.id)).toMatchObject({ status: "failed" });
+		expect(await requeueNameComCleanDnsRoutes()).toEqual([]);
+	});
+
+	test("without repin the route keeps its pin", async () => {
+		const failed = await failedBeforeMarker(RECAPTCHA_FAILURE);
+		await requeueUnfiledSubmissions(PAGE_WORLD_REPAIR);
+		expect(await AbuseRepository.getRoute(failed.route.id)).toMatchObject({ status: "queued", providerDefinitionVersion: failed.route.providerDefinitionVersion, providerDefinitionHash: failed.route.providerDefinitionHash });
 	});
 
 	test("a before-marker repair never takes a route whose run reached the submission marker", async () => {

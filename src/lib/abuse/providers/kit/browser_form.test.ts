@@ -486,6 +486,22 @@ describe("clickAll and request (in-page controls and header-aware requests)", ()
 		expect(Buffer.from(await body.arrayBuffer())).toEqual(png);
 	});
 
+	test("request PUTs a binary body without the page's cookies when asked (a signed storage URL that allows any origin)", async () => {
+		const session = await opened({});
+		const seen: Array<{ url: string; init: RequestInit }> = [];
+		globalThis.fetch = (async (url: string, init: RequestInit) => {
+			seen.push({ url, init });
+			return new Response("", { status: 200 });
+		}) as never;
+		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+		const answer = await session.request({ method: "PUT", url: "https://bucket.storage.example/key?sig=1", binary: { base64: png.toString("base64"), mimeType: "image/png" }, credentials: "omit" });
+		expect(answer).toMatchObject({ status: 200, text: "", json: undefined });
+		expect(seen[0]!.init).toMatchObject({ method: "PUT", credentials: "omit", headers: { "content-type": "image/png" } });
+		expect(Buffer.from(await (seen[0]!.init.body as Blob).arrayBuffer())).toEqual(png);
+		await session.request({ method: "GET", url: "https://example.test/ip", credentials: "include" });
+		expect(seen[1]!.init.credentials).toBe("include");
+	});
+
 	test("a failing request names the request stage", async () => {
 		const session = await opened({});
 		globalThis.fetch = (async () => { throw new TypeError("Failed to fetch"); }) as never;

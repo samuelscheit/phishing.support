@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
 	buildProviderReportNarrative,
 	extractedBrandName,
+	impersonatedBrand,
 	normalizeObservedUrlForTarget,
 } from "./report_payload";
 import { normalizePublicHttpUrl } from "../../security/security";
@@ -204,5 +205,27 @@ describe("the impersonated brand extracted from an analysis", () => {
 		const page = buildProviderReportNarrative({ ...NARRATIVE, target: "sites.google.com", description });
 		expect(page).toContain("A phishing page hosted on Google infrastructure at sites.google.com");
 		expect(page).toContain("The captured page appears to impersonate Norton");
+	});
+});
+
+describe("impersonatedBrand", () => {
+	test("the analysis' label wins; the brand site's host is the domain", () => {
+		expect(impersonatedBrand("Impersonated brand: Example Bank. Asks for a password.", "https://www.examplebank.com/")).toEqual({ name: "Example Bank", domain: "examplebank.com" });
+		expect(impersonatedBrand("The page impersonates PepsiCo.", "https://www.pepsico.com/")).toEqual({ name: "PepsiCo", domain: "pepsico.com" });
+		// A label whose sentence goes on about passwords is never forwarded: the brand site names it.
+		expect(impersonatedBrand("The page impersonates PepsiCo and asks visitors for a password.", "https://www.pepsico.com/")).toEqual({ name: "Pepsico", domain: "pepsico.com" });
+	});
+
+	test("without a label, the registrable domain's own name, also under a multi-label suffix", () => {
+		expect(impersonatedBrand("Login page.", "https://www.examplebank.co.uk/")).toEqual({ name: "Examplebank", domain: "examplebank.co.uk" });
+		expect(impersonatedBrand("Login page.", "https://login.paypal.com/")).toEqual({ name: "Paypal", domain: "login.paypal.com" });
+		expect(impersonatedBrand("Brand: none clearly stated.", "https://www.tatapower.com/")).toEqual({ name: "Tatapower", domain: "tatapower.com" });
+	});
+
+	test("no brand site, or one that does not normalise, is no brand", () => {
+		expect(impersonatedBrand("Impersonated brand: Example Bank.", null)).toBeUndefined();
+		expect(impersonatedBrand("Impersonated brand: Example Bank.", undefined)).toBeUndefined();
+		expect(impersonatedBrand("Impersonated brand: Example Bank.", "not a url")).toBeUndefined();
+		expect(impersonatedBrand("Impersonated brand: Example Bank.", "http://10.0.0.1/")).toBeUndefined();
 	});
 });

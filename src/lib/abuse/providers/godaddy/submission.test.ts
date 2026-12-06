@@ -10,7 +10,7 @@ import { fetchGoDaddyCorrespondence } from "./correspondence";
 import { GODADDY_PROVIDER as PROVIDER } from "./definition";
 import { goDaddyConfirmationIds, goDaddyProvider } from "./index";
 import { storedGoDaddySubmissionPayload } from "./payload";
-import { fetchPortalCaseStatus, interpretPortalAnswer, portalFields, recaptchaTokenProbe } from "./portal";
+import { fetchPortalCaseStatus, interpretPortalAnswer, portalFields } from "./portal";
 import { prepareGoDaddyExternalSubmission as rawPrepareGoDaddyExternalSubmission, goDaddyDraft, goDaddyPortalOpener, submitGoDaddySubmission, type GoDaddyDependencies, type GoDaddyFormSession, type GoDaddyPreflightState } from "./submission";
 import { type AnswerFetch } from "../../../http/fetch";
 import { formAnswer, patchrightFormFixture, verifiedPrepare } from "../kit/testing";
@@ -310,30 +310,6 @@ describe("submitGoDaddySubmission: portal channel", () => {
 		const fields = portalFields(payload, { rendered: [["form_plid", "7"], ["type", "MALWARE"]], token: "t" });
 		expect(fields.find(([name]) => name === "form_plid")).toEqual(["form_plid", "7"]);
 		expect(fields.filter(([name]) => name === "type")).toEqual([["type", "PHISHING"]]);
-	});
-});
-
-describe("recaptchaTokenProbe (runs in the page)", () => {
-	const scoped = globalThis as unknown as Record<string, unknown>;
-	const saved = scoped.window;
-	afterEach(() => { scoped.window = saved; });
-
-	test("waits for the page's script, then executes with the site key and action", async () => {
-		const executed: unknown[] = [];
-		const page: Record<string, unknown> = {};
-		scoped.window = page;
-		setTimeout(() => { page.grecaptcha = { ready: (callback: () => void) => callback(), execute: async (...args: unknown[]) => { executed.push(args); return "TOKEN"; } }; }, 300);
-		expect(await recaptchaTokenProbe({ siteKey: "K", action: "a", timeoutMs: 5_000 })).toBe("TOKEN");
-		expect(executed).toEqual([["K", { action: "a" }]]);
-	});
-
-	test("a script that never loads, and an execute that rejects or hangs, fail", async () => {
-		scoped.window = {};
-		await expect(recaptchaTokenProbe({ siteKey: "K", action: "a", timeoutMs: 400 })).rejects.toThrow("grecaptcha did not load");
-		scoped.window = { grecaptcha: { ready: (callback: () => void) => callback(), execute: async () => { throw new Error("invalid site key"); } } };
-		await expect(recaptchaTokenProbe({ siteKey: "K", action: "a", timeoutMs: 2_000 })).rejects.toThrow("invalid site key");
-		scoped.window = { grecaptcha: { ready: () => undefined, execute: async () => "never" } };
-		await expect(recaptchaTokenProbe({ siteKey: "K", action: "a", timeoutMs: 1_000 })).rejects.toThrow("timed out");
 	});
 });
 

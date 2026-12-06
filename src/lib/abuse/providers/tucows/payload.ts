@@ -1,15 +1,14 @@
 import { z } from "zod";
 
-import { normalizePublicHost, normalizePublicHttpUrl } from "../../security/security";
+import { normalizePublicHost } from "../../security/security";
 import type { ReportInput } from "../kit/draft";
 import { evidenceContract } from "../kit/evidence";
 import { field, payloadEnvelope, storedReader } from "../kit/stored";
 import { composeFreeText, reportUrls, type UrlRules } from "../kit/text";
-import { extractedBrandName } from "../kit/report_payload";
+import { impersonatedBrand } from "../kit/report_payload";
 import { storedProviderEvidenceImageReference } from "../kit/evidence";
 import { isReportReference } from "../kit/report_reference";
 import { TUCOWS_PROVIDER } from "./definition";
-import { bareHost } from "../../../network/url";
 
 export const TUCOWS_EVIDENCE_CONTRACT = evidenceContract("tucows_report", TUCOWS_PROVIDER.evidence);
 
@@ -44,16 +43,6 @@ export type TucowsReportInput = ReportInput & { evidence: TucowsSubmissionPayloa
 /** The first observed URLs of the target; the host's root when none is usable. */
 export const tucowsReportUrls = (target: string, observedUrls: readonly string[]) => reportUrls(target, observedUrls, URL_RULES);
 
-/** The impersonated brand: a label the analysis names, else the brand domain's own name. */
-export function tucowsBrand(description: string, legalBrandUrl: string | null | undefined): { name: string; domain: string } | undefined {
-	const brandUrl = legalBrandUrl ? normalizePublicHttpUrl(legalBrandUrl, { domainOnly: true }) : undefined;
-	if (!brandUrl) return undefined;
-	const domain = bareHost(brandUrl);
-	const labels = domain.split(".");
-	const label = labels.length > 1 ? labels[labels.length - 2]! : domain;
-	return { name: extractedBrandName(description) ?? `${label.charAt(0).toUpperCase()}${label.slice(1)}`, domain };
-}
-
 /** The message: our reference first, then the report narrative, the hosting line and the case page that holds the full evidence. */
 export const makeTucowsDescription = (input: Omit<TucowsReportInput, "evidence">, urls: readonly string[]) => composeFreeText({
 	provider: "tucows",
@@ -71,7 +60,7 @@ export function buildTucowsSubmissionPayload(input: TucowsReportInput): TucowsSu
 	if (!target || input.allegationCategory === "malware" || !isReportReference(input.trackingId, 80)) return undefined;
 	if (!input.evidence || !storedProviderEvidenceImageReference(input.evidence, TUCOWS_EVIDENCE_CONTRACT)) return undefined;
 	const urls = tucowsReportUrls(target, input.observedUrls);
-	const brand = tucowsBrand(input.description, input.legalBrandUrl);
+	const brand = impersonatedBrand(input.description, input.legalBrandUrl);
 	if (urls.length === 0 || !brand) return undefined;
 	const description = makeTucowsDescription({ ...input, target }, urls);
 	if (!description) return undefined;

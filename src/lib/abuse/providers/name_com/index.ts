@@ -1,24 +1,26 @@
+import { cleanDnsReportIdsIn } from "../kit/cleandns";
 import { defineProvider, registrarPreview } from "../kit/provider";
 import { reportReferencesIn } from "../kit/report_reference";
 import { NAME_COM_PROVIDER } from "./definition";
-import { makeNameComAdditional, nameComReportUrls } from "./payload";
+import { makeNameComDescription, nameComReportUrls } from "./payload";
 import { prepareNameComExternalSubmission, nameComDraft, submitNameComSubmission } from "./submission";
 
-/** Zendesk's request mails name the ticket as "[Request #12345]". */
+/** Our reference and CleanDNS's report IDs (24 hex digits) a mail quotes. */
 export function nameComConfirmationIds(text: string): string[] {
-	return [...new Set([...reportReferencesIn(text), ...[...text.matchAll(/\brequest\s*#\s*(\d{3,12})\b/gi)].map((match) => match[1]!)])];
+	return [...new Set([...reportReferencesIn(text), ...cleanDnsReportIdsIn(text)])];
 }
 
 /**
- * abuse@name.com is not monitored; the route files the report through the
- * Report Abuse form from a real Chrome. The form's answer carries the Zendesk
- * case id, which becomes the confirmation id; Zendesk's mails to the reporter
- * address are read as replies, matched by that id or our reference.
+ * abuse@name.com is not monitored; the route files the report through
+ * Name.com's Report Abuse form, CleanDNS's hosted form, from a real Chrome.
+ * The report ID the form's client chooses becomes the confirmation id; mail
+ * from Name.com or CleanDNS to the reporter address is read as replies,
+ * matched by that ID or our reference.
  */
 export const nameComProvider = defineProvider({
 	definition: NAME_COM_PROVIDER,
 	draft: nameComDraft,
-	preview: registrarPreview({ urls: nameComReportUrls, make: makeNameComAdditional }),
+	preview: registrarPreview({ urls: nameComReportUrls, make: makeNameComDescription }),
 	external: { prepare: prepareNameComExternalSubmission, submit: submitNameComSubmission },
-	inbound: { messageKind: "reply", senderDomains: ["name.com"], confirmationIds: nameComConfirmationIds },
+	inbound: { messageKind: "reply", senderDomains: ["name.com", "cleandns.com"], confirmationIds: nameComConfirmationIds },
 });

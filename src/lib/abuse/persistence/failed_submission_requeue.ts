@@ -24,14 +24,20 @@ export type UnfiledSubmissionSelection = {
 	proof: "before_marker" | "provider_refused";
 	/** Names the repair in the events it records. */
 	reason: string;
+	/**
+	 * The provider's current definition, when the fix changed it: the route is
+	 * pinned to it (it was created under the old one, which the executor would
+	 * refuse), and the run's stale draft is rebuilt under it before its preflight.
+	 */
+	repin?: { version: string; contentHash: string };
 };
 
 /**
  * Operator repair, run once in production after the deploy that fixed the
  * cause: provider-submission routes that ended `failed` or `needs_human` on a
  * failure that filed nothing. In one transaction the latest run goes back to
- * `starting`, the route to `queued`, and a `submit_provider` job is queued;
- * the submission then resumes from that run.
+ * `starting`, the route to `queued` (pinned to `repin` when given), and a
+ * `submit_provider` job is queued; the submission then resumes from that run.
  *
  * A route is taken only when it belongs to the provider, has `routeStatus`,
  * its latest run is `failed` with a reason containing `failure`, and the
@@ -77,8 +83,9 @@ export async function requeueUnfiledSubmissions(selection: UnfiledSubmissionSele
 					eventType: "provider_run.requeued",
 					data: { from: "failed", to: "starting", reason: selection.reason, previousFailure: run.failureReason, proof: selection.proof },
 				});
+				const { repin } = selection;
 				tx.update(abuseProviderRoutes)
-					.set({ status: "queued", updatedAt: timestamp })
+					.set({ status: "queued", updatedAt: timestamp, ...(repin ? { providerDefinitionVersion: repin.version, providerDefinitionHash: repin.contentHash } : {}) })
 					.where(eq(abuseProviderRoutes.id, route.id))
 					.run();
 				recordEvent(tx, {
@@ -87,7 +94,12 @@ export async function requeueUnfiledSubmissions(selection: UnfiledSubmissionSele
 					routeId: route.id,
 					runId: run.id,
 					eventType: "route.status_changed",
-					data: { from: route.status, to: "queued", reason: `${selection.reason}_requeued` },
+					data: {
+						from: route.status,
+						to: "queued",
+						reason: `${selection.reason}_requeued`,
+						...(repin ? { repinned: { from: route.providerDefinitionVersion, to: repin.version } } : {}),
+					},
 				});
 				insertQueuedJob(tx, { jobType: "submit_provider", reportId: route.reportId, routeId: route.id, payload: {}, dedupeKey: `provider-submit:${route.id.toString()}` });
 				recomputeReportStatusInTransaction(tx, route.reportId, { reason: `${selection.reason}_requeued`, routeId: route.id.toString() });
@@ -99,6 +111,27 @@ export async function requeueUnfiledSubmissions(selection: UnfiledSubmissionSele
 	);
 }
 
+/**
+ * The 2026-12-06 repair: Name.com replaced its own abuse form with CleanDNS's
+ * hosted one, so the old definition's preflight never found its form (or its
+ * CSRF handshake) and gave up before its marker. Run once after the deploy of
+ * the CleanDNS definition, then delete: the routes are pinned to it, and each
+ * run's draft is rebuilt under it (a route without a brand or screenshot is
+ * then refused as insufficient evidence).
+ *
+ *     docker exec <phishingsupport-frontend> bun -e 'const m = await import("/app/src/lib/abuse/persistence/failed_submission_requeue.ts"); console.log(await m.requeueNameComCleanDnsRoutes())'
+ */
+export async function requeueNameComCleanDnsRoutes(): Promise<bigint[]> {
+	const { NAME_COM_PROVIDER } = await import("../providers/name_com/definition");
+	return requeueUnfiledSubmissions({
+		providerRegistryKey: NAME_COM_PROVIDER.key,
+		routeStatus: "failed",
+		failure: "Name.com",
+		proof: "before_marker",
+		reason: "name_com_cleandns_form",
+		repin: { version: NAME_COM_PROVIDER.version, contentHash: NAME_COM_PROVIDER.contentHash },
+	});
+}
 /** Route refusals a missing brand caused, by the `reason` `settleKnownFailure` recorded. */
 const BRAND_REASONS = [
 	"tucows_requires_a_brand_domain",

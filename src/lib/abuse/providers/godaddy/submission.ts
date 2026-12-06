@@ -10,7 +10,8 @@ import {
 import { fileGoDaddyTickets, goDaddyApiCredentials, goDaddyApiEnabled, type GoDaddyApiCredentials } from "./api";
 import { GODADDY_PROVIDER as PROVIDER } from "./definition";
 import { buildGoDaddySubmissionPayload, storedGoDaddySubmissionPayload } from "./payload";
-import { interpretPortalAnswer, portalFields, portalRenderedType, recaptchaTokenProbe } from "./portal";
+import { interpretPortalAnswer, portalFields, portalRenderedType } from "./portal";
+import { recaptchaTokenProbe } from "../kit/captcha";
 import { type AnswerFetch } from "../../../http/fetch";
 
 export type GoDaddyFormSession = BrowserFormSession & BrowserFormRequestSession & BrowserFormScripting;

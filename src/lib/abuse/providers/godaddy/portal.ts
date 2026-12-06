@@ -11,31 +11,6 @@ import { browserUserAgent } from "../../../network/service_identity";
 
 const PORTAL = PROVIDER.portal;
 
-/**
- * Runs inside the Legal Portal page: waits for the page's own reCAPTCHA v3
- * script, then asks it for a token of the form's action. No closures; one
- * serializable argument.
- */
-export async function recaptchaTokenProbe(argument: { siteKey: string; action: string; timeoutMs: number }): Promise<string> {
-	type Grecaptcha = { ready(callback: () => void): void; execute(siteKey: string, options: { action: string }): Promise<string> };
-	const deadline = Date.now() + argument.timeoutMs;
-	const scoped = window as unknown as { grecaptcha?: Grecaptcha };
-	while (!scoped.grecaptcha?.execute) {
-		if (Date.now() >= deadline) throw new Error("grecaptcha did not load");
-		await new Promise((resolve) => setTimeout(resolve, 250));
-	}
-	const grecaptcha = scoped.grecaptcha;
-	return await new Promise<string>((resolve, reject) => {
-		const timer = setTimeout(() => reject(new Error("grecaptcha.execute timed out")), Math.max(1_000, deadline - Date.now()));
-		grecaptcha.ready(() => {
-			grecaptcha.execute(argument.siteKey, { action: argument.action }).then(
-				(token) => { clearTimeout(timer); resolve(token); },
-				(error: unknown) => { clearTimeout(timer); reject(error instanceof Error ? error : new Error(String(error))); },
-			);
-		});
-	});
-}
-
 /** The form's hidden inputs: what the page rendered, else the portal's own defaults. */
 function portalHiddenFields(rendered: readonly BrowserFormField[]): BrowserFormField[] {
 	return PORTAL.hiddenFields.map(([name, fallback]): BrowserFormField => {

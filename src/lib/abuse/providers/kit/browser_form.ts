@@ -267,13 +267,19 @@ export async function openBrowserForm(options: BrowserFormOptions, dependencies:
 }
 
 type BrowserFormRequest = {
-	method: "GET" | "POST";
+	method: "GET" | "POST" | "PUT";
 	url: string;
 	headers?: Readonly<Record<string, string>>;
-	/** Sent as the JSON body of a POST. */
+	/** Sent as the JSON body. */
 	json?: unknown;
-	/** Sent as the raw binary body of a POST (e.g. Zendesk `/api/v2/uploads.json`). */
+	/** Sent as the raw binary body (e.g. Zendesk `/api/v2/uploads.json`, a signed storage URL). */
 	binary?: { base64: string; mimeType: string };
+	/**
+	 * The page's cookies go along by default. `omit` for a host that allows any
+	 * origin (`Access-Control-Allow-Origin: *`), such as a signed storage URL:
+	 * the browser refuses a credentialed request to it.
+	 */
+	credentials?: "include" | "omit";
 	timeoutMs?: number;
 };
 
@@ -307,7 +313,7 @@ async function requestProbe(argument: BrowserFormRequest & { timeoutMs: number }
 	}
 	const response = await fetch(argument.url, {
 		method: argument.method,
-		credentials: "include",
+		credentials: argument.credentials ?? "include",
 		headers,
 		...(body !== undefined ? { body } : {}),
 		signal: AbortSignal.timeout(argument.timeoutMs),

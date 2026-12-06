@@ -1,6 +1,7 @@
 import { defineProvider, PREVIEW_REFERENCE } from "../kit/provider";
 import { TUCOWS_PROVIDER } from "./definition";
-import { makeTucowsDescription, tucowsBrand, tucowsReportUrls } from "./payload";
+import { impersonatedBrand } from "../kit/report_payload";
+import { makeTucowsDescription, tucowsReportUrls } from "./payload";
 import { prepareTucowsExternalSubmission, tucowsDraft, submitTucowsSubmission } from "./submission";
 
 /**
@@ -14,7 +15,7 @@ export const tucowsProvider = defineProvider({
 	draft: tucowsDraft,
 	preview: (context) => {
 		const urls = tucowsReportUrls(context.target, context.observedUrls);
-		if (urls.length === 0 || context.allegationCategory === "malware" || !tucowsBrand(context.description, context.legalBrandUrl)) return undefined;
+		if (urls.length === 0 || context.allegationCategory === "malware" || !impersonatedBrand(context.description, context.legalBrandUrl)) return undefined;
 		return makeTucowsDescription({
 			target: context.target,
 			observedUrls: context.observedUrls,

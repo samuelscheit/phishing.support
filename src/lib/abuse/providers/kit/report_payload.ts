@@ -1,4 +1,5 @@
-import { hostBelongsToTarget, normalizePublicHttpUrl } from "../../security/security";
+import { hostBelongsToTarget, normalizePublicHttpUrl, registrableDomain } from "../../security/security";
+import { bareHost } from "../../../network/url";
 import { squash, truncateAtWord } from "../../../util/text";
 import { PRESERVATION_REQUEST_SHORT } from "../../preservation";
 import { accessStepsNotice, accessStepsText, hasAccessSteps, withoutAccessSteps } from "../../../website/visit/access_steps_text";
@@ -193,6 +194,20 @@ export function extractedBrandName(description: string): string | undefined {
 		return candidate;
 	}
 	return undefined;
+}
+
+/**
+ * The impersonated brand of a report with a brand site: the label the
+ * analysis names, else the brand site's own name (the first label of its
+ * registrable domain: `www.examplebank.co.uk` → "Examplebank"). `domain` is
+ * the brand site's host. Undefined without a brand site that normalises.
+ */
+export function impersonatedBrand(description: string, legalBrandUrl: string | null | undefined): { name: string; domain: string } | undefined {
+	const brandUrl = legalBrandUrl ? normalizePublicHttpUrl(legalBrandUrl, { domainOnly: true }) : undefined;
+	if (!brandUrl) return undefined;
+	const domain = bareHost(brandUrl);
+	const label = (registrableDomain(domain) ?? domain).split(".")[0]!;
+	return { name: extractedBrandName(description) ?? `${label.charAt(0).toUpperCase()}${label.slice(1)}`, domain };
 }
 
 function detectedIndicators(description: string): string[] {

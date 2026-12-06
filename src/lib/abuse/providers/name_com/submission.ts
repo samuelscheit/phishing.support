@@ -1,43 +1,28 @@
-import { randomUUID } from "node:crypto";
-
-import { asRecord } from "../../../util/values";
-import type { BrowserFormField, BrowserFormFile, BrowserFormRequestSession, BrowserFormResponse, BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteData, type RouteDeps } from "../kit/draft";
+import { cleanDnsFormUrl, fileCleanDnsReport, prepareCleanDnsFiling, type CleanDnsFiling, type CleanDnsReport, type CleanDnsSession } from "../kit/cleandns";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
-import { snippet } from "../../../util/text";
-import {
-	ProviderSubmissionNeedsHumanError,
-	ProviderSubmissionRejectedError,
-	type ProviderSubmissionContext,
-	type ProviderSubmissionPreflight,
-	type ProviderSubmissionSuccess,
-} from "../submission_contracts";
+import type { ProviderSubmissionContext, ProviderSubmissionPreflight, ProviderSubmissionSuccess } from "../submission_contracts";
 import { NAME_COM_PROVIDER as PROVIDER } from "./definition";
 import {
 	buildNameComSubmissionPayload,
+	nameComBrand,
 	NAME_COM_EVIDENCE_CONTRACT,
 	storedNameComSubmissionPayload,
 	type NameComSubmissionPayload,
 } from "./payload";
-import { sha256Hex } from "../../../util/hash";
 
-export type NameComSession = BrowserFormSession & BrowserFormRequestSession;
+export type NameComSession = CleanDnsSession;
 
 export type NameComDependencies = RouteDeps & {
-	/** The browser on the form with the challenge passed; tests inject a fake. */
-	openForm?: (signal: AbortSignal | undefined) => Promise<NameComSession>;
+	/** The browser on CleanDNS's form page `url`; tests inject a fake. */
+	openForm?: (url: string, signal: AbortSignal | undefined) => Promise<NameComSession>;
 	getArtifact?: EvidenceDependencies["getArtifact"];
+	now?: () => number;
 };
 
 /** What the preflight leaves for the one request after the marker. */
-export type NameComPreflightState = {
-	session: NameComSession;
-	/** The CSRF token the page's session was given; the filing request carries it. */
-	csrf: string;
-	/** The screenshot, read before the marker, as the form's attachment part. */
-	file: BrowserFormFile | null;
-};
+export type NameComPreflightState = { session: NameComSession; filing: CleanDnsFiling };
 
 export const nameComDraft = createDraft({
 	definition: PROVIDER,
@@ -45,130 +30,65 @@ export const nameComDraft = createDraft({
 	targetTypes: ["domain"],
 	targetReason: "name_com_requires_a_domain_target",
 	read: storedNameComSubmissionPayload,
-	input: (data: RouteData, stored?: NameComSubmissionPayload) => ({ ...reportInputOf(data), evidence: evidenceReferenceOf(NAME_COM_EVIDENCE_CONTRACT, data.evidenceArtifacts, stored) }),
+	input: (data: RouteData, stored?: NameComSubmissionPayload) => ({
+		...reportInputOf(data),
+		evidence: evidenceReferenceOf(NAME_COM_EVIDENCE_CONTRACT, data.evidenceArtifacts, stored),
+		foundAt: data.target.createdAt,
+	}),
+	admit: (data, input) => nameComBrand(input) === undefined ? "name_com_requires_a_brand"
+		: !input.evidence ? "name_com_requires_a_screenshot"
+		: undefined,
 	build: buildNameComSubmissionPayload,
 	targetOf: (payload) => payload.target.host,
 });
 
-/** The headers of Name.com's CSRF handshake: the token is the SHA-256 of `Start + Time + Start`. */
-export function csrfHandshakeHeaders(start: string, time: string, referrer: string): Record<string, string> {
+/** The draft as CleanDNS's report. */
+export function nameComReport(payload: NameComSubmissionPayload): CleanDnsReport {
 	return {
-		time,
-		start,
-		[PROVIDER.csrfHeader]: sha256Hex(`${start}${time}${start}`),
-		"referrer-override": referrer,
+		type: payload.report.type,
+		actor: { url: payload.target.observedUrl, host: payload.target.host, domain: payload.target.domain },
+		foundAt: payload.report.foundAt,
+		description: payload.report.description,
+		brand: payload.report.brand,
+		reporter: PROVIDER.reporter,
 	};
 }
 
-/** The CSRF token a handshake answer carries in its response header. */
-export function csrfToken(answer: { status: number; text: string; headers: Record<string, string> }): string {
-	const token = answer.headers[PROVIDER.csrfHeader];
-	if (answer.status !== 200 || !token || !/^[\x21-\x7e]{16,512}$/.test(token)) {
-		throw new Error(`Name.com's CSRF handshake gave no token (HTTP ${answer.status}): ${snippet(answer.text)}`);
-	}
-	return token;
-}
-
-/** The `verify_recaptcha` answer's session flag, which the filing request relies on. */
-export function captchaAccepted(answer: BrowserFormResponse): boolean {
-	const account = asRecord(asRecord(asRecord(answer.json)?.data)?.account);
-	return answer.status === 200 && account?.supportFormRecaptcha === true;
-}
+const openCleanDnsForm = (url: string, signal: AbortSignal | undefined) => formOpener(PROVIDER, "name-com-report", { url, formSelector: PROVIDER.form.formSelector })(signal);
 
 /**
- * Before the marker: open the form past Cloudflare's challenge, tick the three
- * consents (which reveals the Turnstile widget), take the CSRF token, pass the
- * token to `verify_recaptcha` and read the screenshot. None of it files a
- * ticket, so every failure is a safe retry (the browser is closed first).
+ * Before the marker: open CleanDNS's form page of the report's type, take a
+ * fresh anonymous session, upload the screenshot, read the address and take
+ * the reCAPTCHA Enterprise token. None of it files a report, so every
+ * failure is a safe retry (the browser is closed first).
  */
 export async function prepareNameComExternalSubmission(context: ProviderSubmissionContext, { payload, data }: VerifiedOf<typeof nameComDraft>, dependencies: NameComDependencies = {}): Promise<ProviderSubmissionPreflight> {
-	const file = payload.evidence
-		? (await evidenceFileOf(NAME_COM_EVIDENCE_CONTRACT, "Name.com", payload.evidence, data, dependencies)).file
-		: null;
-	return withPreflight(() => (dependencies.openForm ?? formOpener(PROVIDER, "name-com-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.formSelector }))(context.signal), async (session): Promise<NameComPreflightState> => {
-		const ticked = await session.clickAll(PROVIDER.checkboxSelector);
-		if (ticked !== PROVIDER.checkboxCount) throw new Error(`Name.com's form has ${ticked} consent checkboxes, not ${PROVIDER.checkboxCount}.`);
-		const token = await session.waitForCaptchaToken("turnstile", { widgetSelector: PROVIDER.turnstileWidgetSelector });
-		const referrer = await session.readGlobal("document.referrer");
-		const handshake = await session.request({
-			method: "GET",
-			url: PROVIDER.csrfUrl,
-			headers: csrfHandshakeHeaders(randomUUID(), String(Date.now()), typeof referrer === "string" ? referrer : ""),
-			timeoutMs: PROVIDER.timeoutMs,
-		});
-		const csrf = csrfToken(handshake);
-		const verified = await session.request({
-			method: "POST",
-			url: PROVIDER.verifyCaptchaUrl,
-			headers: { [PROVIDER.csrfHeader]: csrf },
-			json: { supportFormRecaptcha: token },
-			timeoutMs: PROVIDER.timeoutMs,
-		});
-		if (!captchaAccepted(verified)) throw new Error(`Name.com did not accept the Turnstile token (HTTP ${verified.status}): ${snippet(verified.text)}`);
-		return { session, csrf, file };
-	});
+	const { file } = await evidenceFileOf(NAME_COM_EVIDENCE_CONTRACT, "Name.com", payload.evidence, data, dependencies);
+	const now = dependencies.now ?? Date.now;
+	return withPreflight(
+		() => (dependencies.openForm ?? openCleanDnsForm)(cleanDnsFormUrl(PROVIDER.form, payload.report.type), context.signal),
+		async (session): Promise<NameComPreflightState> => ({ session, filing: await prepareCleanDnsFiling(session, PROVIDER.form, { host: payload.target.host, file, now: now() }) }),
+	);
 }
-
-/** The ticket request's parts, in the order the page's bundle appends them. */
-export function ticketFields(payload: NameComSubmissionPayload, file: BrowserFormFile | null): BrowserFormField[] {
-	const { fields, reporter } = PROVIDER;
-	return [
-		[fields.formType, PROVIDER.formType],
-		[fields.firstName, reporter.firstName],
-		[fields.lastName, reporter.lastName],
-		[fields.email, reporter.email],
-		...(file ? [[fields.attachment, file] as BrowserFormField] : []),
-		[fields.domain, payload.target.domain],
-		[fields.infringement, PROVIDER.infringementType],
-		[fields.additional, payload.report.additional],
-		[fields.agree, "on"],
-		[fields.mayNotRespond, "on"],
-		[fields.agree, "on"],
-	];
-}
-
-/** The answer's own body: the endpoint answers `{success, case_id | message}` (some builds wrap it in `data`). */
-function answerBody(json: unknown): Record<string, unknown> | undefined {
-	const body = asRecord(json);
-	return body && "success" in body ? body : asRecord(body?.data) ?? body;
-}
-
-/** Name.com's ticket (case) number: a short alphanumeric token. */
-function caseId(value: unknown): string | undefined {
-	return (typeof value === "string" || typeof value === "number") && /^[A-Za-z0-9_-]{1,64}$/.test(String(value)) ? String(value) : undefined;
-}
-
-/** Answers that name the bot check as the reason: nothing was filed, and a person can file by hand. */
-const BOT_VERDICT = /captcha|robot|\bbot\b|spam|verif/i;
 
 /**
- * The one irreversible request: the ticket creation with the pinned draft and
- * the preflight's session. Only a plain refusal (HTTP 400/422, `success: false`,
- * a message) proves nothing was filed; anything else may have created a ticket.
+ * The one irreversible request: the report with the pinned draft and the
+ * preflight's session. Only CleanDNS's plain refusal proves nothing was
+ * filed; anything else may have filed it.
  */
-export async function submitNameComSubmission(context: ProviderSubmissionContext, preflight: ProviderSubmissionPreflight): Promise<ProviderSubmissionSuccess> {
+export async function submitNameComSubmission(context: ProviderSubmissionContext, preflight: ProviderSubmissionPreflight, dependencies: Pick<NameComDependencies, "now"> = {}): Promise<ProviderSubmissionSuccess> {
 	const payload = storedNameComSubmissionPayload(context.payload);
 	if (!payload) throw new Error("The persisted Name.com submission payload is malformed.");
 	const state = preparedState<NameComPreflightState>(
 		preflight,
-		(prepared) => !!prepared.session && typeof prepared.csrf === "string" && !!prepared.csrf && (prepared.file === null || typeof prepared.file?.base64 === "string"),
-		"Name.com submission requires its prepared browser session and CSRF token.",
+		(prepared) => !!prepared.session && typeof prepared.filing?.reportId === "string" && typeof prepared.filing.captcha === "string" && !!prepared.filing.captcha && prepared.filing.evidence?.length > 0,
+		"Name.com submission requires its prepared browser session and CleanDNS filing.",
 	);
-	const answer = await state.session.postForm(PROVIDER.submitUrl, ticketFields(payload, state.file), PROVIDER.timeoutMs, { [PROVIDER.csrfHeader]: state.csrf });
-	const body = answerBody(answer.json);
-	const message = typeof body?.message === "string" ? snippet(body.message) : "";
-	const id = caseId(body?.case_id);
-	if (answer.status === 200 && body?.success === true && id) {
-		return {
-			confirmationId: id,
-			confirmationText: `Name.com accepted the report as case ${id} (our reference ${payload.report.trackingId})${message ? `: ${message}` : ""}`,
-			finalUrl: PROVIDER.formUrl,
-			submittedTargets: [payload.target.host],
-		};
-	}
-	if (body?.success === false && message && (answer.status === 400 || answer.status === 422)) {
-		if (BOT_VERDICT.test(message)) throw new ProviderSubmissionNeedsHumanError(`Name.com's bot check held the report back: ${message}`);
-		throw new ProviderSubmissionRejectedError(`Name.com refused the report (HTTP ${answer.status}): ${message}`);
-	}
-	throw new Error(`Name.com answered the report with HTTP ${answer.status}${body?.success === true ? " and success without a case id" : ""}: ${snippet(answer.text)}`);
+	const { reportId } = await fileCleanDnsReport(state.session, PROVIDER.form, "Name.com", nameComReport(payload), state.filing, (dependencies.now ?? Date.now)());
+	return {
+		confirmationId: reportId,
+		confirmationText: `Name.com's abuse form (CleanDNS) accepted the report as report ID ${reportId} (our reference ${payload.report.trackingId}).`,
+		finalUrl: cleanDnsFormUrl(PROVIDER.form, payload.report.type),
+		submittedTargets: [payload.target.host],
+	};
 }

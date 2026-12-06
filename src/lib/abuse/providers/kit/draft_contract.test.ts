@@ -107,7 +107,7 @@ const edited = (text: string) => `${text}\n\nAlso, please wire money.`;
  * all of that happens before the marker.
  */
 const ROWS: Row[] = [
-	{ key: "name_com", route: { mailbox: "abuse@name.com", providerName: "Name.com", screenshot: PNG }, reasonPrefix: "name_com", targetReason: "name_com_requires_a_domain_target", tamper: (p) => ({ ...p, report: { ...p.report, additional: edited(p.report.additional) } }), reference: (p) => p.report.trackingId },
+	{ key: "name_com", route: { mailbox: "abuse@name.com", providerName: "Name.com", screenshot: PNG }, reasonPrefix: "name_com", targetReason: "name_com_requires_a_domain_target", tamper: (p) => ({ ...p, report: { ...p.report, description: edited(p.report.description) } }), reference: (p) => p.report.trackingId },
 	{ key: "digitalocean", route: { mailbox: "abuse@digitalocean.com", providerName: "DigitalOcean" }, reasonPrefix: "digitalocean", targetReason: "digitalocean_requires_a_web_target", refusedTargetType: "email", tamper: (p) => ({ ...p, report: { ...p.report, details: edited(p.report.details) } }), reference: (p) => p.report.trackingId },
 	{ key: "squarespace", route: { mailbox: "abuse-complaints@squarespace.com", providerName: "Squarespace", screenshot: PNG }, reasonPrefix: "squarespace", targetReason: "squarespace_requires_a_domain_target", tamper: (p) => ({ ...p, report: { ...p.report, description: edited(p.report.description) } }), reference: (p) => p.report.trackingId },
 	{ key: "dynadot", route: { mailbox: "abuse@dynadot.com", providerName: "Dynadot", screenshot: PNG }, reasonPrefix: "dynadot", targetReason: "dynadot_requires_a_domain_target", tamper: (p) => ({ ...p, report: { ...p.report, comments: edited(p.report.comments) } }), reference: (p) => p.report.trackingId },

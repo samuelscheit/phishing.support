@@ -5,7 +5,7 @@ import { selectProviderEvidenceImageArtifact } from "../kit/evidence";
 import { mailedCodeFrom } from "../kit/mailed_code";
 import type { AbuseArtifact } from "../../schema";
 import { TUCOWS_PROVIDER } from "./definition";
-import { buildTucowsSubmissionPayload, makeTucowsDescription, TUCOWS_EVIDENCE_CONTRACT, storedTucowsSubmissionPayload, tucowsBrand, tucowsReportUrls, type TucowsReportInput } from "./payload";
+import { buildTucowsSubmissionPayload, makeTucowsDescription, TUCOWS_EVIDENCE_CONTRACT, storedTucowsSubmissionPayload, tucowsReportUrls, type TucowsReportInput } from "./payload";
 import { sha256Hex } from "../../../util/hash";
 import { evidenceArtifact } from "../kit/testing";
 
@@ -68,13 +68,6 @@ describe("url and brand", () => {
 		expect(tucowsReportUrls("login-example-phish.com", [])).toEqual(["https://login-example-phish.com/"]);
 	});
 
-	test("the brand is the analysis' label with the legal brand's domain, or the domain's own name", () => {
-		expect(tucowsBrand(input.description, "https://www.examplebank.com/")).toEqual({ name: "Example Bank", domain: "examplebank.com" });
-		expect(tucowsBrand("Login page.", "https://www.examplebank.co.uk/")).toEqual({ name: "Co", domain: "examplebank.co.uk" });
-		expect(tucowsBrand("Login page.", "https://login.paypal.com/")).toEqual({ name: "Paypal", domain: "login.paypal.com" });
-		expect(tucowsBrand(input.description, null)).toBeUndefined();
-		expect(tucowsBrand(input.description, "not a url")).toBeUndefined();
-	});
 });
 
 describe("buildTucowsSubmissionPayload", () => {
