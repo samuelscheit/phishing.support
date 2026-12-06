@@ -8,6 +8,7 @@ import type { CampaignMember } from "../campaign/members";
 import { CampaignRepository } from "../campaign/repository";
 import type { ExtractedIndicator } from "../campaign/indicators";
 import { getCampaignOverview } from "../referral/overview";
+import { getPublicCampaign } from "../campaign/public_view";
 import { discoverBrandChannel } from "./discovery";
 import { markBrandFormFiled } from "./overview";
 import { sendBrandReports } from "./service";
@@ -77,5 +78,29 @@ describe("the campaign page's brand owners", () => {
 		await expect(markBrandFormFiled(campaignId, "microsoft")).rejects.toThrow("filed for every site already");
 		await expect(markBrandFormFiled(campaignId, "dhl")).rejects.toThrow("takes reports by mail");
 		await expect(markBrandFormFiled(campaignId, "paypal")).rejects.toThrow("No site of this campaign imitates paypal");
+	});
+});
+
+describe("the public campaign page's brand owners", () => {
+	test("names each brand told, with how many sites and whether it arrived or answered, never the mail", async () => {
+		const first = await site(1n, "dhl-one.top", { name: "DHL", officialUrl: "https://www.dhl.de/" });
+		await site(2n, "ms-login.top", { name: "Microsoft", officialUrl: "https://www.microsoft.com/" });
+		await site(3n, "paypal-konto.top", { name: "PayPal", officialUrl: "https://www.paypal.com/" });
+		const campaignId = (await CampaignRepository.campaignForMember(first))!;
+		expect((await getPublicCampaign(campaignId))!.brandReports).toEqual([]);
+
+		const run = await sendBrandReports(campaignId, offline);
+		const paypal = run.outcomes.find((outcome) => outcome.brandId === "paypal") as { route: { id: bigint } };
+		await AbuseRepository.transitionRouteStatus({ routeId: paypal.route.id, from: "verified", to: "delivery_failed" });
+		await markBrandFormFiled(campaignId, "microsoft");
+
+		const view = (await getPublicCampaign(campaignId))!;
+		expect(view.brandReports.map(({ name, siteCount, state }) => ({ name, siteCount, state })).sort((a, b) => a.name.localeCompare(b.name))).toEqual([
+			{ name: "DHL Group", siteCount: 1, state: "sent" },
+			{ name: "Microsoft", siteCount: 1, state: "sent" },
+			{ name: "PayPal", siteCount: 0, state: "not_delivered" },
+		]);
+		expect(JSON.stringify(view.brandReports)).not.toContain("anti-phishing team");
+		expect(JSON.stringify(view)).not.toContain("phishing@dhl.com");
 	});
 });

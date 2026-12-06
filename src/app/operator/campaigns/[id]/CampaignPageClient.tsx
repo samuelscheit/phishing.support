@@ -161,7 +161,7 @@ function MailCard({ mail, reportId }: { mail: ReferralMailView; reportId?: strin
 				</CardTitle>
 				<CardDescription className="break-words">
 					To {mail.recipientLabel} &lt;{mail.recipient}&gt; · {mail.siteCount} {mail.siteCount === 1 ? "site" : "sites"} · drafted {formatUtcDateTime(mail.createdAt)}
-					{mail.approvedAt ? ` · approved ${formatUtcDateTime(mail.approvedAt)}` : ""}
+					{mail.approvedAt ? ` · ${mail.kind.startsWith("brand_") ? "sent automatically" : "approved"} ${formatUtcDateTime(mail.approvedAt)}` : ""}
 				</CardDescription>
 			</CardHeader>
 			<CardContent className="space-y-4">

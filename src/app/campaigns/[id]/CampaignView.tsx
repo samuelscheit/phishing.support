@@ -72,7 +72,8 @@ export function CampaignView({ campaign, locale }: { campaign: PublicCampaign; l
 		setTab("reports");
 		scrollToId("campaign-tabs");
 	};
-	const reportCount = sites.reduce((total, site) => total + site.reports.length, 0);
+	// Every provider report of every site, and each brand owner told about the campaign.
+	const reportCount = sites.reduce((total, site) => total + site.reports.length, 0) + campaign.brandReports.length;
 
 	return (
 		<CasePage
@@ -134,7 +135,7 @@ export function CampaignView({ campaign, locale }: { campaign: PublicCampaign; l
 				{
 					value: "reports",
 					label: copy.tabReports(reportCount),
-					content: <CampaignReports sites={sites} highlight={shown.host} locale={locale} />,
+					content: <CampaignReports sites={sites} brands={campaign.brandReports} highlight={shown.host} locale={locale} />,
 				},
 				{
 					value: "technical",
@@ -151,7 +152,7 @@ export function CampaignView({ campaign, locale }: { campaign: PublicCampaign; l
 				<>
 					<VerdictCard campaign={campaign} finding={findingOf(campaign)} basis={basis} shown={shown} locale={locale} />
 					<TakedownCard sites={sites} locale={locale} onShowReports={showReports} />
-					<WhatToDo visitor={campaign.visitor} basis={basis} locale={locale} />
+					<WhatToDo visitor={campaign.visitor} basis={basis} locale={locale} brandsTold={campaign.brandReports.filter((brand) => brand.state !== "not_delivered").map((brand) => brand.name)} />
 				</>
 			}
 		/>

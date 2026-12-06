@@ -141,15 +141,15 @@ function OwnerRow({ owner, changes }: { owner: OwnerView; changes: BrandDirector
 	const own = changes.filter((change) => change.ownerId === owner.id);
 	return (
 		<div className="space-y-3 px-4 py-3">
-			<div className="flex flex-wrap items-start justify-between gap-3">
+			<div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start">
 				<div className="min-w-0 space-y-1">
-					<p className="flex flex-wrap items-center gap-2 font-medium">
+					<div className="flex flex-wrap items-center gap-2 font-medium">
 						{owner.name}
 						<span className="font-mono text-xs text-muted-foreground">{owner.id}</span>
 						<Badge variant="outline" className={owner.confidence === "verified" ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-amber-300 bg-amber-50 text-amber-900"}>{owner.confidence}</Badge>
 						{!owner.enabled && <Badge variant="outline" className="border-red-200 bg-red-50 text-red-800">switched off</Badge>}
-					</p>
-					<p>{channelText(owner.channel)}</p>
+					</div>
+					<div>{channelText(owner.channel)}</div>
 					<p className="break-words text-xs text-muted-foreground">
 						{owner.domains.join(", ")}{owner.domainPattern ? ` · pattern ${owner.domainPattern}` : ""} · added by {owner.addedBy} · checked {formatUtcDateTime(owner.checkedAt)}{owner.transferBasis ? ` · transfer ${owner.transferBasis}` : ""}
 					</p>
@@ -207,7 +207,7 @@ export function BrandsClient({ view }: { view: BrandDirectoryView }) {
 					<CardTitle className="text-base">Brands ({view.owners.length})</CardTitle>
 				</CardHeader>
 				<CardContent className="divide-y p-0">
-					{view.owners.map((owner) => <OwnerRow key={owner.id} owner={owner} changes={view.changes} />)}
+					{[...view.owners].sort((a, b) => a.name.localeCompare(b.name)).map((owner) => <OwnerRow key={owner.id} owner={owner} changes={view.changes} />)}
 				</CardContent>
 			</Card>
 

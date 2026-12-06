@@ -38,10 +38,10 @@ function BrandCard({ brand, campaignId }: { brand: BrandCardView; campaignId: st
 	return (
 		<div className="flex flex-col gap-3 rounded-lg border bg-background p-4">
 			<div className="space-y-1">
-				<p className="flex flex-wrap items-center gap-2 font-medium leading-snug">
+				<div className="flex flex-wrap items-center gap-2 font-medium leading-snug">
 					{brand.name}
 					<Badge variant="outline" className={brand.confidence === "verified" ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-amber-300 bg-amber-50 text-amber-900"}>{brand.confidence}</Badge>
-				</p>
+				</div>
 				{channelLine(brand.channel)}
 			</div>
 			<p className="text-sm">

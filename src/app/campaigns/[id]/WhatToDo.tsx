@@ -30,7 +30,8 @@ function ActionItem({ action, tone, doFirst }: { action: Action; tone: Tone; doF
  * got and sees what the criminals now have and what to do, then what
  * everyone who typed anything should do today.
  */
-export function WhatToDo({ visitor, basis, locale }: { visitor: PublicCampaignVisitor; basis: Basis; locale: Locale }) {
+/** `brandsTold`: the brand owners the campaign was reported to (the campaign page knows them; a case page does not). */
+export function WhatToDo({ visitor, basis, locale, brandsTold = [] }: { visitor: PublicCampaignVisitor; basis: Basis; locale: Locale; brandsTold?: readonly string[] }) {
 	const copy = COPY[locale];
 	const steps = guideSteps(locale, visitor, basis);
 	const [picked, setPicked] = useState<StepKind>();
@@ -61,6 +62,7 @@ export function WhatToDo({ visitor, basis, locale }: { visitor: PublicCampaignVi
 						</div>
 					)}
 					{hasLinks && visitor.brand && <p className="text-xs text-muted-foreground">{copy.linksNote(visitor.brand.domain)}</p>}
+					{step.kind !== "opened" && brandsTold.length > 0 && <p className="text-xs text-muted-foreground">{copy.brandTold(brandsTold)}</p>}
 				</div>
 			)}
 		</section>

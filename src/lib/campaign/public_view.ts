@@ -17,6 +17,7 @@ import { getReportsByIds, type SubmissionReport } from "../submissions/abuse_det
 import { nextStep, rankedRoutes, takedownSummary, type RouteBucket, type RouteStanding } from "../submissions/report_view";
 import type { HostMove } from "../liveness/moves";
 import { TAKEN_DOWN_STATES, type SiteCheckState } from "../liveness/schema";
+import { publicBrandReports, type PublicBrandReport } from "../brand_report/overview";
 
 export type { GuidancePurpose } from "./guidance";
 export type { VisitorKind } from "./kinds";
@@ -156,6 +157,8 @@ export type PublicCampaign = {
 	sites: PublicCampaignSite[];
 	/** What a visitor who typed something into the pages should do. */
 	visitor: PublicCampaignVisitor;
+	/** The owners of the brands the sites imitate that were told about the campaign. */
+	brandReports: PublicBrandReport[];
 	technical: {
 		destinations: Array<{ endpoint: string; method: string; fields: string[]; sameSite: boolean; siteCount: number }>;
 		backends: Array<{ kind: string; label: string; details: Array<[string, string]>; siteCount: number }>;
@@ -367,6 +370,7 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 		languages: [...new Set(sites.map((site) => site.language).filter((language): language is string => Boolean(language)))],
 		sites,
 		visitor: visitorOf(dossier, campaign.visitorGuidance),
+		brandReports: await publicBrandReports(dossier),
 		technical: {
 			destinations: [...destinations.values()],
 			backends: shared.filter((indicator) => indicator.kind === "operator_server").map((indicator) => ({

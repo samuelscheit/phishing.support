@@ -162,6 +162,8 @@ const EN = {
 		];
 	},
 	linksNote: (domain: string) => `All links above lead to ${domain}.`,
+	/** That the brand's own fraud team knows: they can help a visitor who typed something in. */
+	brandTold: (names: readonly string[]) => `We reported these pages to ${names.join(" and ")}. If you typed something in, tell them too: they can protect your account.`,
 	ruleSignIn: (brand: string, signIn: string) => `${brand}'s sign-in is only ever ${signIn}. A sign-in page anywhere else is fake, even if the address contains “${brand.toLowerCase()}”.`,
 	ruleGeneric: (brand: string, domain: string) => `Fake sites use addresses that have nothing to do with ${brand}. If you are unsure, do not use the link: open ${domain} yourself.`,
 	real: "Real",
@@ -305,6 +307,7 @@ const DE: Copy = {
 		];
 	},
 	linksNote: (domain) => `Alle Links oben führen zu ${domain}.`,
+	brandTold: (names) => `Wir haben diese Seiten ${names.join(" und ")} gemeldet. Haben Sie etwas eingegeben, melden Sie sich auch dort: Man kann Ihr Konto schützen.`,
 	ruleSignIn: (brand, signIn) => `Die Anmeldung von ${brand} läuft nur über ${signIn}. Eine Anmeldeseite unter jeder anderen Adresse ist gefälscht, auch wenn „${brand.toLowerCase()}“ darin vorkommt.`,
 	ruleGeneric: (brand, domain) => `Gefälschte Seiten nutzen Adressen, die nichts mit ${brand} zu tun haben. Im Zweifel nutzen Sie den Link nicht, sondern öffnen ${domain} selbst.`,
 	real: "Echt",

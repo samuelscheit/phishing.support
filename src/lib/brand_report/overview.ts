@@ -98,6 +98,51 @@ export async function campaignBrandsView(dossier: Dossier): Promise<CampaignBran
 	return { brands, unknown };
 }
 
+/** What the public campaign page says about one brand owner told about the campaign: who, since when, about how many sites, and whether it arrived or answered. */
+export type PublicBrandReport = {
+	name: string;
+	firstSentAt: string;
+	lastSentAt: string;
+	siteCount: number;
+	state: "sent" | "answered" | "not_delivered";
+};
+
+const ANSWERED = new Set(["acknowledged", "provider_rejected"]);
+
+/**
+ * The brand owners a campaign's sites were reported to, by mail or the
+ * operator's filed form. Only the state is public, never the mail.
+ */
+export async function publicBrandReports(dossier: Pick<Dossier, "campaignId" | "sites">): Promise<PublicBrandReport[]> {
+	const { matched } = campaignBrands(dossier, await loadDirectory());
+	const report = await AbuseRepository.getCampaignReport(BigInt(dossier.campaignId));
+	const events = report ? await AbuseRepository.listEvents(report.id) : [];
+	const views: PublicBrandReport[] = [];
+	for (const { owner, sites } of matched) {
+		const keys = new Set(sites.map((site) => site.key));
+		if (owner.channel.kind !== "email") {
+			const filed = events.filter((event) => event.eventType === BRAND_FORM_FILED_EVENT && event.data.brandId === owner.id);
+			const covered = sites.filter((site) => filedMembers(filed, owner.id).has(site.key));
+			if (covered.length) views.push({ name: owner.name, firstSentAt: filed[0]!.createdAt.toISOString(), lastSentAt: filed.at(-1)!.createdAt.toISOString(), siteCount: covered.length, state: "sent" });
+			continue;
+		}
+		const routes = (await AbuseRepository.listCampaignRoutesByRegistryKey(brandRegistryKey(owner.id)))
+			.filter((route) => LIVE_STATUSES.has(route.status) && route.status !== "awaiting_approval" && reportedMemberKeys(route).some((key) => keys.has(key)))
+			.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+		if (!routes.length) continue;
+		const delivered = routes.filter((route) => route.status !== "delivery_failed");
+		const siteCount = new Set(delivered.flatMap(reportedMemberKeys).filter((key) => keys.has(key))).size;
+		views.push({
+			name: owner.name,
+			firstSentAt: routes[0]!.createdAt.toISOString(),
+			lastSentAt: routes.at(-1)!.createdAt.toISOString(),
+			siteCount,
+			state: !delivered.length ? "not_delivered" : delivered.some((route) => ANSWERED.has(route.status)) ? "answered" : "sent",
+		});
+	}
+	return views;
+}
+
 /** The operator filed a form-only brand's form for every site of the campaign not filed yet. */
 export async function markBrandFormFiled(campaignId: bigint, brandId: string): Promise<number> {
 	const current = await CampaignRepository.currentCampaignId(campaignId);

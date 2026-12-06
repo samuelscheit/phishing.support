@@ -13,6 +13,7 @@ import { ChevronRight } from "lucide-react";
 import { ROLE_LABEL } from "@/components/provider_stats/labels";
 import { ProviderAvatar } from "@/components/reports/ProviderAvatar";
 import { BUCKET_STYLE, StandingPill, Steps } from "@/components/reports/standing";
+import type { PublicBrandReport } from "@/lib/brand_report/overview";
 import type { PublicCampaignSite, PublicSiteReport } from "@/lib/campaign/public_view";
 import type { Locale } from "@/lib/i18n/locale";
 import { routeBuckets, shortUtc, type RouteBucket } from "@/lib/submissions/report_view";
@@ -102,16 +103,44 @@ function ProviderRow({ group, highlight }: { group: ProviderGroup; highlight?: s
 	);
 }
 
-export function CampaignReports({ sites, highlight, locale }: { sites: PublicCampaignSite[]; highlight?: string; locale: Locale }) {
+const BRAND_STATE: Record<PublicBrandReport["state"], string> = { sent: "reported, no answer yet", answered: "answered", not_delivered: "not delivered" };
+
+/** The brand owners told about the campaign as a whole: they run their own takedown and fraud processes. */
+function BrandRows({ brands }: { brands: readonly PublicBrandReport[] }) {
+	return (
+		<div className="overflow-hidden rounded-lg border bg-card">
+			{brands.map((brand) => (
+				<div key={brand.name} className="flex flex-col gap-1 border-t px-4 py-3 first:border-t-0 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+					<div className="flex min-w-0 items-center gap-2.5">
+						<ProviderAvatar name={brand.name} icon={null} />
+						<div className="min-w-0">
+							<div className="truncate text-sm font-medium">{brand.name}</div>
+							<div className="text-xs text-muted-foreground">Brand owner · told about {plural(brand.siteCount, "site")}</div>
+						</div>
+					</div>
+					<div className="text-xs text-muted-foreground sm:text-right">
+						<span className="font-medium text-foreground">{BRAND_STATE[brand.state]}</span>
+						<span className="block">{brand.firstSentAt === brand.lastSentAt ? `${shortUtc(brand.firstSentAt)} UTC` : `${shortUtc(brand.firstSentAt)} – ${shortUtc(brand.lastSentAt)} UTC`}</span>
+					</div>
+				</div>
+			))}
+		</div>
+	);
+}
+
+export function CampaignReports({ sites, brands, highlight, locale }: { sites: PublicCampaignSite[]; brands: readonly PublicBrandReport[]; highlight?: string; locale: Locale }) {
 	const groups = providerGroups(sites);
 	const note = COPY[locale].technicalNote;
-	if (!groups.length) return <p className="py-10 text-center text-sm text-muted-foreground">No reports yet.</p>;
+	if (!groups.length && !brands.length) return <p className="py-10 text-center text-sm text-muted-foreground">No reports yet.</p>;
 	return (
 		<div lang="en" className="space-y-3">
 			{note && <p className="text-sm text-muted-foreground">{note}</p>}
-			<div className="overflow-hidden rounded-lg border bg-card">
-				{groups.map((group) => <ProviderRow key={`${group.organisation}:${group.role}`} group={group} highlight={highlight} />)}
-			</div>
+			{brands.length > 0 && <BrandRows brands={brands} />}
+			{groups.length > 0 && (
+				<div className="overflow-hidden rounded-lg border bg-card">
+					{groups.map((group) => <ProviderRow key={`${group.organisation}:${group.role}`} group={group} highlight={highlight} />)}
+				</div>
+			)}
 		</div>
 	);
 }
