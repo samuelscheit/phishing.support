@@ -1,12 +1,13 @@
-import { createHash, X509Certificate } from "node:crypto";
-import https from "node:https";
-import type { IncomingHttpHeaders } from "node:http";
+import { X509Certificate } from "node:crypto";
 import tls from "node:tls";
 
 import ipaddr from "ipaddr.js";
 
 import { NON_PUBLIC_IPV4 } from "../security/security";
 import { browserRequestHeaders } from "../../network/service_identity";
+import { requestAtAddress, type AddressAnswer } from "../../network/at_address";
+import { proxyOfResponse } from "../../network/cdn";
+import { sha256Hex } from "../../util/hash";
 
 /** The largest IPv4 address space one host may be swept across. */
 export const MAX_SWEEP_ADDRESSES = 4_000_000;
@@ -68,17 +69,11 @@ export function originVerificationHeaders(domain: string): Record<string, string
 	};
 }
 
-export function capturedKitResponseMatches(
-	statusCode: number | undefined,
-	headers: IncomingHttpHeaders,
-	bodySha256: string,
-	expectedSha256: string,
-): boolean {
-	const server = Array.isArray(headers.server) ? headers.server.join(" ") : headers.server;
-	return statusCode === 200
-		&& !headers["cf-ray"]
-		&& !server?.toLowerCase().includes("cloudflare")
-		&& bodySha256 === expectedSha256;
+export function capturedKitResponseMatches(answer: AddressAnswer | undefined, expectedSha256: string): boolean {
+	return answer?.status === 200
+		&& answer.body.byteLength > 0
+		&& !proxyOfResponse(answer.headers)
+		&& sha256Hex(answer.body) === expectedSha256;
 }
 
 /**
@@ -88,43 +83,8 @@ export function capturedKitResponseMatches(
  */
 const servesCapturedKit: OriginVerifier = async (ip, domain, targets, timeoutMs) => {
 	for (const target of targets) {
-		const matched = await new Promise<boolean>((resolve) => {
-			let settled = false;
-			const finish = (value: boolean) => {
-				if (settled) return;
-				settled = true;
-				request.destroy();
-				resolve(value);
-			};
-			const request = https.request({
-				host: ip,
-				port: 443,
-				servername: domain,
-				path: target.path,
-				method: "GET",
-				headers: originVerificationHeaders(domain),
-				rejectUnauthorized: false,
-				timeout: timeoutMs,
-			}, (response) => {
-				if (response.statusCode !== 200 || response.headers["cf-ray"] || String(response.headers.server ?? "").toLowerCase().includes("cloudflare")) {
-					response.resume();
-					return finish(false);
-				}
-				const hash = createHash("sha256");
-				let bytes = 0;
-				response.on("data", (chunk: Buffer) => {
-					bytes += chunk.byteLength;
-					if (bytes > MAX_VERIFICATION_BODY_BYTES) return finish(false);
-					hash.update(chunk);
-				});
-				response.once("end", () => finish(bytes > 0 && capturedKitResponseMatches(response.statusCode, response.headers, hash.digest("hex"), target.sha256)));
-				response.once("error", () => finish(false));
-			});
-			request.once("timeout", () => finish(false));
-			request.once("error", () => finish(false));
-			request.end();
-		});
-		if (matched) return true;
+		const answer = await requestAtAddress({ ip, host: domain, scheme: "https", path: target.path, headers: originVerificationHeaders(domain), timeoutMs, maxBytes: MAX_VERIFICATION_BODY_BYTES });
+		if (capturedKitResponseMatches(answer, target.sha256)) return true;
 	}
 	return false;
 };

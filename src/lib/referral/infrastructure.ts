@@ -8,6 +8,7 @@ import { plural, record, text } from "../util/values";
 import { providerLead, type ProviderLead } from "./provider_leads";
 import { unescapeHtml } from "../util/html";
 import { organisationOf } from "../provider_stats/organisation";
+import { readOriginHostSnapshot } from "../abuse/origin/snapshot";
 
 /**
  * The campaign's infrastructure as investigators need it: every provider
@@ -40,7 +41,7 @@ export type InfrastructureNode = {
 };
 
 /** What one takedown route says about the infrastructure, before country lookups. */
-export type InfrastructureClaim = Omit<InfrastructureNode, "lead" | "country" | "serverCountry" | "via" | "originHost" | "sites" | "contacts"> & { contact?: string };
+export type InfrastructureClaim = Omit<InfrastructureNode, "lead" | "country" | "via" | "originHost" | "sites" | "contacts"> & { contact?: string };
 
 const REGISTRAR_SOURCES = new Set(["domain_rdap", "registrar_rdap"]);
 const NETWORK_SOURCES = new Set(["domain_infrastructure_ip", "ip_rdap"]);
@@ -74,17 +75,19 @@ export function routeInfrastructure(route: Pick<AbuseProviderRoute, "providerReg
 
 	if (key === "cloudflare") return { role: "cdn", name: "Cloudflare", resources: [], ...(contact ? { contact } : {}) };
 
-	if (key === "origin-host-email") {
-		const label = unescaped(text(snapshot.providerLabel));
-		const networks = Array.isArray(snapshot.networks) ? snapshot.networks.map(record) : [];
-		const networkCountry = holderCountry(label) ?? networks.map((network) => holderCountry(text(network.holder))).find(Boolean);
-		const domain = text(snapshot.originalDomain)?.toLowerCase();
+	// The host behind a proxy, as Cloudflare named it or as we found its server, whatever channel reports to it.
+	const origin = readOriginHostSnapshot(route.resolutionSnapshot);
+	if (origin) {
+		const label = unescaped(origin.providerLabel);
+		const networkCountry = holderCountry(label) ?? origin.networks.map((network) => holderCountry(network.holder)).find(Boolean);
+		const serverCountry = origin.servers.map((server) => server.host?.countryCode).find(Boolean);
 		return {
 			role: "hosting",
 			name: label ?? unescaped(route.providerDisplayName)!,
-			resources: networks.map((network) => network.asn).filter((asn): asn is number => typeof asn === "number").map((asn) => `AS${asn}`),
-			...(domain ? { hosts: [domain] } : {}),
+			resources: [...new Set([...origin.servers.map(({ ip }) => ip), ...origin.networks.map(({ asn }) => `AS${asn}`)])],
+			hosts: [origin.originalDomain.toLowerCase()],
 			...(networkCountry ? { networkCountry } : {}),
+			...(serverCountry ? { serverCountry } : {}),
 			...(contact ? { contact } : {}),
 		};
 	}
@@ -198,6 +201,7 @@ export function mergeInfrastructure(claims: ReadonlyArray<{ site: string; claim:
 		const key = nodeKey(claim, lead);
 		const node = nodes.get(key) ?? { role: claim.role, name: claimNodeName(claim), ...(lead ? { lead } : {}), resources: [], contacts: [], sites: [] };
 		if (!node.networkCountry && claim.networkCountry) node.networkCountry = claim.networkCountry;
+		if (!node.serverCountry && claim.serverCountry) node.serverCountry = claim.serverCountry;
 		for (const resource of claim.resources) if (!node.resources.includes(resource)) node.resources.push(resource);
 		if (claim.hosts?.length) node.hosts = [...new Set([...node.hosts ?? [], ...claim.hosts])];
 		if (claim.contact && !node.contacts.includes(claim.contact)) node.contacts.push(claim.contact);
@@ -270,7 +274,7 @@ async function locateNode(node: InfrastructureNode, lookup: NetworkLookup): Prom
 	const locatable = (node.role === "hosting" || node.role === "operator_server") && !node.via && ip;
 	const [networkCountry, serverCountry] = await Promise.all([
 		node.networkCountry ?? (first ? lookup.registered(first) : undefined),
-		locatable ? lookup.located(ip) : undefined,
+		node.serverCountry ?? (locatable ? lookup.located(ip) : undefined),
 	]);
 	const country = node.lead?.country ?? networkCountry;
 	return { ...node, ...(networkCountry ? { networkCountry } : {}), ...(serverCountry ? { serverCountry } : {}), ...(country ? { country } : {}) };

@@ -269,7 +269,7 @@ export async function searchKitHashes(params: {
 export async function discoverSiblingDomains(params: {
 	submissionId: bigint;
 	originalDomain: string;
-	originServers: readonly OriginServer[];
+	originServers: ReadonlyArray<Pick<OriginServer, "ip"> & Partial<Pick<OriginServer, "certificate">>>;
 	signal?: AbortSignal;
 }, dependencies: SiblingDiscoveryDependencies = {}): Promise<SiblingDiscoveryResult> {
 	const searched = await findKitSiblingCandidates(params, dependencies);

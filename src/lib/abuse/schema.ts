@@ -99,6 +99,8 @@ export const jobTypes = [
 	"investigate_joined_case",
 	"follow_up_provider_decision",
 	"report_origin_host",
+	/** Find the server a proxy hides behind a reported site, prove it serves the captured site, and report it to its host (origin/discovery). */
+	"discover_origin_host",
 	"search_campaign_kits",
 	"analyze_kit_sibling",
 	"watch_redirector",

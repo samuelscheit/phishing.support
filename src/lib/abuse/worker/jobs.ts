@@ -7,6 +7,7 @@ import { readSendEmailPayload, sendEmail } from "./email";
 import { pollProviderCorrespondence } from "./correspondence";
 import { findProviderReceipt } from "./receipt";
 import { reportOriginHostJob } from "../origin/report";
+import { discoverOriginHostJob } from "../origin/discovery";
 import { analyzeKitSibling } from "../origin/kit_job";
 import { watchRedirector } from "../origin/redirector_watch";
 import { classifyReply, monitorProviderReply } from "./mail";
@@ -100,6 +101,8 @@ export const JOB_POLICY: Readonly<Record<JobType, JobPolicy>> = {
 	// A model with web search and a few fetches of the brand's own pages.
 	discover_brand_channel: { lane: "discovery", supplementary: true, passive: true },
 	report_origin_host: { lane: "sweep", supplementary: true },
+	// Passive DNS (spaced to VirusTotal's 4 a minute), DNS, and a few requests to each candidate address.
+	discover_origin_host: { lane: "sweep", supplementary: true, minTimeoutMs: 30 * MINUTE },
 	link_campaign: { lane: "link", supplementary: true },
 	// Reads the campaign's dossier and drafts a mail for approval; nothing leaves the machine.
 	share_campaign: { lane: "link", supplementary: true },
@@ -229,6 +232,7 @@ export const JOB_HANDLERS: Readonly<Record<JobType, JobHandler>> = {
 	investigate_joined_case: runJoinedCaseJob,
 	follow_up_provider_decision: (job, { signal }) => followUpProviderDecision({ routeId: idFrom(job.routeId, "routeId"), ...readDecisionFollowUpPayload(job.payload) }, signal ? { signal } : {}),
 	report_origin_host: (job, { signal }) => reportOriginHostJob(job, idFrom(job.reportId, "reportId"), signal),
+	discover_origin_host: (job, { signal }) => discoverOriginHostJob(job, signal),
 	search_campaign_kits: (job, { signal }) => searchCampaignKits({ job, signal }),
 	analyze_kit_sibling: (job, { signal }) => analyzeKitSibling({ reportId: idFrom(job.reportId, "reportId"), url: job.payload?.url, hashes: job.payload?.hashes, signal }),
 	watch_redirector: (job, { signal }) => watchRedirector({ job, signal }),

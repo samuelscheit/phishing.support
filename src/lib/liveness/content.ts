@@ -83,7 +83,7 @@ export type ContentVerification = ContentVerdict & {
 export const stillAbusive = (verification: Pick<ContentVerification, "verdict">): boolean => verification.verdict === "served" || verification.verdict === "changed_malicious";
 
 /** What the case recorded of the reported site, to compare what it serves now with. */
-type ContentReference = {
+export type ContentReference = {
 	/** Its pages as the server sent them: the case's document bodies, and those later verifications confirmed. */
 	served: PageFingerprints[];
 	/** Its pages as the case's browser stored them (MHTML). */
@@ -186,7 +186,7 @@ async function reportedPayloads(reportId: bigint): Promise<ContentReference["pay
 const hasFingerprint = (fingerprints: PageFingerprints) => Boolean(fingerprints.body || fingerprints.structure);
 
 /** What the case recorded of the target's site, with the pages earlier verifications confirmed. */
-async function loadContentReference(
+export async function loadContentReference(
 	target: ContentTarget,
 	website: WebsiteSubmissionData | undefined,
 	submissionId: bigint | null,
@@ -203,7 +203,7 @@ async function loadContentReference(
 }
 
 /** The pages of `reference` that `observed` is, as matches at `url`. */
-function pageMatches(observed: PageFingerprints | null | undefined, references: readonly PageFingerprints[], url: string): ContentMatch[] {
+export function pageMatches(observed: PageFingerprints | null | undefined, references: readonly PageFingerprints[], url: string): ContentMatch[] {
 	if (!observed) return [];
 	const matches = new Map<string, ContentMatch>();
 	for (const reference of references) {

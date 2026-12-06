@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { browserUserAgent } from "../../network/service_identity";
+import { sha256Hex } from "../../util/hash";
 import { capturedKitResponseMatches, certificateCovers, findOriginServers, MAX_SWEEP_ADDRESSES, originSweepAddresses, originVerificationHeaders, planOriginSweep, type PresentedCertificate } from "./sweep";
 
 const certificate: PresentedCertificate = {
@@ -26,13 +27,18 @@ describe("origin TLS sweep", () => {
 		expect(certificateCovers(["*.example.com"], "notexample.com")).toBe(false);
 	});
 
-	test("requires an exact captured body and rejects Cloudflare responses", () => {
-		const hash = "a".repeat(64);
-		expect(capturedKitResponseMatches(200, { server: "nginx" }, hash, hash)).toBe(true);
-		expect(capturedKitResponseMatches(200, { server: "nginx" }, "b".repeat(64), hash)).toBe(false);
-		expect(capturedKitResponseMatches(403, { server: "nginx" }, hash, hash)).toBe(false);
-		expect(capturedKitResponseMatches(200, { server: "cloudflare" }, hash, hash)).toBe(false);
-		expect(capturedKitResponseMatches(200, { "cf-ray": "ray-DUS" }, hash, hash)).toBe(false);
+	test("requires an exact captured body and rejects proxy responses", () => {
+		const body = Buffer.from("kit");
+		const hash = sha256Hex(body);
+		const answer = (status: number, headers: Record<string, string>, bytes = body) => ({ status, headers: new Headers(headers), body: bytes });
+		expect(capturedKitResponseMatches(answer(200, { server: "nginx" }), hash)).toBe(true);
+		expect(capturedKitResponseMatches(answer(200, { server: "nginx" }), "b".repeat(64))).toBe(false);
+		expect(capturedKitResponseMatches(answer(403, { server: "nginx" }), hash)).toBe(false);
+		expect(capturedKitResponseMatches(answer(200, { server: "nginx" }, Buffer.alloc(0)), sha256Hex(Buffer.alloc(0)))).toBe(false);
+		expect(capturedKitResponseMatches(answer(200, { server: "cloudflare" }), hash)).toBe(false);
+		expect(capturedKitResponseMatches(answer(200, { "cf-ray": "ray-DUS" }), hash)).toBe(false);
+		expect(capturedKitResponseMatches(answer(200, { server: "QRATOR" }), hash)).toBe(false);
+		expect(capturedKitResponseMatches(undefined, hash)).toBe(false);
 	});
 
 	test("deduplicates overlapping prefixes, prefers complete small ranges, and enforces the cap", () => {

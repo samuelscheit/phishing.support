@@ -69,7 +69,19 @@ describe("VirusTotal passive DNS", () => {
 			],
 			// 404 NotFoundError: never seen, which is an answer, not a failure.
 			errors: [],
+			quotaExhausted: false,
 		});
+	});
+
+	test("lookups wait their turn, so one process keeps to the key's per-minute quota", async () => {
+		const vt = virusTotal({});
+		const turns: string[] = [];
+		const turn = async () => {
+			turns.push(`turn ${turns.length}`);
+		};
+		await passiveDnsHistory("login.example.com", { sources: [virusTotalPassiveDns({ environment: KEY, fetch: vt.fetch, turn })] });
+		expect(turns).toHaveLength(3);
+		expect(vt.requests).toHaveLength(3);
 	});
 
 	test("without a key every host records why, and nothing is requested or thrown", async () => {
@@ -99,6 +111,8 @@ describe("VirusTotal passive DNS", () => {
 			expect(history.errors).toHaveLength(1);
 			expect(history.errors[0]).toStartWith("passive DNS virustotal for kit-a.com: ");
 			expect(history.errors[0]).toContain(message);
+			// Only the quota says "not now": a later run may get the answer.
+			expect(history.quotaExhausted).toBe(message.includes("429"));
 			// One attempt each: a retried 429 would spend the quota the next lookup needs.
 			expect(vt.requests.filter(({ url }) => url.includes("/domains/kit-a.com/"))).toHaveLength(1);
 		}

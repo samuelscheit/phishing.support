@@ -17,15 +17,50 @@ const certificateSchema = z.object({
 	fingerprint256: z.string().max(128),
 }).strict();
 
-/** How a verified origin server was found: the network-wide TLS sweep, or an address the domain resolved to before. */
-const originDiscoveries = ["tls_sweep", "dns_history"] as const;
+/**
+ * How a verified origin server was found: the network-wide TLS sweep, an
+ * address the domain resolved to before (passive DNS), the current address of
+ * a name next to the site that skips its proxy (mail, SPF, `direct.`), or the
+ * address another site of the same campaign is served from.
+ */
+const originDiscoveries = ["tls_sweep", "dns_history", "bypass_dns", "campaign_site"] as const;
+export type OriginDiscovery = (typeof originDiscoveries)[number];
+
+/** A request pinned to the server that got the case's captured content back (`proof.ts`). */
+const originProofSchema = z.object({
+	scheme: z.enum(["https", "http"]),
+	url: z.string().url().max(4_096),
+	requestedAt: z.string().datetime(),
+	status: z.number().int(),
+	responseSha256: z.string().regex(/^[a-f0-9]{64}$/),
+	server: z.string().max(200).optional(),
+	matches: z.array(z.object({
+		kind: z.enum(["kit_file", "page_body", "page_structure", "payload"]),
+		sha256: z.string().regex(/^[a-f0-9]{64}$/),
+		url: z.string().max(4_096),
+	}).strict()).min(1).max(20),
+}).strict();
+
+/** What Censys records of the server (`network/censys.ts`). */
+const originHostRecordSchema = z.object({
+	countryCode: z.string().regex(/^[A-Z]{2}$/).optional(),
+	country: z.string().max(100).optional(),
+	city: z.string().max(100).optional(),
+	asName: z.string().max(200).optional(),
+	services: z.array(z.object({ port: z.number().int(), protocol: z.string().max(40), software: z.array(z.string().max(80)).max(5) }).strict()).max(20),
+	names: z.array(z.string().max(253)).max(20),
+	observedAt: z.string().datetime(),
+}).strict();
 
 const originServerSchema = z.object({
 	ip: z.string().max(64),
 	asn: z.number().int().positive().optional(),
 	prefix: z.string().max(64).optional(),
-	certificate: certificateSchema,
+	/** What the server presented for the site over TLS; absent for one reached over plain HTTP only. */
+	certificate: certificateSchema.optional(),
 	discovery: z.enum(originDiscoveries),
+	proof: originProofSchema.optional(),
+	host: originHostRecordSchema.optional(),
 }).strict();
 
 /**
@@ -78,7 +113,16 @@ export const originHostSnapshotSchema = z.object({
 	providerLabel: z.string().min(1).max(200),
 	originalDomain: z.string().min(1).max(253),
 	originalDomainRegisteredAt: z.string().datetime().optional(),
-	sourceMessageId: z.string().regex(/^\d{1,20}$/),
+	/** The proxy in front of the site; Cloudflare when absent. */
+	proxy: z.string().min(1).max(80).optional(),
+	/** Cloudflare's reply that named the host; absent when we found the server ourselves (`discovery`). */
+	sourceMessageId: z.string().regex(/^\d{1,20}$/).optional(),
+	/** Set when no one named the host: we found its server among these candidate addresses. */
+	discovery: z.object({
+		candidatesChecked: z.number().int().nonnegative(),
+		/** Why Censys could not describe the server, when it could not. */
+		censysUnavailable: z.string().max(300).optional(),
+	}).strict().optional(),
 	cloudflareReportId: z.string().regex(/^[a-f0-9]{16}$/i).optional(),
 	observedAt: z.string().datetime(),
 	networks: z.array(originNetworkSchema).max(24),

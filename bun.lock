@@ -49,6 +49,7 @@
         "rebrowser-puppeteer-core": "25.14.101",
         "sanitize-filename": "1.6.4",
         "sharp": "0.35.5",
+        "socks": "2.8.10",
         "streamdown": "2.6.0",
         "tailwind-merge": "3.6.0",
         "tldts": "7.4.12",

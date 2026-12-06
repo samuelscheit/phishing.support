@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { testOriginSnapshot } from "../abuse/origin/snapshot_testing";
 import { countryRoutes, directComplaint } from "./countries";
 import { indicatorInfrastructure, infrastructureLines, locateInfrastructure, mergeInfrastructure, routeInfrastructure, type InfrastructureClaim, type NetworkLookup } from "./infrastructure";
 
@@ -21,14 +22,14 @@ const cryphora = route({
 	providerDisplayName: "CRYPHORA-AS - Cryphora Limited, GB",
 	verifiedEmail: "abuse@cryphora.net",
 	resolverProvenance: { source: "cloudflare_origin_disclosure" },
-	resolutionSnapshot: { kind: "cloudflare_origin_host", providerLabel: "CRYPHORA-AS - Cryphora Limited, GB", networks: [{ asn: 214940, holder: "CRYPHORA-AS - Cryphora Limited, GB", prefixes: [] }] },
+	resolutionSnapshot: testOriginSnapshot({ originalDomain: "cryphora-kit.example", providerLabel: "CRYPHORA-AS - Cryphora Limited, GB", networks: [{ asn: 214940, holder: "CRYPHORA-AS - Cryphora Limited, GB", prefixes: [], discoverySources: [] }] }),
 });
 const interserver = route({
 	providerRegistryKey: "origin-host-email",
 	providerDisplayName: "Interserver, Inc",
 	verifiedEmail: "abusencc@interserver.net",
 	resolverProvenance: { source: "cloudflare_origin_disclosure" },
-	resolutionSnapshot: { providerLabel: "Interserver, Inc", networks: [{ asn: 19318, holder: "IS-AS-1 - Interserver, Inc" }] },
+	resolutionSnapshot: testOriginSnapshot({ originalDomain: "interserver-kit.example", providerLabel: "Interserver, Inc", networks: [{ asn: 19318, holder: "IS-AS-1 - Interserver, Inc", prefixes: [], discoverySources: [] }] }),
 });
 const hostingerRegistrar = route({
 	providerRegistryKey: "email:hostinger.com",
@@ -74,9 +75,9 @@ describe("routeInfrastructure", () => {
 	});
 
 	test("the host Cloudflare disclosed carries its AS and the country in RIPEstat's holder", () => {
-		expect(routeInfrastructure(cryphora)).toEqual({ role: "hosting", name: "CRYPHORA-AS - Cryphora Limited, GB", resources: ["AS214940"], networkCountry: "GB", contact: "abuse@cryphora.net" });
+		expect(routeInfrastructure(cryphora)).toEqual({ role: "hosting", name: "CRYPHORA-AS - Cryphora Limited, GB", resources: ["AS214940"], hosts: ["cryphora-kit.example"], networkCountry: "GB", contact: "abuse@cryphora.net" });
 		// ARIN holders name no country; it is looked up later.
-		expect(routeInfrastructure(interserver)).toEqual({ role: "hosting", name: "Interserver, Inc", resources: ["AS19318"], contact: "abusencc@interserver.net" });
+		expect(routeInfrastructure(interserver)).toEqual({ role: "hosting", name: "Interserver, Inc", resources: ["AS19318"], hosts: ["interserver-kit.example"], contact: "abusencc@interserver.net" });
 	});
 
 	test("a registrar is named by its RDAP identity, a network by mailbox and network name", () => {
@@ -119,8 +120,8 @@ const claim = (value: Route): InfrastructureClaim => routeInfrastructure(value)!
 
 describe("mergeInfrastructure", () => {
 	test("one host under two spellings is one node, merged by its AS; registry escapes are undone", () => {
-		const short = route({ ...cryphora, providerDisplayName: "Cryphora Limited", resolutionSnapshot: { providerLabel: "Cryphora Limited", networks: [{ asn: 214940, holder: "CRYPHORA-AS - Cryphora Limited, GB" }] } });
-		const skn = route({ ...cryphora, verifiedEmail: "abuse@skntelecom.com", resolutionSnapshot: { providerLabel: "SKN-NETWORK-1 - SKN Subnet &amp; Telecom Ltd, KN", networks: [{ asn: 64500 }] } });
+		const short = route({ ...cryphora, providerDisplayName: "Cryphora Limited", resolutionSnapshot: testOriginSnapshot({ providerLabel: "Cryphora Limited", networks: [{ asn: 214940, holder: "CRYPHORA-AS - Cryphora Limited, GB", prefixes: [], discoverySources: [] }] }) });
+		const skn = route({ ...cryphora, verifiedEmail: "abuse@skntelecom.com", resolutionSnapshot: testOriginSnapshot({ providerLabel: "SKN-NETWORK-1 - SKN Subnet &amp; Telecom Ltd, KN", networks: [{ asn: 64500, holder: "SKN", prefixes: [], discoverySources: [] }] }) });
 		const nodes = mergeInfrastructure([
 			{ site: "https://a.example/", claim: claim(cryphora) },
 			{ site: "https://b.example/", claim: claim(short) },
@@ -173,7 +174,7 @@ describe("locateInfrastructure", () => {
 	});
 
 	test("a data collector on a domain Cloudflare named a host for is on that host, without any lookup", async () => {
-		const skn = route({ ...cryphora, verifiedEmail: "abuse@skntelecom.com", resolutionSnapshot: { providerLabel: "SKN-NETWORK-1 - SKN Subnet &amp; Telecom Ltd, KN", originalDomain: "www.assistdeparments-x.com", networks: [{ asn: 64500 }] } });
+		const skn = route({ ...cryphora, verifiedEmail: "abuse@skntelecom.com", resolutionSnapshot: testOriginSnapshot({ providerLabel: "SKN-NETWORK-1 - SKN Subnet &amp; Telecom Ltd, KN", originalDomain: "www.assistdeparments-x.com", networks: [{ asn: 64500, holder: "SKN", prefixes: [], discoverySources: [] }] }) });
 		const { lookup, asked } = fakeLookup({}, {});
 		const nodes = await locateInfrastructure(mergeInfrastructure([
 			{ site: "https://assistdeparments-x.com/", claim: claim(skn) },
