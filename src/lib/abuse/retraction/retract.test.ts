@@ -33,7 +33,7 @@ import { MAX_RETRACTION_REASON } from "@/lib/submissions/retraction";
 import { POST } from "@/app/api/operator/submissions/[id]/retraction/route";
 import { useTrackingTokenSecret } from "../security/test_helpers";
 import { AbuseWorker } from "../worker";
-import { RETRACTION_FAILED_EVENT, RETRACTION_MANUAL_EVENT, RETRACTION_SENT_EVENT, REPORT_RETRACTED_EVENT } from "./events";
+import { CASE_LEFT_REPORT_EVENT, RETRACTION_FAILED_EVENT, RETRACTION_MANUAL_EVENT, RETRACTION_SENT_EVENT, REPORT_RETRACTED_EVENT } from "./events";
 import { retractedSiteGroup } from "./guard";
 import { retractSubmission, type RetractionOutcome } from "./retract";
 
@@ -140,7 +140,7 @@ describe("retracting a false positive", () => {
 		expect(outcome.siteGroups).toEqual(["trylevo.app"]);
 		// The payload host is named as what served the site, never as the brand's own.
 		const payloadNetcraft = outcome.routes.find((route) => route.provider === "Netcraft" && route.target === "hostsync.pro")!;
-		expect(payloadNetcraft.text).toContain("it was a false positive. hostsync.pro was reported as part of trylevo.app, which it hosts or serves; trylevo.app belongs to the legitimate brand.");
+		expect(payloadNetcraft.text).toContain("it was a false positive. hostsync.pro was reported as part of trylevo.app, which belongs to the legitimate brand.");
 		expect(payloadNetcraft.text).not.toContain("hostsync.pro belongs to the legitimate brand");
 		expect(payloadNetcraft.text).toContain("If you have already suspended, blocked or flagged hostsync.pro, please reinstate it.");
 		const cloudflare = outcome.routes.find((route) => route.provider === "Cloudflare Abuse" && route.action === "would_send")!;
@@ -571,6 +571,82 @@ describe("other cases its reports name", () => {
 		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON }, { send: sent.send, providerFor, now: () => AT });
 		expect(outcome.standingCases).toEqual([]);
 		expect((await SubmissionsEntity.get(CASE))!.status).toBe("retracted");
+	});
+});
+
+describe("retracting some sites of a case whose other findings stand", () => {
+	test("withdraws what it reported about them, tells their providers once, blocks those found the brand's, and the case keeps its verdict and its other reports", async () => {
+		const { site, payloadHost } = await seedCase();
+		const { issues, providerFor } = providers();
+		const sent = recordingSend();
+		const reason = "hostsync.pro is a legitimate hosting provider's own site.";
+		const dry = await retractSubmission({ submissionId: CASE, reason, sites: ["hostsync.pro"], dryRun: true }, { send: sent.send, providerFor, now: () => AT });
+		// The site named is the one found legitimate: the target itself.
+		expect(dry.routes.find((route) => route.provider === "Netcraft")!.text).toContain(`hostsync.pro belongs to the legitimate brand. ${reason}`);
+
+		const outcome = await retractSubmission({ submissionId: CASE, reason, sites: ["hostsync.pro"], block: ["hostsync.pro"] }, { send: sent.send, providerFor, now: () => AT });
+
+		expect(outcome).toMatchObject({ cases: [], reports: [payloadHost.reportId.toString()], siteGroups: ["hostsync.pro"], campaigns: [], leftReports: [] });
+		expect(new Set(outcome.routes.map((route) => route.reportId))).toEqual(new Set([payloadHost.reportId.toString()]));
+		const netcraft = outcome.routes.find((route) => route.provider === "Netcraft")!;
+		expect(netcraft.action).toBe("retraction_sent");
+		expect((await AbuseRepository.getReport(payloadHost.reportId))!.status).toBe("canceled");
+		expect((await AbuseRepository.getReport(site.reportId))!.status).toBe("waiting_provider");
+		expect((await SubmissionsEntity.get(CASE))!).toMatchObject({ status: "reported", verdictOverride: null });
+		expect(await retractedSiteGroup("https://hostsync.pro/x")).toMatchObject({ siteGroup: "hostsync.pro", reason });
+		expect(await retractedSiteGroup("https://trylevo.app/")).toBeUndefined();
+
+		const told = sent.sent.length + issues.length;
+		const again = await retractSubmission({ submissionId: CASE, reason, sites: ["hostsync.pro"] }, { send: sent.send, providerFor, now: () => AT });
+		expect(again.routes.every((route) => ["canceled", "already_retracted", "manual_step", "in_flight"].includes(route.action))).toBeTrue();
+		expect(sent.sent.length + issues.length).toBe(told);
+	});
+
+	test("a site is named by its site group, and only a site withdrawn is blocked", async () => {
+		await seedCase();
+		await expect(retractSubmission({ submissionId: CASE, reason: REASON, sites: ["hostsync.pro"], block: ["trylevo.app"] }, { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT })).rejects.toThrow("name trylevo.app as a site too");
+		await expect(retractSubmission({ submissionId: CASE, reason: REASON, block: ["trylevo.app"] }, { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT })).rejects.toThrow("name trylevo.app as a site too");
+		await expect(retractSubmission({ submissionId: CASE, reason: REASON, sites: ["www.trylevo.app"] }, { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT })).rejects.toThrow("trylevo.app, not www.trylevo.app");
+		await expect(retractSubmission({ submissionId: CASE, reason: REASON, sites: ["https://trylevo.app/"] }, { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT })).rejects.toThrow("Name each site by its site group");
+	});
+
+	test("a case that joined the report of a site found legitimate leaves it, and the case that owns the report can then be retracted", async () => {
+		const { site } = await seedCase();
+		const funnel = 382288122546757003n;
+		await SubmissionsEntity.create({ id: funnel, kind: "website", data: { kind: "website", website: { url: "https://lure.example.org/warning" } }, dedupeKey: "website-lure.example.org/warning", status: "reported", siteGroup: "example.org" });
+		(await getDb()).insert(abuseReportCases).values({ id: generateId(), reportId: site.reportId, submissionId: funnel }).run();
+		const deps = { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT };
+
+		// The funnel stands on the site's report: neither the whole case nor its site alone is retracted under it.
+		await expect(retractSubmission({ submissionId: CASE, reason: REASON }, deps)).rejects.toThrow(`case ${funnel}`);
+		await expect(retractSubmission({ submissionId: CASE, reason: REASON, sites: ["trylevo.app"] }, deps)).rejects.toThrow(`case ${funnel}`);
+
+		const left = await retractSubmission({ submissionId: funnel, reason: REASON, sites: ["trylevo.app"] }, deps);
+		expect(left).toMatchObject({ cases: [], reports: [], leftReports: [site.reportId.toString()], routes: [] });
+		expect((await SubmissionsEntity.get(funnel))!.status).toBe("reported");
+		expect(await AbuseRepository.listJoinedCases(site.reportId)).toEqual([]);
+		// Withdrawn, not blocked: no `block` named it.
+		expect(left.siteGroups).toEqual([]);
+		expect(await retractedSiteGroup("https://trylevo.app/")).toBeUndefined();
+		expect((await eventsOfType(CASE_LEFT_REPORT_EVENT)).map((event) => event.data)).toEqual([{ submissionId: funnel.toString(), reason: REASON }]);
+
+		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON }, deps);
+		expect(outcome.standingCases).toEqual([]);
+		expect((await SubmissionsEntity.get(CASE))!.status).toBe("retracted");
+	});
+
+	test("a case that only joined another case's site report names that site in its notices, not the link it was submitted as", async () => {
+		const { site, payloadHost } = await seedCase();
+		const lure = 382288122546757004n;
+		await SubmissionsEntity.create({ id: lure, kind: "website", data: { kind: "website", website: { url: "https://track.example.net/click?id=1" } }, dedupeKey: "website-track.example.net", status: "reported", siteGroup: "example.net" });
+		(await getDb()).insert(abuseReportCases).values({ id: generateId(), reportId: site.reportId, submissionId: lure }).run();
+		// Its own report is only the data drop its visit saw; the site's report is the other case's, which it joined.
+		(await getDb()).update(abuseReports).set({ submissionId: lure, idempotencyKey: `exfil:${lure}:drop` }).where(eq(abuseReports.id, payloadHost.reportId)).run();
+
+		const dry = await retractSubmission({ submissionId: lure, reason: REASON, dryRun: true }, { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT });
+		const netcraft = dry.routes.find((route) => route.provider === "Netcraft")!;
+		expect(netcraft.text).toContain("hostsync.pro was reported as part of trylevo.app, which belongs to the legitimate brand.");
+		expect(netcraft.text).not.toContain("track.example.net");
 	});
 });
 

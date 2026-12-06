@@ -165,9 +165,13 @@ export function abuseEmailRecipientLabel(params: { route: Pick<AbuseProviderRout
  * (retraction, follow-up, host move) greets the provider the same way, never
  * by a generic RDAP entity name such as "Abuse".
  */
-export function routeRecipientLabel(route: Pick<AbuseProviderRoute, "providerDisplayName" | "resolverProvenance" | "resolutionSnapshot" | "verifiedEmail">): string {
+export function routeRecipientLabel(route: Pick<AbuseProviderRoute, "routeType" | "providerDisplayName" | "resolverProvenance" | "resolutionSnapshot" | "verifiedEmail">): string {
 	const approved = approvalDraftOf(route);
 	if (approved) return approved.recipientLabel;
+	// A provider's own channel is the provider's: the registrar or network the target's shared snapshot names is another
+	// route's (Netcraft's retraction of spinpanda17.com was greeted as Pananames' URL Solutions, case 387671090689743857).
+	const provider = route.routeType === "provider_submission" ? cleanText(route.providerDisplayName, 160) : undefined;
+	if (provider && !isGenericProviderLabel(provider)) return humanizeOrganization(provider);
 	const originHost = readOriginHostSnapshot(route.resolutionSnapshot);
 	return originHost ? originHostRecipientLabel(originHost) : abuseEmailRecipientLabel({ route, recipient: route.verifiedEmail ?? "" });
 }

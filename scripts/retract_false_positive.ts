@@ -3,21 +3,26 @@
  * operator's verdict, its unsent reports are canceled, every provider its
  * report reached is told to take no action, and its campaigns are regrouped.
  * Running it again retries what failed; `--dry-run` sends and writes nothing
- * and prints what it would do, with each message.
+ * and prints what it would do, with each message. Each `--site <group>`
+ * retracts only what the case reported about that site group, while its
+ * other findings stand; the first is the site the messages name. Each
+ * `--block <group>`, one of the sites, is also blocked from being reported
+ * again: the brand's own site, not a service it uses. Give it on the first
+ * run: the block is written by the run that first withdraws something.
  *
  * Run inside the app container:
- *   docker exec -i -w /app <container> bun scripts/retract_false_positive.ts <submissionId> --reason "<whose site it is and how you know>" [--dry-run]
+ *   docker exec -i -w /app <container> bun scripts/retract_false_positive.ts <submissionId> --reason "<whose site it is and how you know>" [--site <group>]... [--block <group>]... [--dry-run]
  */
 import { parseArgs } from "node:util";
 
 import { retractSubmission } from "../src/lib/abuse/retraction/retract";
 
-const { values, positionals } = parseArgs({ args: Bun.argv.slice(2), options: { reason: { type: "string" }, "dry-run": { type: "boolean" } }, allowPositionals: true });
+const { values, positionals } = parseArgs({ args: Bun.argv.slice(2), options: { reason: { type: "string" }, site: { type: "string", multiple: true }, block: { type: "string", multiple: true }, "dry-run": { type: "boolean" } }, allowPositionals: true });
 const [id] = positionals;
 if (!id || !/^\d{1,20}$/.test(id) || !values.reason) {
-	console.error('Usage: bun scripts/retract_false_positive.ts <submissionId> --reason "<reason>" [--dry-run]');
+	console.error('Usage: bun scripts/retract_false_positive.ts <submissionId> --reason "<reason>" [--site <group>]... [--block <group>]... [--dry-run]');
 	process.exit(2);
 }
-const outcome = await retractSubmission({ submissionId: BigInt(id), reason: values.reason, dryRun: values["dry-run"] === true });
+const outcome = await retractSubmission({ submissionId: BigInt(id), reason: values.reason, dryRun: values["dry-run"] === true, ...(values.site?.length ? { sites: values.site } : {}), ...(values.block?.length ? { block: values.block } : {}) });
 console.log(JSON.stringify(outcome, null, 2));
 if (outcome.routes.some((route) => route.action === "failed" || route.action === "in_flight")) process.exitCode = 1;

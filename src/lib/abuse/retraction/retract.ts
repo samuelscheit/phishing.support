@@ -5,6 +5,7 @@ import { SubmissionsEntity } from "../../db/entities/submissions";
 import type { Submission, SubmissionVerdictOverride } from "../../db/schema";
 import { routeEventFacts, routeOutcomeOf, type RouteMessageFact } from "../../provider_stats/route_outcome";
 import { MAX_RETRACTION_REASON } from "../../submissions/retraction";
+import { siteGroupOf } from "../../network/registered_domain";
 import { errorText } from "../../util/error_text";
 import { asRecord } from "../../util/values";
 import { OperatorActionError } from "../approval/drafted_mail";
@@ -57,11 +58,35 @@ export type RouteRetraction = {
 	text?: string;
 };
 
+/**
+ * What to retract: the whole case, or with `sites` only what it reported
+ * about those site groups, wrongly, while the case's other findings stand (a
+ * fake warning that forwarded to a casino's own mirror, and the analytics
+ * service the mirror used).
+ */
+export type RetractionParams = {
+	submissionId: bigint;
+	/** Whose site it is and how that was established; told to every provider. */
+	reason: string;
+	dryRun?: boolean;
+	/** Site groups (`spinpanda17.com`), the first the site the notices name. */
+	sites?: readonly string[];
+	/**
+	 * Of `sites`, the groups found to be the brand's own, also blocked from
+	 * being reported again by the run that first withdraws something; the
+	 * others (a service the brand's site uses, a link that led there) are
+	 * only withdrawn and stay reportable. A whole case's retraction blocks
+	 * the site groups of its site reports.
+	 */
+	block?: readonly string[];
+};
+
 export type RetractionOutcome = {
 	submissionId: string;
 	dryRun: boolean;
+	/** The case's verdict, or with `sites` what those sites were found to be: the case keeps its own. */
 	verdict: SubmissionVerdictOverride;
-	/** The cases retracted: the case and every case of its site group its reports name (a collected host, a re-submission). */
+	/** The cases retracted: the case and every case of its site group its reports name (a collected host, a re-submission); none with `sites`. */
 	cases: string[];
 	/**
 	 * Cases of another site group its reports name (a lure that reached the site, a funnel's other link): they stand
@@ -81,7 +106,7 @@ export type RetractionOutcome = {
 	inFlightReports: string[];
 	routes: RouteRetraction[];
 	/**
-	 * The site groups it reported, blocked from being reported again
+	 * The site groups it reported (with `sites`, those `block` names), blocked from being reported again
 	 * (`retracted_site_groups`) in the same transaction that first retracts
 	 * the case; a later run never blocks again what an operator lifted.
 	 */
@@ -90,6 +115,8 @@ export type RetractionOutcome = {
 	campaigns: string[];
 	/** Other cases' reports this case joined: they stand on those cases' own verdicts; retract those cases if they are wrong too. */
 	joinedReports: string[];
+	/** With `sites`: the other cases' reports about those sites this case joined, which it no longer stands on. */
+	leftReports: string[];
 };
 
 export type RetractionDependencies = {
@@ -169,6 +196,19 @@ function retractionNoticeOf(context: RouteContext, reason: string, providerFor: 
 	};
 }
 
+/** A site group as the operator names it, checked against how a report's target is grouped. */
+function validSite(site: string): string {
+	const key = site.trim().toLowerCase();
+	let grouped: string | undefined;
+	try {
+		grouped = siteGroupOf(`https://${key}/`).key;
+	} catch {
+		grouped = undefined;
+	}
+	if (!key || grouped !== key) throw new OperatorActionError(`Name each site by its site group${grouped ? `: ${grouped}, not ${site}` : ` (spinpanda17.com); ${site} is not one`}.`);
+	return key;
+}
+
 function validReason(reason: string): string {
 	const trimmed = reason.replace(/\s+/g, " ").trim();
 	if (!trimmed) throw new OperatorActionError("Say why the case is a false positive: whose site it is and how you know.");
@@ -185,9 +225,10 @@ function reportGroup(targets: readonly AbuseTarget[]): string | undefined {
  * The other cases its reports name: those of the report's own site group
  * (a host collected into it, another submission of the site) fall with the
  * case; those of another group (a lure that reached the site) stand on their
- * own verdicts.
+ * own verdicts. Retracting some sites of a case retracts no case: every
+ * other case its reports name stands.
  */
-async function joinedCases(reports: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>, submissionId: bigint) {
+async function joinedCases(reports: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>, submissionId: bigint, scoped: boolean) {
 	const falling: Submission[] = [];
 	const standing: RetractionOutcome["standingCases"] = [];
 	for (const { report, targets } of reports) {
@@ -196,16 +237,21 @@ async function joinedCases(reports: ReadonlyArray<{ report: AbuseReport; targets
 			if (joinedId === submissionId || falling.some((item) => item.id === joinedId)) continue;
 			const joined = await SubmissionsEntity.get(joinedId);
 			if (!joined) continue;
-			if (group !== undefined && joined.siteGroup === group) falling.push(joined);
+			if (!scoped && group !== undefined && joined.siteGroup === group) falling.push(joined);
 			else if (joined.status !== "retracted") standing.push({ submissionId: joinedId.toString(), reportId: report.id.toString() });
 		}
 	}
 	return { falling, standing };
 }
 
-/** The legitimate site a case reported: the first site report it owns, else its submitted URL's host. */
-function caseSite(submission: Submission, reports: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>): string {
-	const primary = reports.find(({ report }) => report.idempotencyKey === null)?.targets[0]?.normalizedTarget;
+/**
+ * The legitimate site a case reported: the first site report it owns, else
+ * the first it joined (another case reported the site first), else its
+ * submitted URL's host.
+ */
+function caseSite(submission: Submission, reports: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>, joined: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>): string {
+	const siteReport = (each: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>) => each.find(({ report }) => report.idempotencyKey === null)?.targets[0]?.normalizedTarget;
+	const primary = siteReport(reports) ?? siteReport(joined);
 	if (primary) return primary;
 	try {
 		return submission.data.kind === "website" ? new URL(submission.data.website.url).hostname : primary ?? "the reported site";
@@ -254,11 +300,18 @@ const describe = ({ report, target, route }: RouteContext) => ({ routeId: route.
  *    and the next run tries it again, the other routes go ahead. A route in
  *    flight is left for a later run.
  *
+ * With `sites`, only what the case reported about those site groups is
+ * withdrawn, while its other findings stand: its reports about them are
+ * canceled and their providers told as above, it leaves the other cases'
+ * reports about them it joined (so they can be retracted in turn), and the
+ * groups `block` names are blocked; the case keeps its verdict, status and
+ * campaigns.
+ *
  * One run at a time per case, under a lease its heartbeat renews. Running it again changes nothing that was done
  * and retries what failed. A dry run reads exactly what a run would read,
  * writes and sends nothing, and returns what it would do, with each message.
  */
-export async function retractSubmission(params: { submissionId: bigint; reason: string; dryRun?: boolean }, dependencies: RetractionDependencies = {}): Promise<RetractionOutcome> {
+export async function retractSubmission(params: RetractionParams, dependencies: RetractionDependencies = {}): Promise<RetractionOutcome> {
 	if (params.dryRun) return runRetraction(params, dependencies);
 	const claim = `retraction:${params.submissionId.toString()}`;
 	const owner = randomUUID();
@@ -278,24 +331,31 @@ export async function retractSubmission(params: { submissionId: bigint; reason: 
 	}
 }
 
-async function runRetraction(params: { submissionId: bigint; reason: string; dryRun?: boolean }, dependencies: RetractionDependencies): Promise<RetractionOutcome> {
+async function runRetraction(params: RetractionParams, dependencies: RetractionDependencies): Promise<RetractionOutcome> {
 	const providerFor = dependencies.providerFor ?? getProviderSubmissionProvider;
 	const submission = await SubmissionsEntity.get(params.submissionId);
 	if (!submission) throw new OperatorActionError(`Case ${params.submissionId.toString()} does not exist.`);
 	if (BUSY.has(submission.status)) throw new OperatorActionError(`Case ${submission.id.toString()} is ${submission.status}; retract it once its analysis has finished.`);
+	const scope = params.sites?.length ? new Set(params.sites.map(validSite)) : undefined;
+	const blocked = (params.block ?? []).map(validSite);
+	const outside = blocked.filter((group) => !scope?.has(group));
+	if (outside.length) throw new OperatorActionError(`Only a site whose reports are withdrawn is blocked: name ${outside.join(", ")} as a site too.`);
 	const at = dependencies.now?.() ?? new Date();
 	// A case retracted before keeps the verdict it was retracted with: a second run only finishes what the first left.
-	const verdict: SubmissionVerdictOverride = submission.status === "retracted" && submission.verdictOverride
+	const verdict: SubmissionVerdictOverride = !scope && submission.status === "retracted" && submission.verdictOverride
 		? submission.verdictOverride
 		: { verdict: "benign", reason: validReason(params.reason), at: at.toISOString() };
 
-	const loaded = await loadReports(await AbuseRepository.listReportsForSubmission(submission.id));
-	const { falling, standing } = await joinedCases(loaded, submission.id);
+	const inScope = ({ targets }: { targets: AbuseTarget[] }) => !scope || scope.has(reportGroup(targets) ?? "");
+	const loaded = (await loadReports(await AbuseRepository.listReportsForSubmission(submission.id))).filter(inScope);
+	const joined = await Promise.all((await AbuseRepository.listJoinedReportsForSubmission(submission.id)).map(async (report) => ({ report, targets: await AbuseRepository.listTargets(report.id) })));
+	const left = scope ? joined.filter(inScope) : [];
+	const { falling, standing } = await joinedCases(loaded, submission.id, scope !== undefined);
 	if (standing.length && !params.dryRun) {
 		throw new OperatorActionError(`Its reports also name ${standing.map((item) => `case ${item.submissionId}`).join(", ")}, of another site group, which stand${standing.length === 1 ? "s" : ""} on ${standing.length === 1 ? "its" : "their"} own verdict. Retract ${standing.length === 1 ? "it" : "them"} first if wrong, then run this again.`);
 	}
-	const cases = [submission, ...falling];
-	const site = caseSite(submission, loaded);
+	const cases = scope ? [] : [submission, ...falling];
+	const site = scope ? [...scope][0]! : caseSite(submission, loaded, joined);
 	const held = await listHeldJobs(loaded.map(({ report }) => report.id));
 	const heldRoutes = new Set(held.flatMap((job) => (job.routeId === null ? [] : [job.routeId])));
 	// A report job running right now (its resolution, its investigation) may add routes after they were read here.
@@ -307,8 +367,10 @@ async function runRetraction(params: { submissionId: bigint; reason: string; dry
 		};
 		return { context, plan: planRoute(context, heldRoutes) };
 	}));
-	const siteGroups = [...new Set(loaded.filter(({ report }) => report.idempotencyKey === null).flatMap(({ targets }) => reportGroup(targets) ?? []))];
-	const joinedReports = (await AbuseRepository.listJoinedReportsForSubmission(submission.id)).map((report) => report.id.toString());
+	const siteGroups = scope ? [...new Set(blocked)] : [...new Set(loaded.filter(({ report }) => report.idempotencyKey === null).flatMap(({ targets }) => reportGroup(targets) ?? []))];
+	// A group is blocked by the run that first withdraws it, never again after an operator lifted it.
+	const firstRun = scope ? loaded.some(({ report }) => report.status !== "canceled") || left.length > 0 : submission.status !== "retracted";
+	const joinedReports = joined.map(({ report }) => report.id.toString());
 	const campaigns = [...new Set((await Promise.all(cases.map((item) => CampaignRepository.listCaseMemberships(item.id)))).flat().map((member) => member.campaignId.toString()))];
 	const outcome = (routes: RouteRetraction[], otherReports: string[] = []): RetractionOutcome => ({
 		submissionId: submission.id.toString(),
@@ -323,6 +385,7 @@ async function runRetraction(params: { submissionId: bigint; reason: string; dry
 		siteGroups,
 		campaigns,
 		joinedReports,
+		leftReports: left.map(({ report }) => report.id.toString()),
 	});
 	const settled = plans.filter(({ plan }) => plan === "canceled" || plan === "in_flight").map(({ context, plan }): RouteRetraction => ({ ...describe(context), action: plan === "canceled" ? "canceled" : "in_flight" }));
 	const toCancel = plans.filter(({ plan }) => plan === "cancel").map(({ context }) => context);
@@ -345,7 +408,8 @@ async function runRetraction(params: { submissionId: bigint; reason: string; dry
 		submissionIds: cases.map((item) => item.id),
 		reportIds: loaded.map(({ report }) => report.id),
 		routes: toCancel.map(({ route }) => ({ id: route.id, from: route.status })),
-		siteGroups: submission.status === "retracted" ? [] : siteGroups,
+		siteGroups: firstRun ? siteGroups : [],
+		leaveReports: left.map(({ report }) => report.id),
 		listGroups: siteGroups,
 		keepJobTypes: PASSIVE_JOB_TYPES,
 		override: verdict,

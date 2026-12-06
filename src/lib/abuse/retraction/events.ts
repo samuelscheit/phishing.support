@@ -1,5 +1,11 @@
 /** A report was withdrawn with its case, retracted as a false positive (`data.reason`). */
 export const REPORT_RETRACTED_EVENT = "report.retracted";
+/**
+ * A case no longer stands on another case's report (`data.submissionId`,
+ * `data.reason`): the report's site was found legitimate while the case
+ * stands on other findings, retracted for those sites only.
+ */
+export const CASE_LEFT_REPORT_EVENT = "report.case_left";
 /** A route's provider was told the report it received was a false positive (`data.to`). */
 export const RETRACTION_SENT_EVENT = "route.retraction_sent";
 /** Telling a route's provider failed (`data.error`); the next retraction run tries again. */

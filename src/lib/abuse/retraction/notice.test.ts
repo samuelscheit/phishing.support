@@ -19,7 +19,7 @@ const target = { normalizedTarget: "jhana-search.vercel.app", observedUrls: ["ht
 const facts = { url: "https://jhana-search.vercel.app/", target: "jhana-search.vercel.app", site: "jhana-search.vercel.app", reason: "jhana.ai links to it as its own search.", tag: "PS-aaaaaaaaaaaa" };
 
 type Route = Parameters<typeof routeGreeting>[0];
-const route = (overrides: Partial<Route>): Route & { createdAt: Date } => ({ providerDisplayName: "Abuse", resolverProvenance: {}, resolutionSnapshot: {}, verifiedEmail: "abuse@vercel.com", createdAt: new Date("2026-11-30T00:00:00Z"), ...overrides });
+const route = (overrides: Partial<Route>): Route & { createdAt: Date } => ({ routeType: "email", providerDisplayName: "Abuse", resolverProvenance: {}, resolutionSnapshot: {}, verifiedEmail: "abuse@vercel.com", createdAt: new Date("2026-11-30T00:00:00Z"), ...overrides });
 
 /** The greeting line the route's original report opened with. */
 async function reportGreeting(reported: ReturnType<typeof route>): Promise<string> {
@@ -50,6 +50,13 @@ describe("a retraction greets the provider as its report did", () => {
 		expect(retractionGreeting(netcraft)).toBe("Hello Netcraft Abuse Team,");
 		const approved = route({ resolutionSnapshot: { approvalDraft: { subject: "Report", body: "Hello Vercel Trust Team,\n\nA report.", recipientLabel: "Vercel Inc." } } });
 		expect(retractionGreeting(approved)).toBe("Hello Vercel Inc. Abuse Team,");
+	});
+
+	test("a provider's own form is greeted by the provider, never by the registrar the target's snapshot names", () => {
+		const snapshot = { registrar: { identity: { name: "URL Solutions, Inc.", organization: "URL Solutions, Inc." } } };
+		expect(retractionGreeting(route({ routeType: "provider_submission", providerDisplayName: "Netcraft", resolutionSnapshot: snapshot, verifiedEmail: null }))).toBe("Hello Netcraft Abuse Team,");
+		// The registrar's own mail route keeps the registrar's name.
+		expect(retractionGreeting(route({ providerDisplayName: "Registrar Abuse Contact", resolutionSnapshot: snapshot, verifiedEmail: "abuse@pananames.com" }))).toBe("Hello Url Solutions, Inc. Abuse Team,");
 	});
 
 	test("a provider naming a trust and safety team for follow-ups is greeted by it", () => {

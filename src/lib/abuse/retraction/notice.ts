@@ -1,3 +1,4 @@
+import { isSameOwnedSite } from "../../network/registered_domain";
 import { SIGNATURE } from "../host_move/notice";
 
 export type RetractionFacts = {
@@ -16,13 +17,15 @@ export type RetractionFacts = {
 
 /**
  * What the report was wrong about: the site belongs to the legitimate brand,
- * and a target other than the site itself (its address, a server it uses) is
- * named as what serves or hosts that site, never as the brand's own.
+ * and a target other than the site itself (its address, a server it uses, a
+ * link that leads to it, a service it uses) is named as part of that site;
+ * another host of the site's own domain is the site,
+ * never as the brand's own.
  */
 function wrongAbout(facts: Pick<RetractionFacts, "target" | "site">): string {
-	return facts.target === facts.site
+	return isSameOwnedSite(facts.target, facts.site)
 		? `${facts.site} belongs to the legitimate brand.`
-		: `${facts.target} was reported as part of ${facts.site}, which it hosts or serves; ${facts.site} belongs to the legitimate brand.`;
+		: `${facts.target} was reported as part of ${facts.site}, which belongs to the legitimate brand.`;
 }
 
 /**

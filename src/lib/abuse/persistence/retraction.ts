@@ -3,8 +3,8 @@ import { and, asc, eq, gt, inArray, like, ne, notInArray, or } from "drizzle-orm
 import { getDb, type DbExecutor } from "../../db";
 import { submissions, type SubmissionVerdictOverride } from "../../db/schema";
 import { siteGroupOf } from "../../network/registered_domain";
-import { REPORT_RETRACTED_EVENT } from "../retraction/events";
-import { abuseProviderRoutes, abuseReports, abuseTargets, jobs, retractedSiteGroups, type AbuseRouteStatus, type AbuseTargetType, type JobType, type RetractedSiteGroup } from "../schema";
+import { CASE_LEFT_REPORT_EVENT, REPORT_RETRACTED_EVENT } from "../retraction/events";
+import { abuseProviderRoutes, abuseReportCases, abuseReports, abuseTargets, jobs, retractedSiteGroups, type AbuseRouteStatus, type AbuseTargetType, type JobType, type RetractedSiteGroup } from "../schema";
 import { AbuseInputError } from "../security/security";
 import { now, recordEvent } from "./shared";
 
@@ -152,12 +152,15 @@ export function withdrawReportsIn(tx: DbExecutor, params: {
  * they reported are blocked (`siteGroups`), and their reports are withdrawn
  * (`withdrawReportsIn`) with each route that never reached its provider; a
  * route in flight is left for a later run to retract once its job settled.
+ * The case leaves the other cases' reports it joined that `leaveReports` names.
  */
 export async function withdrawRetractedCases(params: {
 	submissionIds: readonly bigint[];
 	reportIds: readonly bigint[];
 	routes: ReadonlyArray<{ id: bigint; from: AbuseRouteStatus }>;
 	siteGroups: readonly string[];
+	/** Other cases' reports the case (`submissionId`) no longer stands on. */
+	leaveReports: readonly bigint[];
 	/** The groups whose other open reports are read back once the block is written. */
 	listGroups: readonly string[];
 	keepJobTypes: readonly JobType[];
@@ -175,6 +178,13 @@ export async function withdrawRetractedCases(params: {
 		}
 		for (const siteGroup of params.siteGroups) {
 			tx.insert(retractedSiteGroups).values({ siteGroup, submissionId: params.submissionId, reason: params.override.reason, createdAt: params.at }).onConflictDoNothing().run();
+		}
+		for (const reportId of params.leaveReports) {
+			const left = tx.delete(abuseReportCases)
+				.where(and(eq(abuseReportCases.reportId, reportId), eq(abuseReportCases.submissionId, params.submissionId)))
+				.returning({ id: abuseReportCases.id })
+				.get();
+			if (left) recordEvent(tx, { reportId, eventType: CASE_LEFT_REPORT_EVENT, data: { submissionId: params.submissionId.toString(), reason: params.override.reason } });
 		}
 		const { canceled, inFlight } = withdrawReportsIn(tx, { reportIds: params.reportIds, routes: params.routes, keepJobTypes: params.keepJobTypes, reportEventType: REPORT_RETRACTED_EVENT, reason: params.override.reason, routeReason: "case_retracted", at: params.at });
 		// Read after the block in the same transaction: a report filed while the case was being read is found here,
