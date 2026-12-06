@@ -11,6 +11,7 @@ import { platformOfResponse, sharedAddressNetwork } from "../../network/cdn";
 import { resolveHostAddresses } from "../../network/host_addresses";
 import { isMultiTenantHost, isSameOwnedSite, siteOf } from "../../network/registered_domain";
 import { ipNetwork } from "../../network/ripestat";
+import { dataServiceOf } from "../../network/third_party_services";
 import { browserUserAgent } from "../../network/service_identity";
 import { canonicalHost } from "../../network/url";
 import { DAY_MS } from "../../util/date_time";
@@ -28,10 +29,14 @@ import type { BrandAffiliation, BrandOwnership, VisitDataSent, WebsiteSiteClassi
  * The brand and its official site are the classifier's, read off an
  * attacker's page, so the official site's word counts only when something
  * outside the page corroborates it: a top-ranked site, or a domain named
- * after the brand and registered at least a year ago. Its word is then
- * one of these, about exactly the reported host:
+ * after the brand (what it is aside: spinpanda.io for SpinPanda Casino) and
+ * registered at least a year ago. Its word is then one of these, about
+ * exactly the reported host:
  * - its home page links to the host (not in a warning, not as a nofollow,
- *   sponsored or user-generated link), or its own first answer redirects there;
+ *   sponsored or user-generated link) or names it as another version of
+ *   itself (a mirror for a language: www.spinpanda17.com, SpinPanda's German
+ *   site, reported as a SpinPanda phishing page in case 387671090689743857),
+ *   or its own first answer redirects there;
  * - both domains disclose one registrant, named after the brand, at one registrar;
  * - both are served from one address that is the brand's alone: the
  *   certificate it serves to a client naming no site covers the official domain;
@@ -114,11 +119,23 @@ function nameKey(value: string): string {
 	return value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
-/** Whether a host's registrable domain is the brand's name ("dialog-pay.com" for DialogPay). */
+/**
+ * Words a brand is often named with but its domain leaves out: what it is
+ * ("SpinPanda Casino" on spinpanda.io) or its legal form ("DialogPay Inc.").
+ */
+const DESCRIPTOR_WORDS = new Set(["casino", "bank", "app", "official", "online", "group", "inc", "ltd", "llc", "gmbh", "ag", "sa", "plc", "corp", "corporation", "company", "co", "limited"]);
+
+/** The keys a brand's domain may spell its name as: the whole name, and the name without the descriptors it ends with. */
+function brandKeys(brandName: string): string[] {
+	const words = brandName.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+	while (words.length > 1 && DESCRIPTOR_WORDS.has(words.at(-1)!)) words.pop();
+	return [...new Set([nameKey(brandName), words.join("")])].filter((key) => key.length >= 3);
+}
+
+/** Whether a host's registrable domain is the brand's name ("dialog-pay.com" for DialogPay, "spinpanda.io" for SpinPanda Casino). */
 export function isNamedAfterBrand(host: string, brandName: string): boolean {
 	const label = parseDomain(host).domainWithoutSuffix;
-	const brand = nameKey(brandName);
-	return Boolean(label && brand.length >= 3 && nameKey(label) === brand);
+	return Boolean(label && brandKeys(brandName).includes(nameKey(label)));
 }
 
 /** The text a link is read in: its own text and labels and the nearest text around it. */
@@ -134,7 +151,11 @@ function linkContext(element: HTMLElement): string {
 	return context;
 }
 
-/** The first address on the page that sends its visitors to exactly `host`, outside any warning and vouched for; undefined when there is none. */
+/**
+ * How the page names exactly `host`, outside any warning and vouched for: a
+ * link or form it sends its visitors to, or another version of itself (a
+ * language's, by `hreflang`); undefined when it does not.
+ */
 function linkTo(page: SafeResponse, host: string): string | undefined {
 	const root = parse(page.body.toString("utf-8"), { comment: false });
 	for (const [selector, attribute] of LINKING_ELEMENTS) {
@@ -150,7 +171,9 @@ function linkTo(page: SafeResponse, host: string): string | undefined {
 			}
 			if (target.protocol !== "https:" && target.protocol !== "http:") continue;
 			if (canonicalHost(target.hostname) !== host || WARNING_WORDS.test(linkContext(element))) continue;
-			return target.toString();
+			if (element.tagName !== "LINK") return `links to it (${target.toString()})`;
+			const language = element.getAttribute("hreflang")?.trim();
+			return `names it as ${language ? `its version for ${language}` : "another address of itself"} (${target.toString()})`;
 		}
 	}
 	return undefined;
@@ -247,7 +270,7 @@ export function brandAffiliationCheck(dependencies: BrandAffiliationDependencies
 			if (first === `${official.origin}/` && next && canonicalHost(new URL(next).hostname) === host) return { signal: "backlink", evidence: `${first} redirects to it (${next})` };
 			// Links count only on the official site's own page.
 			const link = page.hops.every((hop) => isSameOwnedSite(new URL(hop).hostname, officialHost)) ? linkTo(page, host) : undefined;
-			if (link) return { signal: "backlink", evidence: `${page.url} links to it (${link})` };
+			if (link) return { signal: "backlink", evidence: `${page.url} ${link}` };
 		}
 
 		const hostHolder = holderKey(await registrationOf(host));
@@ -311,6 +334,16 @@ function isTenantEndpoint(host: string): boolean {
 	return TENANT_APIS.has(host) || isMultiTenantHost(host);
 }
 
+/**
+ * Where the brand's own page may send what visitors enter besides the brand's
+ * hosts: its own domain's other hosts (spinpanda17.com's API for the page on
+ * www.spinpanda17.com), and the data services it uses (Customer.io), which
+ * keep it in the brand's own account.
+ */
+function isNoStranger(host: string, pageHost: string): boolean {
+	return isSameOwnedSite(host, pageHost) || dataServiceOf(host) !== undefined;
+}
+
 /** The distinct other hosts requests went to, as canonical names. */
 function offSiteHosts(sent: readonly VisitDataSent[]): string[] {
 	return [...new Set(sent.filter((each) => !each.sameSite).flatMap((each) => {
@@ -340,8 +373,18 @@ function brandReferences(classification: WebsiteSiteClassification, pageUrl: str
  */
 export async function brandOwnedEndpoints(classification: WebsiteSiteClassification, pageUrl: string, sent: readonly VisitDataSent[], check: BrandAffiliationCheck, options: { timeoutMs?: number } = {}): Promise<Map<string, BrandOwnership>> {
 	const references = brandReferences(classification, pageUrl);
-	const hosts = references.length ? offSiteHosts(sent).filter((host) => !isTenantEndpoint(host)).slice(0, MAX_CHECKED_ENDPOINTS) : [];
 	const owned = new Map<string, BrandOwnership>();
+	const pageHost = canonicalHost(new URL(pageUrl).hostname);
+	// The brand's own page is vouched for: every host of its own domain is the brand's too.
+	const ownPage = classification.brandOwnSite;
+	const onOwnDomain = (host: string) => Boolean(ownPage) && isSameOwnedSite(host, pageHost);
+	if (ownPage) {
+		for (const host of offSiteHosts(sent).filter(onOwnDomain)) {
+			owned.set(host, { signal: "same_site", evidence: `it is on ${siteOf(pageHost).site}, the domain of ${ownPage.brand}'s own page ${pageHost}`, brand: ownPage.brand, officialUrl: `${new URL(pageUrl).origin}/` });
+		}
+	}
+	// A data service's collector is the vendor's, shared by all its customers: never the brand's own host.
+	const hosts = references.length ? offSiteHosts(sent).filter((host) => !isTenantEndpoint(host) && !dataServiceOf(host) && !onOwnDomain(host)).slice(0, MAX_CHECKED_ENDPOINTS) : [];
 	if (!hosts.length) return owned;
 	const signal = AbortSignal.timeout(options.timeoutMs ?? ENDPOINTS_TIMEOUT_MS);
 	const found = await Promise.all(hosts.map((host) => Promise.race([(async () => {
@@ -360,17 +403,19 @@ export async function brandOwnedEndpoints(classification: WebsiteSiteClassificat
  * brand's own becomes benign, with why; any other verdict stays. A page that
  * sent the visit's values to a bot, a webhook, or a host neither named
  * after the brand nor shown to be the brand's stays what the classifier
- * found: the brand's own page does not hand sign-ins to strangers.
+ * found: the brand's own page does not hand sign-ins to strangers. Its own
+ * domain's other hosts and the data services it uses are not strangers.
  */
 export async function brandOwnSiteVerdict(classification: WebsiteSiteClassification, pageUrl: string, sent: readonly VisitDataSent[], check: BrandAffiliationCheck): Promise<WebsiteSiteClassification> {
 	const brand = classification.finding === "phishing" ? classification.impersonatedBrand : undefined;
 	if (!brand) return classification;
-	const affiliation = await check(new URL(pageUrl).hostname, brand);
+	const pageHost = canonicalHost(new URL(pageUrl).hostname);
+	const affiliation = await check(pageHost, brand);
 	if (!affiliation) return classification;
 	const ownSite: WebsiteSiteClassification = { finding: "benign", brandOwnSite: { ...affiliation, brand: brand.name, officialUrl: brand.officialUrl } };
 	const others = offSiteHosts(sent);
 	if (others.some(isTenantEndpoint)) return classification;
-	const unnamed = others.filter((host) => !isNamedAfterBrand(host, brand.name));
+	const unnamed = others.filter((host) => !isNamedAfterBrand(host, brand.name) && !isNoStranger(host, pageHost));
 	if (!unnamed.length) return ownSite;
 	const owned = await brandOwnedEndpoints(ownSite, pageUrl, sent.filter((each) => unnamed.includes(offSiteHosts([each])[0]!)), check);
 	return unnamed.every((host) => owned.has(host)) ? ownSite : classification;

@@ -37,8 +37,7 @@ const SIGN_IN_HTML = (action: string) => `<html><head><title>DialogPay - Sign in
 const PNG = await sharp({ create: { width: 32, height: 24, channels: 3, background: "#ffffff" } }).png().toBuffer();
 
 /** The sign-in page as the visit captured it, after `hops`, loading DialogPay's own script. */
-function signInPage(url: string, action: string, walk: ScriptedVisit, hops?: WebsiteNavigationHop[]): ScriptedPage {
-	const source = SIGN_IN_HTML(action);
+function signInPage(url: string, action: string, walk: ScriptedVisit, hops?: WebsiteNavigationHop[], source = SIGN_IN_HTML(action)): ScriptedPage {
 	const { html, text } = capturedDocumentContent(source);
 	return {
 		requestedUrl: hops?.[0]?.url ?? url,
@@ -58,15 +57,15 @@ function signInPage(url: string, action: string, walk: ScriptedVisit, hops?: Web
 
 const PHISHING_ANSWER = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to DialogPay", collectionFieldRefs: ["f1", "f2"], hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "DialogPay", brandOfficialUrl: "https://dialogpay.com" };
 
-/** The classifier of the production case: every sign-in page is a DialogPay phishing page; the narrative's input is kept. */
-function model(narratives: string[]): AnalysisClient {
+/** The classifier of the production case: every sign-in page is a phishing page (DialogPay's by default, or what `answer` says of the page it reads); the narrative's input is kept. */
+function model(narratives: string[], answer: object | ((input: string) => object) = PHISHING_ANSWER): AnalysisClient {
 	let call = 0;
 	return {
 		responses: {
 			create: async (options: { input: unknown; text?: unknown }) => {
 				const narrative = !options.text;
 				if (narrative) narratives.push(JSON.stringify(options.input));
-				const text = narrative ? "DialogPay's own sign-in." : JSON.stringify(PHISHING_ANSWER);
+				const text = narrative ? "The brand's own sign-in." : JSON.stringify(typeof answer === "function" ? answer(JSON.stringify(options.input)) : answer);
 				call++;
 				return (async function* () {
 					yield { type: "response.completed", response: { id: `response-${call}`, status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage: { total_tokens: 10 } } };
@@ -98,10 +97,10 @@ function dialogPayNetwork(home: () => Response | Promise<Response>, requested: s
 	});
 }
 
-function dependencies(page: ScriptedPage, narratives: string[], brandAffiliation: WebsiteAnalysisDependencies["brandAffiliation"]): WebsiteAnalysisDependencies {
+function dependencies(page: ScriptedPage, narratives: string[], brandAffiliation: WebsiteAnalysisDependencies["brandAffiliation"], answer?: Parameters<typeof model>[1]): WebsiteAnalysisDependencies {
 	return {
 		getInfo: async () => ({ ip_rdaps: [] }),
-		analysisClient: model(narratives),
+		analysisClient: model(narratives, answer),
 		domainRegistration: async () => undefined,
 		brandAffiliation,
 		timestampEvidence: async () => undefined,
@@ -199,6 +198,98 @@ describe("a page the classifier took for phishing on the imitated brand's own do
 		const report = await AbuseRepository.getReportForSubmission(id);
 		const job = (await getDb()).select().from(jobs).where(eq(jobs.reportId, report!.id)).get()!;
 		expect(readInvestigationJobPayload(job.payload).dataDrops?.map((drop) => drop.hostname)).toEqual(["collector.kit.example"]);
+	});
+
+	test("a kit's data drops are what its own pages sent, never what the brand's page it forwarded to sent", async () => {
+		const id = await websiteSubmission(382288122546756526n, KIT_SIGN_IN);
+		const bot = "https://api.telegram.org/bot8123456789:AAH-kit-token/sendMessage";
+		// While the kit is shown (the walk's first second): its bot, and the analytics snippet it copied (left to the investigation, which skips it).
+		const kitShown = "2026-11-15T10:00:00.500Z";
+		const page = signInPage(KIT_SIGN_IN, `${KIT_SIGN_IN}/next.php`, {
+			steps: [signInPage(OWN_SIGN_IN, OWN_SIGN_IN, {})],
+			requests: (canaries) => [
+				{ timestamp: kitShown, url: bot, method: "POST", postData: JSON.stringify({ chat_id: "-100777", text: `${canaries.email} ${canaries.password}` }) },
+				{ timestamp: kitShown, url: "https://cdp-eu.customer.io/v1/i", method: "POST", postData: JSON.stringify({ userId: canaries.email }) },
+				// Then DialogPay's own sign-in, which the kit forwarded the visit to, posts to DialogPay's API.
+				{ timestamp: "", url: "https://dialog-pay.com/api/v1/auth/login", method: "POST", postData: JSON.stringify({ email: canaries.email, password: canaries.password }) },
+			],
+		});
+
+		await analyzeWebsite({ submissionId: id, url: KIT_SIGN_IN }, dependencies(page, [], dialogPayNetwork(() => html(DIALOGPAY_HOME))));
+
+		const { submission, website: data } = await website(id);
+		expect(submission?.status).toBe("reported");
+		expect(data?.routes![0]!.siteAssessments?.map(({ finding }) => finding)).toEqual(["phishing", "benign"]);
+		const report = await AbuseRepository.getReportForSubmission(id);
+		const job = (await getDb()).select().from(jobs).where(eq(jobs.reportId, report!.id)).get()!;
+		expect(readInvestigationJobPayload(job.payload).dataDrops?.map((drop) => drop.hostname)).toEqual(["api.telegram.org", "cdp-eu.customer.io"]);
+	});
+
+	test("a later step of the kit on another site, which the classifier did not find reportable on its own, still has its drops reported with the kit", async () => {
+		const id = await websiteSubmission(382288122546756527n, KIT_SIGN_IN);
+		const step = "https://secure-step.kit.example/verify";
+		const stepSource = `<html><head><title>Verify</title></head><body><h1>One more step</h1><form><input name="code" placeholder="Code"><button>Continue</button></form></body></html>`;
+		const page = signInPage(KIT_SIGN_IN, `${KIT_SIGN_IN}/next.php`, {
+			steps: [signInPage(step, step, {}, undefined, stepSource)],
+			// While the step is shown (the last page): it posts what was entered to the kit's collector.
+			requests: (canaries) => [{ timestamp: "", url: "https://collector.kit.example/p.php", method: "POST", postData: JSON.stringify({ email: canaries.email, password: canaries.password }) }],
+		});
+		const benign = { finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false };
+
+		await analyzeWebsite({ submissionId: id, url: KIT_SIGN_IN }, dependencies(page, [], dialogPayNetwork(() => html(DIALOGPAY_HOME)), (input) => (input.includes("secure-step.kit.example") ? benign : PHISHING_ANSWER)));
+
+		const { submission, website: data } = await website(id);
+		expect(submission?.status).toBe("reported");
+		expect(data?.routes![0]!.siteAssessments?.map(({ finding }) => finding)).toEqual(["phishing", "benign"]);
+		const report = await AbuseRepository.getReportForSubmission(id);
+		const job = (await getDb()).select().from(jobs).where(eq(jobs.reportId, report!.id)).get()!;
+		expect(readInvestigationJobPayload(job.payload).dataDrops?.map((drop) => drop.hostname)).toEqual(["collector.kit.example"]);
+	});
+
+	test("SpinPanda Casino's German mirror, which spinpanda.io names as its own, is benign though it sends sign-ups to its own API and to Customer.io: nothing reported", async () => {
+		// Case 387671090689743857: www.spinpanda17.com, reached through an affiliate funnel, was reported as a SpinPanda phishing page,
+		// and the API on its own domain and Customer.io's CDP as its data drops.
+		const official = "https://www.spinpanda.io/";
+		const mirror = "https://www.spinpanda17.com/de/register";
+		const narratives: string[] = [];
+		const id = await websiteSubmission(387671090689743857n, mirror);
+		const source = `<html><head><title>SpinPanda Casino</title></head><body><h1>Jetzt im SpinPanda Casino registrieren</h1>
+<form><input type="email" name="email" placeholder="E-Mail"><input type="password" name="password" placeholder="Passwort"><button>Registrieren</button></form></body></html>`;
+		const page = signInPage(mirror, mirror, {
+			requests: (canaries) => [
+				{ timestamp: "", url: "https://spinpanda17.com/api/users", method: "POST", postData: JSON.stringify({ email: canaries.email, password: canaries.password }) },
+				{ timestamp: "", url: "https://cdp-eu.customer.io/v1/i", method: "POST", postData: JSON.stringify({ userId: canaries.email, traits: { email: canaries.email } }) },
+			],
+		}, undefined, source);
+		const spinPanda = brandAffiliationCheck({
+			assertPublicHost: async () => undefined,
+			fetch: async (input) => {
+				if (String(input) === official) return html(`<html><head><link rel="alternate" href="https://www.spinpanda17.com/de" hreflang="de"></head><body><h1>SpinPanda Casino</h1></body></html>`);
+				throw new Error(`unexpected request to ${String(input)}`);
+			},
+			resolveAddresses: async () => [],
+			ipNetwork: async () => ({ asns: [208261] }),
+			certificateNames: async () => undefined,
+			domainRegistration: async (host) => (host === "www.spinpanda.io" ? { domain: "spinpanda.io", registrar: "Epik LLC", brandProtectionRegistrar: false, registered: "2025-09-17" } : undefined),
+			now: () => Date.parse("2026-12-05T19:00:00Z"),
+			popularDomains: async () => new Set(),
+		});
+		const answer = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Jetzt im SpinPanda Casino registrieren", collectionFieldRefs: ["f1", "f2"], hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "SpinPanda Casino", brandOfficialUrl: "https://www.spinpanda.io" };
+
+		await analyzeWebsite({ submissionId: id, url: mirror }, dependencies(page, narratives, spinPanda, answer));
+
+		const { submission, website: data } = await website(id);
+		const evidence = "https://www.spinpanda.io/ names it as its version for de (https://www.spinpanda17.com/de)";
+		expect(submission?.status).toBe("invalid");
+		expect(submission?.info).toContain(`but www.spinpanda17.com is SpinPanda Casino's own domain: ${evidence}`);
+		expect(data?.routes![0]!.siteAssessments?.[0]).toMatchObject({ finding: "benign", brandOwnSite: { signal: "backlink", evidence, brand: "SpinPanda Casino", officialUrl: official } });
+		// The API on the mirror's own domain is SpinPanda's; Customer.io stays what it is, a service the casino uses.
+		expect(data?.routes![0]!.visit?.dataSent).toEqual([
+			{ url: "https://spinpanda17.com/api/users", method: "POST", fields: ["email", "password"], sameSite: false, brandOwned: { signal: "same_site", evidence: "it is on spinpanda17.com, the domain of SpinPanda Casino's own page www.spinpanda17.com", brand: "SpinPanda Casino", officialUrl: "https://www.spinpanda17.com/" } },
+			{ url: "https://cdp-eu.customer.io/v1/i", method: "POST", fields: ["email"], sameSite: false },
+		]);
+		expect(await AbuseRepository.getReportForSubmission(id)).toBeUndefined();
+		expect(await AbuseRepository.listReportsForSubmission(id)).toEqual([]);
 	});
 
 	test("an official site that cannot be read leaves the classifier's phishing verdict standing", async () => {

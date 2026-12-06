@@ -77,6 +77,13 @@ describe("finding the authoritative RDAP server", () => {
 		expect(await locate("domain", "site.unlisted")).toBeUndefined();
 	});
 
+	test("a zone IANA does not list but whose registry answers RDAP goes to that registry; IANA's own entry wins once it lists one", () => {
+		expect(bootstrapServers("dns", [], "www.spinpanda.io")).toEqual(["https://rdap.identitydigital.services/rdap/"]);
+		expect(bootstrapServers("dns", [], "kit.sh")).toEqual(["https://rdap.identitydigital.services/rdap/"]);
+		expect(bootstrapServers("dns", [{ entries: ["io"], servers: ["https://rdap.nic.io/"] }], "spinpanda.io")).toEqual(["https://rdap.nic.io/"]);
+		expect(bootstrapServers("dns", [], "kit.example")).toBeUndefined();
+	});
+
 	test("an AS number goes to the server whose range holds it", async () => {
 		const { locate } = locatorWithRegistries();
 		expect(await locate("autnum", "1876")).toBe("https://rdap.arin.net/registry/autnum/1876");

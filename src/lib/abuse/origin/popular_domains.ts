@@ -1,7 +1,7 @@
-import { getDomain } from "tldts";
 import { z } from "zod";
 
 import { fetchJson, fetchText } from "../../network/bounded_fetch";
+import { siteOf } from "../../network/registered_domain";
 import { hasPathTenants } from "../../website/info/site";
 import { normalizeDomain } from "../security/security";
 import { DAY_MS } from "../../util/date_time";
@@ -73,6 +73,6 @@ export function resetPopularDomains(): void {
 export function isPopularSite(hostname: string, popular: PopularDomains): boolean {
 	const host = normalizeDomain(hostname);
 	if (!host || hasPathTenants(host)) return false;
-	const site = getDomain(host, { allowPrivateDomains: true });
-	return Boolean(site && popular.has(site));
+	// A tenant of a platform the public suffix list misses (kit-default-rtdb.firebaseio.com) is its own site too.
+	return popular.has(siteOf(host).site);
 }

@@ -25,6 +25,17 @@ const BOOTSTRAP_BASE_URL = "https://data.iana.org/rdap/";
 /** IANA asks clients to cache the registries; they change a few times a month. */
 const REFRESH_MS = DAY_MS;
 
+/**
+ * Registries that answer RDAP without an entry in IANA's DNS bootstrap:
+ * Identity Digital serves .io, .ac and .sh. Without it the registration of
+ * spinpanda.io (2025-09-17) went unread, and SpinPanda's official site could
+ * not vouch for its own mirror (case 387671090689743857). A zone IANA lists
+ * is always looked up where IANA says.
+ */
+const UNLISTED_DNS_SERVICES: readonly BootstrapService[] = [
+	{ entries: ["io", "ac", "sh"], servers: ["https://rdap.identitydigital.services/rdap/"] },
+];
+
 /** The services of one bootstrap registry: `[[entries], [server URLs]]` pairs. */
 export function parseBootstrap(json: unknown): BootstrapService[] {
 	const services = json && typeof json === "object" ? (json as { services?: unknown }).services : undefined;
@@ -53,7 +64,7 @@ export function bootstrapServers(file: BootstrapFile, services: readonly Bootstr
 		// The longest matching label suffix wins (an entry may be a multi-label zone).
 		for (let start = 0; start < labels.length; start++) {
 			const zone = labels.slice(start).join(".");
-			const service = services.find((candidate) => candidate.entries.includes(zone));
+			const service = services.find((candidate) => candidate.entries.includes(zone)) ?? UNLISTED_DNS_SERVICES.find((candidate) => candidate.entries.includes(zone));
 			if (service) return service.servers;
 		}
 		return undefined;

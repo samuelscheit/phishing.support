@@ -24,6 +24,7 @@ import { isPageHop, routePage } from "../website/visit/capture_files";
 import { websiteRoutes } from "../website/routes";
 import { pageScreenshots } from "../website/analysis/evidence";
 import { unlessRetractedSite } from "../abuse/persistence/retraction";
+import { dataServiceOf } from "../network/third_party_services";
 
 /** Payloads fetched per case: a command's few, plus an exploit loader's stages. */
 const MAX_PAYLOADS = 12;
@@ -382,12 +383,29 @@ export async function runReportInvestigation(
 }
 
 /**
+ * Why a collector host the page sent the values to is not the site
+ * operator's to report, when it is not: an analytics or customer-data
+ * service many customers share, whose registrar and hosting take down no
+ * one customer's account (Customer.io's CDP, reported to Google Cloud as a
+ * data drop of SpinPanda Casino's own mirror, case 387671090689743857). Any
+ * other host is reported, a well-known one too: a kit's drop on a form
+ * backend, a request bin or a database is a tenant there. A bot or webhook
+ * is its platform's account and is always reported.
+ */
+function unreportedDrop(backend: ExfiltrationBackend): string | undefined {
+	if (backend.kind !== "domain") return undefined;
+	const service = dataServiceOf(backend.hostname);
+	return service ? `the collector of ${service}, an analytics service the site uses: what it received is in the site's own account there` : undefined;
+}
+
+/**
  * What a case reports beside its site's report, linked to `reportId`: the
  * redirector its page was reached through, which outlives the page and
  * forwards to the next, and each place the visit saw the site send the
- * synthetic values (a Telegram bot, a Discord webhook, a collector host).
- * Every report is idempotent, so a retried job finds the ones it made.
- * Returns the data drops reported, named from their own APIs.
+ * synthetic values (a Telegram bot, a Discord webhook, a collector host)
+ * that is the operator's (`unreportedDrop`). Every report is idempotent, so
+ * a retried job finds the ones it made. Returns the data drops reported,
+ * named from their own APIs.
  */
 async function reportCaseLinks(
 	params: {
@@ -427,9 +445,15 @@ async function reportCaseLinks(
 			},
 		});
 	}
-	const reportedDrops: ExfiltrationBackend[] = [];
-	const backendScreenshot = payload.dataDrops?.length ? await params.pageScreenshot() : undefined;
+	const drops: ExfiltrationBackend[] = [];
 	for (const backend of payload.dataDrops ?? []) {
+		const reason = unreportedDrop(backend);
+		if (!reason) drops.push(backend);
+		else await AbuseRepository.appendEvent({ reportId, eventType: "data_drop.skipped", data: { submissionId: submissionId.toString(), host: backend.hostname, url: backend.endpointUrl, reason } });
+	}
+	const reportedDrops: ExfiltrationBackend[] = [];
+	const backendScreenshot = drops.length ? await params.pageScreenshot() : undefined;
+	for (const backend of drops) {
 		signal?.throwIfAborted();
 		const enriched = await deps.enrich(backend, signal).catch(() => backend);
 		reportedDrops.push(enriched);

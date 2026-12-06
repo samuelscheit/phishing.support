@@ -5,6 +5,7 @@ import { isPopularSite, loadPopularDomains, type PopularDomains } from "../abuse
 import { kitFingerprints, type KitCapture, type KitFingerprint, type KitFingerprintKind } from "../abuse/origin/siblings";
 import { libraryFileName } from "../abuse/origin/third_party_code";
 import { normalizeDomain } from "../abuse/security/security";
+import { DATA_SERVICE_DOMAINS } from "../network/third_party_services";
 import { CampaignRepository } from "../campaign/repository";
 import { SubmissionsEntity } from "../db/entities/submissions";
 import { readResponseBody } from "../network/bounded_fetch";
@@ -20,7 +21,8 @@ const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_PROOF_FILES = 5;
 
 /**
- * Well-known public, CDN, analytics, widget and platform domains whose scripts
+ * Well-known public, CDN, widget, chat, monitoring and platform domains, and
+ * every data service (analytics, customer data), whose scripts
  * any site (including 404, error, or decoy pages) may load. Checked via
  * `isPopularSite` so path-tenant hosts (`storage.googleapis.com`,
  * `raw.githubusercontent.com`) and PSL private-domain tenants (`*.workers.dev`,
@@ -31,11 +33,8 @@ const WELL_KNOWN_PUBLIC_DOMAINS: PopularDomains = new Set([
 	"gstatic.com",
 	"googleapis.com",
 	"google.com",
-	"googletagmanager.com",
-	"google-analytics.com",
 	"googlesyndication.com",
 	"googleadservices.com",
-	"doubleclick.net",
 	"recaptcha.net",
 	"cloudflare.com",
 	"cloudflareinsights.com",
@@ -61,10 +60,10 @@ const WELL_KNOWN_PUBLIC_DOMAINS: PopularDomains = new Set([
 	"onetrust.com",
 	"sentry.io",
 	"sentry-cdn.com",
-	"hotjar.com",
 	"hubspot.com",
 	"intercom.io",
 	"zendesk.com",
+	...DATA_SERVICE_DOMAINS,
 ]);
 
 /** A captured file of the reported host that only its own kit serves, to be fetched from wherever the site is now. */

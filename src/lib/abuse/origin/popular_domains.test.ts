@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { isPopularSite, loadPopularDomains, POPULAR_DOMAIN_COUNT, resetPopularDomains } from "./popular_domains";
 
@@ -20,6 +20,8 @@ function tranco(options: { listId?: string; available?: boolean; domains?: strin
 	return { fetch, requests };
 }
 
+// The list is shared by the whole process: another file's lookups may have loaded it before these run.
+beforeEach(() => resetPopularDomains());
 afterEach(() => resetPopularDomains());
 
 describe("popular sites from the Tranco list", () => {

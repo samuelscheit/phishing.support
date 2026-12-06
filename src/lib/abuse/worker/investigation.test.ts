@@ -195,6 +195,45 @@ describe("pre-report investigation", () => {
 		expect((await SubmissionsEntity.get(submissionId))?.data).toMatchObject({ website: { investigation: { status: "completed", backendCount: 1 } } });
 	});
 
+	test("an analytics service's collector is no data drop of the operator; another host of the page's domain, a well-known form backend, a collector and a bot are", async () => {
+		// Case 387671090689743857: Customer.io's CDP was reported at Google Cloud as a data drop.
+		const submissionId = 508n;
+		const page = "https://www.kitcasino.com/de/register";
+		await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: page } }, dedupeKey: `investigation:${submissionId}` });
+		const backend = (url: string, kind: ExfiltrationBackend["kind"] = "domain"): ExfiltrationBackend => {
+			const { hostname } = new URL(url);
+			return { kind, key: `${kind}:${hostname}`, endpointUrl: url, hostname, method: "POST", matchedCanaries: ["email"], request: { timestamp: "2026-11-15T10:00:01.000Z", method: "POST", url, postData: "email=probe" } };
+		};
+		const drops = [
+			backend("https://kitcasino.com/api/users"),
+			backend("https://cdp-eu.customer.io/v1/i"),
+			backend("https://formspree.io/f/xkgw"),
+			backend("https://collector.example.net/x"),
+			{ ...backend("https://api.telegram.org/bot8123456789:AAH-kit/sendMessage", "telegram_bot"), key: "telegram-token:8123456789:AAH-kit", telegram: { token: "8123456789:AAH-kit" } },
+		];
+		const report = await reportConfirmedWebsiteAbuse({
+			submissionId,
+			urls: [page],
+			analysisText: "The page collects account credentials.",
+			reporter: {},
+			finding: { finding: "phishing", phishingBasis: "credential_theft" },
+			screenshots: [{ filename: "website.png", png: SCREENSHOT }],
+			visitCapture: { canaries: { marker: "m", email: "probe", password: "p", phone: "1", cardNumber: "4", oneTimeCode: "1" }, requests: drops.map((drop) => drop.request), backends: drops },
+		});
+		const reported: string[] = [];
+		const { deps } = offline({
+			reportBackend: async (params) => { reported.push(params.backend.key); return { reportId: 9_999n, created: true } as never; },
+		});
+		await workerWith(deps, "investigation-unreported-drops").processOne({ jobTypes: ["investigate_report"] });
+		// A kit at www.kitcasino.com may keep its drop on another host of its domain at another hoster: that host is reported too.
+		expect(reported).toEqual(["domain:kitcasino.com", "domain:formspree.io", "domain:collector.example.net", "telegram-token:8123456789:AAH-kit"]);
+		const skipped = (await AbuseRepository.listEvents(report.reportId)).filter((event) => event.eventType === "data_drop.skipped").map((event) => event.data);
+		expect(skipped).toEqual([
+			{ submissionId: "508", host: "cdp-eu.customer.io", url: "https://cdp-eu.customer.io/v1/i", reason: "the collector of Customer.io, an analytics service the site uses: what it received is in the site's own account there" },
+		]);
+		expect((await SubmissionsEntity.get(submissionId))?.data).toMatchObject({ website: { investigation: { status: "completed", backendCount: 4 } } });
+	});
+
 	test("a browser-service failure retries the whole investigation and keeps the report held", async () => {
 		const submissionId = 506n;
 		const { report, job } = await confirmedCase(submissionId, { finding: "phishing", phishingBasis: "credential_theft" }, "https://phish.example.com/");

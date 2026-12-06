@@ -133,3 +133,61 @@ describe("domain registration evidence for the website classifier", () => {
 		expect(await domainRegistration("missing.example", rdapFixtures({}))).toBeUndefined();
 	});
 });
+
+/** IANA's and the registry's WHOIS as they answered on 2026-12-06: .io has no RDAP service. */
+const IANA_IO = "% IANA WHOIS server\n\ndomain:       IO\n\norganisation: Internet Computer Bureau Limited\n\nwhois:        whois.nic.io\n\nstatus:       ACTIVE\ncreated:      1997-09-16\n";
+const NIC_IO_SPINPANDA = `Domain Name: spinpanda.io
+Registry Domain ID: REDACTED
+Registrar WHOIS Server: whois.epik.com
+Registrar URL: http://www.epik.com
+Updated Date: 2026-09-09T01:18:11Z
+Creation Date: 2025-09-17T10:40:06Z
+Registry Expiry Date: 2027-09-17T10:40:06Z
+Registrar: Epik LLC
+Registrar IANA ID: 617
+Registrant Organization: Anonymize LLC
+Registrant State/Province: WY
+Name Server: NS1.EPIK.COM
+Name Server: ns2.epik.com
+DNSSEC: unsigned
+`;
+
+/** A registry without RDAP: the locator names no server, and port-43 answers from `answers` by `<server> <query>`. */
+function whoisOnly(answers: Record<string, string | Error>, queried: string[] = []): ResolverDependencies {
+	return {
+		assertPublicHost: async () => undefined,
+		rdapLocator: async () => undefined,
+		port43Attempts: 1,
+		fetch: async (input) => { throw new Error(`unexpected request to ${String(input)}`); },
+		port43Query: async (server, query) => {
+			queried.push(`${server} ${query}`);
+			const answer = answers[`${server} ${query}`];
+			if (answer instanceof Error) throw answer;
+			return answer ?? "";
+		},
+	};
+}
+
+describe("a registry without RDAP is asked over WHOIS", () => {
+	test("spinpanda.io's registry WHOIS, found through IANA's, gives its registrar, date and nameservers; a privacy service is no registrant", async () => {
+		const queried: string[] = [];
+		const registration = await domainRegistration("www.spinpanda.io", whoisOnly({ "whois.iana.org io": IANA_IO, "whois.nic.io spinpanda.io": NIC_IO_SPINPANDA }, queried));
+		expect(registration).toEqual({ domain: "spinpanda.io", registrar: "Epik LLC", brandProtectionRegistrar: false, registered: "2025-09-17", nameservers: ["ns1.epik.com", "ns2.epik.com"] });
+		expect(queried).toEqual(["whois.iana.org io", "whois.nic.io spinpanda.io"]);
+	});
+
+	test("a disclosed registrant and a brand-protection registrar are read as from RDAP", async () => {
+		const raw = "Domain Name: example.io\nCreation Date: 2001-02-03T00:00:00Z\nRegistrar: MarkMonitor Inc.\nRegistrar IANA ID: 292\nRegistrant Organization: Example Brand Ltd\n";
+		expect(await domainRegistration("example.io", whoisOnly({ "whois.iana.org io": IANA_IO, "whois.nic.io example.io": raw }))).toEqual({ domain: "example.io", registrar: "MarkMonitor", brandProtectionRegistrar: true, registrant: "Example Brand Ltd", registered: "2001-02-03" });
+	});
+
+	test("a domain the registry does not know, or a TLD IANA names no WHOIS for, has no registration", async () => {
+		expect(await domainRegistration("missing.io", whoisOnly({ "whois.iana.org io": IANA_IO, "whois.nic.io missing.io": "NOT FOUND\n>>> Last update of WHOIS database: 2026-12-06T11:00:00Z <<<\n" }))).toBeUndefined();
+		expect(await domainRegistration("kit.zz", whoisOnly({ "whois.iana.org zz": "% IANA WHOIS server\n\ndomain:       ZZ\n" }))).toBeUndefined();
+	});
+
+	test("a WHOIS that cannot be reached is a failed lookup, not an absent registration", async () => {
+		await expect(domainRegistration("spinpanda.io", whoisOnly({ "whois.iana.org io": IANA_IO, "whois.nic.io spinpanda.io": new Error("connect ECONNREFUSED") }))).rejects.toThrow("whois.nic.io: connect ECONNREFUSED");
+		await expect(domainRegistration("spinpanda.io", whoisOnly({ "whois.iana.org io": new Error("WHOIS query timed out.") }))).rejects.toThrow("IANA's WHOIS");
+	});
+});

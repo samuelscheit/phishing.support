@@ -109,6 +109,10 @@ export type WebsiteChainSite = {
 	classification: WebsiteSiteClassification;
 	/** Requests that sent synthetic values to another site while a page of this site was shown. */
 	dataDrops: VisitDataSent[];
+	/** The other sites its pages sent synthetic values to, as report targets (`siteTraffic`): none the brand's. */
+	backends: ExfiltrationBackend[];
+	/** The requests the browser sent while its pages were shown: the evidence of its backends. */
+	requests: CapturedNetworkRequest[];
 };
 
 /** A page the visit showed, as the narrative and the funnel read it: the hop that served it, when, and the page its capture files are named after. */
@@ -136,8 +140,6 @@ export type WebsiteVisitResult = {
 	assessments: WebsiteSiteAssessment[];
 	/** Each site whose page was found reportable, in the order the visit reached them. */
 	reportable: WebsiteChainSite[];
-	backends: ExfiltrationBackend[];
-	requests: CapturedNetworkRequest[];
 	canaries: ExfiltrationCanaries;
 	record: WebsiteVisitRecord;
 	/** Every page the visit showed, in order, earlier visits of a revisit first. */
@@ -395,8 +397,35 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 			if (!brandOwned.has(host)) brandOwned.set(host, ownership);
 		}
 	}
-	const backends = discoverExfiltrationBackends({ requests: recording.requests, canaries, pageUrl: url }).filter((backend) => !brandOwned.has(backend.hostname.toLowerCase()));
-	const base = { backends, requests: recording.requests, canaries, record: { ...record, dataSent: record.dataSent.map((sent) => withBrandOwnership(sent, brandOwned)) } };
+	const base = { canaries, record: { ...record, dataSent: record.dataSent.map((sent) => withBrandOwnership(sent, brandOwned)) } };
+	// Whose traffic each page's is: a reportable site's pages are its own; a page of a site found to be the brand's sends
+	// nothing of a kit's; any other page (a step not found reportable on its own) is a step of the reportable site shown
+	// before it, else of the first, so a kit's later step still has its drops reported. A later site's traffic is never
+	// an earlier one's: SpinPanda's own mirror's API and its Customer.io were reported as the drops of the fake warning
+	// that forwarded to it (case 387303817848295536).
+	const reportableSites = [...verdicts].filter(([, { classification }]) => isReportable(classification)).sort(([, a], [, b]) => a.position - b.position).map(([site]) => site);
+	let shownSite: string | undefined;
+	const pageOwners = pages.map((page) => {
+		const site = websiteSite(page.archive.url);
+		const classification = verdicts.get(site)?.classification;
+		if (classification && isReportable(classification)) return (shownSite = site);
+		return classification?.brandOwnSite ? undefined : shownSite ?? reportableSites[0];
+	});
+	const siteTraffic = (site: string): Pick<WebsiteChainSite, "dataDrops" | "backends" | "requests"> => {
+		const owned = pages.filter((_, index) => pageOwners[index] === site);
+		const backends = new Map<string, ExfiltrationBackend>();
+		// Each page's drops are what it sent off its own host.
+		for (const page of owned) {
+			for (const backend of discoverExfiltrationBackends({ requests: page.requests, canaries, pageUrl: page.archive.url })) {
+				if (!backends.has(backend.key) && !brandOwned.has(backend.hostname.toLowerCase())) backends.set(backend.key, backend);
+			}
+		}
+		return {
+			dataDrops: owned.flatMap((page) => page.dataSent.filter((sent) => !sent.sameSite).map((sent) => withBrandOwnership(sent, brandOwned))),
+			backends: [...backends.values()],
+			requests: owned.flatMap((page) => page.requests),
+		};
+	};
 
 	const chain = archives.at(-1)!.navigationHops;
 	// A site this visit did not reach again keeps the earlier visit's verdict.
@@ -404,15 +433,10 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	const assessments = chainSiteAssessments(chain, siteVerdicts);
 	// A revisit goes on from the chain's last hop, past any blank snapshot after the judged page: no hop of this walk stays the captured one.
 	const again = (reopened: string, revisit: WebsiteRevisit): Revisit => ({ hops: chain, from: { ...chain.at(-1)!, url: reopened }, revisit, pages: shownPages, verdicts: siteVerdicts });
-	const reportable = [...verdicts.values()]
-		.filter(({ classification }) => isReportable(classification))
-		.sort((a, b) => a.position - b.position)
-		.map(({ position, capturedHop, classification }): WebsiteChainSite => ({
-			archive: archives[position]!,
-			capturedHop,
-			classification,
-			dataDrops: pages.flatMap((page) => (isSameWebsite(page.archive.url, capturedHop.url) ? page.dataSent.filter((sent) => !sent.sameSite).map((sent) => withBrandOwnership(sent, brandOwned)) : [])),
-		}));
+	const reportable = reportableSites.map((site): WebsiteChainSite => {
+		const { position, capturedHop, classification } = verdicts.get(site)!;
+		return { archive: archives[position]!, capturedHop, classification, ...siteTraffic(site) };
+	});
 	const judged = { ...base, chain, assessments, reportable, pages: shownPages };
 	if (reportable.length) {
 		const [headline] = reportable;

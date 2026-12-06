@@ -341,6 +341,20 @@ describe("only a corroborated official site vouches for a host", () => {
 		expect(isNamedAfterBrand("dialogpay.com.kit.example", "DialogPay")).toBe(false);
 		expect(isNamedAfterBrand("ab.com", "AB")).toBe(false);
 	});
+
+	test("a brand named with what it is or its legal form is named after by its domain without them", () => {
+		expect(isNamedAfterBrand("www.spinpanda.io", "SpinPanda Casino")).toBe(true);
+		expect(isNamedAfterBrand("spinpandacasino.com", "SpinPanda Casino")).toBe(true);
+		expect(isNamedAfterBrand("rollingslots.com", "Rolling Slots Casino")).toBe(true);
+		expect(isNamedAfterBrand("dialogpay.com", "DialogPay Inc.")).toBe(true);
+		expect(isNamedAfterBrand("dialogpay.com", "DialogPay Online Group Ltd")).toBe(true);
+		// Only descriptors the name ends with go: "Bank of America" is bankofamerica, never "ofamerica".
+		expect(isNamedAfterBrand("bankofamerica.com", "Bank of America")).toBe(true);
+		expect(isNamedAfterBrand("ofamerica.com", "Bank of America")).toBe(false);
+		// A name that is nothing but a descriptor keeps it.
+		expect(isNamedAfterBrand("casino.com", "Casino")).toBe(true);
+		expect(isNamedAfterBrand("spinpanda17.com", "SpinPanda Casino")).toBe(false);
+	});
 });
 
 describe("the check never decides on what it could not read", () => {
@@ -436,6 +450,59 @@ describe("the check never decides on what it could not read", () => {
 	});
 });
 
+/**
+ * SpinPanda Casino as it answered on 2026-12-06, when its German mirror
+ * www.spinpanda17.com, reached through an affiliate funnel, was reported as
+ * a SpinPanda phishing page (case 387671090689743857): spinpanda.io (Epik,
+ * 2025-09-17, .io has no RDAP) names the mirror as its French-Canadian and
+ * German version; both answer through Cloudflare from neighbouring
+ * addresses of one hoster.
+ */
+const SPINPANDA: Brand = { name: "SpinPanda Casino", officialUrl: "https://www.spinpanda.io/" };
+const SPINPANDA_HOME = `<!DOCTYPE html><html lang="de" ng-version="20.3.35" ng-server-context="ssr"><head><meta charset="utf-8"><title>SpinPanda Casino</title>
+<link rel="alternate" href="https://www.spinpanda.io/" hreflang="nl"><link rel="alternate" href="https://www.spinpanda1.com/en-ca" hreflang="en-ca">
+<link rel="alternate" href="https://www.spinpanda17.com/fr" hreflang="fr-ca"><link rel="alternate" href="https://www.spinpanda17.com/de" hreflang="de">
+<link rel="alternate" href="https://www.spinpanda.io/" hreflang="x-default"><link rel="stylesheet" href="styles-QXOQ32RQ.css"></head>
+<body><app-root ng-app-id="spinpanda"><h1 _ngcontent-spinpanda-c3988001228>Willkommen im SpinPanda Casino</h1></app-root><script src="main-OFH5MYPE.js" type="module"></script></body></html>`;
+const spinPandaNetwork = (home = SPINPANDA_HOME) => stubbed({
+	pages: { [SPINPANDA.officialUrl]: () => html(home, { server: "cloudflare", "cf-ray": "a65ae00d2f16c7bb-DUS" }) },
+	addresses: { "www.spinpanda.io": ["161.104.78.8"], "www.spinpanda17.com": ["161.104.78.6"] },
+	asns: { "161.104.78.8": [208261], "161.104.78.6": [208261] },
+	registrations: { "www.spinpanda.io": { domain: "spinpanda.io", registrar: "Epik LLC", brandProtectionRegistrar: false, registered: "2025-09-17" } },
+});
+
+describe("a brand's mirror", () => {
+	test("www.spinpanda17.com, which spinpanda.io names as its own French-Canadian and German version, is SpinPanda Casino's", async () => {
+		const { check, requests } = spinPandaNetwork();
+		expect(await check("www.spinpanda17.com", SPINPANDA)).toEqual({ signal: "backlink", evidence: "https://www.spinpanda.io/ names it as its version for fr-ca (https://www.spinpanda17.com/fr)" });
+		expect(requests).toEqual([SPINPANDA.officialUrl]);
+	});
+
+	test("a lookalike the brand does not name, on the brand's very network and with its very markup, is not the brand's", async () => {
+		// A kit that cloned the mirror's page onto a neighbouring address of the same hoster.
+		const { check } = stubbed({
+			pages: { [SPINPANDA.officialUrl]: () => html(SPINPANDA_HOME, { server: "cloudflare" }) },
+			addresses: { "www.spinpanda.io": ["161.104.78.8"], "www.spinpanda-bonus.com": ["161.104.78.9"] },
+			asns: { "161.104.78.8": [208261], "161.104.78.9": [208261] },
+			registrations: { "www.spinpanda.io": { domain: "spinpanda.io", registrar: "Epik LLC", brandProtectionRegistrar: false, registered: "2025-09-17" } },
+		});
+		expect(await check("www.spinpanda-bonus.com", SPINPANDA)).toBeUndefined();
+		// The host the brand names is exactly that host: another name on the mirror's domain is not.
+		expect(await spinPandaNetwork().check("login.spinpanda17.com", SPINPANDA)).toBeUndefined();
+	});
+
+	test("a mirror named in a warning, or by an official domain younger than a year, is not the brand's", async () => {
+		const warned = SPINPANDA_HOME.replace("<h1", `<div class="notice"><p>Warnung: <a href="https://www.spinpanda-bonus.com/">www.spinpanda-bonus.com</a> ist gefälscht.</p></div><h1`);
+		expect(await spinPandaNetwork(warned).check("www.spinpanda-bonus.com", SPINPANDA)).toBeUndefined();
+		const young = stubbed({
+			pages: { [SPINPANDA.officialUrl]: () => html(SPINPANDA_HOME) },
+			registrations: { "www.spinpanda.io": { domain: "spinpanda.io", registrar: "Epik LLC", brandProtectionRegistrar: false, registered: "2026-01-10" } },
+			...NO_ADDRESSES,
+		});
+		expect(await young.check("www.spinpanda17.com", SPINPANDA)).toBeUndefined();
+	});
+});
+
 const PHISHING: WebsiteSiteClassification = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to DialogPay", impersonatedBrand: DIALOGPAY };
 const sent = (url: string, sameSite = false): VisitDataSent => ({ url, method: "POST", fields: ["email", "password"], sameSite });
 
@@ -470,6 +537,19 @@ describe("a phishing verdict on the brand's own domain", () => {
 		for (const drop of ["https://api.telegram.org/bot1:x/sendMessage", "https://discord.com/api/webhooks/1/x", "https://script.google.com/macros/s/x/exec", "https://collector.kit.example/p.php"]) {
 			const { check } = scripted(OWN);
 			expect(await brandOwnSiteVerdict(PHISHING, "https://dialogpay.net/login", [sent("https://dialog-pay.com/api/v1/auth/login"), sent(drop)], check)).toBe(PHISHING);
+		}
+	});
+
+	test("the brand's own page may send sign-ups to its own domain's other hosts and to the data services it uses", async () => {
+		const mirror: WebsiteSiteClassification = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Jetzt im SpinPanda Casino registrieren", impersonatedBrand: SPINPANDA };
+		const { check, calls } = scripted({ [`www.spinpanda17.com ${SPINPANDA.officialUrl}`]: "https://www.spinpanda.io/ names it as its version for de (https://www.spinpanda17.com/de)" });
+		const signUp = [sent("https://spinpanda17.com/api/users"), sent("https://api-front.spinpanda17.com/api/de/player"), sent("https://cdp-eu.customer.io/v1/i"), sent("https://api.segment.io/v1/identify")];
+		expect(await brandOwnSiteVerdict(mirror, "https://www.spinpanda17.com/de/register", signUp, check)).toMatchObject({ finding: "benign", brandOwnSite: { signal: "backlink", brand: "SpinPanda Casino" } });
+		// Nothing but the page itself needed asking.
+		expect(calls).toEqual([`www.spinpanda17.com ${SPINPANDA.officialUrl}`]);
+		// A data service is not a stranger; a request bin, a form backend or another site is.
+		for (const drop of ["https://webhook.site/2f1c", "https://formspree.io/f/xkgw", "https://collector.kit.example/p.php", "https://api.telegram.org/bot1:x/sendMessage"]) {
+			expect(await brandOwnSiteVerdict(mirror, "https://www.spinpanda17.com/de/register", [...signUp, sent(drop)], scripted({ [`www.spinpanda17.com ${SPINPANDA.officialUrl}`]: "named" }).check)).toBe(mirror);
 		}
 	});
 
@@ -515,6 +595,17 @@ describe("where a site sent the synthetic values", () => {
 		const owned = await brandOwnedEndpoints(ownSite, "https://dialogpay.net/login", [sent("https://dialog-pay.com/api/auth")], check);
 		expect(owned.get("dialog-pay.com")).toEqual({ signal: "backlink", evidence: "https://dialogpay.net/ links to it", brand: "DialogPay", officialUrl: "https://dialogpay.net/" });
 		expect(calls).toEqual([`dialog-pay.com ${OFFICIAL}`, "dialog-pay.com https://dialogpay.net/"]);
+	});
+
+	test("the brand's own page's other hosts on its domain are the brand's without a check; a data service's collector is never checked", async () => {
+		const ownSite: WebsiteSiteClassification = { finding: "benign", brandOwnSite: { signal: "backlink", evidence: "named", brand: "SpinPanda Casino", officialUrl: SPINPANDA.officialUrl } };
+		const { check, calls } = scripted();
+		const owned = await brandOwnedEndpoints(ownSite, "https://www.spinpanda17.com/de/register", [sent("https://spinpanda17.com/api/users"), sent("https://cdp-eu.customer.io/v1/i")], check);
+		expect([...owned]).toEqual([["spinpanda17.com", { signal: "same_site", evidence: "it is on spinpanda17.com, the domain of SpinPanda Casino's own page www.spinpanda17.com", brand: "SpinPanda Casino", officialUrl: "https://www.spinpanda17.com/" }]]);
+		expect(calls).toEqual([]);
+		// A kit's own domain is never the brand's: only a page found to be the brand's vouches for its domain.
+		const kit = await brandOwnedEndpoints(PHISHING, "https://www.dialogpay-verify.com/login", [sent("https://api.dialogpay-verify.com/collect"), sent("https://cdp-eu.customer.io/v1/i")], scripted().check);
+		expect(kit.size).toBe(0);
 	});
 
 	test("an endpoint anyone can create on the brand's own platform is never the brand's", async () => {

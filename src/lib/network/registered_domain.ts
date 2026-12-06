@@ -31,6 +31,9 @@ const UNLISTED_PLATFORMS = [
 	"sharepoint.com",
 	// SendGrid's per-customer click-tracking hosts (u<id>.ct.sendgrid.net).
 	"ct.sendgrid.net",
+	// Data stores and request endpoints kits send their data to: a Firebase Realtime Database (<project>-default-rtdb.firebaseio.com), a Pipedream workflow (eo<id>.m.pipedream.net).
+	"firebaseio.com",
+	"m.pipedream.net",
 ];
 
 /**

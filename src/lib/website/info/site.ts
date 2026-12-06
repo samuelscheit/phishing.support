@@ -43,6 +43,9 @@ const PATH_TENANT_HOSTS: Record<string, PathTenantRule> = {
 	"t.me": { segments: 1, caseInsensitive: true },
 	"linktr.ee": { segments: 1, caseInsensitive: true },
 	"telegra.ph": { segments: 1 },
+	// Request bins and form backends kits post their data to: `/<token>`, `/f/<form>`.
+	"webhook.site": { segments: 1 },
+	"formspree.io": { segments: 2 },
 	"bit.ly": SHORT_LINK,
 	"tinyurl.com": SHORT_LINK,
 	"t.co": SHORT_LINK,

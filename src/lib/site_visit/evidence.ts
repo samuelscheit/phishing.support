@@ -23,6 +23,8 @@ export type VisitPage<Archive> = {
 	archive: Archive;
 	shownFrom: Date;
 	shownUntil?: Date;
+	/** The requests the browser sent while the page was shown. */
+	requests: CapturedNetworkRequest[];
 	dataSent: VisitDataSent[];
 	downloads: DownloadedFile[];
 	clipboardWrites: ClipboardWrite[];
@@ -43,8 +45,8 @@ export function visitPages<Archive extends PageArchive>(first: Archive, recordin
 		const until = shown[index + 1]?.from;
 		// The captured page was shown before the visit began.
 		const within = (at: Date) => (index === 0 || at >= from) && (!until || at < until);
-		const dataSent = recording.requests.flatMap((request): VisitDataSent[] => {
-			if (!within(new Date(request.timestamp))) return [];
+		const requests = recording.requests.filter((request) => within(new Date(request.timestamp)));
+		const dataSent = requests.flatMap((request): VisitDataSent[] => {
 			const fields = sentFields(request, canaries);
 			return fields.length ? [{ url: request.url, method: request.method, fields, sameSite: isSameWebsite(request.url, archive.url) }] : [];
 		});
@@ -52,6 +54,7 @@ export function visitPages<Archive extends PageArchive>(first: Archive, recordin
 			archive,
 			shownFrom: from,
 			...(until ? { shownUntil: until } : {}),
+			requests,
 			dataSent,
 			downloads: recording.downloads.filter((file) => within(file.observedAt)),
 			clipboardWrites: recording.clipboardWrites.filter((write) => within(new Date(write.at))),

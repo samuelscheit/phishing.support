@@ -1,4 +1,6 @@
-import { fetchRdapRecord, safeJsonFetch } from "../../abuse/resolver/http";
+import { safeJsonFetch } from "../../abuse/resolver/http";
+import { queryPort43 } from "../../abuse/resolver/port43";
+import { defaultRdapLocator } from "../../network/rdap_bootstrap";
 import { entityVcardText, extractRegistrarIdFromRdap, firstEntityWithRole, registrarRdapUrl } from "../../abuse/resolver/rdap";
 import type { JsonRecord, ResolverDependencies } from "../../abuse/resolver/types";
 import { errorText } from "../../util/error_text";
@@ -23,7 +25,7 @@ const PLACEHOLDER_REGISTRANT = /redact|privacy|private|proxy|withheld|not disclo
 
 /**
  * Who holds the domain a page is on, from its registry's and registrar's
- * RDAP records, as evidence for the page's classifier: a brand's own site
+ * RDAP records (port-43 WHOIS where the registry has no RDAP), as evidence for the page's classifier: a brand's own site
  * often sits on a domain other than its main one (AWS GovCloud's
  * amazonaws-us-gov.com, held by Amazon Technologies, Inc. at MarkMonitor
  * since 2012, read as an AWS lookalike on 2026-11-19).
@@ -63,21 +65,73 @@ function nameserversOf(record: JsonRecord | undefined): string[] {
 	});
 }
 
+/** An organization a record names as the registrant, unless it hides the owner. */
+function disclosed(organization: string | undefined): string | undefined {
+	const name = organization?.replace(/\s+/g, " ").trim();
+	return name && !PLACEHOLDER_REGISTRANT.test(name) ? name : undefined;
+}
+
 function disclosedRegistrant(record: JsonRecord | undefined): string | undefined {
-	const organization = entityVcardText(firstEntityWithRole(record, "registrant"), "org")?.replace(/\s+/g, " ").trim();
-	return organization && !PLACEHOLDER_REGISTRANT.test(organization) ? organization : undefined;
+	return disclosed(entityVcardText(firstEntityWithRole(record, "registrant"), "org"));
+}
+
+/** IANA's WHOIS names each top-level domain's registry WHOIS server. */
+const IANA_WHOIS = "whois.iana.org";
+
+/** The value of the first `<name>: <value>` line of a WHOIS answer whose name matches. */
+function whoisField(raw: string, name: RegExp): string | undefined {
+	for (const line of raw.split(/\r?\n/)) {
+		const match = /^\s*([^:]{2,60}):[ \t]*(\S.*)$/.exec(line);
+		if (match && name.test(match[1]!.trim())) return match[2]!.trim();
+	}
+	return undefined;
+}
+
+/**
+ * The registration as the registry's port-43 WHOIS tells it, for a top-level
+ * domain without RDAP (.io: spinpanda.io, SpinPanda Casino's domain since
+ * 2025-09-17, read as unknown and so not the brand's, case 387671090689743857).
+ * Undefined when the registry knows no such domain; a WHOIS that cannot be
+ * reached throws, so the answer is not kept.
+ */
+async function whoisRegistration(domain: string, dependencies: ResolverDependencies): Promise<DomainRegistration | undefined> {
+	const referral = await queryPort43(IANA_WHOIS, domain.slice(domain.lastIndexOf(".") + 1), dependencies);
+	if (referral.error) throw new Error(`IANA's WHOIS: ${referral.error}`);
+	const server = referral.raw && whoisField(referral.raw, /^whois$/i);
+	if (!server) return undefined;
+	const { raw, error } = await queryPort43(server, domain, dependencies);
+	if (error || !raw) throw new Error(`${server}: ${error ?? "no answer"}`);
+	const created = whoisField(raw, /^(?:creation date|created(?: on)?|registered on|registration (?:date|time)|domain registration date)$/i);
+	const registeredAt = created ? new Date(created) : undefined;
+	const registered = registeredAt && Number.isFinite(registeredAt.getTime()) ? utcDate(registeredAt) : undefined;
+	const registrarId = Number(whoisField(raw, /^registrar iana id$/i));
+	const registrar = BRAND_PROTECTION_REGISTRARS[registrarId] ?? whoisField(raw, /^(?:sponsoring )?registrar(?: name)?$/i);
+	if (!registered && !registrar) return undefined;
+	const registrant = disclosed(whoisField(raw, /^registrant organi[sz]ation$/i));
+	const nameservers = [...new Set(raw.split(/\r?\n/).flatMap((line) => /^\s*name ?servers?:\s*([a-z0-9.-]+)\s*$/i.exec(line)?.[1] ?? []).map((name) => canonicalHost(name)))];
+	return {
+		domain,
+		...(registrar ? { registrar } : {}),
+		brandProtectionRegistrar: registrarId in BRAND_PROTECTION_REGISTRARS,
+		...(registrant ? { registrant } : {}),
+		...(registered ? { registered } : {}),
+		...(nameservers.length ? { nameservers } : {}),
+	};
 }
 
 /**
  * The registration of the domain a host is on: a thin registry (.com) names
  * the registrar, dates and nameservers, the registrar's own record the
- * registrant. Undefined for an IP or when no record exists.
+ * registrant. A registry without RDAP is asked over WHOIS. Undefined for an
+ * IP or when no record exists.
  */
 export async function domainRegistration(hostname: string, dependencies: ResolverDependencies = {}): Promise<DomainRegistration | undefined> {
 	const registration = hostRegistration(hostname);
 	if (!registration || "platformTenant" in registration) return registration;
 	const { domain } = registration;
-	const registry = await fetchRdapRecord("domain", domain, dependencies);
+	const registryUrl = await (dependencies.rdapLocator ?? defaultRdapLocator)("domain", domain);
+	if (!registryUrl) return whoisRegistration(domain, dependencies);
+	const registry = await safeJsonFetch(registryUrl, dependencies);
 	if (!registry) return undefined;
 	const registrarUrl = registrarRdapUrl(registry);
 	const registrarRecord = registrarUrl ? await safeJsonFetch(registrarUrl, dependencies).catch(() => undefined) : undefined;

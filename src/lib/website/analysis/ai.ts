@@ -402,9 +402,8 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 	const reporterBrowser = route === 0 ? reporterBrowserIdentity(reporter.reporterHeaders) : undefined;
 	const outcomes: string[] = [];
 	let filed = false;
-	// The walk's traffic goes with the first report of the route, whose investigation reports each data drop once;
+	// Each site's own traffic goes with its report, whose investigation reports each of its data drops once;
 	// for a site another case already reports, this case's own job reports them against that report.
-	let trafficFiled = !visited.backends.length;
 	for (const [position, site] of walked.confirmed.entries()) {
 		const finding = reportableFinding(site.classification);
 		const reportUrls = websiteReportUrls(chain, site.capturedHop);
@@ -424,7 +423,7 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 			...(finding.finding === "malware" && site.archive.offeredDownload ? { offeredDownload: site.archive.offeredDownload } : {}),
 			...(site.classification.impersonatedBrand ? { legalBrandUrl: site.classification.impersonatedBrand.officialUrl } : {}),
 			...(site.classification.hiddenFrame ? { hiddenFrame: classifiedHiddenFrame(site.classification, site.archive.hiddenFrames)! } : {}),
-			...(trafficFiled ? {} : { visitCapture: { canaries: visited.canaries, requests: visited.requests, backends: visited.backends } }),
+			...(site.backends.length ? { visitCapture: { canaries: visited.canaries, requests: site.requests, backends: site.backends } } : {}),
 		}));
 		if (!created) {
 			const blocked = await retractedSiteGroup(reportUrls[0]!);
@@ -433,7 +432,6 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 				: `Not reported: ${site.capturedHop.url} belongs to a site group we found legitimate after an earlier report.`);
 			continue;
 		}
-		trafficFiled ||= created.created || created.joined !== undefined;
 		filed = true;
 		outcomes.push(reportOutcome(finding, site.capturedHop.url, reportUrls, created));
 	}
