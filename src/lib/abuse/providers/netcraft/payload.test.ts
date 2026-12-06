@@ -53,6 +53,9 @@ describe("Netcraft submission payload", () => {
 			],
 		});
 		expect(storedNetcraftSubmissionPayload(payload)).toEqual(payload);
+		// Quoted markup goes out spelled so that Netcraft's firewall lets it through; the stored draft keeps it as written.
+		const quoting = { ...payload, report: { ...payload.report, reason: `${payload.report.reason}\nThe page loads <script src="kit.js"></script> and <meta http-equiv="refresh">.` } };
+		expect(buildNetcraftReportUrlsBody(quoting).reason).toEndWith("The page loads ＜script src=\"kit.js\"＞＜/script＞ and ＜meta http-equiv=\"refresh\"＞.");
 	});
 
 	test("bounds the API reason and refuses URL or reporter identity drift", () => {

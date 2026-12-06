@@ -34,6 +34,29 @@ describe("Netcraft's issue report", () => {
 		await expect(submitNetcraftIssue(answer, async () => {}, async () => new Response("", { status: 502 }))).rejects.not.toBeInstanceOf(ProviderSubmissionRejectedError);
 	});
 
+	test("markup in the message is spelled so that Netcraft's firewall lets it through, and the request names the service", async () => {
+		// Case 387671090689743857: every retraction quoting spinpanda.io's hreflang link was refused with a bare nginx 403.
+		const body = "Hello Netcraft Abuse Team,\n\nPlease disregard our earlier report about https://spinpanda17.com/api/users: spinpanda.io names it (<link rel=\"alternate\" hreflang=\"de\" href=\"https://www.spinpanda17.com/de\">).\n\nIt also loads &lt;script src=main.js&gt;.";
+		let sent: { body: { url_misclassifications: Array<{ reason: string }>; additional_info: string }; userAgent: string | null } | undefined;
+		await submitNetcraftIssue({ ...answer, body }, async () => {}, async (_url, init) => {
+			sent = { body: JSON.parse(String(init?.body)), userAgent: new Headers(init?.headers).get("user-agent") };
+			return new Response("{}");
+		});
+		expect(sent!.body.url_misclassifications[0]!.reason).toBe("Please disregard our earlier report about https://spinpanda17.com/api/users: spinpanda.io names it (＜link rel=\"alternate\" hreflang=\"de\" href=\"https://www.spinpanda17.com/de\"＞).");
+		expect(sent!.body.additional_info).toEndWith("It also loads ＜script src=main.js＞.");
+		expect(JSON.stringify(sent!.body)).not.toMatch(/<|>|&lt;|&gt;/);
+		expect(sent!.userAgent).toBe("PhishingSupport/1 (+https://phishing.support)");
+	});
+
+	test("a refusal by Netcraft's firewall is named as such", async () => {
+		const page = "<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body>\r\n<center><h1>403 Forbidden</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>";
+		const refused = submitNetcraftIssue(answer, async () => {}, async () => new Response(page, { status: 403 }));
+		await expect(refused).rejects.toBeInstanceOf(ProviderSubmissionRejectedError);
+		await expect(submitNetcraftIssue(answer, async () => {}, async () => new Response(page, { status: 403 }))).rejects.toThrow("Netcraft refused the issue report: HTTP 403 Netcraft's request firewall refused the text before its API read it");
+		// The API's own 403 keeps its words.
+		await expect(submitNetcraftIssue(answer, async () => {}, async () => new Response('{"error":"Forbidden","details":[{"message":"Not your submission"}]}', { status: 403 }))).rejects.toThrow("Not your submission");
+	});
+
 	test("a submission that named no URL is refused before anything is recorded or posted", async () => {
 		let touched = false;
 		await expect(submitNetcraftIssue({ ...answer, reportedUrls: [] }, async () => { touched = true; }, async () => { touched = true; return new Response("{}"); })).rejects.toThrow("names no URL");
