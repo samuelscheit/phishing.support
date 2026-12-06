@@ -10,7 +10,8 @@ import { normalizeDomain } from "../abuse/security/security";
  * and provider replies. Server-side rules may file them into different folders.
  */
 
-function envBool(name: string, fallback: boolean): boolean {
+/** A boolean environment flag: `1`, `true` or `yes` (any case) is on; unset is `fallback`. */
+export function envBool(name: string, fallback: boolean): boolean {
 	const value = process.env[name]?.trim();
 	return value ? ["1", "true", "yes"].includes(value.toLowerCase()) : fallback;
 }
@@ -26,18 +27,20 @@ export type MailTransport = {
 
 let transport: MailTransport | null | undefined;
 
+/** Whether SMTP is configured (`SMTP_HOST`, `SMTP_USER`, `SMTP_PASS`), read live from the environment. */
+export function smtpConfigured(): boolean {
+	return Boolean(process.env.SMTP_HOST?.trim() && process.env.SMTP_USER?.trim() && process.env.SMTP_PASS);
+}
+
 /** The configured SMTP transport, or undefined when SMTP is not configured. */
 export function smtpTransport(): MailTransport | undefined {
 	if (transport !== undefined) return transport ?? undefined;
-	const host = process.env.SMTP_HOST?.trim();
-	const user = process.env.SMTP_USER?.trim();
-	const pass = process.env.SMTP_PASS;
-	if (!host || !user || !pass) {
+	if (!smtpConfigured()) {
 		transport = null;
 		return undefined;
 	}
 	const port = envPort("SMTP_PORT", 587);
-	transport = nodemailer.createTransport({ host, port, secure: envBool("SMTP_SECURE", port === 465), auth: { user, pass } });
+	transport = nodemailer.createTransport({ host: process.env.SMTP_HOST!.trim(), port, secure: envBool("SMTP_SECURE", port === 465), auth: { user: process.env.SMTP_USER!.trim(), pass: process.env.SMTP_PASS! } });
 	return transport;
 }
 

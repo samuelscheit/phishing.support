@@ -95,6 +95,9 @@ async function buildCanonicalAbuseMail(params: {
 			filename: attachmentFilename(attachment.filename),
 			content: attachment.content,
 			contentType: safeHeader("Attachment MIME type", attachment.mimeType),
+			// Nodemailer shows a message/rfc822 part inline, inside the report's text;
+			// the reported mail is forwarded as an attachment, as abuse desks ask.
+			contentDisposition: "attachment" as const,
 		})),
 		disableFileAccess: true,
 		disableUrlAccess: true,
@@ -113,9 +116,14 @@ async function buildCanonicalAbuseMail(params: {
 	};
 }
 
+function smtpResponseCodeOf(error: unknown): number | undefined {
+	const responseCode = (error as { responseCode?: unknown } | undefined)?.responseCode;
+	return typeof responseCode === "number" ? responseCode : undefined;
+}
+
 function isKnownSmtpRejection(error: unknown): boolean {
-	const candidate = error as { responseCode?: unknown; code?: unknown } | undefined;
-	const responseCode = typeof candidate?.responseCode === "number" ? candidate.responseCode : undefined;
+	const candidate = error as { code?: unknown } | undefined;
+	const responseCode = smtpResponseCodeOf(error);
 	if (responseCode !== undefined) return responseCode >= 400 && responseCode < 600;
 	const code = typeof candidate?.code === "string" ? candidate.code.toUpperCase() : "";
 	return ["EENVELOPE", "EMESSAGE", "EADDRINUSE", "EADDRNOTAVAIL", "EINVALIDRECIPIENT"].includes(code);
@@ -235,7 +243,8 @@ export async function sendAbuseEmailRoute(params: {
 					{ cause: settlementError },
 				);
 			}
-			return { messageId: storedMessageId, status: "failed", error: message, rfcMessageId: mail.messageId };
+			const smtpResponseCode = smtpResponseCodeOf(error);
+			return { messageId: storedMessageId, status: "failed", error: message, rfcMessageId: mail.messageId, ...(smtpResponseCode === undefined ? {} : { smtpResponseCode }) };
 		}
 		return { messageId: storedMessageId, status: "unknown_external_state", error: message, rfcMessageId: mail.messageId };
 	}

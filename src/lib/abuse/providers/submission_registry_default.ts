@@ -1,5 +1,6 @@
 import type { AbuseTargetType } from "../schema";
 import { alibabaCloudProvider } from "./alibaba_cloud";
+import { apwgReportMailProvider } from "./apwg_report_mail";
 import { awsProvider } from "./aws";
 import { cloudflareProvider } from "./cloudflare";
 import { digitalOceanProvider } from "./digitalocean";
@@ -42,6 +43,7 @@ const registry = createProviderSubmissionRegistry([
 	googleCloudProvider,
 	netcraftProvider,
 	netcraftMailProvider,
+	apwgReportMailProvider,
 	discordWebhookProvider,
 	discordDsaProvider,
 	tucowsProvider,

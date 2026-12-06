@@ -14,6 +14,7 @@ describe("organisationOf", () => {
 		expect(organisationOf(mail("registrar-abuse@cloudflare.com", "Cloudflare, Inc."))).toMatchObject({ slug: "cloudflare" });
 		expect(organisationOf(integration("netcraft_mail"))).toMatchObject({ slug: "netcraft", role: "blocklist" });
 		expect(organisationOf(integration("google_safe_browsing"))).toMatchObject({ slug: "google-safe-browsing" });
+		expect(organisationOf(integration("apwg_report_mail"))).toEqual({ slug: "apwg", name: "APWG", role: "blocklist", site: "apwg.org" });
 	});
 
 	test("a mailbox on a subdomain or a sister domain belongs to the registrable domain's company", () => {

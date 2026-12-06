@@ -44,6 +44,8 @@ export type AbuseMailSendResult = {
 	messageId: bigint;
 	status: "sent" | "failed" | "unknown_external_state";
 	error?: string;
+	/** The SMTP reply code of an explicit rejection (`failed`), when the server gave one. */
+	smtpResponseCode?: number;
 	rfcMessageId: string;
 };
 

@@ -76,13 +76,24 @@ const webhookFixture = (providerKey: string) => async () => {
 };
 
 /** A confirmed phishing email, resolved to its Netcraft mail route. */
-const emailFixture = async () => {
+/** The email target's route to `key`; APWG's mailbox is resolved only while it is switched on and SMTP is configured. */
+const emailFixture = (key: string) => async () => {
 	const submissionId = 371157972019056816n;
 	await SubmissionsEntity.create({ id: submissionId, kind: "email", data: { kind: "email" }, dedupeKey: "contract-email" });
 	const report = await reportConfirmedEmailPhishing({ submissionId, analysisText: "A phishing email impersonating a bank.", redactedEml: "From: a@example.com\r\nSubject: x\r\n\r\nbody", reporter: {} });
 	const [target] = await AbuseRepository.listTargets(report.reportId);
-	const resolved = await resolveAbuseTarget(target!);
-	return { route: await AbuseRepository.upsertResolvedRoute(target!.id, resolved.routes[0]!), targetId: target!.id };
+	const switches = { APWG_REPORT_MAIL_ENABLED: "true", SMTP_HOST: "smtp.test.invalid", SMTP_USER: "relay-user", SMTP_PASS: "relay-pass" };
+	const original = Object.fromEntries(Object.keys(switches).map((name) => [name, process.env[name]]));
+	Object.assign(process.env, switches);
+	try {
+		const resolved = await resolveAbuseTarget(target!);
+		return { route: await AbuseRepository.upsertResolvedRoute(target!.id, resolved.routes.find((route) => route.providerRegistryKey === key)!), targetId: target!.id };
+	} finally {
+		for (const [name, value] of Object.entries(original)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	}
 };
 
 type Row = {
@@ -127,7 +138,8 @@ const ROWS: Row[] = [
 	{ key: "cloudflare", route: { mailbox: "abuse@cloudflare.com", providerName: "Cloudflare" }, reasonPrefix: "cloudflare", targetReason: "cloudflare_phishing_report_requires_domain_target", tamper: (p) => ({ ...p, report: { ...p.report, justification: edited(p.report.justification) } }) },
 	{ key: "alibaba_cloud", route: { mailbox: "domainabuse@service.aliyun.com", providerName: "Alibaba Cloud", screenshot: PNG }, reasonPrefix: "alibaba_cloud", targetReason: "alibaba_cloud_requires_a_web_target", refusedTargetType: "email", tamper: (p) => ({ ...p, report: { ...p.report, reportReason: `${p.report.reportReason} edited` } }) },
 	{ key: "netcraft", route: { mailbox: { supplemental: "netcraft" }, providerName: "Netcraft" }, reasonPrefix: "netcraft", targetReason: "netcraft_requires_a_web_target", refusedTargetType: "email", tamper: (p) => ({ ...p, report: { ...p.report, reason: edited(p.report.reason) } }) },
-	{ key: "netcraft_mail", route: emailFixture, reasonPrefix: "netcraft_mail", targetReason: "netcraft_mail_requires_an_email_target", tamper: (p) => ({ ...p, message: { ...p.message, sha256: "0".repeat(64) } }) },
+	{ key: "netcraft_mail", route: emailFixture("netcraft_mail"), reasonPrefix: "netcraft_mail", targetReason: "netcraft_mail_requires_an_email_target", tamper: (p) => ({ ...p, message: { ...p.message, sha256: "0".repeat(64) } }) },
+	{ key: "apwg_report_mail", route: emailFixture("apwg_report_mail"), reasonPrefix: "apwg_report_mail", targetReason: "apwg_report_mail_requires_an_email_target", tamper: (p) => ({ ...p, mail: { ...p.mail, body: `${p.mail.body} edited` } }) },
 	{ key: "discord_webhook", route: webhookFixture("discord_webhook"), reasonPrefix: "discord_webhook", targetReason: "discord_webhook_requires_a_webhook_target", tamper: (p) => ({ ...p, webhook: { ...p.webhook, token: "x".repeat(40) } }) },
 	{ key: "discord_dsa", route: webhookFixture("discord_dsa"), reasonPrefix: "discord_dsa", targetReason: "discord_dsa_requires_a_webhook_target", tamper: (p) => ({ ...p, report: { ...p.report, description: `${p.report.description} edited` } }) },
 ];

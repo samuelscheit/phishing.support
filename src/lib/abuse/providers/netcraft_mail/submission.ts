@@ -8,7 +8,7 @@ import { preparedState } from "../kit/session";
 import { payloadEnvelope, storedReader } from "../kit/stored";
 import { ProviderSubmissionRejectedError, type ProviderSubmissionContext, type ProviderSubmissionPreflight, type ProviderSubmissionSuccess } from "../submission_contracts";
 import { NETCRAFT_MAIL_PROVIDER } from "./definition";
-import { sha256Hex } from "../../../util/hash";
+import { pinnedReportedMessage, reportedMessageArtifact, reportedMessageShape } from "../kit/reported_message";
 import { fetchAs, type FetchLike } from "../../../http/fetch";
 
 const envelope = payloadEnvelope(NETCRAFT_MAIL_PROVIDER, "netcraft_report_mail_v3");
@@ -16,8 +16,7 @@ const envelope = payloadEnvelope(NETCRAFT_MAIL_PROVIDER, "netcraft_report_mail_v
 const payloadSchema = z.object({
 	...envelope.shape,
 	target: z.object({ normalizedTarget: z.string() }),
-	/** The reported message, pinned by hash; the bytes stay in the evidence artifact. */
-	message: z.object({ artifactId: z.string(), sha256: z.string(), bytes: z.number() }),
+	message: reportedMessageShape,
 	report: z.object({ reporterEmail: z.string().refine((email) => normalizeMailbox(email) === email) }),
 });
 
@@ -49,10 +48,8 @@ export const netcraftMailDraft = createDraft({
 	targetTypes: ["email"],
 	targetReason: "netcraft_mail_requires_an_email_target",
 	read: storedReader(payloadSchema),
-	// The stored draft names its message: a different one that arrived later is not swapped in.
 	input: ({ target, evidenceArtifacts }, stored: NetcraftMailSubmissionPayload | undefined) => {
-		const artifact = evidenceArtifacts.find((candidate) => stored ? candidate.id.toString() === stored.message.artifactId : candidate.mimeType === "message/rfc822");
-		const intact = artifact && sha256Hex(artifact.blob) === artifact.sha256 ? artifact : undefined;
+		const intact = reportedMessageArtifact(evidenceArtifacts, stored?.message);
 		return {
 			target: target.normalizedTarget,
 			artifact: intact,
@@ -74,8 +71,7 @@ export const netcraftMailDraft = createDraft({
 
 /** Before the marker: verify the draft and read the message it pins, as Netcraft takes it. */
 export async function prepareNetcraftMailExternalSubmission(_context: ProviderSubmissionContext, { payload, data }: VerifiedOf<typeof netcraftMailDraft>): Promise<ProviderSubmissionPreflight> {
-	const artifact = data.evidenceArtifacts.find((item) => item.id.toString() === payload.message.artifactId)!;
-	return { state: netcraftMailMessage(artifact.blob.toString("utf-8")) };
+	return { state: netcraftMailMessage(pinnedReportedMessage(data.evidenceArtifacts, payload.message).blob.toString("utf-8")) };
 }
 
 export async function submitNetcraftMailSubmission(

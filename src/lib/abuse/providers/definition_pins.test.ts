@@ -21,6 +21,7 @@ const PINS: Record<string, string[]> = {
 	google_cloud: ["2026-12-03.1", "1fd629eb58773abfcd987e9fdbc56f7fa568424e15e7cf2914d87cadd02b74bf"],
 	netcraft: ["2026-10-27.1", "3618822d9297a7da2fb09086671e4d5acdbabc85ca9252e32550097b7f10b6a4"],
 	netcraft_mail: ["2026-10-26.1", "6447fbe9cc2f7877c48380ec1a89bf0d711d1d7abe786e9096c9586452ec10aa"],
+	apwg_report_mail: ["2026-12-06.1", "eb4524492472e5448255dbfd82c2334467e8c816440269491d485e1d93bd2605"],
 	discord_webhook: ["2026-11-14.1", "483391dba93ac6a9308cde188ceb77ce7a8f55e121ad1eaab9de0e13f625e44e"],
 	discord_dsa: ["2026-11-14.1", "f35e9e621d5064786b95b2a78917e008294b005aa71b894c8ddd1b1d2d9451e9"],
 	tucows_bullwark: ["2026-11-22.1", "0a4523c6dfcaec37cde415d7fbdabb0423d2dbdaaf34e084a1b3d2b2230ab6c8"],
