@@ -52,6 +52,12 @@ services:
       MALWAREBAZAAR_AUTH_KEY: ${MALWAREBAZAAR_AUTH_KEY:-}
       URLHAUS_AUTH_KEY: ${URLHAUS_AUTH_KEY:-}
       TRIAGE_API_KEY: ${TRIAGE_API_KEY:-}
+      # Sharing feeds (docs/design/sharing-feeds.md): Spamhaus Threat Intel
+      # Community submissions, forwarding confirmed phishing mails to APWG's
+      # reportphishing@apwg.org intake, and the public MISP/CSV pull feed.
+      SPAMHAUS_SUBMISSION_API_KEY: ${SPAMHAUS_SUBMISSION_API_KEY:-}
+      APWG_REPORT_MAIL_ENABLED: ${APWG_REPORT_MAIL_ENABLED:-}
+      PUBLIC_FEEDS_ENABLED: ${PUBLIC_FEEDS_ENABLED:-}
       EXFILTRATION_PUBLIC_UPLOAD_PROVIDERS: ${EXFILTRATION_PUBLIC_UPLOAD_PROVIDERS:-}
       EXFILTRATION_SAMPLE_STORE_DIR: ${EXFILTRATION_SAMPLE_STORE_DIR:-}
       SAMPLE_RETENTION_DAYS: ${SAMPLE_RETENTION_DAYS:-}
