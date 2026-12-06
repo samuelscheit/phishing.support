@@ -43,6 +43,7 @@ export const campaigns = sqliteTable(
 		/** The impersonated brand's own account pages a visitor needs, validated to lie on the brand's domain; made for the brand it names. */
 		visitorGuidance: text("visitor_guidance", { mode: "json" }).$type<VisitorGuidance>(),
 		createdAt: sqliteTimestamp("created_at").notNull().default(sql`(unixepoch() * 1000)`),
+		/** When its membership, its merge or its title and summary last changed: the sitemap's lastmod, the MISP feed event's timestamp. */
 		updatedAt: sqliteTimestamp("updated_at").notNull().default(sql`(unixepoch() * 1000)`),
 	},
 	(table) => [index("campaigns_merged_into_idx").on(table.mergedInto)],

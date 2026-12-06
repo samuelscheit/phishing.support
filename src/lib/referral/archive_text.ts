@@ -5,6 +5,7 @@ import sanitizeFilename from "sanitize-filename";
 
 import type { Dossier, DossierIndicator, DossierMail, DossierSite } from "./dossier";
 import { defangCommand } from "../malware/defang";
+import { csv } from "../util/csv";
 import { plural, record, text } from "../util/values";
 import { utc } from "./format";
 import { accessStepsText } from "../website/visit/access_steps_text";
@@ -149,15 +150,6 @@ export function siteAnalysisText(site: DossierSite): string {
 	lines.push("", "Takedown reports", ...(site.reports.length ? site.reports.map((report) => `  ${reportLine(report)}`) : ["  None yet."]));
 	if (site.correspondence.length) lines.push(`  The ${plural(site.correspondence.length, "mail", "mails")} with the providers are in correspondence/ (index.txt lists them).`);
 	return `${lines.join("\n")}\n`;
-}
-
-function csvCell(value: unknown): string {
-	const cell = value === undefined || value === null ? "" : String(value);
-	return /[",\n\r]/.test(cell) ? `"${cell.replaceAll("\"", "\"\"")}"` : cell;
-}
-
-function csv(rows: unknown[][]): string {
-	return `${rows.map((row) => row.map(csvCell).join(",")).join("\r\n")}\r\n`;
 }
 
 export function sitesCsv(sites: readonly DossierSite[]): string {

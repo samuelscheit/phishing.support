@@ -9,7 +9,7 @@ import { campaignBrand, sameBrand, type GuidancePurpose, type VisitorGuidance } 
 import { campaignVisitorKinds, type VisitorKind } from "./kinds";
 import { factsFromDossier } from "./link";
 import { comparePages, memberKey, screenshotPage } from "./members";
-import { CampaignRepository } from "./repository";
+import { CampaignRepository, type CampaignMemberView } from "./repository";
 import { operatorServerRoles } from "./schema";
 import { fallbackDescription } from "./summary";
 import type { ProviderRole } from "../provider_stats/role";
@@ -249,10 +249,33 @@ function visitorOf(dossier: Dossier, stored: VisitorGuidance | null): PublicCamp
 }
 
 export async function getPublicCampaign(campaignId: bigint, dependencies: PublicCampaignDependencies = {}): Promise<PublicCampaign | undefined> {
+	return (await loadPublicCampaign(campaignId, dependencies))?.view;
+}
+
+/** The public view of a campaign with the stored campaign and dossier it was made from, for what serializes it further (the MISP feed). */
+export type PublicCampaignSource = {
+	dossier: Dossier;
+	view: PublicCampaign;
+	/**
+	 * The latest change to what the view shows of the campaign's sites and
+	 * indicators: the campaign's own `updatedAt` (membership, merge, title),
+	 * a member joining, a member's indicators recorded, an evidence file archived.
+	 */
+	changedAt: Date;
+};
+
+export async function loadPublicCampaign(campaignId: bigint, dependencies: PublicCampaignDependencies = {}): Promise<PublicCampaignSource | undefined> {
 	const campaign = await CampaignRepository.getCampaign(campaignId);
 	if (!campaign) return undefined;
-	const dossier = await buildDossier(campaignId, dependencies);
+	const listMembers = dependencies.listMembers ?? ((id: bigint) => CampaignRepository.listMembers(id));
+	let members: CampaignMemberView[] = [];
+	const dossier = await buildDossier(campaignId, { ...dependencies, listMembers: async (id) => (members = await listMembers(id)) });
 	if (!dossier.sites.length) return undefined;
+	const changedAt = new Date(Math.max(
+		campaign.updatedAt.getTime(),
+		...members.flatMap((member) => [member.joinedAt.getTime(), ...member.indicators.map((indicator) => indicator.createdAt.getTime())]),
+		...dossier.sites.flatMap((site) => site.evidence.flatMap((file) => (file.archivedAt ? [Date.parse(file.archivedAt)] : []))),
+	));
 	const siteFacts = new Map((await CampaignRepository.listSiteFacts(dossier.sites.map((site) => ({ submissionId: BigInt(site.submissionId), reportId: BigInt(site.reportId) })))).map((facts) => [memberKey(facts), facts]));
 
 	const loadSiteReports = dependencies.loadSiteReports ?? ((reportId: bigint) => getReportsByIds([reportId]));
@@ -334,7 +357,7 @@ export async function getPublicCampaign(campaignId: bigint, dependencies: Public
 		? { title: campaign.title, summary: campaign.summary }
 		: fallbackDescription(factsFromDossier(dossier, [...siteFacts.values()].map((facts) => facts.language)));
 
-	return withoutBackendSecrets({
+	const view = withoutBackendSecrets({
 		campaignId: dossier.campaignId,
 		...description,
 		firstSeenAt: dossier.firstSeenAt,
@@ -374,4 +397,5 @@ export async function getPublicCampaign(campaignId: bigint, dependencies: Public
 			abuseContacts: [...new Set(dossier.sites.flatMap((site) => site.reports.map((report) => report.contact).filter((contact): contact is string => Boolean(contact))))].sort(),
 		},
 	});
+	return { dossier, view, changedAt };
 }

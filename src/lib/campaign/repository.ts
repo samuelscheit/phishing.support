@@ -249,6 +249,12 @@ export const CampaignRepository = {
 		return reportSites(db, [member.reportId]).get(member.reportId)?.site;
 	},
 
+	/** Every campaign ever made, merged ones included, oldest first. */
+	async listAllCampaigns(): Promise<Campaign[]> {
+		const db = await getDb();
+		return db.select().from(campaigns).orderBy(asc(campaigns.id)).all();
+	},
+
 	async getCampaign(campaignId: bigint): Promise<Campaign | undefined> {
 		const db = await getDb();
 		return db.select().from(campaigns).where(eq(campaigns.id, campaignId)).get();
@@ -433,7 +439,7 @@ export const CampaignRepository = {
 	async saveDescription(campaignId: bigint, description: { title: string; summary: string; siteCount: number }) {
 		const db = await getDb();
 		await db.update(campaigns)
-			.set({ title: description.title, summary: description.summary, summarySiteCount: description.siteCount })
+			.set({ title: description.title, summary: description.summary, summarySiteCount: description.siteCount, updatedAt: new Date() })
 			.where(eq(campaigns.id, campaignId));
 	},
 
