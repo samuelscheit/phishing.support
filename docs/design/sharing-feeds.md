@@ -203,7 +203,7 @@ This is all existing executor behaviour: pre-marker failures retry, post-marker 
 |---|---|---|
 | `SPAMHAUS_SUBMISSION_API_KEY` | Spamhaus | provider unavailable |
 | `ECX_API_KEY`, `ECX_API_BASE` (production or sandbox; no default, fails clearly when unset) | eCX | unavailable |
-| `APWG_REPORT_MAILBOX_ENABLED` | APWG mail | off |
+| `APWG_REPORT_MAIL_ENABLED` | APWG mail | off |
 | `CERT_BUND_SHARING_ENABLED` | CERT-Bund drafting job | button only |
 | `PUBLIC_FEEDS_ENABLED` | pull feed routes | 404 |
 

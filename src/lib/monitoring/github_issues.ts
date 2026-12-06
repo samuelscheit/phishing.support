@@ -1,5 +1,6 @@
 import { hostname } from "node:os";
 
+import { envBool } from "../util/env";
 import { normalizeErrorText, type ProductionErrorSource } from "./fingerprint";
 
 export type GitHubErrorReportingConfig = {
@@ -53,8 +54,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 
 /** Read GitHub error-reporting configuration from env; returns undefined when unset or disabled. */
 export function gitHubErrorReportingConfigFromEnv(env: NodeJS.ProcessEnv = process.env): GitHubErrorReportingConfig | undefined {
-	if (env.GITHUB_ERROR_REPORTING_ENABLED === "false" || env.GITHUB_ERROR_REPORTING_ENABLED === "0") return undefined;
-	if ((env.NODE_ENV === "test" || env.BUN_ENV === "test") && env.GITHUB_ERROR_REPORTING_ENABLED !== "true") return undefined;
+	// On by default, off by default under test.
+	if (!envBool("GITHUB_ERROR_REPORTING_ENABLED", env.NODE_ENV !== "test" && env.BUN_ENV !== "test", env)) return undefined;
 	const token = env.GITHUB_ERROR_REPORTING_TOKEN?.trim();
 	const repo = env.GITHUB_ERROR_REPORTING_REPO?.trim();
 	if (!token || !repo || !REPO_PATTERN.test(repo)) return undefined;

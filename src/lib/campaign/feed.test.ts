@@ -33,8 +33,8 @@ const event = (file: string, headers?: Record<string, string>) => eventRoute(req
 
 describe("PUBLIC_FEEDS_ENABLED", () => {
 	test("off while unset, empty, 0 or false, in any case and spacing; on for any other value", () => {
-		for (const value of [undefined, "", "  ", "0", "false", "FALSE", " False "]) expect(publicFeedsEnabled({ PUBLIC_FEEDS_ENABLED: value })).toBe(false);
-		for (const value of ["1", "true", "yes", "on"]) expect(publicFeedsEnabled({ PUBLIC_FEEDS_ENABLED: value })).toBe(true);
+		for (const value of [undefined, "", "  ", "0", "false", "FALSE", " False ", "no", "off", "enabled"]) expect(publicFeedsEnabled({ PUBLIC_FEEDS_ENABLED: value })).toBe(false);
+		for (const value of ["1", "true", "yes", " TRUE ", "Yes"]) expect(publicFeedsEnabled({ PUBLIC_FEEDS_ENABLED: value })).toBe(true);
 	});
 
 	test("every route answers 404 while it is off, though campaigns exist", async () => {

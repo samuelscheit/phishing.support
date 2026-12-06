@@ -1,5 +1,6 @@
 import { cachedDocument, conditionalResponse, type CachedDocument } from "../http/conditional_response";
 import { csv } from "../util/csv";
+import { envBool } from "../util/env";
 import { sha256Hex } from "../util/hash";
 import { campaignMispEvent, mergedMispEvent, mispManifestEntry, type MispEvent, type MispManifestEntry } from "./misp";
 import { loadPublicCampaign, type PublicCampaignDependencies, type PublicCampaignSource } from "./public_view";
@@ -99,10 +100,9 @@ export async function buildPublicFeed(dependencies: PublicCampaignDependencies =
 	};
 }
 
-/** `PUBLIC_FEEDS_ENABLED`: the feed routes answer 404 while it is unset, empty, `0` or `false`. */
+/** `PUBLIC_FEEDS_ENABLED` (`envBool`): the feed routes answer 404 unless it is on. */
 export function publicFeedsEnabled(environment: Readonly<Record<string, string | undefined>> = process.env): boolean {
-	const value = environment.PUBLIC_FEEDS_ENABLED?.trim().toLowerCase();
-	return Boolean(value) && value !== "0" && value !== "false";
+	return envBool("PUBLIC_FEEDS_ENABLED", false, environment);
 }
 
 /** A rendered feed is reused this long: consumers poll hourly, and one render reads every campaign. */

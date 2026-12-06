@@ -1,7 +1,8 @@
 import { z } from "zod";
 
 import { serviceIdentity } from "../../../network/service_identity";
-import { envBool, smtpConfigured } from "../../../mail/config";
+import { smtpConfigured } from "../../../mail/config";
+import { envBool } from "../../../util/env";
 import { abuseEmailCaseUrl } from "../../mail/draft";
 import { sendAbuseEmailRoute } from "../../mail/send";
 import { isSafeEmailDeliveryFailure, type AbuseMailAttachment, type AbuseMailTransport } from "../../mail/types";
@@ -133,8 +134,8 @@ export async function submitApwgReportMail(
 	}
 	if (result.status === "failed") {
 		const reason = `SMTP refused the APWG report mail: ${result.error ?? "no reason given"}`;
-		// A permanent refusal (5xx) would be refused again; a temporary one, or no relay, never left.
-		throw (result.smtpResponseCode ?? 0) >= 500 ? new ProviderSubmissionRejectedError(reason) : new ProviderSubmissionNotSentError(reason);
+		// A permanent refusal would be refused again; a temporary one, or no relay, never left.
+		throw result.rejection === "permanent" ? new ProviderSubmissionRejectedError(reason) : new ProviderSubmissionNotSentError(reason);
 	}
 	throw new Error(`The APWG report mail may have reached the relay: ${result.error ?? "its answer was lost"}`);
 }

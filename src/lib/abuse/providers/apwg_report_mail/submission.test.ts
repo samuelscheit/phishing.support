@@ -256,6 +256,29 @@ describe("APWG report mail provider", () => {
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "provider_rejected" });
 	});
 
+	test("nodemailer's refusal of the mail itself, without an SMTP code, settles the route as rejected at once", async () => {
+		for (const code of ["EENVELOPE", "EMESSAGE", "EINVALIDRECIPIENT"]) {
+			const { route } = await apwgRoute();
+			const { sent, transport } = relay(async () => { throw Object.assign(new Error(`refused: ${code}`), { code }); });
+			const provider = providerSendingThrough(transport);
+			await expect(executeProviderSubmission({ routeId: route.id, provider })).resolves.toMatchObject({ outcome: "provider_rejected" });
+			await expect(executeProviderSubmission({ routeId: route.id, provider })).resolves.toEqual({ outcome: "not_eligible" });
+			expect(sent).toHaveLength(1);
+		}
+	});
+
+	test("a local socket failure before anything left is retried and mailed once", async () => {
+		const { route } = await apwgRoute();
+		const { sent, transport } = relay(async (call) => {
+			if (call === 1) throw Object.assign(new Error("bind failed"), { code: "EADDRNOTAVAIL" });
+			return { messageId: "relay-accepted" };
+		});
+		const provider = providerSendingThrough(transport);
+		await expect(executeProviderSubmission({ routeId: route.id, provider })).rejects.toBeInstanceOf(ProviderSubmissionNotSentError);
+		await expect(executeProviderSubmission({ routeId: route.id, provider })).resolves.toMatchObject({ outcome: "submitted" });
+		expect(sent).toHaveLength(2);
+	});
+
 	test("a send whose answer was lost after the marker is never repeated", async () => {
 		const { report, route } = await apwgRoute();
 		const { sent, transport } = relay(async () => { throw new Error("Connection closed unexpectedly"); });

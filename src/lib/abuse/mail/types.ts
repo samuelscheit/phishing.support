@@ -40,12 +40,14 @@ export type AbuseMailTransport = {
 	sendMail(params: { raw: Buffer; envelope: { from: string; to: string[] }; dsn: DeliveryStatusRequest }): Promise<{ messageId?: string }>;
 };
 
+export type SmtpRejection = "temporary" | "permanent";
+
 export type AbuseMailSendResult = {
 	messageId: bigint;
 	status: "sent" | "failed" | "unknown_external_state";
 	error?: string;
-	/** The SMTP reply code of an explicit rejection (`failed`), when the server gave one. */
-	smtpResponseCode?: number;
+	/** Of a `failed` send: whether the same mail would be refused again (`smtpRejection`). */
+	rejection?: SmtpRejection;
 	rfcMessageId: string;
 };
 

@@ -3,18 +3,13 @@ import nodemailer from "nodemailer";
 import { normalizeMailbox } from "../abuse/mail/shared";
 import type { DeliveryStatusRequest } from "../abuse/mail/types";
 import { normalizeDomain } from "../abuse/security/security";
+import { envBool } from "../util/env";
 
 /**
  * The service owns one mail account: SMTP_FROM sends every report and reporter
  * notification, and the IMAP_MAILBOXES folders receive forwarded phishing mail
  * and provider replies. Server-side rules may file them into different folders.
  */
-
-/** A boolean environment flag: `1`, `true` or `yes` (any case) is on; unset is `fallback`. */
-export function envBool(name: string, fallback: boolean): boolean {
-	const value = process.env[name]?.trim();
-	return value ? ["1", "true", "yes"].includes(value.toLowerCase()) : fallback;
-}
 
 function envPort(name: string, fallback: number): number {
 	const value = Number.parseInt(process.env[name] ?? "", 10);
@@ -25,23 +20,32 @@ export type MailTransport = {
 	sendMail(options: { raw: Buffer; envelope: { from: string; to: string[] }; dsn: DeliveryStatusRequest } | { from: string; to: string; subject: string; text: string; envelope: { from: string; to: string[] } }): Promise<{ messageId?: string }>;
 };
 
-let transport: MailTransport | null | undefined;
+type SmtpSettings = { host: string; port: number; secure: boolean; auth: { user: string; pass: string } };
 
-/** Whether SMTP is configured (`SMTP_HOST`, `SMTP_USER`, `SMTP_PASS`), read live from the environment. */
-export function smtpConfigured(): boolean {
-	return Boolean(process.env.SMTP_HOST?.trim() && process.env.SMTP_USER?.trim() && process.env.SMTP_PASS);
+/** The relay settings as the environment states them now, or undefined while `SMTP_HOST`, `SMTP_USER` or `SMTP_PASS` is missing. */
+function smtpSettings(): SmtpSettings | undefined {
+	const host = process.env.SMTP_HOST?.trim();
+	const user = process.env.SMTP_USER?.trim();
+	const pass = process.env.SMTP_PASS;
+	if (!host || !user || !pass) return undefined;
+	const port = envPort("SMTP_PORT", 587);
+	return { host, port, secure: envBool("SMTP_SECURE", port === 465), auth: { user, pass } };
 }
 
-/** The configured SMTP transport, or undefined when SMTP is not configured. */
+/** Whether SMTP is configured: exactly when `smtpTransport` returns one. */
+export function smtpConfigured(): boolean {
+	return smtpSettings() !== undefined;
+}
+
+let cached: { key: string; transport: MailTransport } | undefined;
+
+/** The SMTP transport for the current settings, or undefined when SMTP is not configured; reused while the settings stay the same. */
 export function smtpTransport(): MailTransport | undefined {
-	if (transport !== undefined) return transport ?? undefined;
-	if (!smtpConfigured()) {
-		transport = null;
-		return undefined;
-	}
-	const port = envPort("SMTP_PORT", 587);
-	transport = nodemailer.createTransport({ host: process.env.SMTP_HOST!.trim(), port, secure: envBool("SMTP_SECURE", port === 465), auth: { user: process.env.SMTP_USER!.trim(), pass: process.env.SMTP_PASS! } });
-	return transport;
+	const settings = smtpSettings();
+	if (!settings) return undefined;
+	const key = JSON.stringify(settings);
+	if (cached?.key !== key) cached = { key, transport: nodemailer.createTransport(settings) };
+	return cached.transport;
 }
 
 /** The relay every report leaves through (`SMTP_HOST`), or undefined when SMTP is not configured. */

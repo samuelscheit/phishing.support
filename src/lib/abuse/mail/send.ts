@@ -12,6 +12,7 @@ import {
 	type AbuseMailTransport,
 	type CanonicalAbuseMail,
 	type DeliveryStatusRequest,
+	type SmtpRejection,
 	SafeEmailDeliveryFailure,
 } from "./types";
 import { errorText } from "../../util/error_text";
@@ -116,17 +117,28 @@ async function buildCanonicalAbuseMail(params: {
 	};
 }
 
-function smtpResponseCodeOf(error: unknown): number | undefined {
-	const responseCode = (error as { responseCode?: unknown } | undefined)?.responseCode;
-	return typeof responseCode === "number" ? responseCode : undefined;
-}
+/**
+ * Nodemailer's refusals of the mail itself before anything left (no
+ * recipients, a malformed message or address): the same mail fails again.
+ */
+const PERMANENT_LOCAL_CODES = ["EENVELOPE", "EMESSAGE", "EINVALIDRECIPIENT"];
+/** Our own socket could not be set up: nothing left, a later attempt may work. */
+const TEMPORARY_LOCAL_CODES = ["EADDRINUSE", "EADDRNOTAVAIL"];
 
-function isKnownSmtpRejection(error: unknown): boolean {
-	const candidate = error as { code?: unknown } | undefined;
-	const responseCode = smtpResponseCodeOf(error);
-	if (responseCode !== undefined) return responseCode >= 400 && responseCode < 600;
+/**
+ * An explicit SMTP rejection, and whether the same mail would be refused
+ * again: a 5xx reply or a refusal of the mail by nodemailer is permanent, a
+ * 4xx reply or a local socket failure temporary. Anything else is no known
+ * rejection: the mail may have been taken.
+ */
+export function smtpRejection(error: unknown): SmtpRejection | undefined {
+	const candidate = error as { responseCode?: unknown; code?: unknown } | undefined;
+	if (typeof candidate?.responseCode === "number") {
+		const responseCode = candidate.responseCode;
+		return responseCode >= 500 && responseCode < 600 ? "permanent" : responseCode >= 400 && responseCode < 500 ? "temporary" : undefined;
+	}
 	const code = typeof candidate?.code === "string" ? candidate.code.toUpperCase() : "";
-	return ["EENVELOPE", "EMESSAGE", "EADDRINUSE", "EADDRNOTAVAIL", "EINVALIDRECIPIENT"].includes(code);
+	return PERMANENT_LOCAL_CODES.includes(code) ? "permanent" : TEMPORARY_LOCAL_CODES.includes(code) ? "temporary" : undefined;
 }
 
 /**
@@ -223,7 +235,7 @@ export async function sendAbuseEmailRoute(params: {
 				{ cause: error },
 			);
 		}
-		return { messageId: storedMessageId, status: "failed", error: "SMTP transport is not configured.", rfcMessageId: mail.messageId };
+		return { messageId: storedMessageId, status: "failed", error: "SMTP transport is not configured.", rfcMessageId: mail.messageId, rejection: "temporary" };
 	}
 
 	let result: { messageId?: string };
@@ -231,7 +243,8 @@ export async function sendAbuseEmailRoute(params: {
 		result = await transport.sendMail({ raw: mail.rawMime, envelope: { from: smtpReturnPath(), to: mail.to }, dsn: FAILURE_NOTICE_HEADERS_ONLY });
 	} catch (error) {
 		const message = errorText(error);
-		if (isKnownSmtpRejection(error)) {
+		const rejection = smtpRejection(error);
+		if (rejection) {
 			try {
 				await AbuseRepository.settleOutboundMail({ messageId: storedMessageId, status: "failed", error: message });
 			} catch (settlementError) {
@@ -243,8 +256,7 @@ export async function sendAbuseEmailRoute(params: {
 					{ cause: settlementError },
 				);
 			}
-			const smtpResponseCode = smtpResponseCodeOf(error);
-			return { messageId: storedMessageId, status: "failed", error: message, rfcMessageId: mail.messageId, ...(smtpResponseCode === undefined ? {} : { smtpResponseCode }) };
+			return { messageId: storedMessageId, status: "failed", error: message, rfcMessageId: mail.messageId, rejection };
 		}
 		return { messageId: storedMessageId, status: "unknown_external_state", error: message, rfcMessageId: mail.messageId };
 	}
