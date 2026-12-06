@@ -82,6 +82,18 @@ export class ProviderSubmissionRejectedError extends Error {
 }
 
 /**
+ * A form that takes one message per submission refused another: the
+ * submission already has its message (Netcraft: "Only one issue report per
+ * submission is permitted."). Nothing was filed, and no retry ever will be.
+ */
+export class ProviderNoticeChannelUsedError extends ProviderSubmissionRejectedError {
+	constructor(message: string) {
+		super(message);
+		this.name = "ProviderNoticeChannelUsedError";
+	}
+}
+
+/**
  * The provider refused the report for now and said so, explicitly, without
  * filing it: a request or submission limit. The same run files it once the
  * limit lifts (`retryAfterMs`, the provider's Retry-After when it names one);
@@ -253,6 +265,13 @@ export type DecisionAnswerChannel =
 		readonly requirements?: string;
 		/** The form refuses a message without a file: a text-only message cannot go through it. */
 		readonly requiresAttachment?: boolean;
+		/**
+		 * The form takes one message per submission, ever (Netcraft's issue
+		 * report): routes that share a submission are told in one message
+		 * about all their URLs, and a second is refused
+		 * (`ProviderNoticeChannelUsedError`).
+		 */
+		readonly onePerSubmission?: boolean;
 		/**
 		 * Submit the answer through the provider's form. `markSending` records
 		 * the answer durably and must be awaited right before the one request

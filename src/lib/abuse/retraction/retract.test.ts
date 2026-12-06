@@ -24,7 +24,7 @@ import { recordingSend } from "../host_move/report.fixtures";
 import { abuseCaseTag } from "../mail/correlation";
 import type { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
-import type { DecisionAnswer } from "../providers/submission_contracts";
+import { ProviderNoticeChannelUsedError, type DecisionAnswer } from "../providers/submission_contracts";
 import { AbuseRepository } from "../repository";
 import { validateAbuseReportRequest } from "../contracts";
 import { abuseLocks, abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReportCases, abuseReports, jobs, type AbuseRouteStatus, type Job, type JobType } from "../schema";
@@ -83,8 +83,8 @@ async function seedCase() {
 	return { site, payloadHost, queued, drafted, busy };
 }
 
-/** Netcraft's issue report, recorded instead of posted; every other provider as registered. */
-function providers() {
+/** Netcraft's issue report, one per submission, recorded instead of posted (or refused with `refuse`); every other provider as registered. */
+function providers(refuse?: () => Error) {
 	const issues: DecisionAnswer[] = [];
 	const providerFor = ((key: string) => {
 		const provider = getProviderSubmissionProvider(key);
@@ -94,14 +94,26 @@ function providers() {
 			noticeChannel: {
 				kind: "form" as const,
 				name: "Netcraft's issue report",
+				onePerSubmission: true,
 				submit: async (answer: DecisionAnswer, markSending: () => Promise<void>) => {
 					await markSending();
+					if (refuse) throw refuse();
 					issues.push(answer);
 				},
 			},
 		};
 	}) as typeof getProviderSubmissionProvider;
 	return { issues, providerFor };
+}
+
+/** The Netcraft route of a report. */
+async function netcraftRoute(reportId: bigint): Promise<bigint> {
+	return (await getDb()).select().from(abuseProviderRoutes).where(and(eq(abuseProviderRoutes.reportId, reportId), eq(abuseProviderRoutes.providerRegistryKey, "netcraft"))).get()!.id;
+}
+
+/** Make a route's runs hold another submission's receipt, as a route Netcraft answered as a duplicate of it does. */
+async function shareSubmission(routeId: bigint, confirmationId: string): Promise<void> {
+	(await getDb()).update(abuseProviderRuns).set({ confirmationId }).where(eq(abuseProviderRuns.routeId, routeId)).run();
 }
 
 const byProvider = (outcome: RetractionOutcome) => Object.fromEntries(outcome.routes.map((route) => [`${route.reportId === outcome.reports[0] ? "site" : "payload"}:${route.provider}`, route.action]));
@@ -647,6 +659,67 @@ describe("retracting some sites of a case whose other findings stand", () => {
 		const netcraft = dry.routes.find((route) => route.provider === "Netcraft")!;
 		expect(netcraft.text).toContain("hostsync.pro was reported as part of trylevo.app, which belongs to the legitimate brand.");
 		expect(netcraft.text).not.toContain("track.example.net");
+	});
+});
+
+describe("a Netcraft submission several routes share", () => {
+	// Netcraft takes one issue report per submission; reports it answered as duplicates share the earlier one's
+	// (SpinPanda: 8 of 14 retractions refused with "Only one issue report per submission is permitted.").
+	const SITE_RECEIPT = "B7nnhdCJv4yA4vbQKULKY9Uyns6TakMs";
+
+	test("its routes are told in one issue report about all their URLs; the others are covered by it, once", async () => {
+		const { site, payloadHost } = await seedCase();
+		const [siteRoute, payloadRoute] = [await netcraftRoute(site.reportId), await netcraftRoute(payloadHost.reportId)];
+		await shareSubmission(payloadRoute, SITE_RECEIPT);
+		const { issues, providerFor } = providers();
+		const deps = { send: recordingSend().send, providerFor, now: () => AT };
+
+		const dry = await retractSubmission({ submissionId: CASE, reason: REASON, dryRun: true }, deps);
+		expect(dry.routes.filter((route) => route.provider === "Netcraft").map(({ routeId, action, coveredBy }) => ({ routeId, action, coveredBy }))).toEqual([
+			{ routeId: siteRoute.toString(), action: "would_send", coveredBy: undefined },
+			{ routeId: payloadRoute.toString(), action: "covered", coveredBy: siteRoute.toString() },
+		]);
+
+		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON }, deps);
+		expect(issues.map((issue) => ({ receipt: issue.confirmationId, urls: issue.reportedUrls }))).toEqual([
+			{ receipt: SITE_RECEIPT, urls: ["https://trylevo.app/", "https://hostsync.pro/hgp03m/LNcf8Kpm6qWr"] },
+		]);
+		const told = outcome.routes.find((route) => route.routeId === siteRoute.toString())!;
+		expect(told).toMatchObject({ action: "retraction_sent", messageId: expect.any(String) });
+		expect(outcome.routes.find((route) => route.routeId === payloadRoute.toString())).toMatchObject({ action: "covered", coveredBy: siteRoute.toString(), messageId: told.messageId });
+		const covered = (await eventsOfType(RETRACTION_SENT_EVENT)).filter((event) => event.routeId === payloadRoute);
+		expect(covered.map((event) => event.data)).toEqual([{ to: "Netcraft", coveredBy: { routeId: siteRoute.toString(), messageId: told.messageId } }]);
+
+		const again = await retractSubmission({ submissionId: CASE, reason: REASON }, deps);
+		expect(issues).toHaveLength(1);
+		expect(again.routes.find((route) => route.routeId === payloadRoute.toString())).toMatchObject({ action: "already_retracted", coveredBy: siteRoute.toString() });
+		expect((await eventsOfType(RETRACTION_SENT_EVENT)).filter((event) => event.routeId === payloadRoute)).toHaveLength(1);
+	});
+
+	test("a route whose submission an earlier run already told, through another case's route, is covered: nothing is sent, its failure is settled", async () => {
+		const { site, payloadHost } = await seedCase();
+		const [siteRoute, payloadRoute] = [await netcraftRoute(site.reportId), await netcraftRoute(payloadHost.reportId)];
+		const { issues, providerFor } = providers();
+		const deps = { send: recordingSend().send, providerFor, now: () => AT };
+		// The payload host's report is withdrawn first, and Netcraft is told about its submission.
+		await retractSubmission({ submissionId: CASE, reason: REASON, sites: ["hostsync.pro"] }, deps);
+		expect(issues.map((issue) => issue.confirmationId)).toEqual(["bBcsuHcDjgHGckx13NQPQQkvWGAyfzB6"]);
+		// The site's route turns out to share that submission; its own earlier attempt was refused.
+		await shareSubmission(siteRoute, "bBcsuHcDjgHGckx13NQPQQkvWGAyfzB6");
+
+		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON }, deps);
+		expect(issues).toHaveLength(1);
+		expect(outcome.routes.find((route) => route.routeId === siteRoute.toString())).toMatchObject({ action: "covered", coveredBy: payloadRoute.toString() });
+	});
+
+	test("Netcraft's answer that the submission has its issue report, when none is ours, is a step for the operator, never a failure retried forever", async () => {
+		const { site } = await seedCase();
+		const siteRoute = await netcraftRoute(site.reportId);
+		const used = () => new ProviderNoticeChannelUsedError("Netcraft refused the issue report: HTTP 400 {\"details\":[{\"message\":\"Invalid issue report. Only one issue report per submission is permitted.\"}]}");
+		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON }, { send: recordingSend().send, providerFor: providers(used).providerFor, now: () => AT });
+		expect(outcome.routes.find((route) => route.routeId === siteRoute.toString())).toMatchObject({ action: "manual_step" });
+		expect((await eventsOfType(RETRACTION_FAILED_EVENT)).filter((event) => event.routeId === siteRoute)).toEqual([]);
+		expect((await eventsOfType(RETRACTION_MANUAL_EVENT)).filter((event) => event.routeId === siteRoute)).toHaveLength(1);
 	});
 });
 

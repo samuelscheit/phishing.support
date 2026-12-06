@@ -14,8 +14,9 @@ import { planRouteNotice, sendRouteNotice, type RouteNotice } from "../followup/
 import { abuseCaseTag } from "../mail/correlation";
 import { abuseEmailCaseUrl, routeGreeting } from "../mail/draft";
 import type { sendAbuseEmailRoute } from "../mail/send";
-import { listHeldJobs, listOpenReportsInGroups, targetSiteGroup, withdrawRetractedCases } from "../persistence/retraction";
+import { listHeldJobs, listOpenReportsInGroups, submissionRetraction, targetSiteGroup, withdrawRetractedCases } from "../persistence/retraction";
 import { getProviderSubmissionProvider } from "../providers";
+import { ProviderNoticeChannelUsedError } from "../providers/submission_contracts";
 import { AbuseRepository } from "../repository";
 import type { AbuseEvent, AbuseMailMessage, AbuseProviderRoute, AbuseProviderRun, AbuseReport, AbuseRunStatus, AbuseTarget, JobType } from "../schema";
 import { JOB_POLICY, PASSIVE_JOB_TYPES } from "../worker/jobs";
@@ -42,6 +43,9 @@ const RETRACTION_CLAIM = { leaseMs: 2 * 60_000, heartbeatMs: 30_000 };
  *   looked up: what it reached is not known yet. Run the retraction again once it settled.
  * - `retraction_sent` / `would_send`: the provider was told (would be told) through the route's own channel.
  * - `already_retracted`: an earlier run told it, or its message may be in flight.
+ * - `covered`: its provider was told by the message about the same submission sent through another route of it
+ *   (`coveredBy`, `messageId`), which named its URLs too: a form that takes one message per submission (Netcraft's
+ *   issue report; routes it answered as duplicates share one). Recorded as sent; in a dry run, it would be.
  * - `manual_step`: no channel takes the message; the operator withdraws it by hand (an open step on the approvals page).
  * - `failed`: telling it failed; recorded, and tried again by the next run.
  */
@@ -50,7 +54,11 @@ export type RouteRetraction = {
 	reportId: string;
 	provider: string;
 	target: string;
-	action: "canceled" | "in_flight" | "retraction_sent" | "would_send" | "already_retracted" | "manual_step" | "failed";
+	action: "canceled" | "in_flight" | "retraction_sent" | "would_send" | "already_retracted" | "covered" | "manual_step" | "failed";
+	/** With `covered` (and a later run's `already_retracted` of such a route): the route whose message told the provider. */
+	coveredBy?: string;
+	/** The message that told the provider. */
+	messageId?: string;
 	to?: string;
 	subject?: string;
 	error?: string;
@@ -174,6 +182,57 @@ function planRoute(context: RouteContext, heldRoutes: ReadonlySet<bigint>): Rout
 	if (latest?.executionStatus === "unknown_external_state" && !latest.confirmationId && context.queuedJobTypes.includes("find_provider_receipt")) return "in_flight";
 	return mayHaveReached(context) ? "tell" : "cancel";
 }
+
+/**
+ * The provider's submission a route's message would be about, when its
+ * provider's form takes one message per submission (Netcraft's issue
+ * report): its latest run's receipt, as the channel reads it. Undefined for
+ * any other route.
+ */
+function sharedSubmission(context: RouteContext, providerFor: typeof getProviderSubmissionProvider): { providerRegistryKey: string; confirmationId: string } | undefined {
+	const { route, runs } = context;
+	if (route.routeType !== "provider_submission") return undefined;
+	const channel = providerFor(route.providerRegistryKey)?.noticeChannel;
+	if (channel?.kind !== "form" || !channel.onePerSubmission) return undefined;
+	const confirmationId = runs.find((run) => run.routeId === route.id)?.confirmationId;
+	return confirmationId ? { providerRegistryKey: route.providerRegistryKey, confirmationId } : undefined;
+}
+
+/**
+ * The routes to tell, as the messages that tell them: one per route, except
+ * that routes sharing a submission of a one-message form are told in one
+ * message, the first route's, about every URL of them all.
+ */
+function messagesOf(contexts: readonly RouteContext[], providerFor: typeof getProviderSubmissionProvider): RouteContext[][] {
+	const bySubmission = new Map<string, RouteContext[]>();
+	const messages: RouteContext[][] = [];
+	for (const context of contexts) {
+		const submission = sharedSubmission(context, providerFor);
+		const key = submission && `${submission.providerRegistryKey}\n${submission.confirmationId}`;
+		const shared = key ? bySubmission.get(key) : undefined;
+		if (shared) {
+			shared.push(context);
+			continue;
+		}
+		const message = [context];
+		if (key) bySubmission.set(key, message);
+		messages.push(message);
+	}
+	return messages;
+}
+
+/** Every URL the routes' targets name, each once: what one message about their submission names as misclassified. */
+const urlsOf = (contexts: readonly RouteContext[]) => [...new Set(contexts.flatMap(({ target }) => target?.observedUrls ?? []))];
+
+/** The message that already told a one-message form's submission, sent through any route of it (this run's or an earlier one's). */
+async function priorMessage(context: RouteContext, providerFor: typeof getProviderSubmissionProvider): Promise<CoveringMessage | undefined> {
+	const submission = sharedSubmission(context, providerFor);
+	const prior = submission ? await submissionRetraction(submission) : undefined;
+	return prior && { routeId: prior.routeId, messageId: prior.messageId.toString() };
+}
+
+/** The message, through a route, that told a provider about a whole submission. */
+type CoveringMessage = { routeId: bigint; messageId: string };
 
 function retractionNoticeOf(context: RouteContext, reason: string, providerFor: typeof getProviderSubmissionProvider): RouteNotice {
 	const { report, target, route, runs, site } = context;
@@ -393,12 +452,21 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 
 	if (params.dryRun) {
 		const planned: RouteRetraction[] = toCancel.map((context) => ({ ...describe(context), action: "canceled" }));
-		for (const context of toTell) {
+		const plan = async (context: RouteContext): Promise<RouteRetraction> => {
 			const notice = retractionNoticeOf(context, verdict.reason, providerFor);
-			const plan = await planRouteNotice(context.route, notice, { providerFor });
-			planned.push(plan.status === "would_send"
-				? { ...describe(context), action: "would_send", to: plan.to, subject: plan.subject, text: notice.body }
-				: plan.status === "already_sent" ? { ...describe(context), action: "already_retracted" } : { ...describe(context), action: "manual_step", text: notice.body });
+			const planned = await planRouteNotice(context.route, notice, { providerFor });
+			return planned.status === "would_send"
+				? { ...describe(context), action: "would_send", to: planned.to, subject: planned.subject, text: notice.body }
+				: planned.status === "already_sent" ? { ...describe(context), action: "already_retracted" } : { ...describe(context), action: "manual_step", text: notice.body };
+		};
+		for (const [lead, ...rest] of messagesOf(toTell, providerFor)) {
+			const prior = rest.length || sharedSubmission(lead!, providerFor) ? await priorMessage(lead!, providerFor) : undefined;
+			for (const context of [lead!, ...rest]) {
+				const by = prior ?? (context === lead ? undefined : { routeId: lead!.route.id });
+				planned.push(by && by.routeId !== context.route.id
+					? { ...describe(context), action: "covered", coveredBy: by.routeId.toString(), ...("messageId" in by ? { messageId: by.messageId } : {}) }
+					: await plan(context));
+			}
 		}
 		const otherReports = await listOpenReportsInGroups(siteGroups, loaded.map(({ report }) => report.id));
 		return outcome([...settled, ...planned], otherReports.map((id) => id.toString()));
@@ -423,8 +491,55 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 		if (current !== undefined) await AbuseRepository.enqueueJob({ jobType: "describe_campaign", payload: { campaignId: current.toString() }, dedupeKey: `campaign-describe:${current.toString()}` });
 	}
 
-	for (const context of toTell) done.push(await tellProvider(context, verdict.reason, { ...dependencies, providerFor }));
+	for (const message of messagesOf(toTell, providerFor)) done.push(...await tellSubmission(message, verdict.reason, { ...dependencies, providerFor }));
 	return outcome([...settled, ...done], withdrawn.otherReports.map((id) => id.toString()));
+}
+
+/**
+ * Tell the provider about routes that share one message: a route alone
+ * through its own; routes sharing a submission of a one-message form through
+ * the first route's message about all their URLs, unless a route of the
+ * submission (now or in an earlier run) already told it: then each is
+ * covered by that message, and nothing is sent.
+ */
+async function tellSubmission(routes: RouteContext[], reason: string, dependencies: RetractionDependencies & { providerFor: typeof getProviderSubmissionProvider }): Promise<RouteRetraction[]> {
+	const [lead, ...rest] = routes as [RouteContext, ...RouteContext[]];
+	const prior = await priorMessage(lead, dependencies.providerFor);
+	if (prior) return Promise.all(routes.map((context) => (context.route.id === prior.routeId ? tellProvider(context, reason, dependencies) : cover(context, prior))));
+	const told = await tellProvider(lead, reason, dependencies, rest.length ? urlsOf(routes) : undefined);
+	const message: CoveringMessage | undefined = rest.length && told.messageId && (told.action === "retraction_sent" || told.action === "covered")
+		? { routeId: BigInt(told.coveredBy ?? told.routeId), messageId: told.messageId }
+		: undefined;
+	// Until the message went, the others wait for it: the next run tells them with it.
+	return [told, ...await Promise.all(rest.map((context) => (message ? cover(context, message) : { ...describe(context), action: told.action === "failed" ? "failed" as const : "in_flight" as const, coveredBy: lead.route.id.toString(), ...(told.error ? { error: told.error } : {}) })))];
+}
+
+/** Settle the route's open retraction steps: its provider was told after all. */
+async function settleSteps(context: RouteContext, resolution: string): Promise<void> {
+	const { route } = context;
+	for (const step of openManualSteps(context)) {
+		await AbuseRepository.appendEvent({ reportId: route.reportId, routeId: route.id, ...(context.target ? { targetId: context.target.id } : {}), eventType: ESCALATION_STEP_RESOLVED_EVENT, data: { eventId: step.id.toString(), resolution } });
+	}
+}
+
+/**
+ * A route its provider was told about by the message about the same
+ * submission sent through another route, which named its URLs too: recorded
+ * as sent, referencing that message, once.
+ */
+async function cover(context: RouteContext, by: CoveringMessage): Promise<RouteRetraction> {
+	const { route } = context;
+	const reference = { coveredBy: by.routeId.toString(), messageId: by.messageId };
+	if (context.events.some((event) => event.routeId === route.id && event.eventType === RETRACTION_SENT_EVENT)) return { ...describe(context), action: "already_retracted", ...reference };
+	await AbuseRepository.appendEvent({
+		reportId: route.reportId,
+		routeId: route.id,
+		...(context.target ? { targetId: context.target.id } : {}),
+		eventType: RETRACTION_SENT_EVENT,
+		data: { to: route.providerDisplayName, coveredBy: { routeId: reference.coveredBy, messageId: reference.messageId } },
+	});
+	await settleSteps(context, "sent_automatically");
+	return { ...describe(context), action: "covered", ...reference };
 }
 
 /** The route's retraction steps no one settled yet. */
@@ -439,28 +554,11 @@ function openManualSteps(context: RouteContext): AbuseEvent[] {
  * went (now, or by an earlier run), a step left open for the route is
  * settled, so the operator never sends it a second time.
  */
-async function tellProvider(context: RouteContext, reason: string, dependencies: RetractionDependencies & { providerFor: typeof getProviderSubmissionProvider }): Promise<RouteRetraction> {
+async function tellProvider(context: RouteContext, reason: string, dependencies: RetractionDependencies & { providerFor: typeof getProviderSubmissionProvider }, reportedUrls?: readonly string[]): Promise<RouteRetraction> {
 	const { route } = context;
-	const notice = retractionNoticeOf(context, reason, dependencies.providerFor);
+	const notice = { ...retractionNoticeOf(context, reason, dependencies.providerFor), ...(reportedUrls ? { reportedUrls } : {}) };
 	const owner = { reportId: route.reportId, routeId: route.id, ...(context.target ? { targetId: context.target.id } : {}) };
-	const settleSteps = async () => {
-		for (const step of openManualSteps(context)) {
-			await AbuseRepository.appendEvent({ ...owner, eventType: ESCALATION_STEP_RESOLVED_EVENT, data: { eventId: step.id.toString(), resolution: "sent_automatically" } });
-		}
-	};
-	try {
-		const sent = await sendRouteNotice(route, notice, { providerFor: dependencies.providerFor, ...(dependencies.send ? { send: dependencies.send } : {}) });
-		// Another sender holds the message right now and may still fail: no step is settled on its account.
-		if (sent.status === "in_flight") return { ...describe(context), action: "in_flight" };
-		if (sent.status === "already_sent") {
-			await settleSteps();
-			return { ...describe(context), action: "already_retracted" };
-		}
-		if (sent.status === "sent") {
-			await AbuseRepository.appendEvent({ ...owner, eventType: RETRACTION_SENT_EVENT, data: { to: sent.to, messageId: sent.messageId } });
-			await settleSteps();
-			return { ...describe(context), action: "retraction_sent", to: sent.to };
-		}
+	const manualStep = async (): Promise<RouteRetraction> => {
 		if (!context.events.some((event) => event.routeId === route.id && event.eventType === RETRACTION_MANUAL_EVENT)) {
 			await AbuseRepository.appendEvent({
 				...owner,
@@ -469,7 +567,28 @@ async function tellProvider(context: RouteContext, reason: string, dependencies:
 			});
 		}
 		return { ...describe(context), action: "manual_step", text: notice.body };
+	};
+	try {
+		const sent = await sendRouteNotice(route, notice, { providerFor: dependencies.providerFor, ...(dependencies.send ? { send: dependencies.send } : {}) });
+		// Another sender holds the message right now and may still fail: no step is settled on its account.
+		if (sent.status === "in_flight") return { ...describe(context), action: "in_flight" };
+		if (sent.status === "already_sent") {
+			await settleSteps(context, "sent_automatically");
+			return { ...describe(context), action: "already_retracted" };
+		}
+		if (sent.status === "sent") {
+			await AbuseRepository.appendEvent({ ...owner, eventType: RETRACTION_SENT_EVENT, data: { to: sent.to, messageId: sent.messageId } });
+			await settleSteps(context, "sent_automatically");
+			return { ...describe(context), action: "retraction_sent", to: sent.to, ...(sent.messageId ? { messageId: sent.messageId } : {}) };
+		}
+		return await manualStep();
 	} catch (error) {
+		// The form took its one message about the submission already: ours told it, or (a message of another kind took
+		// it) only the operator can, by another way.
+		if (error instanceof ProviderNoticeChannelUsedError) {
+			const prior = await priorMessage(context, dependencies.providerFor);
+			return prior && prior.routeId !== route.id ? cover(context, prior) : manualStep();
+		}
 		const message = errorText(error);
 		await AbuseRepository.appendEvent({ ...owner, eventType: RETRACTION_FAILED_EVENT, data: { error: message } });
 		return { ...describe(context), action: "failed", error: message };

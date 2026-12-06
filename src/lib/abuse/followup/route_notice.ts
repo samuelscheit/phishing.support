@@ -233,6 +233,8 @@ export type RouteNotice = {
 	body: string;
 	attachments: AttachableFile[];
 	correlationKey: string;
+	/** The URLs a form message is about: the route's target's by default, every route's of a submission told at once. */
+	reportedUrls?: readonly string[];
 	/** The subject of a message to a provider's own channel, by the report's receipt; the channel's own by default. */
 	subject?: (receipt: string) => string;
 };
@@ -276,7 +278,7 @@ export async function sendRouteNotice(route: AbuseProviderRoute, notice: RouteNo
 		const channel = await pendingNotice(route, notice, dependencies.providerFor);
 		if (typeof channel === "string") return { status: channel };
 		const target = await AbuseRepository.getTarget(route.targetId);
-		const message = { route, runId: channel.runId, confirmationId: channel.confirmationId, reportedUrls: target?.observedUrls ?? [], subject: channel.subject, body: notice.body, attachments: notice.attachments, correlationKey: notice.correlationKey };
+		const message = { route, runId: channel.runId, confirmationId: channel.confirmationId, reportedUrls: notice.reportedUrls ?? target?.observedUrls ?? [], subject: channel.subject, body: notice.body, attachments: notice.attachments, correlationKey: notice.correlationKey };
 		const messageId = channel.kind === "email"
 			? await messageByMail({
 				...message,

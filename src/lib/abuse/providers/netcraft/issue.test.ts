@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderNoticeChannelUsedError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { submitNetcraftIssue } from "./issue";
 
 const answer = {
@@ -46,6 +46,12 @@ describe("Netcraft's issue report", () => {
 		expect(sent!.body.additional_info).toEndWith("It also loads ＜script src=main.js＞.");
 		expect(JSON.stringify(sent!.body)).not.toMatch(/<|>|&lt;|&gt;/);
 		expect(sent!.userAgent).toBe("PhishingSupport/1 (+https://phishing.support)");
+	});
+
+	test("Netcraft's answer that the submission has its one issue report says the channel is used, not merely refused", async () => {
+		const answer400 = '{"details":[{"message":"Invalid issue report. Only one issue report per submission is permitted."}],"error":"Bad Request","status":400}';
+		await expect(submitNetcraftIssue(answer, async () => {}, async () => new Response(answer400, { status: 400 }))).rejects.toBeInstanceOf(ProviderNoticeChannelUsedError);
+		await expect(submitNetcraftIssue(answer, async () => {}, async () => new Response("Properties not allowed", { status: 400 }))).rejects.not.toBeInstanceOf(ProviderNoticeChannelUsedError);
 	});
 
 	test("a refusal by Netcraft's firewall is named as such", async () => {

@@ -3,10 +3,34 @@ import { and, asc, eq, gt, inArray, like, ne, notInArray, or } from "drizzle-orm
 import { getDb, type DbExecutor } from "../../db";
 import { submissions, type SubmissionVerdictOverride } from "../../db/schema";
 import { siteGroupOf } from "../../network/registered_domain";
-import { CASE_LEFT_REPORT_EVENT, REPORT_RETRACTED_EVENT } from "../retraction/events";
-import { abuseProviderRoutes, abuseReportCases, abuseReports, abuseTargets, jobs, retractedSiteGroups, type AbuseRouteStatus, type AbuseTargetType, type JobType, type RetractedSiteGroup } from "../schema";
+import { CASE_LEFT_REPORT_EVENT, REPORT_RETRACTED_EVENT, RETRACTION_KEY_PREFIX } from "../retraction/events";
+import { abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReportCases, abuseReports, abuseTargets, jobs, retractedSiteGroups, type AbuseRouteStatus, type AbuseTargetType, type JobType, type RetractedSiteGroup } from "../schema";
 import { AbuseInputError } from "../security/security";
 import { now, recordEvent } from "./shared";
+
+/**
+ * The retraction a provider's submission already got: the first message
+ * under a retraction key, sent or possibly in flight, on any route of the
+ * provider whose runs hold the submission (routes Netcraft answered as
+ * duplicates share one).
+ */
+export async function submissionRetraction(params: { providerRegistryKey: string; confirmationId: string }): Promise<{ routeId: bigint; messageId: bigint } | undefined> {
+	const row = (await getDb())
+		.select({ routeId: abuseMailMessages.routeId, messageId: abuseMailMessages.id })
+		.from(abuseMailMessages)
+		.innerJoin(abuseProviderRuns, eq(abuseProviderRuns.routeId, abuseMailMessages.routeId))
+		.innerJoin(abuseProviderRoutes, eq(abuseProviderRoutes.id, abuseMailMessages.routeId))
+		.where(and(
+			eq(abuseProviderRoutes.providerRegistryKey, params.providerRegistryKey),
+			eq(abuseProviderRuns.confirmationId, params.confirmationId),
+			eq(abuseMailMessages.direction, "outbound"),
+			like(abuseMailMessages.correlationKey, `${RETRACTION_KEY_PREFIX}%`),
+			ne(abuseMailMessages.status, "failed"),
+		))
+		.orderBy(asc(abuseMailMessages.id))
+		.get();
+	return row?.routeId ? { routeId: row.routeId, messageId: row.messageId } : undefined;
+}
 
 /**
  * A report refused because its first target lies in a site group an operator

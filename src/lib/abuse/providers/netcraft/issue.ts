@@ -1,11 +1,13 @@
 import { fetchAs, type FetchLike } from "../../../http/fetch";
 import { serviceUserAgent } from "../../../network/service_identity";
-import { ProviderSubmissionRejectedError, type DecisionAnswer } from "../submission_contracts";
+import { ProviderNoticeChannelUsedError, ProviderSubmissionRejectedError, type DecisionAnswer } from "../submission_contracts";
 import { NETCRAFT_SUBMISSION_URL_PREFIX, netcraftRefusalDetail, netcraftText } from "./api";
 
 /** Netcraft answers an issue report within seconds; a lost answer is an unknown outcome, never repeated. */
 const ISSUE_TIMEOUT_MS = 30_000;
 const MAX_REASON = 1_000;
+/** Netcraft's answer to a second issue report on one submission. */
+const ONE_ISSUE_PER_SUBMISSION = /only one issue report per submission/i;
 
 /** The message's lead paragraph, past its greeting: what each misclassified URL is said to be. */
 function leadParagraph(body: string): string {
@@ -19,8 +21,9 @@ function leadParagraph(body: string): string {
  * (`POST /api/v3/submission/<uuid>/report_issue`): every URL the report named
  * as misclassified, each with the message's lead paragraph as its reason, and
  * the whole message as additional information, markup spelled so that its
- * firewall lets it through (`netcraftText`). It takes no files. A 4xx is
- * Netcraft's named refusal: nothing was filed.
+ * firewall lets it through (`netcraftText`). It takes no files, and one
+ * report per submission, ever (`ProviderNoticeChannelUsedError` for a
+ * second). A 4xx is Netcraft's named refusal: nothing was filed.
  */
 export async function submitNetcraftIssue(answer: DecisionAnswer, markSending: () => Promise<void>, fetchImpl?: FetchLike): Promise<void> {
 	if (!answer.reportedUrls.length) throw new Error(`Netcraft submission ${answer.confirmationId} names no URL to report an issue about.`);
@@ -36,7 +39,9 @@ export async function submitNetcraftIssue(answer: DecisionAnswer, markSending: (
 		signal,
 	});
 	if (response.status >= 400 && response.status < 500) {
-		throw new ProviderSubmissionRejectedError(`Netcraft refused the issue report: HTTP ${response.status} ${netcraftRefusalDetail(response.status, (await response.text()).slice(0, 500))}`);
+		const text = (await response.text()).slice(0, 500);
+		const message = `Netcraft refused the issue report: HTTP ${response.status} ${netcraftRefusalDetail(response.status, text)}`;
+		throw response.status === 400 && ONE_ISSUE_PER_SUBMISSION.test(text) ? new ProviderNoticeChannelUsedError(message) : new ProviderSubmissionRejectedError(message);
 	}
 	if (!response.ok) throw new Error(`Netcraft answered the issue report with HTTP ${response.status}.`);
 }

@@ -25,6 +25,6 @@ export const netcraftProvider = defineProvider({
 	fetchCorrespondence: fetchNetcraftCorrespondence,
 	decisionOf: netcraftDecision,
 	// A submission's "Report an issue": the way to tell Netcraft it classified a reported URL wrongly, either way.
-	noticeChannel: { kind: "form", name: "Netcraft's issue report", submit: (answer, markSending) => submitNetcraftIssue(answer, markSending) },
+	noticeChannel: { kind: "form", name: "Netcraft's issue report", onePerSubmission: true, submit: (answer, markSending) => submitNetcraftIssue(answer, markSending) },
 	channel: "reporting API",
 });
