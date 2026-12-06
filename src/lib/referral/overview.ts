@@ -1,8 +1,19 @@
 import { AbuseRepository } from "../abuse/repository";
 import { approvalDraftOf } from "../abuse/persistence/approvals";
 import { CampaignRepository } from "../campaign/repository";
-import { AUTHORITIES, authorityById } from "./authorities";
+import {
+	AUTHORITIES,
+	authorityById,
+	germanInfrastructureFromDossier,
+	suggestGermanAuthorities,
+	type AuthorityChannel,
+	type GermanStateCode,
+	type MjpSafeSearchQuery,
+	type SuggestedAuthority,
+} from "./authorities";
 import { buildDossier, type Dossier } from "./dossier";
+import type { InfrastructureNode } from "./infrastructure";
+import { MjpRepository, toSubmissionView, type MjpSessionPublicView, type MjpSubmissionView } from "./mjp/repository";
 import { describeIndicatorEnglish } from "./archive_text";
 import { authorityIdOf, authorityRegistryKey, isAuthorityRoute, referralMailKind, reportedMemberKeys, reportedMembers } from "./routes";
 import { unreportedSites } from "./service";
@@ -38,10 +49,34 @@ export type CampaignOverview = {
 	dossier: Dossier;
 	indicators: Array<{ kind: string; value: string; links: boolean; siteCount: number; description: string }>;
 	mails: ReferralMailView[];
-	authorities: Array<{ id: string; name: string; email: string; scope: string; source: string; hasComplaint: boolean; hasDraftAwaitingApproval: boolean; unreportedSiteCount: number; caseReference?: string }>;
+	authorities: Array<{
+		id: string;
+		name: string;
+		email: string;
+		land: GermanStateCode;
+		landName: string;
+		kind: "prosecutor" | "police";
+		channel: AuthorityChannel;
+		supportsEmail: boolean;
+		mjpSearchQuery: MjpSafeSearchQuery;
+		scope: string;
+		source: string;
+		hasComplaint: boolean;
+		hasDraftAwaitingApproval: boolean;
+		unreportedSiteCount: number;
+		caseReference?: string;
+	}>;
 	/** Who the campaign can be shared with; empty for a merged campaign, whose sites now live in the one it merged into. */
 	sharing: Array<{ id: string; name: string; email: string; source: string; hasSent: boolean; hasDraftAwaitingApproval: boolean; unsharedSiteCount: number; lastSentAt?: string; automaticBecause: string[] }>;
 	canPreparePreservation: boolean;
+	/** Whether any detected infrastructure sits in Germany (DE). */
+	hasGermanInfrastructure: boolean;
+	germanInfrastructure: InfrastructureNode[];
+	suggestedAuthorities: SuggestedAuthority[];
+	/** Sanitized MJP session state (never includes raw cookies). */
+	mjpSession: MjpSessionPublicView;
+	/** Mein Justizpostfach filings (queued, sent, manual, or failed) for this campaign. */
+	mjpSubmissions: MjpSubmissionView[];
 	/** The brands the campaign imitates, with their mails, and those the directory has no channel for. */
 	brandOwners: CampaignBrandsView;
 };
@@ -97,22 +132,42 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 		siteCount: indicator.sites.length,
 		description: describeIndicatorEnglish(indicator),
 	}));
+	const [mjpSession, mjpRows] = await Promise.all([
+		MjpRepository.getSessionPublic(),
+		MjpRepository.listSubmissionsForCampaign(campaignId),
+	]);
+	const mjpSubmissions = mjpRows.map(toSubmissionView);
 	const authorities = await Promise.all(AUTHORITIES.map(async (authority) => {
 		const own = routes.filter((route) => authorityIdOf(route) === authority.id);
-		const caseReference = own.find((route) => route.caseReference)?.caseReference ?? undefined;
+		const ownMjp = mjpRows.filter((sub) => sub.authorityId === authority.id);
+		const caseReference = own.find((route) => route.caseReference)?.caseReference
+			?? ownMjp.find((sub) => sub.caseReference)?.caseReference
+			?? undefined;
+		const reportedViaMail = await reportedMembers(authorityRegistryKey(authority.id));
+		const reportedViaMjp = new Set(ownMjp.filter((sub) => sub.status === "sent").flatMap((sub) => sub.memberKeys ?? []));
+		const reportedAll = new Set([...reportedViaMail, ...reportedViaMjp]);
 		return {
 			id: authority.id,
 			name: authority.name,
 			email: authority.email,
+			land: authority.land,
+			landName: authority.landName,
+			kind: authority.kind,
+			channel: authority.channel,
+			supportsEmail: Boolean(authority.supportsEmail),
+			mjpSearchQuery: authority.mjpSearchQuery,
 			scope: authority.scope,
 			source: authority.source,
-			hasComplaint: own.some((route) => referralMailKind(route) === "complaint" && !["discarded"].includes(route.status)),
+			hasComplaint: own.some((route) => referralMailKind(route) === "complaint" && !["discarded"].includes(route.status))
+				|| ownMjp.some((sub) => sub.kind === "complaint" && sub.status !== "failed"),
 			hasDraftAwaitingApproval: own.some((route) => route.status === "awaiting_approval"),
-			unreportedSiteCount: unreportedSites(dossier, await reportedMembers(authorityRegistryKey(authority.id))).length,
+			unreportedSiteCount: unreportedSites(dossier, reportedAll).length,
 			...(caseReference ? { caseReference } : {}),
 		};
 	}));
 	const sharing = campaign.mergedInto ? [] : [await certBundSharingView(campaign.id, dossier)];
+	const germanInfra = germanInfrastructureFromDossier(dossier);
+	const suggestionInput = [...germanInfra, ...dossier.infrastructure];
 	return {
 		campaignId: campaign.id.toString(),
 		...(report ? { reportId: report.id.toString() } : {}),
@@ -122,7 +177,14 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 		mails: mails.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
 		authorities,
 		sharing,
-		canPreparePreservation: routes.some((route) => isAuthorityRoute(route) && Boolean(route.caseReference) && authorityById(authorityIdOf(route) ?? "")),
+		canPreparePreservation:
+			routes.some((route) => isAuthorityRoute(route) && Boolean(route.caseReference) && Boolean(authorityById(authorityIdOf(route) ?? "")))
+			|| mjpRows.some((sub) => Boolean(sub.caseReference) && Boolean(authorityById(sub.authorityId))),
+		hasGermanInfrastructure: germanInfra.length > 0,
+		germanInfrastructure: germanInfra,
+		suggestedAuthorities: suggestGermanAuthorities(suggestionInput),
+		mjpSession,
+		mjpSubmissions,
 		brandOwners: await campaignBrandsView(dossier),
 	};
 }

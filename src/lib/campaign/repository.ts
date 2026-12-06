@@ -3,7 +3,10 @@ import { and, asc, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-o
 
 import { getDb, type DbExecutor, type Transaction } from "../db";
 import { generateId } from "../db/ids";
-import { abuseReportCases, abuseReports, abuseTargets, submissions, type Submission } from "../db/schema";
+import { abuseProviderRoutes, abuseReportCases, abuseReports, abuseTargets, submissions, type Submission } from "../db/schema";
+import { mjpSubmissions } from "../referral/mjp/schema";
+import { routeInfrastructure } from "../referral/infrastructure";
+import { providerLead } from "../referral/provider_leads";
 import { assignCampaigns } from "./cluster";
 import { publicWithdrawal } from "./withdrawals";
 import type { VisitorGuidance } from "./guidance";
@@ -31,6 +34,18 @@ export type CampaignSummary = {
 	/** Linking indicators by kind, counted once per distinct value. */
 	linkingIndicators: Record<string, number>;
 	sampleUrls: string[];
+	/** True when any site server, origin IP, hoster, or IBAN of the campaign sits in Germany (DE). */
+	hasGermanServer: boolean;
+	/** Short labels for German hosters/IPs detected in stored records. */
+	germanHosts: string[];
+	/** Latest MJP filing summary for this campaign, when one exists. */
+	mjpSummary?: {
+		count: number;
+		latestStatus: string;
+		remoteStatus?: string;
+		caseReference?: string;
+		authorityName: string;
+	};
 };
 
 const isMember = (member: CampaignMember) => and(eq(campaignMembers.submissionId, member.submissionId), eq(campaignMembers.reportId, member.reportId));
@@ -391,14 +406,62 @@ export const CampaignRepository = {
 			.orderBy(desc(sql`max(${submissions.createdAt})`))
 			.limit(limit)
 			.all();
+		const campaignIds = rows.map((row) => row.campaign.id);
+		const membersByCampaign = campaignIds.length ? await this.listMembersOf(campaignIds) : new Map<bigint, CampaignMemberView[]>();
+		const allReportIds = [...new Set([...membersByCampaign.values()].flat().map((m) => m.reportId))];
+		const routesByReport = new Map<bigint, Array<typeof abuseProviderRoutes.$inferSelect>>();
+		if (allReportIds.length) {
+			const allRoutes = db
+				.select()
+				.from(abuseProviderRoutes)
+				.where(inArray(abuseProviderRoutes.reportId, allReportIds))
+				.all();
+			for (const route of allRoutes) {
+				routesByReport.set(route.reportId, [...(routesByReport.get(route.reportId) ?? []), route]);
+			}
+		}
+		const mjpByCampaign = new Map<bigint, Array<typeof mjpSubmissions.$inferSelect>>();
+		if (campaignIds.length) {
+			const allMjp = db
+				.select()
+				.from(mjpSubmissions)
+				.where(inArray(mjpSubmissions.campaignId, campaignIds))
+				.orderBy(desc(mjpSubmissions.createdAt), desc(mjpSubmissions.id))
+				.all();
+			for (const sub of allMjp) {
+				mjpByCampaign.set(sub.campaignId, [...(mjpByCampaign.get(sub.campaignId) ?? []), sub]);
+			}
+		}
+
 		const summaries: CampaignSummary[] = [];
 		for (const row of rows) {
-			const members = await this.listMembers(row.campaign.id);
+			const members = membersByCampaign.get(row.campaign.id) ?? [];
 			const distinct = new Map<string, Set<string>>();
+			const germanHostSet = new Set<string>();
 			for (const indicator of members.flatMap((member) => member.indicators)) {
+				if (indicator.kind === "origin_ip" && typeof indicator.evidence.country === "string" && indicator.evidence.country.toUpperCase() === "DE") {
+					germanHostSet.add(indicator.value);
+				}
+				if (indicator.kind === "payment_receiver" && indicator.evidence.receiverKind === "iban") {
+					const iban = typeof indicator.evidence.receiver === "string" ? indicator.evidence.receiver : indicator.value.replace(/^iban:/, "");
+					if (iban.toUpperCase().startsWith("DE")) germanHostSet.add(`IBAN ${iban.slice(0, 8)}…`);
+				}
 				if (!indicator.links) continue;
 				distinct.set(indicator.kind, (distinct.get(indicator.kind) ?? new Set()).add(indicator.value));
 			}
+			for (const member of members) {
+				for (const route of routesByReport.get(member.reportId) ?? []) {
+					if (route.providerRegistryKey.startsWith("authority:") || route.providerRegistryKey.startsWith("preservation:")) continue;
+					const claim = routeInfrastructure(route);
+					if (!claim) continue;
+					const lead = providerLead(claim.name, claim.contact?.split("@")[1]?.toLowerCase());
+					const isDe = claim.serverCountry === "DE" || claim.networkCountry === "DE" || lead?.country === "DE";
+					if (isDe) germanHostSet.add(lead?.holder.de ?? claim.name);
+				}
+			}
+			const mjpList = mjpByCampaign.get(row.campaign.id) ?? [];
+			const latestMjp = mjpList[0];
+			const mjpCaseRef = mjpList.find((s) => s.caseReference)?.caseReference ?? undefined;
 			summaries.push({
 				campaign: row.campaign,
 				memberCount: Number(row.memberCount),
@@ -406,6 +469,19 @@ export const CampaignRepository = {
 				lastSeenAt: new Date(Number(row.lastSeenAt)),
 				linkingIndicators: Object.fromEntries([...distinct].map(([kind, values]) => [kind, values.size])),
 				sampleUrls: [...new Set(members.map((member) => member.url))].slice(0, 3),
+				hasGermanServer: germanHostSet.size > 0,
+				germanHosts: [...germanHostSet].slice(0, 4),
+				...(latestMjp
+					? {
+							mjpSummary: {
+								count: mjpList.length,
+								latestStatus: latestMjp.status,
+								...(latestMjp.remoteStatus ? { remoteStatus: latestMjp.remoteStatus } : {}),
+								...(mjpCaseRef ? { caseReference: mjpCaseRef } : {}),
+								authorityName: latestMjp.authorityName,
+							},
+						}
+					: {}),
 			});
 		}
 		return summaries;

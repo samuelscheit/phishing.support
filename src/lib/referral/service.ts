@@ -5,6 +5,7 @@ import type { AbuseProviderRoute } from "../abuse/schema";
 import { draftCampaignMail, ensureCampaignReport, nextRouteKey } from "../campaign/mail";
 import { CampaignRepository } from "../campaign/repository";
 import { authorityById, type Authority } from "./authorities";
+import { MjpRepository } from "./mjp/repository";
 import { dossierAttachments } from "./archive";
 import { configuredComplainant, type Complainant } from "./complainant";
 import { buildReferralDossier, type Dossier, type DossierDependencies } from "./dossier";
@@ -59,6 +60,7 @@ function draftRoute(params: Omit<Parameters<typeof draftCampaignMail>[0], "snaps
 /** Draft the criminal complaint of a campaign to one authority. */
 export async function prepareComplaint(campaignId: bigint, authorityId: string, dependencies: ReferralDependencies = {}): Promise<AbuseProviderRoute> {
 	const authority = requireAuthority(authorityId);
+	if (!authority.email) throw new ReferralError(`${authority.name} accepts referrals via Mein Justizpostfach (MJP), not e-mail.`);
 	const complainant = (dependencies.complainant ?? configuredComplainant)();
 	const current = await currentCampaign(campaignId);
 	const dossier = await buildReferralDossier(current, dependencies.dossier);
@@ -99,6 +101,7 @@ export function unreportedSites(dossier: Dossier, reported: ReadonlySet<string>)
 /** Draft a supplement with the sites the authority has not received yet. */
 export async function prepareSupplement(campaignId: bigint, authorityId: string, dependencies: ReferralDependencies = {}): Promise<AbuseProviderRoute> {
 	const authority = requireAuthority(authorityId);
+	if (!authority.email) throw new ReferralError(`${authority.name} accepts referrals via Mein Justizpostfach (MJP), not e-mail.`);
 	const complainant = (dependencies.complainant ?? configuredComplainant)();
 	const current = await currentCampaign(campaignId);
 	const { reportId, targetId } = await ensureCampaignReport(current);
@@ -146,12 +149,18 @@ export async function preparePreservationNotices(campaignId: bigint, dependencie
 	const complainant = (dependencies.complainant ?? configuredComplainant)();
 	const current = await currentCampaign(campaignId);
 	const { reportId, targetId } = await ensureCampaignReport(current);
-	const routes = await referralRoutes(reportId);
-	const withReference = routes
-		.filter((route) => isAuthorityRoute(route) && route.caseReference)
-		.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())[0];
+	const [routes, mjpSubs] = await Promise.all([referralRoutes(reportId), MjpRepository.listSubmissionsForCampaign(current)]);
+	const refCandidates: Array<{ authorityId: string; caseReference: string; updatedAt: number }> = [
+		...routes
+			.filter((route) => isAuthorityRoute(route) && Boolean(route.caseReference) && Boolean(authorityIdOf(route)))
+			.map((route) => ({ authorityId: authorityIdOf(route)!, caseReference: route.caseReference!, updatedAt: route.updatedAt.getTime() })),
+		...mjpSubs
+			.filter((sub) => Boolean(sub.caseReference))
+			.map((sub) => ({ authorityId: sub.authorityId, caseReference: sub.caseReference!, updatedAt: sub.updatedAt.getTime() })),
+	].sort((a, b) => b.updatedAt - a.updatedAt);
+	const withReference = refCandidates[0];
 	if (!withReference?.caseReference) throw new ReferralError("No authority has given this campaign a file number yet.");
-	const authority = requireAuthority(authorityIdOf(withReference)!);
+	const authority = requireAuthority(withReference.authorityId);
 	const dossier = await buildReferralDossier(current, dependencies.dossier);
 	const byRecipient = new Map<string, { label: string; sites: typeof dossier.sites }>();
 	for (const site of dossier.sites) {

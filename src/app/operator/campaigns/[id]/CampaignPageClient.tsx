@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Download, FileText, Gavel, Inbox, Mail, Share2, ShieldCheck } from "lucide-react";
+import { Download, FileText, Gavel, Inbox, Mail, Server, Share2, ShieldCheck } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,7 @@ import type { CampaignOverview, ReferralMailView } from "@/lib/referral/overview
 import { cn } from "@/lib/util/cn";
 import { DraftEditor, ErrorLine, useOperatorAction } from "../../DraftedMail";
 import { BrandOwners } from "./BrandOwners";
+import { MjpReferralSection } from "./MjpReferralSection";
 
 const KIND_LABEL: Record<string, string> = {
 	complaint: "Criminal complaint",
@@ -197,11 +198,20 @@ export function CampaignPageClient({ overview }: { overview: CampaignOverview })
 	const preservation = useOperatorAction();
 	const linking = overview.indicators.filter((indicator) => indicator.links);
 	const servers = overview.indicators.filter((indicator) => indicator.kind === "origin_ip");
+	const emailAuthorities = overview.authorities.filter((authority) => authority.supportsEmail);
 	return (
 		<div className="space-y-8">
 			<div className="flex flex-wrap items-end justify-between gap-4">
 				<div className="space-y-1">
-					<h1 className="text-2xl font-semibold tracking-tight">Campaign {overview.campaignId}</h1>
+					<h1 className="flex flex-wrap items-center gap-2 text-2xl font-semibold tracking-tight">
+						Campaign {overview.campaignId}
+						{overview.hasGermanInfrastructure && (
+							<Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-medium">
+								<Server className="mr-1 h-3.5 w-3.5" />
+								DE server
+							</Badge>
+						)}
+					</h1>
 					<p className="text-sm text-muted-foreground">
 						{dossier.sites.length} {dossier.sites.length === 1 ? "site" : "sites"} · {formatUtcDateTime(dossier.firstSeenAt)} – {formatUtcDateTime(dossier.lastSeenAt)}
 						{dossier.impersonates.length ? ` · impersonates ${dossier.impersonates.join(", ")}` : ""}
@@ -215,17 +225,23 @@ export function CampaignPageClient({ overview }: { overview: CampaignOverview })
 
 			<BrandOwners view={overview.brandOwners} campaignId={overview.campaignId} />
 
-			<section className="space-y-3">
+			<section className="space-y-4">
 				<h2 className="text-lg font-semibold">Criminal referral</h2>
-				<div className="grid gap-3 md:grid-cols-3">
-					{overview.authorities.map((authority) => <AuthorityCard key={authority.id} authority={authority} campaignId={overview.campaignId} />)}
-				</div>
+				<MjpReferralSection overview={overview} />
 				{overview.canPreparePreservation && (
 					<div className="flex flex-wrap items-center gap-3">
 						<Button size="sm" variant="outline" disabled={preservation.busy} onClick={() => preservation.run(`/api/operator/campaigns/${overview.campaignId}/referrals`, { action: "preservation" })}>
 							<ShieldCheck />Draft preservation notices to the providers
 						</Button>
 						<ErrorLine error={preservation.error} />
+					</div>
+				)}
+				{emailAuthorities.length > 0 && (
+					<div className="space-y-2 pt-2">
+						<h3 className="text-sm font-medium text-muted-foreground">Legacy e-mail referral (Bavaria)</h3>
+						<div className="grid gap-3 md:grid-cols-3">
+							{emailAuthorities.map((authority) => <AuthorityCard key={authority.id} authority={authority} campaignId={overview.campaignId} />)}
+						</div>
 					</div>
 				)}
 			</section>

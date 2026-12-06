@@ -295,3 +295,4 @@ export * from "../campaign/schema";
 export * from "../liveness/schema";
 export * from "../favicon/schema";
 export * from "../brand_report/schema";
+export * from "../referral/mjp/schema";

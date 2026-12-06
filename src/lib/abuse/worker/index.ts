@@ -19,6 +19,7 @@ import { readInvestigationJobPayload } from "../../investigation/payload";
 import { setInvestigationStatus } from "../../investigation/status";
 import { startSamplePurgeSchedule } from "../../exfiltration/downloads/sample_purge_job";
 import { startFaviconRefresh } from "../../favicon/refresh";
+import { startMjpWorker } from "../../referral/mjp/worker";
 import { enqueueRulesSweep } from "../../campaign/sweep";
 import { enqueueBrandReportSweep } from "../../brand_report/job";
 import { ensureLivenessChecks } from "../../liveness/schedule";
@@ -504,16 +505,20 @@ export class AbuseWorker {
 
 let singletonWorker: AbuseWorker | undefined;
 let stopFaviconRefresh: (() => void) | undefined;
+let stopMjpWorker: (() => void) | undefined;
 
-/** The service's worker, and with it the background refresh of provider icons the report pages show. */
+/** The service's worker, and with it the background refresh of provider icons and MJP session/queue maintenance. */
 export async function startAbuseWorker(): Promise<AbuseWorker> {
 	singletonWorker ??= new AbuseWorker();
 	await singletonWorker.start();
 	stopFaviconRefresh ??= startFaviconRefresh();
+	stopMjpWorker ??= startMjpWorker();
 	return singletonWorker;
 }
 
 export async function stopAbuseWorker(): Promise<void> {
+	stopMjpWorker?.();
+	stopMjpWorker = undefined;
 	stopFaviconRefresh?.();
 	stopFaviconRefresh = undefined;
 	await singletonWorker?.stop();
