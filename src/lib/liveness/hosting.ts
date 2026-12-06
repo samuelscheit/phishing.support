@@ -105,7 +105,7 @@ export function routedHosting(resolverSnapshot: Record<string, unknown> | null |
 		const asn = Array.isArray(bgp?.asns) ? Number(bgp.asns[0]) : Number.NaN;
 		if (!Number.isSafeInteger(asn) || asn <= 0) return [{ ip }];
 		const asnRecord = Array.isArray(snapshot?.asnRdap) ? snapshot.asnRdap.map(asRecord).find((record) => Number(record?.asn) === asn) : undefined;
-		const holder = text(asRecord(asnRecord?.organization)?.organization) ?? text(asRecord(snapshot?.allocationOwner)?.name);
+		const holder = text(asRecord(asnRecord?.organization)?.organization) ?? text(asRecord(snapshot?.allocationOwner)?.organization);
 		const prefix = text(bgp?.prefix);
 		const cdn = edgeOfAsn(asn);
 		return [{ ip, asn, ...(holder ? { holder } : {}), ...(prefix ? { prefix } : {}), ...(cdn ? { cdn } : {}) }];

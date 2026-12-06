@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 
+import { serviceIdentity } from "../../network/service_identity";
 import { errorText as describeError } from "../../util/error_text";
+import { asRecord } from "../../util/values";
+import { unlinkedText } from "../mail/content_refusal";
 import { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
 import { verifiedDomainsForEmailRoute } from "../providers/email";
@@ -96,7 +99,8 @@ export async function messageThroughForm(message: RouteMessage & { channel: Extr
  * or a report not delivered yet.
  */
 type NoticeChannel =
-	| { kind: "email"; recipient: string; subject: string; runId: bigint; confirmationId: string; replyAddress?: string; inReplyTo?: string; references?: string[] }
+	// `hostsUnlinked`: the report went out with the reported hosts unlinked, after the mailbox's spam filter refused it.
+	| { kind: "email"; recipient: string; subject: string; runId: bigint; confirmationId: string; replyAddress?: string; inReplyTo?: string; references?: string[]; hostsUnlinked?: true }
 	| { kind: "form"; recipient: string; channel: Extract<DecisionAnswerChannel, { kind: "form" }>; subject: string; runId: bigint; confirmationId: string };
 
 /** Accept an inbound reply address only when it belongs to the same registrable domain as the route's verified mailbox and is not a no-reply address. */
@@ -219,6 +223,7 @@ async function noticeChannelOf(
 			...(thread.replyAddress ? { replyAddress: thread.replyAddress } : {}),
 			...(thread.inReplyTo ? { inReplyTo: thread.inReplyTo } : {}),
 			...(thread.references.length ? { references: thread.references } : {}),
+			...(asRecord(run.providerPayload)?.hostsUnlinked === true ? { hostsUnlinked: true as const } : {}),
 		};
 	}
 	const channel = providerNoticeChannel(route, run.confirmationId, notice.attachments.length > 0, providerFor);
@@ -278,7 +283,12 @@ export async function sendRouteNotice(route: AbuseProviderRoute, notice: RouteNo
 		const channel = await pendingNotice(route, notice, dependencies.providerFor);
 		if (typeof channel === "string") return { status: channel };
 		const target = await AbuseRepository.getTarget(route.targetId);
-		const message = { route, runId: channel.runId, confirmationId: channel.confirmationId, reportedUrls: notice.reportedUrls ?? target?.observedUrls ?? [], subject: channel.subject, body: notice.body, attachments: notice.attachments, correlationKey: notice.correlationKey };
+		// A route whose report a spam filter refused takes every later mail unlinked too.
+		const unlink = channel.kind === "email" && channel.hostsUnlinked && target
+			? { target: target.normalizedTarget, keepUrls: [serviceIdentity.url, (await AbuseRepository.getReport(route.reportId))?.legalBrandUrl] }
+			: undefined;
+		const unlinked = (text: string) => (unlink ? unlinkedText(text, unlink) : text);
+		const message = { route, runId: channel.runId, confirmationId: channel.confirmationId, reportedUrls: notice.reportedUrls ?? target?.observedUrls ?? [], subject: unlinked(channel.subject), body: unlinked(notice.body), attachments: notice.attachments, correlationKey: notice.correlationKey };
 		const messageId = channel.kind === "email"
 			? await messageByMail({
 				...message,

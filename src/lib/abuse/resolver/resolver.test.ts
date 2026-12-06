@@ -359,6 +359,46 @@ describe("abuse resolver", () => {
 			expect(result.routes[0]?.resolverProvenance).not.toHaveProperty("fallbackContacts");
 		});
 
+		test("185.241.208.131: each contact is named by the holder of the record that publishes it, not by its role object or a maintainer", async () => {
+			// RIPE on 2026-12-06: 1337 Services GmbH's assignment inside Legaco Networks' allocation. Both records list a
+			// maintainer as a registrant; Legaco's before its organisation, and its abuse role is a "Role object".
+			const ip = "185.241.208.131";
+			const org = (handle: string, name: string) => ({ handle, roles: ["registrant"], vcardArray: ["vcard", [["fn", {}, "text", name], ["kind", {}, "text", "org"]]] });
+			const maintainer = (handle: string) => ({ handle, roles: ["registrant"], vcardArray: ["vcard", [["fn", {}, "text", handle], ["kind", {}, "text", "individual"]]] });
+			const role = (handle: string, name: string, email: string) => ({ handle, roles: ["abuse"], vcardArray: ["vcard", [["fn", {}, "text", name], ["kind", {}, "text", "group"], ["email", {}, "text", email]]] });
+			const records = {
+				[`https://rdap.test/ip/${ip}`]: {
+					handle: "185.241.208.0 - 185.241.208.255", name: "LEET-185-241-208-0", startAddress: "185.241.208.0", endAddress: "185.241.208.255",
+					entities: [org("ORG-SG414-RIPE", "1337 Services GmbH"), maintainer("PREFIXBROKER-MNT"), role("SGAH6-RIPE", "1337 Services GmbH abuse handling", "abuse@as210558.net")],
+				},
+				"https://rdap.test/ip/185.241.208.0/23": {
+					handle: "185.241.208.0 - 185.241.211.255", name: "NL-LEGACO-20180116", startAddress: "185.241.208.0", endAddress: "185.241.211.255",
+					entities: [maintainer("nl-legaco-1-mnt"), org("ORG-LNB4-RIPE", "Legaco Networks B.V."), role("LNBV", "Role object for Legaco Networks B.V.", "abuse@legaconetworks.nl")],
+				},
+				[`https://stat.ripe.net/data/network-info/data.json?resource=${ip}`]: { data: { asns: ["210558"], prefix: "185.241.208.0/24" } },
+				"https://rdap.test/autnum/210558": { name: "services-1337-gmbh", entities: [maintainer("lir-de-1337services-1-MNT"), org("ORG-SG394-RIPE", "1337 Services GmbH"), role("AR65902-RIPE", "Abuse-C Role", "abuse@as210558.net")] },
+			};
+			const result = await resolveAbuseTarget({ normalizedTarget: ip, targetType: "ip", observedUrls: [] }, resolverWith(records));
+			expect(result.routes[0]).toMatchObject({ verifiedEmail: "abuse@as210558.net", providerDisplayName: "1337 Services GmbH" });
+			expect(result.routes[0]?.resolverProvenance).toMatchObject({
+				source: "ip_rdap",
+				organization: "1337 Services GmbH",
+				fallbackContacts: [{ email: "abuse@legaconetworks.nl", source: "parent_ip_rdap", entityName: "Role object for Legaco Networks B.V.", organization: "Legaco Networks B.V." }],
+			});
+			const snapshot = result.resolverSnapshot as Record<string, any>;
+			expect(snapshot.allocationOwner).toMatchObject({ name: "LEET-185-241-208-0", organization: "1337 Services GmbH" });
+			expect(snapshot.asnRdap[0].organization).toMatchObject({ handle: "ORG-SG394-RIPE", organization: "1337 Services GmbH" });
+			// A record whose only registrant is a maintainer names no holder: its mailbox keeps the AS's name.
+			const unheld = await resolveAbuseTarget({ normalizedTarget: ip, targetType: "ip", observedUrls: [] }, resolverWith({
+				...records,
+				[`https://rdap.test/ip/${ip}`]: { startAddress: "185.241.208.0", endAddress: "185.241.208.255", entities: [] },
+				"https://rdap.test/ip/185.241.208.0/23": { startAddress: "185.241.208.0", endAddress: "185.241.211.255", entities: [maintainer("nl-legaco-1-mnt"), role("LNBV", "Role object for Legaco Networks B.V.", "abuse@legaconetworks.nl")] },
+				"https://rdap.test/autnum/210558": { name: "services-1337-gmbh", entities: [maintainer("lir-de-1337services-1-MNT"), role("AR65902-RIPE", "Abuse-C Role", "abuse@as210558.net")] },
+			}));
+			expect(unheld.routes[0]?.resolverProvenance).toMatchObject({ email: "abuse@legaconetworks.nl", source: "parent_ip_rdap", fallbackContacts: [{ email: "abuse@as210558.net", organization: "services-1337-gmbh" }] });
+			expect(unheld.routes[0]?.resolverProvenance).not.toHaveProperty("organization");
+		});
+
 		test("when the allocation publishes no contact, the first fallback becomes the route", async () => {
 			const result = await resolve(tataRecords({
 				[`https://rdap.test/ip/${target}`]: { startAddress: "14.194.128.0", endAddress: "14.194.191.255", entities: [] },

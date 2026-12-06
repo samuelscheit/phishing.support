@@ -147,6 +147,21 @@ export function entityOrganization(entity: unknown): JsonRecord | undefined {
 		: undefined;
 }
 
+/**
+ * The organization holding an IP or AS record: its registrant entity, the
+ * one of vCard kind `org` first. A RIPE record also lists its maintainers as
+ * registrants (LEGACO's 185.241.208.0/22: `nl-legaco-1-mnt` before
+ * `ORG-LNB4-RIPE` "Legaco Networks B.V."), and its abuse role is named for
+ * the role object ("Role object for Legaco Networks B.V."), not the holder.
+ * A maintainer (`lir-de-1337services-1-MNT` on AS210558) never names it.
+ */
+export function holderOrganization(record: unknown): JsonRecord | undefined {
+	const registrants = asArray(asRecord(record)?.entities).map(asRecord)
+		.filter((entity): entity is JsonRecord => Boolean(entity) && entityRoles(entity!).includes("registrant") && !/-MNT$/i.test(text(entity!.handle) ?? ""));
+	const holder = registrants.find((entity) => text(vcardValues(entity).kind)?.toLowerCase() === "org") ?? registrants[0];
+	return holder ? entityOrganization(holder) : undefined;
+}
+
 /** Extract an IANA registrar ID only from a registrar entity's explicit identifiers. */
 export function extractRegistrarIdFromRdap(registrar: unknown): number | undefined {
 	const record = asRecord(registrar);

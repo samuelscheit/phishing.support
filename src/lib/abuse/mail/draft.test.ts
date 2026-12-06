@@ -270,9 +270,23 @@ describe("abuse email drafts", () => {
 
 	test("falls back to the mailbox domain only when resolver provenance has no provider identity", () => {
 		expect(abuseEmailRecipientLabel({
-			route: { createdAt: new Date("2026-11-19T00:00:00Z"), providerDisplayName: "Abuse team", resolverProvenance: {}, resolutionSnapshot: {} },
+			route: { providerDisplayName: "Abuse team", resolverProvenance: {}, resolutionSnapshot: {} },
 			recipient: "abuse@example-host.test",
 		})).toBe("example-host.test");
+	});
+
+	test("the allocation's holder names only the allocation's own contacts, never a parent object's or an AS's", () => {
+		// 185.241.208.131 (case 387677458209443842): 1337 Services GmbH holds the /24, Legaco Networks B.V. the /22 above it.
+		const snapshot = { source: "domain_infrastructure_ip", ipResolution: { allocationOwner: { name: "LEET-185-241-208-0", organization: "1337 Services GmbH" } } };
+		const label = (contact: Record<string, unknown>, providerDisplayName = "Abuse team") => abuseEmailRecipientLabel({
+			route: { providerDisplayName, resolverProvenance: { source: "domain_infrastructure_ip", ipRouteProvenance: contact }, resolutionSnapshot: snapshot },
+			recipient: String(contact.email),
+		});
+		expect(label({ email: "abuse@as210558.net", source: "ip_rdap" })).toBe("1337 Services GmbH");
+		expect(label({ email: "abuse@legaconetworks.nl", source: "parent_ip_rdap", organization: "Legaco Networks B.V." })).toBe("Legaco Networks B.V.");
+		for (const source of ["parent_ip_rdap", "asn_rdap", "upstream_asn_rdap"]) {
+			expect(label({ email: "abuse@legaconetworks.nl", source })).toBe("legaconetworks.nl");
+		}
 	});
 
 	test("BGP-connected network escalation states BGP adjacency without falsely claiming a downstream customer relationship", async () => {

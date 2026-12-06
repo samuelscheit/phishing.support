@@ -144,6 +144,14 @@ describe("routeOutcomeOf", () => {
 		expect(routeOutcomeOf(facts({ messages: [sent(0), reply(3, "needs_more_information")] })).verdict).toBe("needs_more_information");
 	});
 
+	test("a resend that went out after a bounce reached the provider; one that bounced again did not", () => {
+		// abuse@as210558.net refused the report as spam; its unlinked resend went out the next morning (case 387677458209443842).
+		const refused = [{ ...sent(0), status: "failed" }, reply(0.01, "bounce", "bounce")];
+		expect(routeOutcomeOf(facts({ messages: [...refused, sent(13)] }))).toMatchObject({ verdict: "no_reply", sentAt: at(13), outbound: 1 });
+		expect(routeOutcomeOf(facts({ status: "delivery_failed", messages: [...refused, { ...sent(13), status: "failed" }, reply(13.01, "bounce", "bounce")] })))
+			.toMatchObject({ verdict: "bounced", sentAt: at(0.01) });
+	});
+
 	test("a bounce is not a reply", () => {
 		const outcome = routeOutcomeOf(facts({ status: "delivery_failed", messages: [sent(0), reply(0.01, "bounce", "bounce")] }));
 		expect(outcome).toMatchObject({ verdict: "bounced", sentAt: at(0), inbound: 1 });

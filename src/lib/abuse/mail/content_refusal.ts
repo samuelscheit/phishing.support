@@ -50,24 +50,43 @@ function unlinkHosts(text: string, domains: ReadonlySet<string>): string {
 	);
 }
 
-/**
- * The report once more for a mailbox whose spam filter refused it
- * (`isContentRefusal`): every host it names is unlinked, but for the hosts of
- * `keepUrls` (our case page, the impersonated brand's site), which are no
- * blocklisted names and stay links; the note after the greeting says how the
- * names are written. A draft that names no host to unlink comes back as it is.
- */
-export function unlinkedDraft(draft: AbuseEmailDraft, params: { target: string; keepUrls: readonly (string | null | undefined)[] }): AbuseEmailDraft {
+/** What a mail unlinks: the reported target's hosts and every linked host, but for those of `keepUrls` (our case page, the impersonated brand's site), which are no blocklisted names and stay links. */
+type UnlinkParams = { target: string; keepUrls: readonly (string | null | undefined)[] };
+
+/** The hosts `text` names, the target first, and the registrable domains among them to unlink. */
+function reportedDomains(text: string, params: UnlinkParams): { named: string[]; domains: Set<string> } {
 	const kept = new Set(params.keepUrls.flatMap((url) => {
 		const host = url?.match(URL_HOST)?.[1];
 		const domain = host && registrableDomain(host);
 		return domain ? [domain] : [];
 	}));
-	const named = [params.target, ...`${draft.subject}\n${draft.body}`.match(URL_PATTERN)?.map((url) => url.match(URL_HOST)?.[1] ?? "") ?? []];
+	const named = [params.target, ...text.match(URL_PATTERN)?.map((url) => url.match(URL_HOST)?.[1] ?? "") ?? []];
 	const domains = new Set(named.flatMap((host) => {
 		const domain = registrableDomain(host.toLowerCase());
 		return domain && !kept.has(domain) ? [domain] : [];
 	}));
+	return { named, domains };
+}
+
+/**
+ * A later message on a route whose report went out unlinked (a follow-up, a
+ * host-move or retraction notice), unlinked the same way: the filter that
+ * refused the report would refuse it too. The resend's note already told the
+ * provider how the names are written.
+ */
+export function unlinkedText(text: string, params: UnlinkParams): string {
+	const { domains } = reportedDomains(text, params);
+	return domains.size ? unlinkHosts(text, domains) : text;
+}
+
+/**
+ * The report once more for a mailbox whose spam filter refused it
+ * (`isContentRefusal`): every host it names is unlinked (`UnlinkParams`); the
+ * note after the greeting says how the names are written. A draft that names
+ * no host to unlink comes back as it is.
+ */
+export function unlinkedDraft(draft: AbuseEmailDraft, params: UnlinkParams): AbuseEmailDraft {
+	const { named, domains } = reportedDomains(`${draft.subject}\n${draft.body}`, params);
 	if (!domains.size) return draft;
 	const example = unlinkedHost(named.map((host) => host.toLowerCase()).find((host) => domains.has(registrableDomain(host) ?? ""))!);
 	const note = `Your mail server refused our earlier report as spam: a reported site's domain is on spam blocklists, and the report names it. This copy writes the reported host names with spaces around each dot (${example}), so filters do not read them as links; remove the spaces to get the address.`;

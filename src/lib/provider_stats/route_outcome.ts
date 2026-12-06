@@ -156,7 +156,12 @@ export function routeOutcomeOf(facts: RouteFacts): RouteOutcome {
 	// is taken at its status history's word.
 	const hasOutbound = messages.some((message) => message.direction === "outbound");
 	const filedAt = facts.routeType === "email" && hasOutbound ? undefined : changedTo(["submitted", "awaiting_provider_reply"]);
-	const deliveredAt = earliest(report?.occurredAt, filedAt, replies[0]?.occurredAt, bounces[0]?.occurredAt);
+	// A bounce shows a send reached a mail server; a send that went out after it is when the report arrived.
+	const deliveredAt = earliest(report?.occurredAt, filedAt, replies[0]?.occurredAt) ?? bounces[0]?.occurredAt;
+	// A route bounced when its last send did: a resend that went out after the bounce
+	// (unlinked after a spam filter's refusal, retried after a temporary failure) reached the provider.
+	const lastSentAt = sentOutbound.at(-1)?.occurredAt.getTime() ?? Number.NEGATIVE_INFINITY;
+	const bounced = bounces.some((bounce) => bounce.occurredAt.getTime() >= lastSentAt);
 	const undelivered = UNDELIVERED_AS[facts.status];
 	if (!deliveredAt && (facts.statusChanges.length || undelivered !== "delivered")) {
 		return { ...base, verdict: undelivered === "delivered" ? "pending" : undelivered, overturnedByFollowUp: false };
@@ -175,7 +180,7 @@ export function routeOutcomeOf(facts: RouteFacts): RouteOutcome {
 
 	let verdict: RouteVerdict;
 	if (latestDecision) verdict = latestDecision;
-	else if (bounces.length && !replies.length) verdict = "bounced";
+	else if (bounced && !replies.length) verdict = "bounced";
 	else if (facts.status === "provider_rejected") verdict = "rejected";
 	else if (facts.status === "acknowledged") verdict = "acknowledged";
 	else if (replies.length) verdict = "no_decision";

@@ -5,6 +5,7 @@ import {
 	dedupeMailboxes,
 	entityOrganization,
 	extractPort43,
+	holderOrganization,
 	explicitAbuseMailboxes,
 } from "./rdap";
 import { contactChainProvenance } from "./contact_chain";
@@ -46,26 +47,30 @@ type AsnRdapResult = {
 
 type ParentObject = { query: string; handle?: string; startAddress?: string; endAddress?: string; explicitAbuseMailboxes: AbuseMailbox[] };
 
+/**
+ * A record's explicit abuse mailboxes, each labelled with the organization
+ * holding the record that publishes it (`holderOrganization`): a report to a
+ * parent object's or an AS's contact greets that holder, never the
+ * allocation's.
+ */
+function heldMailboxes(record: JsonRecord | undefined, source: AbuseMailbox["source"], holder = text(holderOrganization(record)?.organization)): AbuseMailbox[] {
+	return dedupeMailboxes(explicitAbuseMailboxes(record, source)).map((mailbox) => ({ ...mailbox, ...(holder ? { organization: holder } : {}) }));
+}
+
 /** An autonomous system's explicit abuse mailboxes from its RDAP record, labelled with its holder. */
 async function asnAbuseContacts(asn: number, source: "asn_rdap" | "upstream_asn_rdap", dependencies: ResolverDependencies): Promise<AsnRdapResult> {
 	try {
 		const rdap = await fetchRdapRecord("autnum", String(asn), dependencies);
-		const organization = entityOrganization(firstOrganizationEntity(rdap) ?? rdap);
-		const name = text(organization?.organization) ?? text(rdap?.name);
+		const organization = holderOrganization(rdap) ?? entityOrganization(rdap);
 		return {
 			asn,
 			rdap,
-			explicitAbuseMailboxes: dedupeMailboxes(explicitAbuseMailboxes(rdap, source)).map((mailbox) => ({ ...mailbox, ...(name ? { organization: name } : {}) })),
+			explicitAbuseMailboxes: heldMailboxes(rdap, source, text(organization?.organization) ?? text(rdap?.name)),
 			organization,
 		};
 	} catch (error) {
 		return { asn, error: errorText(error), explicitAbuseMailboxes: [] };
 	}
-}
-
-/** The registrant entity of an autnum record, which names the network's holder. */
-function firstOrganizationEntity(rdap: JsonRecord | undefined): JsonRecord | undefined {
-	return asArray(rdap?.entities).map(asRecord).find((entity) => asArray(entity?.roles).includes("registrant"));
 }
 
 /**
@@ -88,7 +93,7 @@ async function parentObjects(allocation: JsonRecord, dependencies: ResolverDepen
 		}
 		const next = { start: text(record?.startAddress), end: text(record?.endAddress) };
 		if (!record || !next.start || !next.end || !strictlyInside({ start: current.start, end: current.end }, { start: next.start, end: next.end })) break;
-		const mailboxes = dedupeMailboxes(explicitAbuseMailboxes(record, "parent_ip_rdap"));
+		const mailboxes = heldMailboxes(record, "parent_ip_rdap");
 		if (mailboxes.some((mailbox) => isRegistryMailbox(mailbox.email))) break;
 		objects.push({ query, handle: text(record.handle), startAddress: next.start, endAddress: next.end, explicitAbuseMailboxes: mailboxes });
 		current = next;
@@ -154,11 +159,12 @@ export async function resolveIpTarget(target: ResolverTarget, dependencies: Reso
 		return { status: "no_route", disposition: "no_verified_abuse_contact", resolverSnapshot: snapshot, routes: [unroutableRoute("no_verified_abuse_contact", snapshot)] };
 	}
 
-	const ipRdapContacts = dedupeMailboxes(explicitAbuseMailboxes(ipRdap, "ip_rdap"));
+	const holder = text(holderOrganization(ipRdap)?.organization);
+	const ipRdapContacts = heldMailboxes(ipRdap, "ip_rdap", holder);
 	const port43 = extractPort43(ipRdap);
 	const whois = ipRdapContacts.length === 0 ? await queryPort43(port43, target.normalizedTarget, dependencies) : {};
 	const whoisContacts = dedupeMailboxes(
-		(whois.raw ? parseExplicitWhoisAbuseMailboxes(whois.raw) : []).map((email) => ({ email, source: "ip_whois" as const })),
+		(whois.raw ? parseExplicitWhoisAbuseMailboxes(whois.raw) : []).map((email) => ({ email, source: "ip_whois" as const, ...(holder ? { organization: holder } : {}) })),
 	);
 	const parents = await parentObjects(ipRdap, dependencies);
 
@@ -200,7 +206,8 @@ export async function resolveIpTarget(target: ResolverTarget, dependencies: Reso
 	]);
 	const snapshot: JsonRecord = {
 		target: target.normalizedTarget,
-		allocationOwner: entityOrganization(ipRdap),
+		// `name` is the allocation's network name (LEET-185-241-208-0), `organization` its holder (1337 Services GmbH).
+		allocationOwner: { ...entityOrganization(ipRdap), ...(holder ? { organization: holder } : {}) },
 		ipRdap: {
 			data: ipRdap,
 			explicitAbuseMailboxes: ipRdapContacts,
@@ -244,7 +251,7 @@ export async function resolveIpTarget(target: ResolverTarget, dependencies: Reso
 		resolverSnapshot: snapshot,
 		routes: [contactRoute({
 			email: primary.email,
-			providerName: primary.entityName ?? `Abuse contact for ${target.normalizedTarget}`,
+			providerName: primary.organization ?? primary.entityName ?? `Abuse contact for ${target.normalizedTarget}`,
 			provenance: contactChainProvenance([primary, ...fallbacks]),
 			snapshot,
 		})],

@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 
+import { eq } from "drizzle-orm";
+
+import { getDb } from "@/lib/db";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
+import { asRecord } from "@/lib/util/values";
+import { abuseProviderRuns } from "../schema";
 import { useTemporaryDatabase } from "@/lib/db/test_helpers";
 import { seedTrylevoReports } from "@/lib/submissions/trylevo_reports.fixtures";
 import { recordingSend, routeOf } from "../host_move/report.fixtures";
@@ -71,6 +76,21 @@ describe("an operator's follow-up on a route", () => {
 		expect(await sendRouteNotice(eranet, { body: "Still up.", attachments: [], correlationKey: "test:eranet" }, { providerFor })).toEqual({ status: "no_channel" });
 		expect(await sendRouteNotice(eranet, { body: "Still up.", attachments: [PNG], correlationKey: "test:eranet" }, { providerFor })).toMatchObject({ status: "sent", to: "Eranet's supplement form" });
 		expect(filed.map(({ answer }) => answer.attachments.map((file) => file.filename))).toEqual([["recheck.png"]]);
+	});
+
+	test("a route whose report a spam filter refused takes its follow-up unlinked too", async () => {
+		// abuse@as210558.net (Proton) refused the report of direktlieferung.click as spam; a follow-up naming it as a link would be refused again.
+		const { site } = await seed();
+		const host = await routeOf(site.reportId, "origin-host-email");
+		const run = (await AbuseRepository.getLatestProviderRunForRoute(host.id))!;
+		await (await getDb()).update(abuseProviderRuns).set({ providerPayload: { ...asRecord(run.providerPayload), hostsUnlinked: true } }).where(eq(abuseProviderRuns.id, run.id));
+		const { send, sent } = recordingSend();
+		await sendRouteNotice(host, { body: "Hello,\n\nhttps://trylevo.app/ still serves the kit; see https://phishing.support/submissions/1.", attachments: [], correlationKey: "test:unlinked" }, { send });
+		expect(sent[0]!.body).toBe("Hello,\n\ntrylevo . app/ still serves the kit; see https://phishing.support/submissions/1.");
+		// A route whose report went out with its links keeps them.
+		const cloudflare = await routeOf(site.reportId, "cloudflare");
+		await sendRouteNotice(cloudflare, { body: "https://trylevo.app/ still serves the kit.", attachments: [], correlationKey: "test:linked" }, { send });
+		expect(sent[1]!.body).toBe("https://trylevo.app/ still serves the kit.");
 	});
 
 	test("a route that does not exist is refused", async () => {

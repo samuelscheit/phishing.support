@@ -120,6 +120,9 @@ function valueAt(record: Record<string, unknown> | undefined, path: string[]): s
 	return cleanText(current, 160);
 }
 
+/** Contacts another record than the reported address's allocation publishes: a less specific object, an AS. */
+const OTHER_RECORD_SOURCES: ReadonlySet<string> = new Set(["parent_ip_rdap", "asn_rdap", "upstream_asn_rdap"]);
+
 /**
  * The resolver's organization fields are authoritative route provenance. Do
  * not infer a provider name from a generic mailbox when this provenance is
@@ -129,16 +132,22 @@ function valueAt(record: Record<string, unknown> | undefined, path: string[]): s
 export function abuseEmailRecipientLabel(params: { route: Pick<AbuseProviderRoute, "providerDisplayName" | "resolverProvenance" | "resolutionSnapshot">; recipient: string }): string {
 	// A fallback contact's own organization (an ASN's holder, an upstream)
 	// outranks the allocation owner the resolution snapshot names.
-	const contactOrganization = valueAt(routeContact(params.route.resolverProvenance), ["organization"]);
+	const contact = routeContact(params.route.resolverProvenance);
+	const contactOrganization = valueAt(contact, ["organization"]);
 	if (contactOrganization && !isGenericProviderLabel(contactOrganization)) return humanizeOrganization(contactOrganization);
+	// The allocation's holder is the name of the allocation's own contacts only: a parent object's or an AS's
+	// contact greeted by it greeted the network below it (Legaco Networks as "LEET-185-241-208-0", case 387677458209443842).
+	const ofAllocation = !OTHER_RECORD_SOURCES.has(String(contact.source));
 	const snapshots = [params.route.resolutionSnapshot, params.route.resolverProvenance];
 	const knownPaths = [
 		["registrar", "identity", "organization"],
 		["registrar", "identity", "name"],
-		["allocationOwner", "organization"],
-		["allocationOwner", "name"],
-		["ipResolution", "allocationOwner", "organization"],
-		["ipResolution", "allocationOwner", "name"],
+		...(ofAllocation ? [
+			["allocationOwner", "organization"],
+			["allocationOwner", "name"],
+			["ipResolution", "allocationOwner", "organization"],
+			["ipResolution", "allocationOwner", "name"],
+		] : []),
 	] as const;
 	for (const snapshot of snapshots) {
 		const record = asRecord(snapshot);
