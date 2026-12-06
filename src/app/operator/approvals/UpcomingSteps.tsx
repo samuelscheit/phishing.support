@@ -164,12 +164,14 @@ function GroupRow({ steps, now }: { steps: UpcomingEscalationStep[]; now: string
 export function UpcomingSteps({ steps, now }: { steps: UpcomingEscalationStep[]; now: string }) {
 	const groups = groupUpcomingSteps(steps);
 	return (
-		<section className="space-y-3">
+		<section className="min-w-0 space-y-3">
 			<div className="space-y-1">
-				<h2 className="text-lg font-semibold">Upcoming escalation steps <span className="text-muted-foreground">({steps.length})</span></h2>
-				<p className="text-sm text-muted-foreground">Each goes out on its own when due, if a check then finds the site still serving the reported content.</p>
+				<h2 className="text-base font-semibold tracking-tight">
+					Upcoming escalation steps <span className="font-normal text-muted-foreground">({steps.length})</span>
+				</h2>
+				<p className="text-xs text-muted-foreground">Each goes out automatically when due if a re-check confirms the site is still online.</p>
 			</div>
-			<Card className="overflow-hidden p-0">
+			<Card className="min-w-0 overflow-hidden p-0 shadow-2xs">
 				<ul className="divide-y">
 					{groups.map((group) => (group.steps.length === 1
 						? <StepRow key={group.key} step={group.steps[0]!} now={now} />

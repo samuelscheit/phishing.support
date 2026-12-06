@@ -18,9 +18,16 @@ export function LogoutButton() {
 	}
 
 	return (
-		<Button type="button" variant="ghost" size="sm" onClick={onLogout} disabled={busy} className="text-muted-foreground hover:text-foreground">
+		<Button
+			type="button"
+			variant="ghost"
+			size="sm"
+			onClick={onLogout}
+			disabled={busy}
+			className="h-8 gap-1.5 px-2.5 text-muted-foreground hover:text-foreground"
+		>
 			<LogOut className="size-3.5" />
-			Sign out
+			<span className="hidden sm:inline">Sign out</span>
 		</Button>
 	);
 }

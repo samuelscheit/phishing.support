@@ -1,5 +1,6 @@
 "use client";
 
+import { SearchInput } from "@/components/SearchInput";
 import { SubmissionFilterChips } from "@/components/SubmissionFilterChips";
 import { SubmissionStatus } from "@/components/SubmissionStatus";
 import { Card, CardContent, CardTitle } from "@/components/ui/card";
@@ -14,6 +15,7 @@ import type { SubmissionCard as SubmissionCardData, SubmissionListItem, Submissi
 import { hostOf } from "@/lib/network/url";
 
 const PREVIEW_ROWS = 3;
+const SEARCH_DEBOUNCE_MS = 250;
 const FILTERS_STORAGE_KEY = "phishing-support:submission-filters";
 
 /** The chips the reader picked last time on this browser, or the default. */
@@ -161,9 +163,11 @@ function ListTile({ item, obscured }: { item: ListItem; obscured?: boolean }) {
 	return <SubmissionCard submission={item.submission} obscured={obscured} />;
 }
 
-async function fetchPage(filters: readonly SubmissionFilter[], cursor?: string): Promise<SubmissionListPage> {
+async function fetchPage(filters: readonly SubmissionFilter[], cursor?: string, search?: string): Promise<SubmissionListPage> {
 	const query = new URLSearchParams({ status: filters.join(",") });
 	if (cursor) query.set("cursor", cursor);
+	const trimmed = search?.trim();
+	if (trimmed) query.set("q", trimmed);
 	const res = await fetch(`/api/submissions?${query}`);
 	if (!res.ok) throw new Error(`Listing submissions failed with HTTP ${res.status}`);
 	return res.json();
@@ -190,10 +194,12 @@ function mergePages(newest: ListItem[], older: ListItem[]): ListItem[] {
 export function SubmissionsList() {
 	// `null` until the stored choice is read, so the default never flashes in before it.
 	const [filters, setFilters] = useState<SubmissionFilter[] | null>(null);
+	const [searchInput, setSearchInput] = useState("");
+	const [debouncedQuery, setDebouncedQuery] = useState("");
 	const [counts, setCounts] = useState<SubmissionListPage["counts"]>();
-	// Set while the cards on screen still belong to the previous choice of chips.
+	// Set while the cards on screen still belong to the previous choice of chips or query.
 	const [switching, setSwitching] = useState(false);
-	const filtersRef = useRef(filters);
+	const requestKeyRef = useRef("");
 	const [newest, setNewest] = useState<ListItem[]>([]);
 	const [older, setOlder] = useState<ListItem[]>([]);
 	// `undefined` until the first page arrives; `null` once every page is loaded.
@@ -206,11 +212,22 @@ export function SubmissionsList() {
 	const columnCount = useGridColumnCount();
 	const previewSubmissionCount = columnCount * PREVIEW_ROWS;
 	const hasMoreSubmissions = items.length > previewSubmissionCount || Boolean(nextCursor);
-	const isCollapsed = hasMoreSubmissions && !expanded;
+	const isSearching = debouncedQuery.length > 0;
+	const isCollapsed = hasMoreSubmissions && !expanded && !isSearching;
 	const visibleItems = isCollapsed ? items.slice(0, previewSubmissionCount) : items;
 	const obscuredItems = isCollapsed ? items.slice(previewSubmissionCount) : [];
 
 	useEffect(() => setFilters(storedFilters()), []);
+
+	useEffect(() => {
+		const trimmed = searchInput.trim();
+		if (trimmed === debouncedQuery) return;
+		const timer = setTimeout(() => {
+			setSwitching(true);
+			setDebouncedQuery(trimmed);
+		}, SEARCH_DEBOUNCE_MS);
+		return () => clearTimeout(timer);
+	}, [searchInput, debouncedQuery]);
 
 	const changeFilters = (next: SubmissionFilter[]) => {
 		storeFilters(next);
@@ -218,18 +235,27 @@ export function SubmissionsList() {
 		setFilters(next);
 	};
 
+	const clearSearch = () => {
+		setSearchInput("");
+		if (debouncedQuery !== "") {
+			setSwitching(true);
+			setDebouncedQuery("");
+		}
+	};
+
 	useEffect(() => {
-		filtersRef.current = filters;
 		if (!filters) return;
+		const requestKey = `${filters.join(",")}|${debouncedQuery}`;
+		requestKeyRef.current = requestKey;
 		let cancelled = false;
 		let first = true;
 		const refreshNewest = async () => {
 			try {
-				const page = await fetchPage(filters);
+				const page = await fetchPage(filters, undefined, debouncedQuery);
 				if (cancelled) return;
 				setNewest(page.items);
 				setCounts(page.counts);
-				// Only the first load of a choice of chips decides where its older pages
+				// Only the first load of a choice of chips or query decides where its older pages
 				// start; refreshes must not reset paging.
 				if (first) {
 					first = false;
@@ -256,15 +282,16 @@ export function SubmissionsList() {
 			clearInterval(interval);
 			document.removeEventListener("visibilitychange", refreshVisible);
 		};
-	}, [filters]);
+	}, [filters, debouncedQuery]);
 
 	const loadOlder = useCallback(async () => {
 		if (!filters || !nextCursor || loadingOlder || switching) return;
+		const requestKey = `${filters.join(",")}|${debouncedQuery}`;
 		setLoadingOlder(true);
 		try {
-			const page = await fetchPage(filters, nextCursor);
-			// A page of the previous choice of chips arriving after a change is dropped.
-			if (filtersRef.current !== filters) return;
+			const page = await fetchPage(filters, nextCursor, debouncedQuery);
+			// A page of the previous choice of chips or query arriving after a change is dropped.
+			if (requestKeyRef.current !== requestKey) return;
 			setOlder((current) => [...current, ...page.items]);
 			setNextCursor(page.nextCursor ?? null);
 		} catch (err) {
@@ -272,11 +299,11 @@ export function SubmissionsList() {
 		} finally {
 			setLoadingOlder(false);
 		}
-	}, [filters, nextCursor, loadingOlder, switching]);
+	}, [filters, debouncedQuery, nextCursor, loadingOlder, switching]);
 
 	useEffect(() => {
 		const target = sentinel.current;
-		if (!expanded || !target || !nextCursor) return;
+		if ((!expanded && !isSearching) || !target || !nextCursor) return;
 		// Content follows the list, so a reader who jumps to the page end (End key,
 		// scrollbar drag) passes the list's end without it ever intersecting.
 		const observer = new IntersectionObserver((entries) => {
@@ -284,11 +311,22 @@ export function SubmissionsList() {
 		}, { rootMargin: "600px 0px" });
 		observer.observe(target);
 		return () => observer.disconnect();
-	}, [expanded, nextCursor, loadOlder]);
+	}, [expanded, isSearching, nextCursor, loadOlder]);
 
 	const header = (
-		<div className="flex flex-wrap items-center justify-between gap-3">
-			<h2 className="text-2xl font-semibold">Recent Submissions</h2>
+		<div className="space-y-3">
+			<div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+				<h2 className="text-2xl font-semibold tracking-tight">Recent Submissions</h2>
+				<SearchInput
+					value={searchInput}
+					onChange={setSearchInput}
+					placeholder="Search URL, domain, brand, ID…"
+					ariaLabel="Search recent submissions"
+					variant="subtle"
+					shortcut
+					className="w-full sm:w-72"
+				/>
+			</div>
 			{filters && <SubmissionFilterChips filters={filters} counts={counts} onChange={changeFilters} />}
 		</div>
 	);
@@ -306,8 +344,25 @@ export function SubmissionsList() {
 		return (
 			<div className="space-y-4">
 				{header}
-				<div className="rounded-xl border border-dashed py-10 text-center text-muted-foreground">
-					{switching ? "Loading submissions..." : filters.length ? "No submissions match these filters." : "Pick a status to list its submissions."}
+				<div className="rounded-xl border border-dashed py-10 text-center text-muted-foreground space-y-2">
+					<p>
+						{switching
+							? "Loading submissions..."
+							: isSearching
+								? `No submissions match “${debouncedQuery}”.`
+								: filters.length
+									? "No submissions match these filters."
+									: "Pick a status to list its submissions."}
+					</p>
+					{isSearching && !switching && (
+						<button
+							type="button"
+							onClick={clearSearch}
+							className="text-sm font-medium text-primary underline underline-offset-4 hover:text-primary/80"
+						>
+							Clear search
+						</button>
+					)}
 				</div>
 			</div>
 		);
@@ -346,13 +401,13 @@ export function SubmissionsList() {
 				)}
 			</div>
 
-			{expanded && nextCursor && (
+			{(expanded || isSearching) && nextCursor && (
 				<div ref={sentinel} className="py-6 text-center text-sm text-muted-foreground" aria-live="polite">
 					{loadingOlder ? "Loading older submissions..." : ""}
 				</div>
 			)}
 
-			{hasMoreSubmissions && expanded && (
+			{hasMoreSubmissions && expanded && !isSearching && (
 				<div className="mt-4 flex justify-center">
 					<Button
 						type="button"

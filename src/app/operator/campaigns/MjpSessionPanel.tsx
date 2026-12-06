@@ -2,11 +2,10 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Clock, Inbox, KeyRound, LogOut, RefreshCw, ShieldCheck, ShieldOff } from "lucide-react";
+import { ChevronDown, ChevronUp, Clock, Inbox, KeyRound, LogOut, RefreshCw } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { postJson } from "@/lib/http/client";
@@ -18,7 +17,7 @@ import { ErrorLine } from "../DraftedMail";
 function formatRemaining(targetMs: number | undefined, nowMs: number): string {
 	if (!targetMs) return "–";
 	const diffSec = Math.floor((targetMs - nowMs) / 1000);
-	if (diffSec <= 0) return "abgelaufen";
+	if (diffSec <= 0) return "expired";
 	const hours = Math.floor(diffSec / 3600);
 	const mins = Math.floor((diffSec % 3600) / 60);
 	const secs = diffSec % 60;
@@ -26,15 +25,14 @@ function formatRemaining(targetMs: number | undefined, nowMs: number): string {
 	return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
 
-function sessionBadge(status: MjpSessionPublicView["status"]): { label: string; className: string } {
-	if (status === "active") return { label: "MJP verbunden", className: "border-emerald-300 bg-emerald-50 text-emerald-800" };
-	if (status === "expired") return { label: "MJP abgelaufen", className: "border-amber-300 bg-amber-50 text-amber-900" };
-	return { label: "MJP nicht verbunden", className: "border-slate-200 bg-slate-50 text-slate-700" };
+function statusDotClass(status: MjpSessionPublicView["status"]): string {
+	if (status === "active") return "bg-emerald-500";
+	if (status === "expired") return "bg-amber-500";
+	return "bg-zinc-400";
 }
 
 export function MjpSessionPanel({
 	initialSession,
-	compact = false,
 	onSessionChange,
 }: {
 	initialSession: MjpSessionPublicView;
@@ -44,7 +42,7 @@ export function MjpSessionPanel({
 	const router = useRouter();
 	const [session, setSession] = useState<MjpSessionPublicView>(initialSession);
 	const [nowMs, setNowMs] = useState(() => Date.now());
-	const [showConnect, setShowConnect] = useState(initialSession.status !== "active");
+	const [expanded, setExpanded] = useState(false);
 	const [rawInput, setRawInput] = useState("");
 	const [jsessionId, setJsessionId] = useState("");
 	const [xsrfToken, setXsrfToken] = useState("");
@@ -62,12 +60,10 @@ export function MjpSessionPanel({
 		return () => clearInterval(timer);
 	}, [session.status]);
 
-	const badge = sessionBadge(session.status);
-
 	const applySession = (next: MjpSessionPublicView) => {
 		setSession(next);
 		onSessionChange?.(next);
-		if (next.status === "active") setShowConnect(false);
+		if (next.status === "active") setExpanded(false);
 		router.refresh();
 	};
 
@@ -91,9 +87,9 @@ export function MjpSessionPanel({
 		setXsrfToken("");
 		if (res.data?.session) applySession(res.data.session);
 		if (res.data?.dispatchedCount) {
-			setNotice(`Sitzung verbunden und ${res.data.dispatchedCount} eingereihte MJP-Sendung(en) automatisch versendet.`);
+			setNotice(`Session connected and ${res.data.dispatchedCount} queued MJP filing(s) dispatched automatically.`);
 		} else {
-			setNotice("MJP-Sitzung verbunden und verifiziert.");
+			setNotice("MJP session connected and verified.");
 		}
 	};
 
@@ -115,7 +111,7 @@ export function MjpSessionPanel({
 		}
 		if (res.data?.session) applySession(res.data.session);
 		setNotice(
-			`Synchronisiert: ${res.data?.updatedSubmissions ?? 0} Ausgangsstatus aktualisiert, ${res.data?.dispatchedSent ?? 0} aus Warteschlange versendet.`,
+			`Synced: ${res.data?.updatedSubmissions ?? 0} status update(s), ${res.data?.dispatchedSent ?? 0} queued filing(s) dispatched.`,
 		);
 	};
 
@@ -131,118 +127,170 @@ export function MjpSessionPanel({
 		}
 		if (res.data?.session) {
 			applySession(res.data.session);
-			setShowConnect(true);
+			setExpanded(false);
 		}
 	};
 
+	const active = session.status === "active";
+
 	return (
-		<Card className={cn(session.status === "expired" && "border-amber-300", session.status === "active" && "border-emerald-200")}>
-			<CardHeader className={cn("gap-1", compact ? "pb-2 pt-4" : "pb-3")}>
-				<div className="flex flex-wrap items-center justify-between gap-2">
-					<CardTitle className="flex flex-wrap items-center gap-2 text-base">
-						{session.status === "active" ? <ShieldCheck className="h-4 w-4 text-emerald-700" /> : <ShieldOff className="h-4 w-4 text-muted-foreground" />}
-						Mein Justizpostfach (MJP)
-						<Badge variant="outline" className={badge.className}>{badge.label}</Badge>
+		<div
+			className={cn(
+				"min-w-0 overflow-hidden rounded-xl border bg-background shadow-2xs transition-colors",
+				session.status === "expired" && "border-amber-300/80",
+				active && "border-emerald-200/80",
+			)}
+		>
+			<div className="flex items-center justify-between gap-3 px-4 py-2.5">
+				<div className="flex min-w-0 flex-1 flex-col gap-0.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-2.5 sm:gap-y-1">
+					<div className="flex min-w-0 items-center gap-2 text-sm">
+						<span
+							aria-hidden
+							className={cn("size-2 shrink-0 rounded-full", statusDotClass(session.status))}
+						/>
+						<span className="truncate font-medium text-foreground">Mein Justizpostfach (MJP)</span>
+					</div>
+					<div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pl-4 text-xs text-muted-foreground sm:pl-0">
+						<span>
+							{active ? (
+								<>
+									Connected
+									{session.userDisplayName ? <> as <span className="font-medium text-foreground">{session.userDisplayName}</span></> : null}
+									{" · "}
+									<span className="tabular-nums">{formatRemaining(session.absoluteTimeout, nowMs)} left</span>
+								</>
+							) : session.status === "expired" ? (
+								"Session expired"
+							) : (
+								"Not connected"
+							)}
+						</span>
 						{session.incomingUnreadCount > 0 && (
-							<Badge variant="secondary" className="gap-1">
-								<Inbox className="h-3 w-3" />
-								{session.incomingUnreadCount} ungelesen im Posteingang
+							<Badge variant="secondary" className="h-5 gap-1 px-1.5 text-[11px] font-medium">
+								<Inbox className="size-3" />
+								{session.incomingUnreadCount} unread
 							</Badge>
-						)}
-					</CardTitle>
-					<div className="flex flex-wrap items-center gap-2">
-						{session.status === "active" && (
-							<>
-								<Button size="sm" variant="outline" disabled={busy} onClick={handleSync}>
-									<RefreshCw className={cn("h-3.5 w-3.5", busy && "animate-spin")} />
-									Sync now
-								</Button>
-								<Button size="sm" variant="ghost" disabled={busy} onClick={() => setShowConnect((v) => !v)}>
-									<KeyRound className="h-3.5 w-3.5" />
-									Cookies erneuern
-								</Button>
-								<Button size="sm" variant="ghost" className="text-destructive hover:text-destructive" disabled={busy} onClick={handleDisconnect}>
-									<LogOut className="h-3.5 w-3.5" />
-									Disconnect
-								</Button>
-							</>
-						)}
-						{session.status !== "active" && (
-							<Button size="sm" variant="outline" onClick={() => setShowConnect((v) => !v)}>
-								<KeyRound className="h-3.5 w-3.5" />
-								{showConnect ? "Ausblenden" : "MJP-Sitzung verbinden"}
-							</Button>
 						)}
 					</div>
 				</div>
-				<CardDescription className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-					{session.status === "active" ? (
-						<>
-							<span>
-								Benutzer: <strong className="text-foreground">{session.userDisplayName ?? "unbekannt"}</strong>
-								{session.userSafeId ? <> · SAFE-ID <span className="font-mono">{session.userSafeId}</span></> : null}
-							</span>
-							<span className="inline-flex items-center gap-1">
-								<Clock className="h-3 w-3" />
-								Inaktivität (auto-verlängert): <span className="font-mono text-foreground">{formatRemaining(session.inactivityTimeout, nowMs)}</span>
-							</span>
-							<span className="inline-flex items-center gap-1">
-								Max. Sitzung (~2h): <span className="font-mono text-foreground">{formatRemaining(session.absoluteTimeout, nowMs)}</span>
-							</span>
-							<span>
-								Posteingang: {session.incomingCount} Nachricht(en)
-								{session.latestIncomingAt ? ` · neueste ${formatUtcDateTime(session.latestIncomingAt)}` : ""}
-							</span>
-						</>
-					) : (
-						<span>
-							{session.lastError ?? "Mit BundID in mjp.justiz.de anmelden und cURL / Cookie-Header oder JSESSIONID + XSRF-TOKEN einfügen."}
-						</span>
-					)}
-				</CardDescription>
-			</CardHeader>
 
-			{showConnect && (
-				<CardContent className="space-y-3 border-t pt-3">
-					<label className="block space-y-1">
-						<span className="text-xs font-medium text-muted-foreground">
-							cURL-Befehl oder Cookie-Header aus DevTools (<code>mjp.justiz.de</code>) – erkennt <code>JSESSIONID</code> &amp; <code>XSRF-TOKEN</code> automatisch
-						</span>
-						<Textarea
-							value={rawInput}
-							onChange={(e) => setRawInput(e.target.value)}
-							placeholder="curl 'https://api.mjp.justiz.de/api/v1/public/session/keep-alive' -H 'cookie: XSRF-TOKEN=...; JSESSIONID=...' -H 'x-xsrf-token: ...'"
-							className="min-h-20 font-mono text-xs"
-						/>
-					</label>
-					<div className="grid gap-2 sm:grid-cols-2">
-						<label className="block space-y-1">
-							<span className="text-xs font-medium text-muted-foreground">oder JSESSIONID</span>
-							<Input value={jsessionId} onChange={(e) => setJsessionId(e.target.value)} placeholder="JSESSIONID" className="font-mono text-xs" />
-						</label>
-						<label className="block space-y-1">
-							<span className="text-xs font-medium text-muted-foreground">und XSRF-TOKEN</span>
-							<Input value={xsrfToken} onChange={(e) => setXsrfToken(e.target.value)} placeholder="XSRF-TOKEN" className="font-mono text-xs" />
-						</label>
-					</div>
-					<div className="flex flex-wrap items-center gap-2">
-						<Button size="sm" disabled={busy || (!rawInput.trim() && (!jsessionId.trim() || !xsrfToken.trim()))} onClick={handleConnect}>
-							<KeyRound className="h-3.5 w-3.5" />
-							{busy ? "Prüfe Sitzung…" : "Verbinden & prüfen"}
+				<div className="flex shrink-0 items-center gap-1.5">
+					{active && (
+						<Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={busy} onClick={handleSync}>
+							<RefreshCw className={cn("size-3.5", busy && "animate-spin")} />
+							Sync
 						</Button>
-						<span className="text-xs text-muted-foreground">
-							Cookies werden nur serverseitig gespeichert und niemals an den Browser zurückgegeben.
-						</span>
+					)}
+					<Button
+						size="sm"
+						variant={expanded ? "secondary" : "outline"}
+						className="h-7 gap-1 px-2.5 text-xs"
+						disabled={busy}
+						aria-expanded={expanded}
+						onClick={() => setExpanded((prev) => !prev)}
+					>
+						{active ? "Manage" : expanded ? "Close" : "Connect"}
+						{expanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+					</Button>
+				</div>
+			</div>
+
+			{expanded && (
+				<div className="space-y-4 border-t border-border/80 bg-muted/20 px-4 py-4">
+					{active ? (
+						<div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-background px-3.5 py-2.5 text-xs text-muted-foreground">
+							<div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+								{session.userSafeId ? (
+									<span>
+										SAFE-ID <span className="font-mono text-foreground">{session.userSafeId}</span>
+									</span>
+								) : null}
+								<span className="inline-flex items-center gap-1">
+									<Clock className="size-3" />
+									Inactivity (auto keep-alive):{" "}
+									<span className="font-mono text-foreground">{formatRemaining(session.inactivityTimeout, nowMs)}</span>
+								</span>
+								<span>
+									Max session (~2h):{" "}
+									<span className="font-mono text-foreground">{formatRemaining(session.absoluteTimeout, nowMs)}</span>
+								</span>
+								<span>
+									Inbox: {session.incomingCount} {session.incomingCount === 1 ? "message" : "messages"}
+									{session.latestIncomingAt ? ` · latest ${formatUtcDateTime(session.latestIncomingAt)}` : ""}
+								</span>
+							</div>
+							<Button
+								size="sm"
+								variant="ghost"
+								className="h-7 px-2 text-xs text-destructive hover:text-destructive"
+								disabled={busy}
+								onClick={handleDisconnect}
+							>
+								<LogOut className="size-3.5" />
+								Disconnect
+							</Button>
+						</div>
+					) : (
+						<p className="text-xs text-muted-foreground">
+							{session.lastError ?? "Sign in to mjp.justiz.de with BundID, then paste a cURL command, Cookie header, or JSESSIONID + XSRF-TOKEN below."}
+						</p>
+					)}
+
+					<div className="space-y-3">
+						<label className="block space-y-1.5">
+							<span className="text-xs font-medium text-muted-foreground">
+								{active ? "Renew cookies — paste " : "Paste "}cURL command or Cookie header from DevTools (<code className="font-mono">mjp.justiz.de</code>)
+							</span>
+							<Textarea
+								value={rawInput}
+								onChange={(e) => setRawInput(e.target.value)}
+								placeholder="curl 'https://api.mjp.justiz.de/api/v1/public/session/keep-alive' -H 'cookie: XSRF-TOKEN=...; JSESSIONID=...' -H 'x-xsrf-token: ...'"
+								className="min-h-20 bg-background font-mono text-xs"
+							/>
+						</label>
+						<div className="grid gap-3 sm:grid-cols-2">
+							<label className="block space-y-1">
+								<span className="text-xs font-medium text-muted-foreground">Or JSESSIONID</span>
+								<Input
+									value={jsessionId}
+									onChange={(e) => setJsessionId(e.target.value)}
+									placeholder="JSESSIONID"
+									className="h-8 bg-background font-mono text-xs"
+								/>
+							</label>
+							<label className="block space-y-1">
+								<span className="text-xs font-medium text-muted-foreground">and XSRF-TOKEN</span>
+								<Input
+									value={xsrfToken}
+									onChange={(e) => setXsrfToken(e.target.value)}
+									placeholder="XSRF-TOKEN"
+									className="h-8 bg-background font-mono text-xs"
+								/>
+							</label>
+						</div>
+						<div className="flex flex-wrap items-center gap-3">
+							<Button
+								size="sm"
+								disabled={busy || (!rawInput.trim() && (!jsessionId.trim() || !xsrfToken.trim()))}
+								onClick={handleConnect}
+							>
+								<KeyRound className="size-3.5" />
+								{busy ? "Verifying session…" : "Connect & verify"}
+							</Button>
+							<span className="text-xs text-muted-foreground">
+								Cookies are stored server-side only and never returned to the browser.
+							</span>
+						</div>
 					</div>
-				</CardContent>
+				</div>
 			)}
 
 			{(error || notice) && (
-				<CardContent className="pt-0">
+				<div className="border-t border-border/80 bg-muted/15 px-4 py-2 text-xs">
 					<ErrorLine error={error} />
-					{notice && <p className="text-sm text-emerald-700">{notice}</p>}
-				</CardContent>
+					{notice && <p className="text-emerald-700">{notice}</p>}
+				</div>
 			)}
-		</Card>
+		</div>
 	);
 }

@@ -110,15 +110,18 @@ function itemOf(row: SubmissionTileRow): SubmissionListItem {
  * One page of the public submission list's tiles, newest first
  * (`SubmissionsEntity.listTiles`). `filters` keeps the submissions of those
  * status chips (none for an empty list); absent, every submission is listed.
- * Older pages follow with the same filters.
+ * `query` filters case-insensitively across URL, domain, email subject/sender,
+ * impersonated brand, campaign title, and submission ID. Older pages follow
+ * with the same filters and query.
  */
-export async function listSubmissionItems(params: { cursor?: string | null; limit?: number; filters?: readonly SubmissionFilter[] } = {}): Promise<SubmissionListPage> {
+export async function listSubmissionItems(params: { cursor?: string | null; limit?: number; filters?: readonly SubmissionFilter[]; query?: string | null } = {}): Promise<SubmissionListPage> {
 	const limit = Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(params.limit ?? SUBMISSION_PAGE_SIZE)));
 	const before = params.cursor ? decodeCursor(params.cursor) : undefined;
 	const statuses = params.filters?.flatMap((name) => SUBMISSION_FILTERS[name]);
+	const query = params.query?.trim() || undefined;
 	const counts = before ? undefined : await submissionCounts();
 	// One extra tile tells whether an older page exists without a count query.
-	const rows = statuses?.length === 0 ? [] : await SubmissionsEntity.listTiles({ limit: limit + 1, before, statuses });
+	const rows = statuses?.length === 0 ? [] : await SubmissionsEntity.listTiles({ limit: limit + 1, before, statuses, query });
 	const page = rows.slice(0, limit);
 	const last = page.at(-1);
 	return {

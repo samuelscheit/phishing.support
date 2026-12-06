@@ -26,16 +26,6 @@ export function SubmissionFilterChips({ filters, counts, onChange }: {
 
 	return (
 		<div role="group" aria-label="Filter submissions by status" className="flex flex-wrap items-center gap-1.5">
-			{/* Before the chips: the row is right-aligned, so showing it never moves a chip from under the pointer. */}
-			{!isDefaultSubmissionFilters(filters) && (
-				<button
-					type="button"
-					onClick={() => onChange([...DEFAULT_SUBMISSION_FILTERS])}
-					className="px-1.5 text-xs font-medium text-muted-foreground underline underline-offset-4 hover:text-foreground"
-				>
-					Reset
-				</button>
-			)}
 			{SUBMISSION_FILTER_NAMES.map((name) => {
 				const chip = CHIPS[name];
 				const on = filters.includes(name);
@@ -57,6 +47,15 @@ export function SubmissionFilterChips({ filters, counts, onChange }: {
 					</button>
 				);
 			})}
+			{!isDefaultSubmissionFilters(filters) && (
+				<button
+					type="button"
+					onClick={() => onChange([...DEFAULT_SUBMISSION_FILTERS])}
+					className="px-2 text-xs font-medium text-muted-foreground underline underline-offset-4 hover:text-foreground"
+				>
+					Reset
+				</button>
+			)}
 		</div>
 	);
 }

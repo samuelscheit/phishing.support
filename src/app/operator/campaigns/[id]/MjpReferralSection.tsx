@@ -28,34 +28,34 @@ import { ErrorLine, useOperatorAction } from "../../DraftedMail";
 import { MjpSessionPanel } from "../MjpSessionPanel";
 
 function mjpStatusClass(status: string, remoteStatus?: string): string {
-	if (status === "sent" && remoteStatus === "SENT") return "border-emerald-300 bg-emerald-50 text-emerald-800";
-	if (status === "sent") return "border-blue-300 bg-blue-50 text-blue-800";
-	if (status === "queued" || status === "sending") return "border-amber-300 bg-amber-50 text-amber-900";
-	return "border-red-300 bg-red-50 text-red-800";
+	if (status === "sent" && remoteStatus === "SENT") return "border-emerald-200 bg-emerald-50 text-emerald-800";
+	if (status === "sent") return "border-blue-200 bg-blue-50 text-blue-800";
+	if (status === "queued" || status === "sending") return "border-amber-200 bg-amber-50 text-amber-900";
+	return "border-red-200 bg-red-50 text-red-800";
 }
 
 function mjpStatusLabel(status: string, remoteStatus?: string): string {
-	if (remoteStatus === "MANUAL") return "manuell über MJP versendet";
-	if (status === "queued") return "eingereiht (wartet auf MJP-Sitzung)";
-	if (status === "sending") return "wird über MJP versendet";
+	if (remoteStatus === "MANUAL") return "filed manually via MJP";
+	if (status === "queued") return "queued (waiting for MJP session)";
+	if (status === "sending") return "sending via MJP";
 	if (status === "sent") {
-		if (remoteStatus === "SENT") return "zugestellt (SENT)";
-		if (remoteStatus === "SENDING") return "übergeben (SENDING)";
-		return "versendet";
+		if (remoteStatus === "SENT") return "delivered (SENT)";
+		if (remoteStatus === "SENDING") return "handed off (SENDING)";
+		return "sent";
 	}
-	return "fehlgeschlagen";
+	return "failed";
 }
 
 function MjpCaseReferenceEditor({ submission, campaignId }: { submission: MjpSubmissionView; campaignId: string }) {
 	const { busy, error, run } = useOperatorAction();
 	const [value, setValue] = useState(submission.caseReference ?? "");
 	return (
-		<div className="space-y-1.5">
+		<div className="min-w-0 space-y-1.5">
 			<div className="flex flex-wrap items-center gap-2">
 				<Input
 					value={value}
 					onChange={(e) => setValue(e.target.value)}
-					placeholder="Aktenzeichen, z. B. 401 UJs 12345/26"
+					placeholder="Aktenzeichen, e.g. 401 UJs 12345/26"
 					className="h-8 max-w-xs font-mono text-xs"
 					maxLength={60}
 				/>
@@ -71,7 +71,7 @@ function MjpCaseReferenceEditor({ submission, campaignId }: { submission: MjpSub
 						})
 					}
 				>
-					Aktenzeichen speichern
+					Save Aktenzeichen
 				</Button>
 			</div>
 			<ErrorLine error={error} />
@@ -104,7 +104,6 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 	const [readerSafeId, setReaderSafeId] = useState(existingForAuthority.find((s) => s.readerSafeId)?.readerSafeId ?? "");
 	const [verifiedAccount, setVerifiedAccount] = useState<MjpSafeAccount | null>(null);
 
-	// SAFE directory search state
 	const [searchSurname, setSearchSurname] = useState(selectedAuthority?.mjpSearchQuery.surname ?? "");
 	const [searchCity, setSearchCity] = useState(selectedAuthority?.mjpSearchQuery.city ?? "");
 	const [searchResults, setSearchResults] = useState<MjpSafeAccount[]>([]);
@@ -172,17 +171,17 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 		{
 			kind: "complaint",
 			label: mode === "supplement" ? `01_Nachtrag_${overview.campaignId}.pdf` : `01_Strafanzeige_${overview.campaignId}.pdf`,
-			desc: mode === "supplement" ? "Nachtrag mit Aktenzeichen & Signatur (§ 32a StPO)" : "Strafanzeige mit DE-Server-Hinweis & Signatur (§ 32a StPO)",
+			desc: mode === "supplement" ? "Nachtrag with Aktenzeichen & signature (§ 32a StPO)" : "Strafanzeige with DE infrastructure note & signature (§ 32a StPO)",
 		},
 		{
 			kind: "sites_indicators",
 			label: `02_Anlage_Seiten_und_Indikatoren_${overview.campaignId}.pdf`,
-			desc: "Websites, Zeitstempel, SHA-256-Prüfsummen & Indikatoren",
+			desc: "Websites, timestamps, SHA-256 hashes & linking indicators",
 		},
 		{
 			kind: "providers_preservation",
 			label: `03_Anlage_Anbieter_und_Herausgabe_${overview.campaignId}.pdf`,
-			desc: "Anbieter nach Staaten (DE zuerst), e-Evidence & Kontakte",
+			desc: "Providers by jurisdiction (DE first), e-Evidence & contacts",
 		},
 	];
 
@@ -195,21 +194,21 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 	const sessionActive = session.status === "active";
 
 	return (
-		<div className="space-y-4">
+		<div className="min-w-0 space-y-4">
 			{overview.hasGermanInfrastructure && (
-				<Card className="border-emerald-300 bg-emerald-50/60">
-					<CardHeader className="gap-1 pb-2 pt-4">
+				<Card className="min-w-0 overflow-hidden border-emerald-200 bg-emerald-50/50 shadow-2xs">
+					<CardHeader className="gap-1 p-4 pb-2">
 						<CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold text-emerald-900">
-							<Server className="h-4 w-4" />
-							Deutsche Server-Infrastruktur erkannt ({overview.germanInfrastructure.length})
+							<Server className="size-4 shrink-0" />
+							German server infrastructure detected ({overview.germanInfrastructure.length})
 						</CardTitle>
 						<CardDescription className="text-xs text-emerald-900/80">
-							Direkte Bestands- und Kundendatenabfrage (§§ 95, 100j StPO) bei deutschen Anbietern möglich – inkl. Prüfung auf kompromittierte Kundenserver.
+							Direct subscriber and inventory requests (§§ 95, 100j StPO) available with German providers, including compromised customer server checks.
 						</CardDescription>
 					</CardHeader>
-					<CardContent className="space-y-1 pb-3 pt-0 text-xs text-emerald-950">
+					<CardContent className="min-w-0 space-y-1 p-4 pt-0 text-xs text-emerald-950">
 						{overview.germanInfrastructure.map((node, idx) => (
-							<p key={`${node.name}-${idx}`} className="font-mono">
+							<p key={`${node.name}-${idx}`} className="min-w-0 break-words font-mono">
 								· {node.lead?.holder.de ?? node.name}
 								{node.resources.length ? ` (${node.resources.join(", ")})` : ""}
 								{node.contacts.length ? ` · ${node.contacts.join(", ")}` : ""}
@@ -221,28 +220,27 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 
 			<MjpSessionPanel initialSession={session} compact onSessionChange={setSession} />
 
-			<Card>
-				<CardHeader className="gap-1 pb-3">
-					<CardTitle className="flex flex-wrap items-center gap-2 text-base">
-						<Gavel className="h-4 w-4" />
-						Strafanzeige über Mein Justizpostfach (MJP / EGVP)
+			<Card className="min-w-0 overflow-hidden shadow-2xs">
+				<CardHeader className="gap-1 p-4 pb-3">
+					<CardTitle className="flex items-start gap-2 text-sm font-semibold leading-snug">
+						<Gavel className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+						<span>Strafanzeige via Mein Justizpostfach (MJP / EGVP)</span>
 					</CardTitle>
-					<CardDescription>
-						ERVV-konforme Einreichung als 3 separate PDFs (ohne ZIP) an jede deutsche Staatsanwaltschaft (16 Länder-Zentralstellen &amp; StA München I).
+					<CardDescription className="text-xs">
+						ERVV-compliant filing as 3 separate PDFs (no ZIP) to any German prosecutor&apos;s office (16 state cybercrime units &amp; StA München I).
 					</CardDescription>
 				</CardHeader>
-				<CardContent className="space-y-5">
-					{/* Authority selection + filing mode */}
+				<CardContent className="min-w-0 space-y-5 p-4 pt-0">
 					<div className="grid gap-4 md:grid-cols-2">
-						<label className="block space-y-1.5">
-							<span className="text-xs font-medium text-muted-foreground">Zuständige Behörde / Zentralstelle</span>
+						<label className="block min-w-0 space-y-1.5">
+							<span className="text-xs font-medium text-muted-foreground">Competent authority / Zentralstelle</span>
 							<select
 								value={authorityId}
 								onChange={(e) => handleAuthorityChange(e.target.value)}
-								className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+								className="flex h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 py-1 text-sm shadow-2xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
 							>
 								{suggestedAuthorities.length > 0 && (
-									<optgroup label="Empfohlen für diese Kampagne">
+									<optgroup label="Recommended for this campaign">
 										{suggestedAuthorities.map((auth) => (
 											<option key={auth.id} value={auth.id}>
 												[{auth.land}] {auth.name}
@@ -250,7 +248,7 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 										))}
 									</optgroup>
 								)}
-								<optgroup label="Alle weiteren deutschen Cybercrime-Zentralstellen">
+								<optgroup label="All other German cybercrime units">
 									{otherAuthorities.map((auth) => (
 										<option key={auth.id} value={auth.id}>
 											[{auth.land}] {auth.name}
@@ -264,33 +262,33 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 										<span className="font-medium text-emerald-700">{suggestedMap.get(selectedAuthority.id)}. </span>
 									) : null}
 									{selectedAuthority.scope}{" "}
-									<a href={selectedAuthority.source} target="_blank" rel="noreferrer" className="underline underline-offset-4">
-										Quelle
+									<a href={selectedAuthority.source} target="_blank" rel="noreferrer" className="underline underline-offset-4 hover:text-foreground">
+										Source
 									</a>
 								</p>
 							)}
 						</label>
 
-						<div className="space-y-3">
+						<div className="min-w-0 space-y-3">
 							<div className="space-y-1.5">
-								<span className="text-xs font-medium text-muted-foreground">Art der Einreichung</span>
+								<span className="text-xs font-medium text-muted-foreground">Filing type</span>
 								<div className="flex flex-wrap gap-2">
 									<Button size="sm" type="button" variant={mode === "complaint" ? "default" : "outline"} onClick={() => setMode("complaint")}>
-										Strafanzeige (neu)
+										Strafanzeige (new)
 									</Button>
 									<Button size="sm" type="button" variant={mode === "supplement" ? "default" : "outline"} onClick={() => setMode("supplement")}>
-										Nachtrag (Folgeeinreichung)
+										Nachtrag (supplement)
 									</Button>
 								</div>
 							</div>
 							<label className="block space-y-1">
 								<span className="text-xs font-medium text-muted-foreground">
-									Aktenzeichen {mode === "complaint" ? "(optional, sonst „neu“)" : "(empfohlen für Nachtrag)"}
+									Aktenzeichen {mode === "complaint" ? '(optional, defaults to "neu")' : "(recommended for Nachtrag)"}
 								</span>
 								<Input
 									value={caseReference}
 									onChange={(e) => setCaseReference(e.target.value)}
-									placeholder="z. B. 401 UJs 12345/26"
+									placeholder="e.g. 401 UJs 12345/26"
 									className="h-8 font-mono text-xs"
 									maxLength={60}
 								/>
@@ -298,28 +296,27 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 						</div>
 					</div>
 
-					{/* ERVV PDF previews */}
-					<div className="space-y-2 rounded-lg border bg-muted/20 p-3">
+					<div className="space-y-2.5 rounded-lg border bg-muted/20 p-3">
 						<p className="text-xs font-medium text-muted-foreground">
-							ERVV-konforme PDFs prüfen oder für manuellen Upload (Option A) herunterladen:
+							Review ERVV PDFs or download for manual upload (Option A):
 						</p>
-						<div className="grid gap-2 md:grid-cols-3">
+						<div className="grid gap-2.5 md:grid-cols-3">
 							{pdfLinks.map((pdf) => (
-								<div key={pdf.kind} className="flex flex-col justify-between gap-2 rounded-md border bg-background p-2.5">
-									<div className="space-y-0.5">
+								<div key={pdf.kind} className="flex min-w-0 flex-col justify-between gap-2.5 rounded-lg border bg-background p-3">
+									<div className="min-w-0 space-y-1">
 										<p className="break-all font-mono text-xs font-medium">{pdf.label}</p>
-										<p className="text-[11px] text-muted-foreground">{pdf.desc}</p>
+										<p className="text-[11px] leading-relaxed text-muted-foreground">{pdf.desc}</p>
 									</div>
-									<div className="flex items-center gap-2">
-										<Button asChild size="sm" variant="outline" className="h-7 text-xs">
+									<div className="flex items-center gap-1.5">
+										<Button asChild size="sm" variant="outline" className="h-7 px-2.5 text-xs">
 											<a href={`/api/operator/campaigns/${overview.campaignId}/mjp/pdf/${pdf.kind}?${pdfQuery}`} target="_blank" rel="noreferrer">
-												<FileText className="h-3.5 w-3.5" />
-												Vorschau
+												<FileText className="size-3.5" />
+												Preview
 											</a>
 										</Button>
-										<Button asChild size="sm" variant="ghost" className="h-7 text-xs">
+										<Button asChild size="sm" variant="ghost" className="h-7 px-2 text-xs">
 											<a href={`/api/operator/campaigns/${overview.campaignId}/mjp/pdf/${pdf.kind}?${pdfQuery}&download=1`}>
-												<Download className="h-3.5 w-3.5" />
+												<Download className="size-3.5" />
 												PDF
 											</a>
 										</Button>
@@ -329,16 +326,15 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 						</div>
 					</div>
 
-					{/* SAFE recipient lookup */}
 					<div className="space-y-3 rounded-lg border p-3">
 						<div className="flex flex-wrap items-center justify-between gap-2">
 							<p className="text-xs font-medium text-muted-foreground">
-								Empfänger im SAFE-Verzeichnis suchen / SAFE-ID prüfen (für Direktversand über MJP)
+								SAFE directory lookup &amp; recipient SAFE-ID verification (for direct MJP dispatch)
 							</p>
 							{verifiedAccount && (
-								<Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-800">
-									<CheckCircle2 className="mr-1 h-3 w-3" />
-									Zertifikat geprüft: {verifiedAccount.surname || verifiedAccount.organization || verifiedAccount.safeId}
+								<Badge variant="outline" className="max-w-full truncate border-emerald-200 bg-emerald-50 text-emerald-800">
+									<CheckCircle2 className="mr-1 size-3 shrink-0" />
+									<span className="truncate">Verified: {verifiedAccount.surname || verifiedAccount.organization || verifiedAccount.safeId}</span>
 								</Badge>
 							)}
 						</div>
@@ -346,31 +342,31 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 							<Input
 								value={searchSurname}
 								onChange={(e) => setSearchSurname(e.target.value)}
-								placeholder="Behördenname (z. B. Generalstaatsanwaltschaft Frankfurt)"
+								placeholder="Authority name (e.g. Generalstaatsanwaltschaft Frankfurt)"
 								className="h-8 text-xs"
 							/>
 							<Input
 								value={searchCity}
 								onChange={(e) => setSearchCity(e.target.value)}
-								placeholder="Ort (z. B. Frankfurt)"
+								placeholder="City (e.g. Frankfurt)"
 								className="h-8 text-xs"
 							/>
-							<Button size="sm" type="button" variant="outline" disabled={searchBusy || !sessionActive} onClick={handleSearchSafe}>
-								<Search className="h-3.5 w-3.5" />
-								{searchBusy ? "Suche…" : "Im SAFE-Verzeichnis suchen"}
+							<Button size="sm" type="button" variant="outline" className="h-8" disabled={searchBusy || !sessionActive} onClick={handleSearchSafe}>
+								<Search className="size-3.5" />
+								{searchBusy ? "Searching…" : "Search SAFE directory"}
 							</Button>
 						</div>
 
 						{searchResults.length > 0 && (
-							<div className="max-h-48 overflow-auto rounded-md border divide-y text-xs">
+							<div className="max-h-48 divide-y overflow-auto rounded-md border text-xs">
 								{searchResults.map((acc) => (
 									<button
 										key={acc.safeId}
 										type="button"
 										onClick={() => handleLookupSafe(acc.safeId)}
-										className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left hover:bg-muted/50"
+										className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-2 text-left hover:bg-muted/50"
 									>
-										<div>
+										<div className="min-w-0">
 											<p className="font-medium">
 												{[acc.surname, acc.firstName].filter(Boolean).join(" ") || acc.organization || acc.safeId}
 											</p>
@@ -378,7 +374,7 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 												{[acc.organization, acc.city, acc.egvpRoles?.join(", ")].filter(Boolean).join(" · ")}
 											</p>
 										</div>
-										<span className="font-mono text-[11px] text-primary">{acc.safeId}</span>
+										<span className="break-all font-mono text-[11px] text-primary">{acc.safeId}</span>
 									</button>
 								))}
 							</div>
@@ -391,51 +387,50 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 									setReaderSafeId(e.target.value);
 									setVerifiedAccount(null);
 								}}
-								placeholder="Empfänger-SAFE-ID (z. B. DE.Justiz.xxxx...)"
+								placeholder="Recipient SAFE-ID (e.g. DE.Justiz.xxxx...)"
 								className="h-8 max-w-md font-mono text-xs"
 							/>
-							<Button size="sm" type="button" variant="outline" disabled={searchBusy || !sessionActive || !readerSafeId.trim()} onClick={() => handleLookupSafe()}>
-								SAFE-ID prüfen
+							<Button size="sm" type="button" variant="outline" className="h-8" disabled={searchBusy || !sessionActive || !readerSafeId.trim()} onClick={() => handleLookupSafe()}>
+								Verify SAFE-ID
 							</Button>
 						</div>
 						<ErrorLine error={searchError} />
 					</div>
 
-					{/* Send / Queue / Manual buttons */}
 					<div className="flex flex-wrap items-center gap-2">
 						<AlertDialog>
 							<AlertDialogTrigger asChild>
 								<Button size="sm" disabled={action.busy || !readerSafeId.trim()}>
-									{sessionActive ? <Send className="h-3.5 w-3.5" /> : <Clock className="h-3.5 w-3.5" />}
-									{sessionActive ? "Über Mein Justizpostfach senden" : "Für MJP-Versand einreihen"}
+									{sessionActive ? <Send className="size-3.5" /> : <Clock className="size-3.5" />}
+									{sessionActive ? "Send via Mein Justizpostfach" : "Queue for MJP dispatch"}
 								</Button>
 							</AlertDialogTrigger>
 							<AlertDialogContent>
 								<AlertDialogHeader>
 									<AlertDialogTitle>
-										{sessionActive ? "Strafanzeige jetzt über Mein Justizpostfach senden?" : "MJP-Übermittlung einreihen?"}
+										{sessionActive ? "Send Strafanzeige via Mein Justizpostfach now?" : "Queue MJP filing?"}
 									</AlertDialogTitle>
 									<AlertDialogDescription asChild>
 										<div className="space-y-2 text-sm text-muted-foreground">
 											<p>
-												Empfänger: <strong className="text-foreground">{selectedAuthority?.name}</strong>
+												Recipient: <strong className="text-foreground">{selectedAuthority?.name}</strong>
 											</p>
 											<p>
-												SAFE-ID: <span className="font-mono text-foreground">{readerSafeId}</span>
+												SAFE-ID: <span className="break-all font-mono text-foreground">{readerSafeId}</span>
 											</p>
 											<p>
-												Dateien: <span className="font-mono text-xs">{pdfLinks.map((p) => p.label).join(", ")}</span>
+												Attachments: <span className="break-all font-mono text-xs">{pdfLinks.map((p) => p.label).join(", ")}</span>
 											</p>
 											{!sessionActive && (
 												<p className="text-amber-700">
-													Deine MJP-Sitzung ist aktuell nicht aktiv. Die Einreichung wird als freigegeben eingereiht und automatisch versendet, sobald du neue MJP-Cookies verbindest.
+													Your MJP session is currently inactive. This filing will be queued as approved and dispatched automatically once you connect fresh MJP cookies.
 												</p>
 											)}
 										</div>
 									</AlertDialogDescription>
 								</AlertDialogHeader>
 								<AlertDialogFooter>
-									<AlertDialogCancel>Abbrechen</AlertDialogCancel>
+									<AlertDialogCancel>Cancel</AlertDialogCancel>
 									<AlertDialogAction
 										onClick={async () => {
 											await action.run(`/api/operator/campaigns/${overview.campaignId}/mjp`, {
@@ -449,7 +444,7 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 											router.refresh();
 										}}
 									>
-										{sessionActive ? "Jetzt verbindlich senden" : "Freigeben & einreihen"}
+										{sessionActive ? "Send binding filing" : "Approve & queue"}
 									</AlertDialogAction>
 								</AlertDialogFooter>
 							</AlertDialogContent>
@@ -458,23 +453,23 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 						<AlertDialog>
 							<AlertDialogTrigger asChild>
 								<Button size="sm" variant="outline" disabled={action.busy}>
-									<CheckCircle2 className="h-3.5 w-3.5" />
-									Als über MJP versendet markieren
+									<CheckCircle2 className="size-3.5" />
+									Mark as filed via MJP
 								</Button>
 							</AlertDialogTrigger>
 							<AlertDialogContent>
 								<AlertDialogHeader>
-									<AlertDialogTitle>Manuellen MJP-Versand dokumentieren?</AlertDialogTitle>
+									<AlertDialogTitle>Record manual MJP filing?</AlertDialogTitle>
 									<AlertDialogDescription asChild>
 										<div className="space-y-2 text-sm text-muted-foreground">
 											<p>
-												Speichert diese Einreichung an <strong className="text-foreground">{selectedAuthority?.name}</strong> als manuell über mjp.justiz.de hochgeladen (Option A). Es wird keine API-Nachricht versendet.
+												Records this filing to <strong className="text-foreground">{selectedAuthority?.name}</strong> as manually uploaded via mjp.justiz.de (Option A). No API message will be sent.
 											</p>
 										</div>
 									</AlertDialogDescription>
 								</AlertDialogHeader>
 								<AlertDialogFooter>
-									<AlertDialogCancel>Abbrechen</AlertDialogCancel>
+									<AlertDialogCancel>Cancel</AlertDialogCancel>
 									<AlertDialogAction
 										onClick={async () => {
 											await action.run(`/api/operator/campaigns/${overview.campaignId}/mjp`, {
@@ -487,7 +482,7 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 											router.refresh();
 										}}
 									>
-										Als versendet speichern
+										Save as filed
 									</AlertDialogAction>
 								</AlertDialogFooter>
 							</AlertDialogContent>
@@ -497,43 +492,44 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 				</CardContent>
 			</Card>
 
-			{/* MJP Submissions history */}
 			{overview.mjpSubmissions.length > 0 && (
-				<div className="space-y-3">
-					<h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">MJP-Übermittlungen</h3>
+				<div className="min-w-0 space-y-3">
+					<h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+						MJP filings ({overview.mjpSubmissions.length})
+					</h3>
 					{overview.mjpSubmissions.map((sub) => (
-						<Card key={sub.id}>
-							<CardHeader className="gap-1 pb-2">
-								<CardTitle className="flex flex-wrap items-center gap-2 text-sm">
-									<Gavel className="h-4 w-4" />
-									{sub.kind === "supplement" ? "MJP Nachtrag" : "MJP Strafanzeige"}
+						<Card key={sub.id} className="min-w-0 overflow-hidden shadow-2xs">
+							<CardHeader className="gap-1 p-4 pb-2">
+								<CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+									<Gavel className="size-4 shrink-0 text-muted-foreground" />
+									<span>{sub.kind === "supplement" ? "MJP Nachtrag" : "MJP Strafanzeige"}</span>
 									<Badge variant="outline" className={mjpStatusClass(sub.status, sub.remoteStatus)}>
 										{mjpStatusLabel(sub.status, sub.remoteStatus)}
 									</Badge>
 									{sub.caseReference && <Badge variant="secondary" className="font-mono">{sub.caseReference}</Badge>}
 								</CardTitle>
-								<CardDescription className="break-words text-xs">
-									An {sub.authorityName}
+								<CardDescription className="min-w-0 break-words text-xs">
+									To {sub.authorityName}
 									{sub.readerSafeId ? <> · SAFE-ID <span className="font-mono">{sub.readerSafeId}</span></> : null}
 									{" · "}
-									{sub.siteCount} {sub.siteCount === 1 ? "Website" : "Websites"}
-									{sub.sentAt ? ` · versendet ${formatUtcDateTime(sub.sentAt)}` : ` · erstellt ${formatUtcDateTime(sub.createdAt)}`}
-									{sub.lastSyncedAt ? ` · Sync ${formatUtcDateTime(sub.lastSyncedAt)}` : ""}
+									{sub.siteCount} {sub.siteCount === 1 ? "site" : "sites"}
+									{sub.sentAt ? ` · sent ${formatUtcDateTime(sub.sentAt)}` : ` · created ${formatUtcDateTime(sub.createdAt)}`}
+									{sub.lastSyncedAt ? ` · synced ${formatUtcDateTime(sub.lastSyncedAt)}` : ""}
 								</CardDescription>
 							</CardHeader>
-							<CardContent className="space-y-3 pt-0">
+							<CardContent className="min-w-0 space-y-3 p-4 pt-0">
 								{sub.messageUuid && (
-									<p className="font-mono text-xs text-muted-foreground">
-										Nachrichten-ID: {sub.messageUuid}
+									<p className="break-all font-mono text-xs text-muted-foreground">
+										Message UUID: {sub.messageUuid}
 									</p>
 								)}
 								{sub.attachmentNames.length > 0 && (
 									<div className="flex flex-wrap items-center gap-2 text-xs">
-										<span className="text-muted-foreground">Anlagen:</span>
+										<span className="text-muted-foreground">Attachments:</span>
 										{sub.attachmentNames.map((name) => (
-											<span key={name} className="inline-flex items-center gap-1 rounded border bg-muted/40 px-2 py-0.5 font-mono text-[11px]">
-												<FileText className="h-3 w-3" />
-												{name}
+											<span key={name} className="inline-flex max-w-full items-center gap-1 rounded-md border bg-muted/40 px-2 py-0.5 font-mono text-[11px]">
+												<FileText className="size-3 shrink-0" />
+												<span className="truncate">{name}</span>
 											</span>
 										))}
 									</div>
@@ -548,8 +544,8 @@ export function MjpReferralSection({ overview }: { overview: CampaignOverview })
 											disabled={action.busy}
 											onClick={() => action.run(`/api/operator/campaigns/${overview.campaignId}/mjp`, { action: "retry", submissionId: sub.id })}
 										>
-											<RotateCcw className="h-3.5 w-3.5" />
-											Erneut einreihen
+											<RotateCcw className="size-3.5" />
+											Re-queue
 										</Button>
 									)}
 								</div>

@@ -66,6 +66,11 @@ type RawTileRow = {
 
 const nullableNumber = (value: bigint | null) => (value === null ? null : Number(value));
 
+/** Escape `%`, `_`, and `\` for a case-insensitive SQLite `LIKE ... ESCAPE '\'` pattern. */
+function likePattern(query: string): string {
+	return `%${query.toLowerCase().replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
+}
+
 /**
  * A case's place in the list as one value that sorts as (creation time, id):
  * both zero-padded to their widest (13 digits of milliseconds last until 2286,
@@ -207,18 +212,46 @@ export class SubmissionsEntity {
 	 * host still queued beside its reported domain), else its site group's
 	 * tile. Only cases of `statuses` count (every status when absent). Tiles
 	 * whose newest case is older than `before` (creation time, then id) follow
-	 * the previous page with no gaps or repeats. Reads only the columns of
-	 * `submissions_list_covering_idx`, never a case's data.
+	 * the previous page with no gaps or repeats. Without `query`, reads only
+	 * the columns of `submissions_list_covering_idx`, never a case's data.
 	 */
-	static async listTiles(params: { limit: number; before?: { createdAt: Date; id: bigint }; statuses?: readonly SubmissionStatus[] }): Promise<SubmissionTileRow[]> {
+	static async listTiles(params: { limit: number; before?: { createdAt: Date; id: bigint }; statuses?: readonly SubmissionStatus[]; query?: string }): Promise<SubmissionTileRow[]> {
 		const { before, statuses } = params;
 		if (statuses?.length === 0) return [];
 		const db = await getDb();
-		const statusFilter = statuses ? sql`where s.status in (${sql.join(statuses.map((status) => sql`${status}`), sql`, `)})` : sql``;
+		const trimmedQuery = params.query?.trim().slice(0, 200) || undefined;
+		const pattern = trimmedQuery ? likePattern(trimmedQuery) : undefined;
+		const conditions: SQL[] = [];
+		if (statuses) conditions.push(sql`s.status in (${sql.join(statuses.map((status) => sql`${status}`), sql`, `)})`);
+		if (pattern) {
+			conditions.push(sql`(
+				cast(s.id as text) like ${pattern} escape '\\'
+				or lower(coalesce(s.title, '')) like ${pattern} escape '\\'
+				or lower(coalesce(s.site_group, '')) like ${pattern} escape '\\'
+				or lower(coalesce(c.title, '')) like ${pattern} escape '\\'
+				or (s.kind = 'email' and json_valid(s.data) and lower(coalesce(json_extract(s.data, '$.email.from'), '')) like ${pattern} escape '\\')
+				or (s.kind = 'website' and json_valid(s.data) and (
+					lower(coalesce(json_extract(s.data, '$.website.archiveUrl'), '')) like ${pattern} escape '\\'
+					or (
+						json_type(s.data, '$.website.routes') = 'array'
+						and exists (
+							select 1
+							from json_each(s.data, '$.website.routes') as r,
+								json_each(coalesce(json_extract(r.value, '$.siteAssessments'), '[]')) as sa
+							where lower(coalesce(json_extract(sa.value, '$.impersonatedBrand.name'), '')) like ${pattern} escape '\\'
+						)
+					)
+				))
+			)`);
+		}
+		const filteredWhere = conditions.length ? sql`where ${sql.join(conditions, sql` and `)}` : sql``;
+		const fromSubmissions = pattern
+			? sql`from submissions as s left join direct as d on d.submission_id = s.id left join campaigns as c on c.id = d.campaign_id`
+			: sql`from submissions as s indexed by submissions_list_covering_idx left join direct as d on d.submission_id = s.id`;
 		const beforeFilter = before ? sql`where t.newest < ${newestKey(sql`${before.createdAt.getTime()}`, sql`${before.id}`)}` : sql``;
-		// Both lookups of submissions are forced onto covering indexes: SQLite without
-		// statistics would read the rows, and a row's columns after its (large) data
-		// are only reached through the data's overflow pages.
+		// Without a search query, both lookups of submissions are forced onto covering
+		// indexes: SQLite without statistics would read the rows, and a row's columns
+		// after its (large) data are only reached through the data's overflow pages.
 		const rows = db.all<RawTileRow>(sql`
 			with direct as materialized (
 				-- A case is a member once per confirmed site; it stands for the campaign of its first site (the bare column of min()).
@@ -226,9 +259,8 @@ export class SubmissionsEntity {
 			),
 			filtered as materialized (
 				select s.id, s.kind, s.status, s.created_at, s.site_group, s.title, s.reported_as, d.campaign_id as direct_campaign_id
-				from submissions as s indexed by submissions_list_covering_idx
-				left join direct as d on d.submission_id = s.id
-				${statusFilter}
+				${fromSubmissions}
+				${filteredWhere}
 			),
 			campaign_info as materialized (
 				select cm.campaign_id, count(*) as site_count, count(distinct cm.submission_id) as host_count,

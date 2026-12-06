@@ -171,6 +171,91 @@ describe("submission list pages", () => {
 		expect(() => parseSubmissionFilters("__proto__")).toThrow(SubmissionFilterError);
 	});
 
+	test("searches by URL, domain, email subject/sender, brand, campaign title, and ID with status filters and cursor pagination", async () => {
+		const base = Date.parse("2026-11-10T00:00:00Z");
+		const hop = { hopIndex: 0, judgedHopIndex: 0 };
+		await create(
+			501n,
+			new Date(base + 1),
+			{
+				kind: "website",
+				website: {
+					url: "https://login.fake-sparkasse.example/verify",
+					routes: [{ hops: [], siteAssessments: [{ ...hop, finding: "phishing", phishingBasis: "credential_theft", impersonatedBrand: { name: "Sparkasse", officialUrl: "https://sparkasse.de" } }] }],
+				},
+			},
+			"reported",
+			"fake-sparkasse.example",
+		);
+		await create(
+			502n,
+			new Date(base + 2),
+			{
+				kind: "email",
+				email: {
+					subject: "Urgent DHL parcel notice",
+					from: "billing@dhl-delivery-notice.example",
+				} as never,
+			},
+			"reported",
+		);
+		await create(
+			503n,
+			new Date(base + 3),
+			{ kind: "website", website: { url: "https://pay_100%_safe.example/login" } },
+			"failed",
+			"pay_100%_safe.example",
+		);
+		await create(
+			504n,
+			new Date(base + 4),
+			{ kind: "website", website: { url: "https://alpha.kit-match.com/a" } },
+			"reported",
+			"kit-match.com",
+		);
+		await create(
+			505n,
+			new Date(base + 5),
+			{ kind: "website", website: { url: "https://beta.kit-match.com/b" } },
+			"reported",
+			"kit-match.com",
+		);
+
+		const get = (query: string) => GET(new NextRequest(`https://phishing.support/api/submissions${query}`));
+
+		// Case-insensitive brand search
+		expect(ids((await (await get("?q=sparkasse")).json()).items)).toEqual(["501"]);
+		// Email sender search
+		expect(ids((await (await get("?q=dhl-delivery-notice")).json()).items)).toEqual(["502"]);
+		// Email subject search
+		expect(ids((await (await get("?q=PARCEL%20NOTICE")).json()).items)).toEqual(["502"]);
+		// Exact / partial submission ID search
+		expect(ids((await (await get("?q=502")).json()).items)).toEqual(["502"]);
+		// Escapes SQL LIKE wildcards (% and _) literally
+		expect(ids((await (await get("?q=100%25_safe")).json()).items)).toEqual(["503"]);
+		expect(ids((await (await get("?q=50_")).json()).items)).toEqual([]);
+		// Combines with status filter
+		expect(ids((await (await get("?status=reported&q=100%25_safe")).json()).items)).toEqual([]);
+		expect(ids((await (await get("?status=failed&q=100%25_safe")).json()).items)).toEqual(["503"]);
+		// Campaign title search
+		await joinCampaign(701n, [504n, 505n]);
+		(await getDb()).$client.run("UPDATE campaigns SET title = 'Fake Commerzbank photoTAN notice' WHERE id = 701");
+		const byCampaignTitle = await (await get("?q=phototan")).json();
+		expect(byCampaignTitle.items).toHaveLength(1);
+		expect(byCampaignTitle.items[0]).toMatchObject({ type: "campaign", campaignId: "701" });
+		// Malformed JSON row does not crash search
+		(await getDb()).$client.run("UPDATE submissions SET data = 'not json' WHERE id = 503");
+		expect(ids((await (await get("?q=100%25_safe")).json()).items)).toEqual(["503"]);
+		// Works with cursor pagination
+		const firstPage = await (await get("?q=example&limit=2")).json();
+		expect(firstPage.items).toHaveLength(2);
+		expect(firstPage.nextCursor).toBeDefined();
+		const secondPage = await (await get(`?q=example&limit=2&cursor=${firstPage.nextCursor}`)).json();
+		expect(secondPage.items.length).toBeGreaterThan(0);
+		const allKeys = [...firstPage.items, ...secondPage.items].map((item: SubmissionListItem) => item.key);
+		expect(new Set(allKeys).size).toBe(allKeys.length);
+	});
+
 	test("bounds the page size and rejects a malformed cursor", async () => {
 		for (let index = 0; index < 3; index++) {
 			await create(BigInt(200 + index), new Date(Date.parse("2026-10-20T00:00:00Z") + index), { kind: "website", website: { url: `https://p${index}.example.com/` } });

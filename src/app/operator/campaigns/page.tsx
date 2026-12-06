@@ -12,6 +12,7 @@ export default async function CampaignsPage() {
 
 	const items: CampaignListItem[] = campaigns.map((summary) => ({
 		id: summary.campaign.id.toString(),
+		...(summary.campaign.title ? { title: summary.campaign.title } : {}),
 		memberCount: summary.memberCount,
 		firstSeenAt: summary.firstSeenAt.toISOString(),
 		lastSeenAt: summary.lastSeenAt.toISOString(),

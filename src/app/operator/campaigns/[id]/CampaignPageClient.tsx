@@ -1,16 +1,19 @@
 "use client";
 
 import { useState } from "react";
-import { Download, FileText, Gavel, Inbox, Mail, Server, Share2, ShieldCheck } from "lucide-react";
+import Link from "next/link";
+import { ArrowLeft, Download, FileText, Gavel, Inbox, Mail, Server, Share2, ShieldCheck } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { formatUtcDateTime } from "@/lib/util/date_time";
+import { campaignDisplayTitle, formatCampaignDateRange, INDICATOR_DETAIL_LABEL } from "@/lib/campaign/display";
 import type { CampaignOverview, ReferralMailView } from "@/lib/referral/overview";
 import { cn } from "@/lib/util/cn";
+import { formatUtcDateTime } from "@/lib/util/date_time";
 import { DraftEditor, ErrorLine, useOperatorAction } from "../../DraftedMail";
+import { OperatorPageHeader } from "../../OperatorUI";
 import { BrandOwners } from "./BrandOwners";
 import { MjpReferralSection } from "./MjpReferralSection";
 
@@ -25,23 +28,15 @@ const KIND_LABEL: Record<string, string> = {
 };
 
 const STATUS_LABEL: Record<string, string> = {
-	awaiting_approval: "awaiting your approval",
+	awaiting_approval: "awaiting approval",
 	discarded: "discarded",
-	verified: "queued for sending",
+	verified: "queued",
 	running: "sending",
 	awaiting_provider_reply: "sent, no reply yet",
 	acknowledged: "answered",
 	provider_rejected: "rejected",
 	delivery_failed: "delivery failed",
 	unknown_external_state: "delivery unknown",
-};
-
-const INDICATOR_LABEL: Record<string, string> = {
-	operator_server: "Operator server",
-	payment_receiver: "Payment receiver",
-	delivery_command: "Delivery command",
-	kit_fingerprint: "Kit file",
-	origin_ip: "Server",
 };
 
 function statusClass(status: string): string {
@@ -56,23 +51,34 @@ function AuthorityCard({ authority, campaignId }: { authority: CampaignOverview[
 	const action = authority.hasComplaint ? "supplement" : "complaint";
 	const disabled = busy || authority.hasDraftAwaitingApproval || (authority.hasComplaint && authority.unreportedSiteCount === 0);
 	return (
-		<div className="flex flex-col gap-3 rounded-lg border bg-background p-4">
-			<div className="space-y-1">
-				<p className="font-medium leading-snug">{authority.name}</p>
-				<p className="font-mono text-xs text-muted-foreground">{authority.email}</p>
-				<p className="text-sm text-muted-foreground">{authority.scope}</p>
+		<div className="flex min-w-0 flex-col gap-3 rounded-xl border bg-background p-4 shadow-2xs">
+			<div className="min-w-0 space-y-1">
+				<p className="text-sm font-medium leading-snug">{authority.name}</p>
+				<p className="truncate font-mono text-xs text-muted-foreground" title={authority.email}>{authority.email}</p>
+				<p className="text-xs leading-relaxed text-muted-foreground">{authority.scope}</p>
 			</div>
-			{authority.caseReference && <p className="text-sm">File number: <span className="font-mono">{authority.caseReference}</span></p>}
-			<div className="mt-auto flex flex-wrap items-center gap-2">
-				<Button size="sm" variant={authority.hasComplaint ? "outline" : "default"} disabled={disabled} onClick={() => run(`/api/operator/campaigns/${campaignId}/referrals`, { action, authorityId: authority.id })}>
-					<Gavel />
+			{authority.caseReference && (
+				<p className="text-xs text-muted-foreground">
+					Aktenzeichen: <span className="font-mono font-medium text-foreground">{authority.caseReference}</span>
+				</p>
+			)}
+			<div className="mt-auto flex flex-wrap items-center gap-2 pt-1">
+				<Button
+					size="sm"
+					variant={authority.hasComplaint ? "outline" : "default"}
+					disabled={disabled}
+					onClick={() => run(`/api/operator/campaigns/${campaignId}/referrals`, { action, authorityId: authority.id })}
+				>
+					<Gavel className="size-3.5" />
 					{authority.hasDraftAwaitingApproval
-						? "Draft waiting for approval"
+						? "Draft awaiting approval"
 						: authority.hasComplaint
-							? authority.unreportedSiteCount > 0 ? `Draft supplement (${authority.unreportedSiteCount} new)` : "Has every site"
+							? authority.unreportedSiteCount > 0 ? `Draft supplement (${authority.unreportedSiteCount} new)` : "All sites reported"
 							: "Draft complaint"}
 				</Button>
-				<a href={authority.source} target="_blank" rel="noreferrer" className="text-xs text-muted-foreground underline-offset-4 hover:underline">Source</a>
+				<a href={authority.source} target="_blank" rel="noreferrer" className="text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">
+					Source
+				</a>
 			</div>
 			<ErrorLine error={error} />
 		</div>
@@ -83,27 +89,36 @@ function ShareCard({ recipient, campaignId }: { recipient: CampaignOverview["sha
 	const { busy, error, run } = useOperatorAction();
 	const disabled = busy || recipient.hasDraftAwaitingApproval || recipient.unsharedSiteCount === 0;
 	return (
-		<div className="flex flex-col gap-3 rounded-lg border bg-background p-4">
-			<div className="space-y-1">
-				<p className="font-medium leading-snug">{recipient.name}</p>
-				<p className="font-mono text-xs text-muted-foreground">{recipient.email}</p>
-				<p className="text-sm text-muted-foreground">
+		<div className="flex min-w-0 flex-col gap-3 rounded-xl border bg-background p-4 shadow-2xs">
+			<div className="min-w-0 space-y-1">
+				<p className="text-sm font-medium leading-snug">{recipient.name}</p>
+				<p className="truncate font-mono text-xs text-muted-foreground" title={recipient.email}>{recipient.email}</p>
+				<p className="text-xs leading-relaxed text-muted-foreground">
 					{recipient.automaticBecause.length
-						? `Drafted automatically when sharing is on: ${recipient.automaticBecause.join(", ")}.`
-						: "Not drafted automatically for this campaign; share by hand."}
+						? `Drafted automatically when sharing is enabled: ${recipient.automaticBecause.join(", ")}.`
+						: "Not drafted automatically for this campaign; share manually."}
 					{recipient.lastSentAt ? ` Last mail ${formatUtcDateTime(recipient.lastSentAt)}.` : ""}
 				</p>
 			</div>
-			<div className="mt-auto flex flex-wrap items-center gap-2">
-				<Button size="sm" variant={recipient.hasSent ? "outline" : "default"} disabled={disabled} onClick={() => run(`/api/operator/campaigns/${campaignId}/sharing`, { recipient: recipient.id })}>
-					<Share2 />
+			<div className="mt-auto flex flex-wrap items-center gap-2 pt-1">
+				<Button
+					size="sm"
+					variant={recipient.hasSent ? "outline" : "default"}
+					disabled={disabled}
+					onClick={() => run(`/api/operator/campaigns/${campaignId}/sharing`, { recipient: recipient.id })}
+				>
+					<Share2 className="size-3.5" />
 					{recipient.hasDraftAwaitingApproval
-						? "Draft waiting for approval"
+						? "Draft awaiting approval"
 						: recipient.unsharedSiteCount === 0
-							? "Has every site"
+							? "All sites shared"
 							: recipient.hasSent ? `Send supplement (${recipient.unsharedSiteCount} new)` : `Share with ${recipient.name}`}
 				</Button>
-				{recipient.source && <a href={recipient.source} target="_blank" rel="noreferrer" className="text-xs text-muted-foreground underline-offset-4 hover:underline">Source</a>}
+				{recipient.source && (
+					<a href={recipient.source} target="_blank" rel="noreferrer" className="text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">
+						Source
+					</a>
+				)}
 			</div>
 			<ErrorLine error={error} />
 		</div>
@@ -113,11 +128,16 @@ function ShareCard({ recipient, campaignId }: { recipient: CampaignOverview["sha
 function Attachments({ mail, reportId }: { mail: ReferralMailView; reportId?: string }) {
 	if (!mail.attachments.length || !reportId) return null;
 	return (
-		<div className="flex flex-wrap items-center gap-3 text-xs">
+		<div className="flex flex-wrap items-center gap-2 text-xs">
 			<span className="text-muted-foreground">Attachments:</span>
 			{mail.attachments.map((attachment) => (
-				<a key={attachment.id} href={`/api/operator/referral-attachments/${attachment.id}?report=${reportId}`} className="inline-flex items-center gap-1 text-primary hover:underline">
-					<FileText className="h-3.5 w-3.5" />{attachment.name}
+				<a
+					key={attachment.id}
+					href={`/api/operator/referral-attachments/${attachment.id}?report=${reportId}`}
+					className="inline-flex max-w-full items-center gap-1 rounded-md border bg-muted/40 px-2 py-0.5 text-primary hover:bg-muted hover:underline"
+				>
+					<FileText className="size-3 shrink-0" />
+					<span className="truncate">{attachment.name}</span>
 				</a>
 			))}
 		</div>
@@ -131,16 +151,34 @@ function CaseReferenceEditor({ mail }: { mail: ReferralMailView }) {
 	return (
 		<div className="space-y-2">
 			<div className="flex flex-wrap items-center gap-2">
-				<Input value={value} onChange={(event) => setValue(event.target.value)} placeholder="File number, e.g. 401 UJs 12345/26" className="h-8 max-w-xs font-mono text-xs" maxLength={60} />
-				<Button size="sm" variant="outline" disabled={busy || value === (mail.caseReference ?? "")} onClick={() => run(url, { action: "case_reference", caseReference: value || null })}>
-					Save file number
+				<Input
+					value={value}
+					onChange={(event) => setValue(event.target.value)}
+					placeholder="Aktenzeichen, e.g. 401 UJs 12345/26"
+					className="h-8 max-w-xs font-mono text-xs"
+					maxLength={60}
+				/>
+				<Button
+					size="sm"
+					variant="outline"
+					disabled={busy || value === (mail.caseReference ?? "")}
+					onClick={() => run(url, { action: "case_reference", caseReference: value || null })}
+				>
+					Save Aktenzeichen
 				</Button>
 			</div>
 			{mail.caseReferenceCandidates.length > 0 && (
 				<div className="flex flex-wrap items-center gap-2 text-xs">
-					<span className="text-muted-foreground">The reply names:</span>
+					<span className="text-muted-foreground">Suggested from reply:</span>
 					{mail.caseReferenceCandidates.map((candidate) => (
-						<button key={candidate} type="button" onClick={() => setValue(candidate)} className="rounded border px-2 py-0.5 font-mono hover:bg-muted">{candidate}</button>
+						<button
+							key={candidate}
+							type="button"
+							onClick={() => setValue(candidate)}
+							className="rounded-md border px-2 py-0.5 font-mono hover:bg-muted"
+						>
+							{candidate}
+						</button>
 					))}
 				</div>
 			)}
@@ -152,26 +190,32 @@ function CaseReferenceEditor({ mail }: { mail: ReferralMailView }) {
 function MailCard({ mail, reportId }: { mail: ReferralMailView; reportId?: string }) {
 	const awaiting = mail.status === "awaiting_approval";
 	return (
-		<Card className={cn(awaiting && "border-amber-300")}>
-			<CardHeader className="gap-1 pb-3">
-				<CardTitle className="flex flex-wrap items-center gap-2 text-base">
-					{mail.kind === "preservation_notice" ? <ShieldCheck className="h-4 w-4" /> : <Mail className="h-4 w-4" />}
-					{KIND_LABEL[mail.kind] ?? mail.kind}
+		<Card className={cn("min-w-0 overflow-hidden shadow-2xs", awaiting && "border-amber-300")}>
+			<CardHeader className="gap-1 p-4 pb-3">
+				<CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+					{mail.kind === "preservation_notice" ? <ShieldCheck className="size-4 shrink-0 text-muted-foreground" /> : <Mail className="size-4 shrink-0 text-muted-foreground" />}
+					<span>{KIND_LABEL[mail.kind] ?? mail.kind}</span>
 					<Badge variant="outline" className={statusClass(mail.status)}>{STATUS_LABEL[mail.status] ?? mail.status.replaceAll("_", " ")}</Badge>
 					{mail.caseReference && <Badge variant="secondary" className="font-mono">{mail.caseReference}</Badge>}
 				</CardTitle>
-				<CardDescription className="break-words">
+				<CardDescription className="min-w-0 break-words text-xs">
 					To {mail.recipientLabel} &lt;{mail.recipient}&gt; · {mail.siteCount} {mail.siteCount === 1 ? "site" : "sites"} · drafted {formatUtcDateTime(mail.createdAt)}
 					{mail.approvedAt ? ` · ${mail.kind.startsWith("brand_") ? "sent automatically" : "approved"} ${formatUtcDateTime(mail.approvedAt)}` : ""}
 				</CardDescription>
 			</CardHeader>
-			<CardContent className="space-y-4">
-				{awaiting ? <DraftEditor mail={mail}><Attachments mail={mail} reportId={reportId} /></DraftEditor> : (
+			<CardContent className="min-w-0 space-y-4 p-4 pt-0">
+				{awaiting ? (
+					<DraftEditor mail={mail}>
+						<Attachments mail={mail} reportId={reportId} />
+					</DraftEditor>
+				) : (
 					<>
 						{mail.body && (
-							<details className="rounded-md border bg-muted/30">
-								<summary className="cursor-pointer px-3 py-2 text-sm">{mail.subject}</summary>
-								<pre className="whitespace-pre-wrap break-words border-t px-3 py-2 font-mono text-xs leading-relaxed">{mail.body}</pre>
+							<details className="min-w-0 overflow-hidden rounded-lg border bg-muted/25">
+								<summary className="cursor-pointer truncate px-3 py-2 text-xs font-medium">{mail.subject}</summary>
+								<pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words border-t bg-background px-3 py-2.5 font-mono text-xs leading-relaxed">
+									{mail.body}
+								</pre>
 							</details>
 						)}
 						<Attachments mail={mail} reportId={reportId} />
@@ -179,13 +223,21 @@ function MailCard({ mail, reportId }: { mail: ReferralMailView; reportId?: strin
 					</>
 				)}
 				{mail.messages.filter((message) => message.direction === "inbound").map((message) => (
-					<div key={message.id} className="space-y-1 rounded-md border bg-background p-3">
-						<p className="flex flex-wrap items-center gap-2 text-sm font-medium">
-							<Inbox className="h-4 w-4" />Reply from {message.from ?? "unknown sender"}
-							<span className="text-xs font-normal text-muted-foreground">{formatUtcDateTime(message.occurredAt)}{message.classification ? ` · ${message.classification.replaceAll("_", " ")}` : ""}</span>
+					<div key={message.id} className="min-w-0 space-y-1.5 rounded-lg border bg-muted/20 p-3">
+						<p className="flex flex-wrap items-center gap-2 text-xs font-medium">
+							<Inbox className="size-3.5 shrink-0 text-muted-foreground" />
+							<span className="break-all">Reply from {message.from ?? "unknown sender"}</span>
+							<span className="font-normal text-muted-foreground">
+								{formatUtcDateTime(message.occurredAt)}
+								{message.classification ? ` · ${message.classification.replaceAll("_", " ")}` : ""}
+							</span>
 						</p>
-						{message.subject && <p className="text-sm">{message.subject}</p>}
-						{message.text && <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">{message.text}</pre>}
+						{message.subject && <p className="text-xs font-medium text-foreground">{message.subject}</p>}
+						{message.text && (
+							<pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">
+								{message.text}
+							</pre>
+						)}
 					</div>
 				))}
 			</CardContent>
@@ -199,97 +251,167 @@ export function CampaignPageClient({ overview }: { overview: CampaignOverview })
 	const linking = overview.indicators.filter((indicator) => indicator.links);
 	const servers = overview.indicators.filter((indicator) => indicator.kind === "origin_ip");
 	const emailAuthorities = overview.authorities.filter((authority) => authority.supportsEmail);
+	const heading = campaignDisplayTitle({
+		id: overview.campaignId,
+		title: overview.title,
+		impersonates: dossier.impersonates,
+		sampleUrls: dossier.sites.map((site) => site.url),
+	});
+	const dateRange = formatCampaignDateRange(dossier.firstSeenAt, dossier.lastSeenAt);
+
 	return (
-		<div className="space-y-8">
-			<div className="flex flex-wrap items-end justify-between gap-4">
-				<div className="space-y-1">
-					<h1 className="flex flex-wrap items-center gap-2 text-2xl font-semibold tracking-tight">
-						Campaign {overview.campaignId}
+		<div className="min-w-0 space-y-8">
+			<OperatorPageHeader
+				breadcrumb={
+					<Link
+						href="/operator/campaigns"
+						className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+					>
+						<ArrowLeft className="size-3.5" />
+						Campaigns
+					</Link>
+				}
+				title={
+					<>
+						<span className="min-w-0 break-words">{heading}</span>
 						{overview.hasGermanInfrastructure && (
-							<Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-medium">
-								<Server className="mr-1 h-3.5 w-3.5" />
-								DE server
+							<Badge variant="outline" className="border-emerald-200 bg-emerald-50 text-emerald-700 text-xs font-medium">
+								<Server className="mr-1 size-3" />
+								DE
 							</Badge>
 						)}
-					</h1>
-					<p className="text-sm text-muted-foreground">
-						{dossier.sites.length} {dossier.sites.length === 1 ? "site" : "sites"} · {formatUtcDateTime(dossier.firstSeenAt)} – {formatUtcDateTime(dossier.lastSeenAt)}
+					</>
+				}
+				description={
+					<>
+						<span className="font-mono text-xs">#{overview.campaignId}</span>
+						{" · "}
+						{dossier.sites.length} {dossier.sites.length === 1 ? "site" : "sites"}
+						{dateRange ? ` · ${dateRange}` : ""}
 						{dossier.impersonates.length ? ` · impersonates ${dossier.impersonates.join(", ")}` : ""}
-					</p>
-					{overview.mergedInto && <p className="text-sm text-amber-700">Merged into <a className="underline" href={`/operator/campaigns/${overview.mergedInto}`}>campaign {overview.mergedInto}</a>; its referrals stay here.</p>}
-				</div>
-				<Button asChild variant="outline" size="sm">
-					<a href={`/campaigns/${overview.campaignId}/evidence.zip`}><Download />Dossier with evidence (ZIP)</a>
-				</Button>
-			</div>
+					</>
+				}
+				meta={
+					overview.mergedInto ? (
+						<p className="text-amber-700">
+							Merged into{" "}
+							<Link className="underline underline-offset-4" href={`/operator/campaigns/${overview.mergedInto}`}>
+								campaign #{overview.mergedInto}
+							</Link>
+							; its referrals remain here.
+						</p>
+					) : undefined
+				}
+				action={
+					<Button asChild variant="outline" size="sm">
+						<a href={`/campaigns/${overview.campaignId}/evidence.zip`}>
+							<Download className="size-3.5" />
+							Evidence dossier (ZIP)
+						</a>
+					</Button>
+				}
+			/>
 
 			<BrandOwners view={overview.brandOwners} campaignId={overview.campaignId} />
 
-			<section className="space-y-4">
-				<h2 className="text-lg font-semibold">Criminal referral</h2>
+			<section className="min-w-0 space-y-4">
+				<h2 className="text-base font-semibold tracking-tight">Criminal referral</h2>
 				<MjpReferralSection overview={overview} />
 				{overview.canPreparePreservation && (
 					<div className="flex flex-wrap items-center gap-3">
-						<Button size="sm" variant="outline" disabled={preservation.busy} onClick={() => preservation.run(`/api/operator/campaigns/${overview.campaignId}/referrals`, { action: "preservation" })}>
-							<ShieldCheck />Draft preservation notices to the providers
+						<Button
+							size="sm"
+							variant="outline"
+							disabled={preservation.busy}
+							onClick={() => preservation.run(`/api/operator/campaigns/${overview.campaignId}/referrals`, { action: "preservation" })}
+						>
+							<ShieldCheck className="size-3.5" />
+							Draft preservation notices to providers
 						</Button>
 						<ErrorLine error={preservation.error} />
 					</div>
 				)}
 				{emailAuthorities.length > 0 && (
-					<div className="space-y-2 pt-2">
-						<h3 className="text-sm font-medium text-muted-foreground">Legacy e-mail referral (Bavaria)</h3>
+					<div className="space-y-2.5 pt-1">
+						<h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Legacy e-mail referral (Bavaria)</h3>
 						<div className="grid gap-3 md:grid-cols-3">
-							{emailAuthorities.map((authority) => <AuthorityCard key={authority.id} authority={authority} campaignId={overview.campaignId} />)}
+							{emailAuthorities.map((authority) => (
+								<AuthorityCard key={authority.id} authority={authority} campaignId={overview.campaignId} />
+							))}
 						</div>
 					</div>
 				)}
 			</section>
 
 			{overview.sharing.length > 0 && (
-				<section className="space-y-3">
-					<h2 className="text-lg font-semibold">Sharing</h2>
+				<section className="min-w-0 space-y-3">
+					<h2 className="text-base font-semibold tracking-tight">Sharing</h2>
 					<div className="grid gap-3 md:grid-cols-3">
-						{overview.sharing.map((recipient) => <ShareCard key={recipient.id} recipient={recipient} campaignId={overview.campaignId} />)}
+						{overview.sharing.map((recipient) => (
+							<ShareCard key={recipient.id} recipient={recipient} campaignId={overview.campaignId} />
+						))}
 					</div>
 				</section>
 			)}
 
 			{overview.mails.length > 0 && (
-				<section className="space-y-3">
-					<h2 className="text-lg font-semibold">Mails about the campaign</h2>
+				<section className="min-w-0 space-y-3">
+					<h2 className="text-base font-semibold tracking-tight">
+						Campaign mails <span className="font-normal text-muted-foreground">({overview.mails.length})</span>
+					</h2>
 					<div className="space-y-3">
-						{overview.mails.map((mail) => <MailCard key={mail.routeId} mail={mail} reportId={overview.reportId} />)}
+						{overview.mails.map((mail) => (
+							<MailCard key={mail.routeId} mail={mail} reportId={overview.reportId} />
+						))}
 					</div>
 				</section>
 			)}
 
-			<section className="space-y-3">
-				<h2 className="text-lg font-semibold">What links the sites</h2>
-				<Card>
+			<section className="min-w-0 space-y-3">
+				<h2 className="text-base font-semibold tracking-tight">
+					Linking indicators &amp; infrastructure{" "}
+					<span className="font-normal text-muted-foreground">({linking.length + servers.length})</span>
+				</h2>
+				<Card className="min-w-0 overflow-hidden shadow-2xs">
 					<CardContent className="divide-y p-0">
 						{[...linking, ...servers].map((indicator) => (
-							<div key={`${indicator.kind}:${indicator.value}`} className="flex flex-col gap-1 px-4 py-3 sm:flex-row sm:gap-4">
-								<span className="w-36 shrink-0 text-xs font-medium uppercase tracking-wide text-muted-foreground">{INDICATOR_LABEL[indicator.kind] ?? indicator.kind}</span>
+							<div
+								key={`${indicator.kind}:${indicator.value}`}
+								className="flex min-w-0 flex-col gap-1 px-4 py-3 sm:flex-row sm:items-baseline sm:gap-4"
+							>
+								<span className="w-36 shrink-0 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+									{INDICATOR_DETAIL_LABEL[indicator.kind] ?? indicator.kind.replaceAll("_", " ")}
+								</span>
 								<span className="min-w-0 break-words text-sm">{indicator.description}</span>
 							</div>
 						))}
-						{linking.length === 0 && servers.length === 0 && <p className="px-4 py-6 text-sm text-muted-foreground">No indicators on record.</p>}
+						{linking.length === 0 && servers.length === 0 && (
+							<p className="px-4 py-6 text-sm text-muted-foreground">No indicators on record.</p>
+						)}
 					</CardContent>
 				</Card>
 			</section>
 
-			<section className="space-y-3">
-				<h2 className="text-lg font-semibold">Sites</h2>
-				<Card>
+			<section className="min-w-0 space-y-3">
+				<h2 className="text-base font-semibold tracking-tight">
+					Sites <span className="font-normal text-muted-foreground">({dossier.sites.length})</span>
+				</h2>
+				<Card className="min-w-0 overflow-hidden shadow-2xs">
 					<CardContent className="divide-y p-0">
 						{dossier.sites.map((site) => (
-							<div key={site.key} className="space-y-1 px-4 py-3">
-								<div className="flex flex-wrap items-baseline justify-between gap-2">
-									<a href={`/submissions/${site.submissionId}`} className="min-w-0 break-all font-mono text-sm text-primary hover:underline">{site.url}</a>
-									<span className="text-xs text-muted-foreground">{formatUtcDateTime(site.firstSeenAt)}</span>
+							<div key={site.key} className="min-w-0 space-y-1 px-4 py-3">
+								<div className="flex min-w-0 flex-wrap items-baseline justify-between gap-2">
+									<Link
+										href={`/submissions/${site.submissionId}`}
+										className="min-w-0 break-all font-mono text-xs text-primary hover:underline sm:text-sm"
+									>
+										{site.url}
+									</Link>
+									<span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+										{formatUtcDateTime(site.firstSeenAt)}
+									</span>
 								</div>
-								<p className="text-xs text-muted-foreground">
+								<p className="min-w-0 break-words text-xs text-muted-foreground">
 									{site.reports.length
 										? site.reports.map((report) => `${report.provider}: ${report.status.replaceAll("_", " ")}`).join(" · ")
 										: "Not reported to a provider"}

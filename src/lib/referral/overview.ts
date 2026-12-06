@@ -43,6 +43,8 @@ export type ReferralMailView = {
 
 export type CampaignOverview = {
 	campaignId: string;
+	/** Human-readable campaign title when generated. */
+	title?: string;
 	/** The referral report, when one was opened; its attachments are served under it. */
 	reportId?: string;
 	mergedInto?: string;
@@ -170,6 +172,7 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 	const suggestionInput = [...germanInfra, ...dossier.infrastructure];
 	return {
 		campaignId: campaign.id.toString(),
+		...(campaign.title ? { title: campaign.title } : {}),
 		...(report ? { reportId: report.id.toString() } : {}),
 		...(campaign.mergedInto ? { mergedInto: campaign.mergedInto.toString() } : {}),
 		dossier,
