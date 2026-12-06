@@ -1,15 +1,97 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, gt, like, or } from "drizzle-orm";
 
-import { getDb } from "../../db";
+import { getDb, type DbExecutor, type Transaction } from "../../db";
 import { readBlob } from "../../db/blobs";
-import { abuseArtifacts, abuseEvents, abuseProviderRoutes, abuseProviderRuns, abuseReports } from "../schema";
-import { insertQueuedJob } from "./jobs";
+import { abuseArtifacts, abuseEvents, abuseProviderRoutes, abuseProviderRuns, abuseReports, jobs, type AbuseProviderRoute, type AbuseProviderRun } from "../schema";
+import { activeJobByDedupeKey, insertQueuedJob } from "./jobs";
 import { recomputeReportStatusInTransaction } from "./report_status";
 import { now, recordEvent } from "./shared";
 
+/** The provider definition the worker runs now: every requeued route is pinned to it. */
+export type CurrentProviderDefinition = { readonly key: string; readonly version: string; readonly contentHash: string };
+
+/**
+ * Send a provider-submission route whose submission provably filed nothing
+ * back to the queue, in `tx`. Its latest run goes back to `starting`: the
+ * executor resumes it and rebuilds its draft when the stored one no longer
+ * verifies. The route goes to `queued` pinned to `provider`'s current
+ * definition: a route created under an older one would be refused by the
+ * executor's pin check and parked in `needs_human`, the run never filed. One
+ * `submit_provider` job waits for it: its job awaiting reconciliation, or a new one.
+ */
+function requeueRoute(tx: Transaction, params: {
+	route: AbuseProviderRoute;
+	run: AbuseProviderRun;
+	provider: CurrentProviderDefinition;
+	/** Names the repair in the events it records. */
+	reason: string;
+	/** What the run event records, when the run itself goes back to `starting`. */
+	runEvent?: { eventType: string; data: Record<string, unknown> };
+}): void {
+	const { route, run, provider, reason } = params;
+	const timestamp = now();
+	const source = { reportId: route.reportId, targetId: route.targetId, routeId: route.id, runId: run.id };
+	if (run.executionStatus !== "starting") {
+		tx.update(abuseProviderRuns)
+			.set({ executionStatus: "starting", failureReason: null, updatedAt: timestamp })
+			.where(eq(abuseProviderRuns.id, run.id))
+			.run();
+	}
+	if (params.runEvent) recordEvent(tx, { ...source, ...params.runEvent });
+	tx.update(abuseProviderRoutes)
+		.set({ status: "queued", providerDefinitionVersion: provider.version, providerDefinitionHash: provider.contentHash, updatedAt: timestamp })
+		.where(eq(abuseProviderRoutes.id, route.id))
+		.run();
+	const repinned = route.providerDefinitionVersion !== provider.version || route.providerDefinitionHash !== provider.contentHash;
+	recordEvent(tx, {
+		...source,
+		eventType: "route.status_changed",
+		data: {
+			from: route.status,
+			to: "queued",
+			reason: `${reason}_requeued`,
+			...(repinned ? { repinned: { from: route.providerDefinitionVersion, to: provider.version } } : {}),
+		},
+	});
+	const dedupeKey = `provider-submit:${route.id.toString()}`;
+	const unresolved = tx.select({ id: jobs.id }).from(jobs)
+		.where(and(eq(jobs.routeId, route.id), eq(jobs.jobType, "submit_provider"), eq(jobs.status, "unknown_external_state")))
+		.all();
+	for (const job of unresolved) {
+		tx.update(jobs)
+			.set({ status: "queued", leaseOwner: null, leaseExpiresAt: null, unknownExternalState: false, lastError: null, nextAttemptAt: timestamp, updatedAt: timestamp })
+			.where(eq(jobs.id, job.id))
+			.run();
+	}
+	if (!unresolved.length && !activeJobByDedupeKey(tx, dedupeKey)) {
+		insertQueuedJob(tx, { jobType: "submit_provider", reportId: route.reportId, routeId: route.id, payload: {}, dedupeKey });
+	}
+	recomputeReportStatusInTransaction(tx, route.reportId, { reason: `${reason}_requeued`, routeId: route.id.toString() });
+}
+
+/** The latest run of a route. */
+function latestRun(tx: DbExecutor, routeId: bigint): AbuseProviderRun | undefined {
+	return tx.select().from(abuseProviderRuns)
+		.where(eq(abuseProviderRuns.routeId, routeId))
+		.orderBy(desc(abuseProviderRuns.createdAt), desc(abuseProviderRuns.id))
+		.limit(1)
+		.get();
+}
+
+/** The provider's provider-submission routes with `status`. */
+function providerRoutes(tx: DbExecutor, provider: CurrentProviderDefinition, status: AbuseProviderRoute["status"]): AbuseProviderRoute[] {
+	return tx.select().from(abuseProviderRoutes)
+		.where(and(
+			eq(abuseProviderRoutes.status, status),
+			eq(abuseProviderRoutes.routeType, "provider_submission"),
+			eq(abuseProviderRoutes.providerRegistryKey, provider.key),
+		))
+		.all();
+}
+
 /** Which unfiled submissions an operator repair sends back: one provider, one failure its fix removed. */
 export type UnfiledSubmissionSelection = {
-	providerRegistryKey: string;
+	provider: CurrentProviderDefinition;
 	/** The status the failure left the route in. */
 	routeStatus: "failed" | "needs_human";
 	/** Text the latest run's failure reason contains. */
@@ -24,20 +106,13 @@ export type UnfiledSubmissionSelection = {
 	proof: "before_marker" | "provider_refused";
 	/** Names the repair in the events it records. */
 	reason: string;
-	/**
-	 * The provider's current definition, when the fix changed it: the route is
-	 * pinned to it (it was created under the old one, which the executor would
-	 * refuse), and the run's stale draft is rebuilt under it before its preflight.
-	 */
-	repin?: { version: string; contentHash: string };
 };
 
 /**
  * Operator repair, run once in production after the deploy that fixed the
  * cause: provider-submission routes that ended `failed` or `needs_human` on a
- * failure that filed nothing. In one transaction the latest run goes back to
- * `starting`, the route to `queued` (pinned to `repin` when given), and a
- * `submit_provider` job is queued; the submission then resumes from that run.
+ * failure that filed nothing. In one transaction each is requeued
+ * (`requeueRoute`); the submission then resumes from its latest run.
  *
  * A route is taken only when it belongs to the provider, has `routeStatus`,
  * its latest run is `failed` with a reason containing `failure`, and the
@@ -51,58 +126,113 @@ export async function requeueUnfiledSubmissions(selection: UnfiledSubmissionSele
 	return db.transaction(
 		(tx) => {
 			const requeued: bigint[] = [];
-			const routes = tx.select().from(abuseProviderRoutes)
-				.where(and(
-					eq(abuseProviderRoutes.status, selection.routeStatus),
-					eq(abuseProviderRoutes.routeType, "provider_submission"),
-					eq(abuseProviderRoutes.providerRegistryKey, selection.providerRegistryKey),
-				))
-				.all();
-			for (const route of routes) {
-				const run = tx.select().from(abuseProviderRuns)
-					.where(eq(abuseProviderRuns.routeId, route.id))
-					.orderBy(desc(abuseProviderRuns.createdAt), desc(abuseProviderRuns.id))
-					.limit(1)
-					.get();
+			for (const route of providerRoutes(tx, selection.provider, selection.routeStatus)) {
+				const run = latestRun(tx, route.id);
 				if (!run || run.executionStatus !== "failed" || !run.failureReason?.includes(selection.failure)) continue;
 				const markerReached = tx.select({ id: abuseEvents.id }).from(abuseEvents)
 					.where(and(eq(abuseEvents.routeId, route.id), eq(abuseEvents.eventType, "provider_run.provider_submission_started")))
 					.get();
 				if (markerReached && selection.proof === "before_marker") continue;
-
-				const timestamp = now();
-				tx.update(abuseProviderRuns)
-					.set({ executionStatus: "starting", failureReason: null, updatedAt: timestamp })
-					.where(eq(abuseProviderRuns.id, run.id))
-					.run();
-				recordEvent(tx, {
-					reportId: route.reportId,
-					targetId: route.targetId,
-					routeId: route.id,
-					runId: run.id,
-					eventType: "provider_run.requeued",
-					data: { from: "failed", to: "starting", reason: selection.reason, previousFailure: run.failureReason, proof: selection.proof },
-				});
-				const { repin } = selection;
-				tx.update(abuseProviderRoutes)
-					.set({ status: "queued", updatedAt: timestamp, ...(repin ? { providerDefinitionVersion: repin.version, providerDefinitionHash: repin.contentHash } : {}) })
-					.where(eq(abuseProviderRoutes.id, route.id))
-					.run();
-				recordEvent(tx, {
-					reportId: route.reportId,
-					targetId: route.targetId,
-					routeId: route.id,
-					runId: run.id,
-					eventType: "route.status_changed",
-					data: {
-						from: route.status,
-						to: "queued",
-						reason: `${selection.reason}_requeued`,
-						...(repin ? { repinned: { from: route.providerDefinitionVersion, to: repin.version } } : {}),
+				requeueRoute(tx, {
+					route,
+					run,
+					provider: selection.provider,
+					reason: selection.reason,
+					runEvent: {
+						eventType: "provider_run.requeued",
+						data: { from: "failed", to: "starting", reason: selection.reason, previousFailure: run.failureReason, proof: selection.proof },
 					},
 				});
-				insertQueuedJob(tx, { jobType: "submit_provider", reportId: route.reportId, routeId: route.id, payload: {}, dedupeKey: `provider-submit:${route.id.toString()}` });
-				recomputeReportStatusInTransaction(tx, route.reportId, { reason: `${selection.reason}_requeued`, routeId: route.id.toString() });
+				requeued.push(route.id);
+			}
+			return requeued;
+		},
+		{ behavior: "immediate" },
+	);
+}
+
+/**
+ * Operator repair for provider-submission routes left in
+ * `unknown_external_state` by a failure after the marker that, the fixed
+ * provider shows, provably sent nothing (`neverSentFailure`, matched exactly).
+ * Each is requeued (`requeueRoute`) and its run files the report once.
+ * Idempotent: a requeued route is no longer `unknown_external_state`. Returns
+ * the IDs of the requeued routes.
+ */
+export async function requeueNeverSentProviderRuns(params: {
+	provider: CurrentProviderDefinition;
+	neverSentFailure: string;
+	/** Names the repair in the events it records. */
+	reason: string;
+}): Promise<bigint[]> {
+	const db = await getDb();
+	return db.transaction(
+		(tx) => {
+			const requeued: bigint[] = [];
+			for (const route of providerRoutes(tx, params.provider, "unknown_external_state")) {
+				const run = latestRun(tx, route.id);
+				if (!run || run.executionStatus !== "unknown_external_state" || run.failureReason !== params.neverSentFailure) continue;
+				requeueRoute(tx, {
+					route,
+					run,
+					provider: params.provider,
+					reason: params.reason,
+					runEvent: {
+						eventType: "provider_run.requeued_never_sent",
+						data: { providerRegistryKey: params.provider.key, failureReason: params.neverSentFailure, reason: params.reason },
+					},
+				});
+				requeued.push(route.id);
+			}
+			return requeued;
+		},
+		{ behavior: "immediate" },
+	);
+}
+
+/**
+ * Operator repair for routes a never-sent requeue sent back to `queued` before
+ * requeues pinned: the executor refused the route, still pinned to the
+ * definition it was created under (`provider_definition_pin_mismatch`), and
+ * parked it in `needs_human` with its run still `starting`. Exact match only: a
+ * `needs_human` route of the provider whose latest route or run event is that
+ * refusal from `queued`, right after the `provider_run.requeued_never_sent` of
+ * its latest run, which is still `starting` and recorded no submission marker
+ * since. Each is requeued (`requeueRoute`) under the current definition.
+ * Idempotent: a requeued route is no longer `needs_human`. Returns the IDs of
+ * the requeued routes.
+ */
+export async function requeueNeverSentRunsRefusedForTheirPin(params: {
+	provider: CurrentProviderDefinition;
+	/** Names the repair in the events it records. */
+	reason: string;
+}): Promise<bigint[]> {
+	const db = await getDb();
+	return db.transaction(
+		(tx) => {
+			const requeued: bigint[] = [];
+			for (const route of providerRoutes(tx, params.provider, "needs_human")) {
+				const [refusal, requeue] = tx.select().from(abuseEvents)
+					.where(and(eq(abuseEvents.routeId, route.id), or(like(abuseEvents.eventType, "route.%"), like(abuseEvents.eventType, "provider_run.%"))))
+					.orderBy(desc(abuseEvents.createdAt), desc(abuseEvents.id))
+					.limit(2)
+					.all();
+				if (refusal?.eventType !== "route.status_changed"
+					|| refusal.data.reason !== "provider_definition_pin_mismatch"
+					|| refusal.data.from !== "queued"
+					|| refusal.data.to !== "needs_human") continue;
+				if (requeue?.eventType !== "provider_run.requeued_never_sent" || requeue.runId === null) continue;
+				const run = latestRun(tx, route.id);
+				if (!run || run.id !== requeue.runId || run.executionStatus !== "starting") continue;
+				const markedSince = tx.select({ id: abuseEvents.id }).from(abuseEvents)
+					.where(and(
+						eq(abuseEvents.runId, run.id),
+						eq(abuseEvents.eventType, "provider_run.provider_submission_started"),
+						gt(abuseEvents.createdAt, requeue.createdAt),
+					))
+					.get();
+				if (markedSince) continue;
+				requeueRoute(tx, { route, run, provider: params.provider, reason: params.reason });
 				requeued.push(route.id);
 			}
 			return requeued;
@@ -124,12 +254,11 @@ export async function requeueUnfiledSubmissions(selection: UnfiledSubmissionSele
 export async function requeueNameComCleanDnsRoutes(): Promise<bigint[]> {
 	const { NAME_COM_PROVIDER } = await import("../providers/name_com/definition");
 	return requeueUnfiledSubmissions({
-		providerRegistryKey: NAME_COM_PROVIDER.key,
+		provider: NAME_COM_PROVIDER,
 		routeStatus: "failed",
 		failure: "Name.com",
 		proof: "before_marker",
 		reason: "name_com_cleandns_form",
-		repin: { version: NAME_COM_PROVIDER.version, contentHash: NAME_COM_PROVIDER.contentHash },
 	});
 }
 /** Route refusals a missing brand caused, by the `reason` `settleKnownFailure` recorded. */

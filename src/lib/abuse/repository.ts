@@ -85,7 +85,6 @@ import {
 	settleProviderRun,
 	startBrowserTask,
 	replaceStartingDraft,
-	requeueNeverSentProviderRuns,
 } from "./persistence/provider_runs";
 import {
 	createReport,
@@ -153,7 +152,6 @@ export const AbuseRepository = {
 	getLatestProviderRunForRoute,
 	getLatestActiveProviderRunForRoute,
 	replaceStartingDraft,
-	requeueNeverSentProviderRuns,
 	settleProviderRun,
 	beginProviderExecution,
 	beginEmailDelivery,

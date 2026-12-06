@@ -25,7 +25,12 @@ import {
 	type GoogleCloudSubmissionDependencies,
 } from "./submission";
 import { defineProvider } from "../kit/provider";
-import { GOOGLE_CLOUD_NEVER_SENT_FAILURES, requeueGoogleCloudRunsThatSentNothing } from "./requeue_never_sent";
+import { requeueGoogleCloudRunsRefusedForTheirPin } from "./requeue_never_sent";
+import { requeueNeverSentProviderRuns } from "../../persistence/failed_submission_requeue";
+import { recordEvent } from "../../persistence/shared";
+import { getDb } from "../../../db";
+import { abuseProviderRoutes, abuseProviderRuns, jobs } from "../../schema";
+import { eq } from "drizzle-orm";
 
 useTemporaryDatabase();
 
@@ -573,50 +578,120 @@ describe.skipIf(!chromiumAvailable)("Google Cloud abuse form, in a real browser"
 		}
 	}, 60_000);
 
-	test("the one-off repair requeues only the routes whose failure provably sent nothing, and their retry files once", async () => {
+	/** The failure the old provider recorded when the resend's click hit reCAPTCHA's overlay and sent nothing. */
+	const NEVER_SENT = "Google Cloud abuse form sent no readable answer: Timed out after waiting 60000ms";
+	/** What production's stranded routes were pinned to, and a draft no current definition reads. */
+	const OLD_PIN = { providerDefinitionVersion: "2026-11-22.1", providerDefinitionHash: "0".repeat(64) };
+	const OLD_DRAFT = { adapter: "google_cloud_form_v0", target: "sites.google.com" };
+
+	/** A route stuck "maybe filed" by `failure` after its marker, created and drafted under an older definition. */
+	async function stuckUnderOldDefinition(failure: string) {
+		const created = await googleCloudRoute();
+		const job = await AbuseRepository.enqueueJob({ jobType: "submit_provider", reportId: created.created.reportId, routeId: created.route.id, dedupeKey: `provider-submit:${created.route.id.toString()}` });
+		expect((await AbuseRepository.claimNextJob("worker", 60_000, { jobTypes: ["submit_provider"] }))?.id).toBe(job.id);
+		const failing = defineProvider({ definition: GOOGLE_CLOUD_PROVIDER, draft: googleCloudDraft, submit: async () => { throw new Error(failure); } });
+		await expect(executeProviderSubmission({ routeId: created.route.id, provider: failing })).rejects.toMatchObject({ name: "ProviderSubmissionUnknownExternalStateError" });
+		await AbuseRepository.markJobUnknownExternalState({ jobId: job.id, owner: "worker", error: failure });
+		const [run] = await AbuseRepository.listProviderRunsForReport(created.created.reportId);
+		const db = await getDb();
+		db.update(abuseProviderRoutes).set(OLD_PIN).where(eq(abuseProviderRoutes.id, created.route.id)).run();
+		db.update(abuseProviderRuns).set({ providerPayload: OLD_DRAFT }).where(eq(abuseProviderRuns.id, run!.id)).run();
+		return { ...created, job, run: run! };
+	}
+
+	/** The worker claims the route's queued job and runs the current provider: its run, redrafted under the current definition, files once. */
+	async function filesOnceUnderCurrentDefinition(form: ReturnType<typeof googleCloudForm>, stuck: Awaited<ReturnType<typeof stuckUnderOldDefinition>>) {
+		const claimed = await AbuseRepository.claimNextJob("worker-2", 60_000, { jobTypes: ["submit_provider"] });
+		expect(claimed?.routeId).toBe(stuck.route.id);
+		await expect(executeProviderSubmission({ routeId: stuck.route.id, provider: browserProvider(form) })).resolves.toMatchObject({ outcome: "submitted", runId: stuck.run.id });
+		expect(await AbuseRepository.getRoute(stuck.route.id)).toMatchObject({ status: "submitted", providerDefinitionVersion: GOOGLE_CLOUD_PROVIDER.version });
+		const runs = await AbuseRepository.listProviderRunsForReport(stuck.created.reportId);
+		expect(runs.map((run) => [run.id, run.executionStatus])).toEqual([[stuck.run.id, "completed"]]);
+		expect(runs[0]!.providerPayload).not.toEqual(OLD_DRAFT);
+		const events = await AbuseRepository.listEvents(stuck.created.reportId);
+		expect(events.filter((event) => event.eventType === "provider_run.draft_refreshed")).toHaveLength(1);
+		return claimed!;
+	}
+
+	test("a never-sent requeue pins the route to the current definition: its run, drafted under an older one, is redrafted and files once", async () => {
 		const form = googleCloudForm(ACCEPTED);
 		try {
-			// Before the provider watched its request, any failure after the marker was "maybe filed".
-			const stuck = async (failure: string) => {
-				const created = await googleCloudRoute();
-				const job = await AbuseRepository.enqueueJob({ jobType: "submit_provider", reportId: created.created.reportId, routeId: created.route.id, dedupeKey: `provider-submit:${created.route.id.toString()}` });
-				expect((await AbuseRepository.claimNextJob("worker", 60_000, { jobTypes: ["submit_provider"] }))?.id).toBe(job.id);
-				const oldProvider = defineProvider({ definition: GOOGLE_CLOUD_PROVIDER, draft: googleCloudDraft, submit: async () => { throw new Error(failure); } });
-				await expect(executeProviderSubmission({ routeId: created.route.id, provider: oldProvider })).rejects.toMatchObject({ name: "ProviderSubmissionUnknownExternalStateError" });
-				await AbuseRepository.markJobUnknownExternalState({ jobId: job.id, owner: "worker", error: failure });
-				return { ...created, job };
+			const neverSent = await stuckUnderOldDefinition(NEVER_SENT);
+			// A request that left without an answer stays for a person, under its pin.
+			const answerLost = await stuckUnderOldDefinition("Google Cloud abuse form sent the report but gave no readable answer: Timed out after waiting 60000ms");
+			const repair = { provider: GOOGLE_CLOUD_PROVIDER, neverSentFailure: NEVER_SENT, reason: "google_cloud_resend_overlay" };
+
+			expect(await requeueNeverSentProviderRuns(repair)).toEqual([neverSent.route.id]);
+			expect(await AbuseRepository.getRoute(neverSent.route.id)).toMatchObject({ status: "queued", providerDefinitionVersion: GOOGLE_CLOUD_PROVIDER.version, providerDefinitionHash: GOOGLE_CLOUD_PROVIDER.contentHash });
+			expect(await AbuseRepository.getProviderRun(neverSent.run.id)).toMatchObject({ executionStatus: "starting", failureReason: null });
+			const events = await AbuseRepository.listEvents(neverSent.created.reportId);
+			expect(events.find((event) => event.eventType === "provider_run.requeued_never_sent")?.data).toEqual({ providerRegistryKey: "google_cloud", failureReason: NEVER_SENT, reason: "google_cloud_resend_overlay" });
+			expect(events.find((event) => event.data.reason === "google_cloud_resend_overlay_requeued")?.data).toEqual({
+				from: "unknown_external_state",
+				to: "queued",
+				reason: "google_cloud_resend_overlay_requeued",
+				repinned: { from: OLD_PIN.providerDefinitionVersion, to: GOOGLE_CLOUD_PROVIDER.version },
+			});
+			expect(await AbuseRepository.getRoute(answerLost.route.id)).toMatchObject({ status: "unknown_external_state", ...OLD_PIN });
+			expect(await requeueNeverSentProviderRuns(repair)).toEqual([]);
+
+			// The route's own job, out of reconciliation, is the one the worker claims; the executor's pin check passes.
+			expect((await filesOnceUnderCurrentDefinition(form, neverSent)).id).toBe(neverSent.job.id);
+			expect(form.posts).toHaveLength(1);
+		} finally {
+			form.server.stop(true);
+		}
+	}, 60_000);
+
+	test("the repair of never-sent runs refused for their pin requeues exactly those under the current definition, once, and each files once", async () => {
+		const form = googleCloudForm(ACCEPTED);
+		try {
+			const db = await getDb();
+			// As the #19 repair left a route before requeues pinned: run `starting`, route `queued` under its old
+			// pin, its job queued again; the worker then ran it, and the executor refused the route for its pin.
+			const refusedForPin = async (failure = NEVER_SENT) => {
+				const stuck = await stuckUnderOldDefinition(failure);
+				db.update(abuseProviderRuns).set({ executionStatus: "starting", failureReason: null }).where(eq(abuseProviderRuns.id, stuck.run.id)).run();
+				db.update(abuseProviderRoutes).set({ status: "queued" }).where(eq(abuseProviderRoutes.id, stuck.route.id)).run();
+				recordEvent(db, { reportId: stuck.created.reportId, targetId: stuck.route.targetId, routeId: stuck.route.id, runId: stuck.run.id, eventType: "provider_run.requeued_never_sent", data: { providerRegistryKey: "google_cloud", failureReason: failure } });
+				await expect(executeProviderSubmission({ routeId: stuck.route.id, provider: browserProvider(form) })).resolves.toEqual({ outcome: "not_eligible" });
+				db.update(jobs).set({ status: "completed", unknownExternalState: false }).where(eq(jobs.id, stuck.job.id)).run();
+				expect(await AbuseRepository.getRoute(stuck.route.id)).toMatchObject({ status: "needs_human", ...OLD_PIN });
+				return stuck;
 			};
-			const [resend, unclickable] = GOOGLE_CLOUD_NEVER_SENT_FAILURES;
-			const resendNeverLeft = await stuck(resend.failure);
-			const clickNeverDispatched = await stuck(unclickable.failure);
-			// A request that left without an answer, and a look-alike failure, stay for a person.
-			const answerLost = await stuck("Google Cloud abuse form sent the report but gave no readable answer: Timed out after waiting 60000ms");
-			const lookAlike = await stuck(`${resend.failure} (after the confirmation)`);
+			const stranded = await refusedForPin();
+			const clickNeverDispatched = await refusedForPin("Node is either not clickable or not an Element");
+			// Refused for its pin with no never-sent requeue before it: never ran under this provider.
+			const neverRan = await googleCloudRoute();
+			db.update(abuseProviderRoutes).set(OLD_PIN).where(eq(abuseProviderRoutes.id, neverRan.route.id)).run();
+			await expect(executeProviderSubmission({ routeId: neverRan.route.id, provider: browserProvider(form) })).resolves.toEqual({ outcome: "not_eligible" });
+			// Its run no longer `starting`: whatever happened since, a person decides.
+			const settledSince = await refusedForPin();
+			db.update(abuseProviderRuns).set({ executionStatus: "failed" }).where(eq(abuseProviderRuns.id, settledSince.run.id)).run();
+			// Another route or run event after the refusal: no longer exactly the stranded shape.
+			const touchedSince = await refusedForPin();
+			recordEvent(db, { reportId: touchedSince.created.reportId, targetId: touchedSince.route.targetId, routeId: touchedSince.route.id, eventType: "route.operator_note", data: {} });
 
-			expect(await requeueGoogleCloudRunsThatSentNothing()).toEqual([resendNeverLeft.route.id, clickNeverDispatched.route.id]);
-			const requeuedRuns = new Map<bigint, bigint>();
-			for (const requeued of [resendNeverLeft, clickNeverDispatched]) {
-				expect((await AbuseRepository.getRoute(requeued.route.id))?.status).toBe("queued");
-				const [run] = await AbuseRepository.listProviderRunsForReport(requeued.created.reportId);
-				expect(run).toMatchObject({ executionStatus: "starting", failureReason: null });
-				requeuedRuns.set(requeued.job.id, run!.id);
+			expect(await requeueGoogleCloudRunsRefusedForTheirPin()).toEqual([stranded.route.id, clickNeverDispatched.route.id]);
+			for (const requeued of [stranded, clickNeverDispatched]) {
+				expect(await AbuseRepository.getRoute(requeued.route.id)).toMatchObject({ status: "queued", providerDefinitionVersion: GOOGLE_CLOUD_PROVIDER.version, providerDefinitionHash: GOOGLE_CLOUD_PROVIDER.contentHash });
+				const events = await AbuseRepository.listEvents(requeued.created.reportId);
+				expect(events.find((event) => event.data.reason === "google_cloud_never_sent_repinned_requeued")?.data).toEqual({
+					from: "needs_human",
+					to: "queued",
+					reason: "google_cloud_never_sent_repinned_requeued",
+					repinned: { from: OLD_PIN.providerDefinitionVersion, to: GOOGLE_CLOUD_PROVIDER.version },
+				});
 			}
-			for (const other of [answerLost, lookAlike]) {
-				expect((await AbuseRepository.getRoute(other.route.id))?.status).toBe("unknown_external_state");
-				const [otherRun] = await AbuseRepository.listProviderRunsForReport(other.created.reportId);
-				expect(otherRun?.executionStatus).toBe("unknown_external_state");
+			for (const untouched of [neverRan, settledSince, touchedSince]) {
+				expect(await AbuseRepository.getRoute(untouched.route.id)).toMatchObject({ status: "needs_human", ...OLD_PIN });
 			}
-			// Running it again changes nothing.
-			expect(await requeueGoogleCloudRunsThatSentNothing()).toEqual([]);
+			expect(await requeueGoogleCloudRunsRefusedForTheirPin()).toEqual([]);
 
-			// The queued jobs are the ones the worker claims, and each run files its report once.
-			for (const _ of requeuedRuns) {
-				const claimed = await AbuseRepository.claimNextJob("worker-2", 60_000, { jobTypes: ["submit_provider"] });
-				expect(requeuedRuns.has(claimed!.id)).toBeTrue();
-				await expect(executeProviderSubmission({ routeId: claimed!.routeId!, provider: browserProvider(form) })).resolves.toMatchObject({ outcome: "submitted" });
-				const runs = await AbuseRepository.listProviderRunsForReport(claimed!.reportId!);
-				expect(runs.map((stored) => [stored.id, stored.executionStatus])).toEqual([[requeuedRuns.get(claimed!.id)!, "completed"]]);
-			}
+			// Each gets one new job, which the worker claims; its run is redrafted and files once.
+			await filesOnceUnderCurrentDefinition(form, stranded);
+			await filesOnceUnderCurrentDefinition(form, clickNeverDispatched);
+			expect(await AbuseRepository.claimNextJob("worker-2", 60_000, { jobTypes: ["submit_provider"] })).toBeUndefined();
 			expect(form.posts).toHaveLength(2);
 		} finally {
 			form.server.stop(true);

@@ -3,10 +3,12 @@ import { eq } from "drizzle-orm";
 
 import { getDb } from "../../db";
 import { useTemporaryDatabase } from "../../db/test_helpers";
+import { providerDefinitionMatchesPin } from "../providers/kit/pin";
 import { PNG, routeFixture } from "../providers/kit/testing";
 import { AbuseRepository } from "../repository";
 import { abuseEvents, abuseProviderRoutes, abuseProviderRuns, abuseReports, jobs } from "../schema";
 import { requeueBrandRefusedLinkedRoutes, requeueUnfiledSubmissions, type UnfiledSubmissionSelection, requeueNameComCleanDnsRoutes } from "./failed_submission_requeue";
+import { GODADDY_PROVIDER } from "../providers/godaddy/definition";
 import { NAME_COM_PROVIDER } from "../providers/name_com/definition";
 import { nameComDraft } from "../providers/name_com/submission";
 
@@ -16,10 +18,10 @@ useTemporaryDatabase();
 const RECAPTCHA_FAILURE =
 	"GoDaddy: the page script failed (evaluate: Error: grecaptcha did not load at recaptchaTokenProbe (eval at evaluate (:337:30), <anonymous>:5:13) at async <anonymous>:361:30)";
 /** The 2026-11-22 repair: the preflight read `grecaptcha` from the isolated world and gave up before its marker. */
-const PAGE_WORLD_REPAIR: UnfiledSubmissionSelection = { providerRegistryKey: "godaddy", routeStatus: "failed", failure: "grecaptcha did not load", proof: "before_marker", reason: "page_world_recaptcha" };
+const PAGE_WORLD_REPAIR: UnfiledSubmissionSelection = { provider: GODADDY_PROVIDER, routeStatus: "failed", failure: "grecaptcha did not load", proof: "before_marker", reason: "page_world_recaptcha" };
 /** What GoDaddy's portal answered production's server-IP tokens from 2026-12-01 on. */
 const CAPTCHA_REFUSAL = "GoDaddy's Legal Portal did not accept the reCAPTCHA token: Captcha verification failed. Please try again.";
-const CAPTCHA_REPAIR: UnfiledSubmissionSelection = { providerRegistryKey: "godaddy", routeStatus: "needs_human", failure: "Captcha verification failed", proof: "provider_refused", reason: "godaddy_residential_recaptcha" };
+const CAPTCHA_REPAIR: UnfiledSubmissionSelection = { provider: GODADDY_PROVIDER, routeStatus: "needs_human", failure: "Captcha verification failed", proof: "provider_refused", reason: "godaddy_residential_recaptcha" };
 const PROVIDERS = {
 	godaddy: { mailbox: "abuse@godaddy.com", providerName: "GoDaddy" },
 	tucows: { mailbox: "domainabuse@tucows.com", providerName: "Tucows" },
@@ -175,10 +177,20 @@ describe("requeueUnfiledSubmissions", () => {
 		expect(await requeueNameComCleanDnsRoutes()).toEqual([]);
 	});
 
-	test("without repin the route keeps its pin", async () => {
+	test("every repair pins its routes to the provider's current definition, which the executor's pin check accepts", async () => {
 		const failed = await failedBeforeMarker(RECAPTCHA_FAILURE);
-		await requeueUnfiledSubmissions(PAGE_WORLD_REPAIR);
-		expect(await AbuseRepository.getRoute(failed.route.id)).toMatchObject({ status: "queued", providerDefinitionVersion: failed.route.providerDefinitionVersion, providerDefinitionHash: failed.route.providerDefinitionHash });
+		const db = await getDb();
+		db.update(abuseProviderRoutes).set({ providerDefinitionVersion: "2026-11-01.1", providerDefinitionHash: "0".repeat(64) }).where(eq(abuseProviderRoutes.id, failed.route.id)).run();
+		expect(await requeueUnfiledSubmissions(PAGE_WORLD_REPAIR)).toEqual([failed.route.id]);
+		const route = await AbuseRepository.getRoute(failed.route.id);
+		expect(route).toMatchObject({ status: "queued", providerDefinitionVersion: GODADDY_PROVIDER.version, providerDefinitionHash: GODADDY_PROVIDER.contentHash });
+		expect(providerDefinitionMatchesPin(GODADDY_PROVIDER, route?.providerDefinitionVersion, route?.providerDefinitionHash)).toBeTrue();
+		expect((await routeEvents(failed.route.id)).filter((event) => event.eventType === "route.status_changed").at(-1)?.data).toEqual({
+			from: "failed",
+			to: "queued",
+			reason: "page_world_recaptcha_requeued",
+			repinned: { from: "2026-11-01.1", to: GODADDY_PROVIDER.version },
+		});
 	});
 
 	test("a before-marker repair never takes a route whose run reached the submission marker", async () => {
