@@ -24,7 +24,7 @@ import { sleep } from "../../util/sleep";
 import { raceTimeout } from "../../util/async";
 import { OutageBackoff, OUTAGE_BACKOFF_MS } from "./outage";
 import { isExternalJob, JOB_HANDLERS, JOB_LANES, JOB_POLICY, jobTimeoutMs, laneFilter, type JobLane } from "./jobs";
-import { JOB_WAIT_LIMIT_MS, jobWaitOf, MAX_RETRIES, retryDelayMs } from "./retry";
+import { JOB_WAIT_LIMIT_MS, jobWaitOf, MAX_RETRIES, retryDelayMs, waitedMsOf } from "./retry";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { ensureWebsiteVisitJobs } from "../../website/visit_queue/run";
 import { backfillSiteGroups } from "../../website/visit_queue/site_group";
@@ -292,9 +292,9 @@ export class AbuseWorker {
 					context: { jobId: job.id, reportId: job.reportId, routeId: job.routeId, runId: job.runId },
 				});
 			}
-		} else if (jobWaitOf(error, Date.now() - job.createdAt.getTime())) {
-			// The job did nothing and waits for what it needs, so the wait spends none of its attempts; it is bounded by the job's age instead.
-			const waitedMs = Date.now() - job.createdAt.getTime();
+		} else if (jobWaitOf(error, waitedMsOf(job))) {
+			// The job did nothing and waits for what it needs, so the wait spends none of its attempts; it is bounded by how long it has waited instead.
+			const waitedMs = waitedMsOf(job);
 			const wait = jobWaitOf(error, waitedMs)!;
 			if (waitedMs >= JOB_WAIT_LIMIT_MS) {
 				await this.failRetryExhaustedJob(job, `${message} ${wait.describe(Math.round(waitedMs / 3_600_000))}`, wait.giveUp);

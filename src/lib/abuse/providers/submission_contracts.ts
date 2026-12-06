@@ -85,7 +85,7 @@ export class ProviderSubmissionRejectedError extends Error {
  * The provider refused the report for now and said so, explicitly, without
  * filing it: a request or submission limit. The same run files it once the
  * limit lifts (`retryAfterMs`, the provider's Retry-After when it names one);
- * the wait spends none of the job's attempts and is bounded by the job's age.
+ * the wait spends none of the job's attempts and is bounded by how long it has waited (`waitedMsOf`).
  */
 export class ProviderSubmissionRetryLaterError extends Error {
 	constructor(message: string, readonly retryAfterMs: number) {

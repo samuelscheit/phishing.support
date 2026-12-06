@@ -396,6 +396,13 @@ export const jobs = sqliteTable(
 		nextAttemptAt: sqliteTimestamp("next_attempt_at").notNull(),
 		unknownExternalState: int("unknown_external_state", { mode: "boolean" }).notNull().default(false),
 		lastError: text("last_error"),
+		/**
+		 * When the job first found something it needs missing (`jobWaitOf`: no
+		 * browser, a visit not done yet): its waits are bounded from then. Not
+		 * its creation: a job scheduled a day ahead (a daily redirector watch)
+		 * has waited for nothing when it first runs.
+		 */
+		waitingSince: sqliteTimestamp("waiting_since"),
 		createdAt: sqliteTimestamp("created_at").notNull().default(sql`(unixepoch() * 1000)`),
 		updatedAt: sqliteTimestamp("updated_at").notNull().default(sql`(unixepoch() * 1000)`),
 	},

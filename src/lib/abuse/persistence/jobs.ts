@@ -128,6 +128,7 @@ export async function replaceQueuedJob(params: NewJob & { dedupeKey: string }): 
 				serialKey: serialKeyOf(params) ?? null,
 				nextAttemptAt: params.nextAttemptAt ?? now(),
 				retryCount: 0,
+				waitingSince: null,
 				updatedAt: now(),
 			};
 			tx.update(jobs).set(changes).where(eq(jobs.id, waiting.id)).run();
@@ -366,16 +367,22 @@ export async function retryJob(params: RequeueParams): Promise<void> {
 /**
  * Queue a job again that could not run because something it needs was not
  * there yet (no browser): it did no work, so it spends none of its attempts.
+ * Its first deferral starts its wait (`waitingSince`).
  */
 export async function deferJob(params: RequeueParams): Promise<void> {
-	await requeueJob(params, "job.deferred", 0);
+	await requeueJob(params, "job.deferred", 0, (job) => ({ waitingSince: job.waitingSince ?? now() }));
 }
 
-async function requeueJob(params: RequeueParams, eventType: "job.retried" | "job.deferred", attempts: 0 | 1): Promise<void> {
+async function requeueJob(
+	params: RequeueParams,
+	eventType: "job.retried" | "job.deferred",
+	attempts: 0 | 1,
+	changes: (job: Job) => Partial<typeof jobs.$inferInsert> = () => ({}),
+): Promise<void> {
 	await settleOwnedJob(
 		params.jobId,
 		params.owner,
-		(job) => ({ status: "queued", retryCount: job.retryCount + attempts, nextAttemptAt: new Date(Date.now() + params.afterMs), lastError: params.error }),
+		(job) => ({ status: "queued", retryCount: job.retryCount + attempts, nextAttemptAt: new Date(Date.now() + params.afterMs), lastError: params.error, ...changes(job) }),
 		(job) => ({ eventType, data: { retryCount: job.retryCount + attempts, error: params.error } }),
 	);
 }

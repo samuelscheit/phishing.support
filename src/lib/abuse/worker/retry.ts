@@ -1,6 +1,7 @@
 import { isBrowserUnavailable } from "../../browser/fabric";
 import { DAY_MS, MINUTE_MS } from "../../util/date_time";
 import type { JobGiveUp } from "../persistence/provider_runs";
+import type { Job } from "../schema";
 import { ProviderSubmissionRetryLaterError } from "../providers/submission_contracts";
 import { WebsiteVisitPendingError } from "../../website/visit_queue/queue";
 
@@ -9,11 +10,16 @@ export const MAX_RETRIES = 8;
 
 /**
  * How long a job keeps waiting for what it needs (a browser, a provider's
- * limit to lift), counted from the job's creation, before a person takes
- * over. Such waits spend none of the job's `MAX_RETRIES`: nothing was done,
- * so nothing failed.
+ * limit to lift, a website visit), counted from its first wait
+ * (`waitedMsOf`), before a person takes over. Such waits spend none of the
+ * job's `MAX_RETRIES`: nothing was done, so nothing failed.
  */
 export const JOB_WAIT_LIMIT_MS = 24 * 60 * 60_000;
+
+/** How long a job has waited for what it needs: since its first deferral, none before it. */
+export function waitedMsOf(job: Pick<Job, "waitingSince">, now = Date.now()): number {
+	return job.waitingSince ? Math.max(0, now - job.waitingSince.getTime()) : 0;
+}
 
 /** The wait before a job without a browser tries again: a minute at first, a quarter of the time waited so far later, at most 15 minutes. */
 export function browserWaitDelayMs(waitedMs: number): number {

@@ -9,9 +9,11 @@ import { BrowserFormError } from "../providers/kit/browser_form";
 import { ProviderSubmissionRetryLaterError } from "../providers/submission_contracts";
 import { ProviderLoginError } from "../providers/login_session/session";
 import { AbuseRepository } from "../repository";
+import { replaceQueuedJob } from "../persistence/jobs";
 import { abuseEvents, jobs, type JobType } from "../schema";
+import { WebsiteVisitPendingError } from "../../website/visit_queue/queue";
 import { AbuseWorker } from "./index";
-import { JOB_WAIT_LIMIT_MS, browserWaitDelayMs, MAX_RETRIES } from "./retry";
+import { JOB_WAIT_LIMIT_MS, browserWaitDelayMs, MAX_RETRIES, waitedMsOf } from "./retry";
 
 useTemporaryDatabase();
 
@@ -123,7 +125,7 @@ describe("a job that finds no browser", () => {
 
 	test("waits longer the longer it has waited, at most 15 minutes", async () => {
 		const { job } = await routeWithJob("submit_provider");
-		await setJob(job.id, { createdAt: new Date(Date.now() - 2 * HOUR) });
+		await setJob(job.id, { waitingSince: new Date(Date.now() - 2 * HOUR) });
 		const before = Date.now();
 		await failOnce(job.id, relayFull);
 		const delay = (await jobRow(job.id)).nextAttemptAt.getTime() - before;
@@ -136,7 +138,7 @@ describe("a job that finds no browser", () => {
 
 	test("goes to a person after the wait limit: a submission's route is needs_human, never failed, and its run settles failed", async () => {
 		const { job, route, run, reportId } = await routeWithJob("submit_provider");
-		await setJob(job.id, { createdAt: new Date(Date.now() - JOB_WAIT_LIMIT_MS - 1_000) });
+		await setJob(job.id, { waitingSince: new Date(Date.now() - JOB_WAIT_LIMIT_MS - 1_000) });
 		await failOnce(job.id, WRAPPED["browser form"]!);
 		const failed = await jobRow(job.id);
 		expect(failed).toMatchObject({ status: "failed", retryCount: 0 });
@@ -154,7 +156,7 @@ describe("a job that finds no browser", () => {
 		const { job, route } = await routeWithJob("poll_provider_correspondence", "submitted");
 		await failOnce(job.id, WRAPPED.login!);
 		expect(await jobRow(job.id)).toMatchObject({ status: "queued", retryCount: 0 });
-		await setJob(job.id, { createdAt: new Date(Date.now() - JOB_WAIT_LIMIT_MS) });
+		await setJob(job.id, { waitingSince: new Date(Date.now() - JOB_WAIT_LIMIT_MS) });
 		await failOnce(job.id, WRAPPED.login!);
 		expect(await jobRow(job.id)).toMatchObject({ status: "failed" });
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "submitted" });
@@ -174,7 +176,7 @@ describe("a job that finds no browser", () => {
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "running" });
 		expect(await AbuseRepository.getProviderRun(run.id)).toMatchObject({ executionStatus: "starting" });
 
-		await setJob(job.id, { createdAt: new Date(Date.now() - JOB_WAIT_LIMIT_MS - 1_000) });
+		await setJob(job.id, { waitingSince: new Date(Date.now() - JOB_WAIT_LIMIT_MS - 1_000) });
 		await failOnce(job.id, limit(60_000));
 		expect((await jobRow(job.id)).lastError).toContain("The provider kept refusing the report at its limit for 24 h; a person must decide.");
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "needs_human" });
@@ -188,5 +190,92 @@ describe("a job that finds no browser", () => {
 		await failOnce(job.id, () => new Error("provider down"));
 		expect(await jobRow(job.id)).toMatchObject({ status: "failed" });
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "failed" });
+	});
+});
+
+describe("a job's wait is counted from its first deferral, not its creation", () => {
+	/** A daily redirector watch: queued now, due a day later, as `enqueueFeederWatch` does. */
+	async function scheduledWatch() {
+		const { reportId } = await routeWithJob("submit_provider");
+		const job = await AbuseRepository.enqueueJob({ jobType: "watch_redirector", reportId, payload: {}, dedupeKey: `watch-redirector:https://r${++sequence}.example/` });
+		// It was created a day (and more) before its first run.
+		await setJob(job.id, { createdAt: new Date(Date.now() - JOB_WAIT_LIMIT_MS - HOUR) });
+		return job;
+	}
+	const visitPending = () => new WebsiteVisitPendingError(123n);
+
+	test("a watch created a day before it was due waits for the visit it just opened instead of giving up", async () => {
+		const job = await scheduledWatch();
+		const before = Date.now();
+		await failOnce(job.id, visitPending);
+		const after = await jobRow(job.id);
+		expect(after).toMatchObject({ status: "queued", retryCount: 0 });
+		expect(after.lastError).toBe("The visit of case 123 has not finished yet.");
+		expect(after.waitingSince!.getTime()).toBeGreaterThanOrEqual(before - 1_000);
+		expect(after.waitingSince!.getTime()).toBeLessThanOrEqual(Date.now());
+		// A fresh wait checks again in a minute.
+		expect(after.nextAttemptAt.getTime() - before).toBeGreaterThanOrEqual(60_000 - 1_000);
+		expect(after.nextAttemptAt.getTime() - before).toBeLessThanOrEqual(61_000);
+	});
+
+	test("later deferrals keep the first wait's start, and back off from it", async () => {
+		const job = await scheduledWatch();
+		await failOnce(job.id, visitPending);
+		const started = new Date(Date.now() - 2 * HOUR);
+		await setJob(job.id, { waitingSince: started });
+		const before = Date.now();
+		await failOnce(job.id, visitPending);
+		const after = await jobRow(job.id);
+		expect(after).toMatchObject({ status: "queued", retryCount: 0 });
+		expect(after.waitingSince!.getTime()).toBe(started.getTime());
+		// Two hours waited: a quarter of it, at most 15 minutes.
+		expect(after.nextAttemptAt.getTime() - before).toBeGreaterThanOrEqual(15 * 60_000 - 1_000);
+		expect(after.nextAttemptAt.getTime() - before).toBeLessThanOrEqual(15 * 60_000 + 1_000);
+	});
+
+	test("a visit still not done a full day after the watch began waiting gives up, reported as visit_pending", async () => {
+		const job = await scheduledWatch();
+		await failOnce(job.id, visitPending);
+		await setJob(job.id, { waitingSince: new Date(Date.now() - JOB_WAIT_LIMIT_MS - 1_000) });
+		await failOnce(job.id, visitPending);
+		const failed = await jobRow(job.id);
+		expect(failed).toMatchObject({ status: "failed", retryCount: 0 });
+		expect(failed.lastError).toBe("The visit of case 123 has not finished yet. The website visit it needs was still not done after 24 h.");
+	});
+
+	test("a scheduled job without a browser on its first run is deferred too", async () => {
+		const { reportId } = await routeWithJob("submit_provider");
+		const job = await AbuseRepository.enqueueJob({ jobType: "escalate_target", reportId, payload: {} });
+		await setJob(job.id, { createdAt: new Date(Date.now() - 3 * JOB_WAIT_LIMIT_MS) });
+		await failOnce(job.id, relayFull);
+		expect(await jobRow(job.id)).toMatchObject({ status: "queued", retryCount: 0 });
+	});
+
+	test("a failure that spends an attempt neither starts nor ends a wait", async () => {
+		const { job } = await routeWithJob("submit_provider");
+		await failOnce(job.id, () => new Error("provider down"));
+		expect(await jobRow(job.id)).toMatchObject({ status: "queued", retryCount: 1, waitingSince: null });
+		await failOnce(job.id, relayFull);
+		const waiting = (await jobRow(job.id)).waitingSince;
+		expect(waiting).toBeInstanceOf(Date);
+		await failOnce(job.id, () => new Error("provider down again"));
+		expect(await jobRow(job.id)).toMatchObject({ status: "queued", retryCount: 2, waitingSince: waiting });
+	});
+
+	test("a queued job replaced by a new request for the same work starts without a wait", async () => {
+		const { reportId } = await routeWithJob("submit_provider");
+		const dedupeKey = `replace-wait-${++sequence}`;
+		const job = await replaceQueuedJob({ jobType: "watch_redirector", reportId, payload: { first: true }, dedupeKey });
+		await setJob(job.id, { waitingSince: new Date(Date.now() - 20 * HOUR), retryCount: 2 });
+		const replaced = await replaceQueuedJob({ jobType: "watch_redirector", reportId, payload: { second: true }, dedupeKey });
+		expect(replaced.id).toBe(job.id);
+		expect(await jobRow(job.id)).toMatchObject({ retryCount: 0, waitingSince: null, payload: { second: true } });
+	});
+
+	test("waitedMsOf: none before the first wait, never negative", () => {
+		const at = 1_000_000;
+		expect(waitedMsOf({ waitingSince: null }, at)).toBe(0);
+		expect(waitedMsOf({ waitingSince: new Date(at - 5_000) }, at)).toBe(5_000);
+		expect(waitedMsOf({ waitingSince: new Date(at + 5_000) }, at)).toBe(0);
 	});
 });
