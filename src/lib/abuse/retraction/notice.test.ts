@@ -16,7 +16,7 @@ const report = {
 	legalBrandUrl: null,
 };
 const target = { normalizedTarget: "jhana-search.vercel.app", observedUrls: ["https://jhana-search.vercel.app/"] };
-const facts = { url: "https://jhana-search.vercel.app/", target: "jhana-search.vercel.app", site: "jhana-search.vercel.app", reason: "jhana.ai links to it as its own search.", tag: "PS-aaaaaaaaaaaa" };
+const facts = { url: "https://jhana-search.vercel.app/", target: "jhana-search.vercel.app", site: "jhana-search.vercel.app", reason: "jhana.ai links to it as its own search.", tag: "PS-aaaaaaaaaaaa", legitimate: true };
 
 type Route = Parameters<typeof routeGreeting>[0];
 const route = (overrides: Partial<Route>): Route & { createdAt: Date } => ({ routeType: "email", providerDisplayName: "Abuse", resolverProvenance: {}, resolutionSnapshot: {}, verifiedEmail: "abuse@vercel.com", createdAt: new Date("2026-11-30T00:00:00Z"), ...overrides });

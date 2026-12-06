@@ -358,6 +358,38 @@ describe("retracting a false positive", () => {
 		await expect(getRetryableSubmission(CASE, "website")).rejects.toBeInstanceOf(SubmissionRetryError);
 	});
 
+	test("a site found not phishing, yet not the brand's own, is withdrawn without a block, and its notices vouch for no one", async () => {
+		await seedCase();
+		const sent = recordingSend();
+		const { issues, providerFor } = providers();
+		const reason = "trylevo.app poses as Levo's own site but collects nothing: its sign-up buttons only lead through a tracker to another site.";
+		const dry = await retractSubmission({ submissionId: CASE, reason, notLegitimate: true, dryRun: true }, { send: sent.send, providerFor, now: () => AT });
+		expect(dry.siteGroups).toEqual([]);
+		expect(dry.routes.find((route) => route.provider === "Cloudflare Abuse" && route.action === "would_send")!.text).toContain(`it was a false positive. ${reason}`);
+		expect(dry.routes.find((route) => route.provider === "Netcraft" && route.target === "hostsync.pro")!.text).toContain(`it was a false positive. hostsync.pro was reported as part of trylevo.app. ${reason}`);
+		expect(dry.routes.map((route) => route.text ?? "").join("\n")).not.toContain("legitimate");
+
+		const outcome = await retractSubmission({ submissionId: CASE, reason, notLegitimate: true }, { send: sent.send, providerFor, now: () => AT });
+		expect(outcome.siteGroups).toEqual([]);
+		expect(outcome.cases).toEqual([CASE.toString()]);
+		expect((await SubmissionsEntity.get(CASE))!.status).toBe("retracted");
+		expect(sent.sent.length + issues.length).toBeGreaterThan(0);
+		expect(JSON.stringify([sent.sent.map(({ body }) => body), issues])).not.toContain("legitimate");
+		// Its site stays reportable: a new host of its group is visited and judged afresh, like any site.
+		expect(await retractedSiteGroup("https://trylevo.app/")).toBeUndefined();
+		const sibling = 382288122546756998n;
+		await SubmissionsEntity.create({ id: sibling, kind: "website", data: { kind: "website", website: { url: "https://www.trylevo.app/" } }, dedupeKey: "website-www.trylevo.app", status: "queued", siteGroup: "trylevo.app" });
+		expect(await decideSiblingVisit((await SubmissionsEntity.get(sibling)) as WebsiteCase)).toEqual({ kind: "visit" });
+		// A second run finishes nothing twice and still blocks nothing.
+		expect((await retractSubmission({ submissionId: CASE, reason, notLegitimate: true }, { send: sent.send, providerFor, now: () => AT })).siteGroups).toEqual([]);
+		expect(await retractedSiteGroup("https://trylevo.app/")).toBeUndefined();
+	});
+
+	test("a site not found legitimate is never blocked", async () => {
+		await seedCase();
+		await expect(retractSubmission({ submissionId: CASE, reason: REASON, sites: ["trylevo.app"], block: ["trylevo.app"], notLegitimate: true }, { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT })).rejects.toThrow("A site not found legitimate is not blocked: drop the block on trylevo.app");
+	});
+
 	test("hosts collected into its report fall with it", async () => {
 		const { site } = await seedCase();
 		const collected = 382288122546757000n;
@@ -742,6 +774,10 @@ describe("the operator API", () => {
 			const dry = await call(8n, { reason: "x".repeat(MAX_RETRACTION_REASON), dryRun: true });
 			expect(dry.status).toBe(200);
 			expect(((await dry.json()) as RetractionOutcome).dryRun).toBeTrue();
+			const unvouched = await call(8n, { reason: "It collects nothing.", dryRun: true, notLegitimate: true });
+			expect(unvouched.status).toBe(200);
+			expect(((await unvouched.json()) as RetractionOutcome).siteGroups).toEqual([]);
+			expect((await call(8n, { reason: "It collects nothing.", notLegitimate: "yes" })).status).toBe(400);
 			expect((await SubmissionsEntity.get(8n))!.status).toBe("reported");
 			expect((await call(8n, {})).status).toBe(400);
 		} finally {

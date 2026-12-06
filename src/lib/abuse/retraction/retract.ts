@@ -84,9 +84,18 @@ export type RetractionParams = {
 	 * being reported again by the run that first withdraws something; the
 	 * others (a service the brand's site uses, a link that led there) are
 	 * only withdrawn and stay reportable. A whole case's retraction blocks
-	 * the site groups of its site reports.
+	 * the site groups of its site reports, unless `notLegitimate`.
 	 */
 	block?: readonly string[];
+	/**
+	 * The report was wrong, but its sites are not the brand's own: a page
+	 * posing as a brand that collects nothing, such as an affiliate doorway
+	 * passing itself off as a casino's official site. Nothing is blocked, so
+	 * a later case that proves one harmful reports it, and the notices say
+	 * only why the report was wrong, never that a site is the legitimate
+	 * brand's. Not with `block`.
+	 */
+	notLegitimate?: boolean;
 };
 
 export type RetractionOutcome = {
@@ -138,8 +147,10 @@ export type RetractionDependencies = {
 type RouteContext = {
 	report: AbuseReport;
 	target: AbuseTarget | undefined;
-	/** The legitimate site the case reported, which this route's target serves or hosts when it is not that site itself. */
+	/** The site the case reported, which this route's target serves or hosts when it is not that site itself. */
 	site: string;
+	/** The operator found `site` to be the legitimate brand's (not `notLegitimate`). */
+	legitimate: boolean;
 	route: AbuseProviderRoute;
 	runs: AbuseProviderRun[];
 	messages: AbuseMailMessage[];
@@ -235,12 +246,13 @@ async function priorMessage(context: RouteContext, providerFor: typeof getProvid
 type CoveringMessage = { routeId: bigint; messageId: string };
 
 function retractionNoticeOf(context: RouteContext, reason: string, providerFor: typeof getProviderSubmissionProvider): RouteNotice {
-	const { report, target, route, runs, site } = context;
+	const { report, target, route, runs, site, legitimate } = context;
 	const reported = target?.normalizedTarget ?? site;
 	const facts = {
 		url: target?.observedUrls[0] ?? `https://${reported}/`,
 		target: reported,
 		site,
+		legitimate,
 		reason,
 		tag: abuseCaseTag(report.id),
 		...(abuseEmailCaseUrl(report.submissionId) ? { caseUrl: abuseEmailCaseUrl(report.submissionId)! } : {}),
@@ -399,6 +411,7 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 	const blocked = (params.block ?? []).map(validSite);
 	const outside = blocked.filter((group) => !scope?.has(group));
 	if (outside.length) throw new OperatorActionError(`Only a site whose reports are withdrawn is blocked: name ${outside.join(", ")} as a site too.`);
+	if (params.notLegitimate && blocked.length) throw new OperatorActionError(`A site not found legitimate is not blocked: drop the block on ${blocked.join(", ")}, or say it is the brand's own.`);
 	const at = dependencies.now?.() ?? new Date();
 	// A case retracted before keeps the verdict it was retracted with: a second run only finishes what the first left.
 	const verdict: SubmissionVerdictOverride = !scope && submission.status === "retracted" && submission.verdictOverride
@@ -421,12 +434,12 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 	const inFlightReports = [...new Set(held.filter((job) => job.routeId === null && job.reportId !== null && !JOB_POLICY[job.jobType].passive).map((job) => job.reportId!.toString()))];
 	const plans: RoutePlan[] = loaded.flatMap(({ report, targets, routes, runs, messages, events, queued }) => routes.map((route) => {
 		const context: RouteContext = {
-			report, target: targets.find((target) => target.id === route.targetId), site, route, runs, messages, events,
+			report, target: targets.find((target) => target.id === route.targetId), site, legitimate: !params.notLegitimate, route, runs, messages, events,
 			queuedJobTypes: queued.filter((job) => job.routeId === route.id).map((job) => job.jobType),
 		};
 		return { context, plan: planRoute(context, heldRoutes) };
 	}));
-	const siteGroups = scope ? [...new Set(blocked)] : [...new Set(loaded.filter(({ report }) => report.idempotencyKey === null).flatMap(({ targets }) => reportGroup(targets) ?? []))];
+	const siteGroups = scope ? [...new Set(blocked)] : params.notLegitimate ? [] : [...new Set(loaded.filter(({ report }) => report.idempotencyKey === null).flatMap(({ targets }) => reportGroup(targets) ?? []))];
 	// A group is blocked by the run that first withdraws it, never again after an operator lifted it.
 	const firstRun = scope ? loaded.some(({ report }) => report.status !== "canceled") || left.length > 0 : submission.status !== "retracted";
 	const joinedReports = joined.map(({ report }) => report.id.toString());
