@@ -1,3 +1,5 @@
+import net from "node:net";
+
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 
 import { requestAtAddress, type AddressRequest } from "../../network/at_address";
@@ -155,5 +157,25 @@ describe("origin proof", () => {
 		const controller = new AbortController();
 		controller.abort(new Error("job deadline"));
 		await expect(prove({ signal: controller.signal })).rejects.toThrow("job deadline");
+	});
+
+	test("requestAtAddress bounds stalled connections by wall-clock timeoutMs", async () => {
+		const sockets: net.Socket[] = [];
+		const silent = net.createServer((socket) => {
+			sockets.push(socket);
+		});
+		await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+		const { port } = silent.address() as net.AddressInfo;
+		try {
+			for (const scheme of ["https", "http"] as const) {
+				const started = Date.now();
+				const answer = await requestAtAddress({ ip: "127.0.0.1", port, host: DOMAIN, scheme, path: "/", timeoutMs: 150, maxBytes: 1024 });
+				expect(answer).toBeUndefined();
+				expect(Date.now() - started).toBeLessThan(1_000);
+			}
+		} finally {
+			for (const socket of sockets) socket.destroy();
+			await new Promise<void>((resolve) => silent.close(() => resolve()));
+		}
 	});
 });

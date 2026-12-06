@@ -42,14 +42,18 @@ function headersOf(raw: IncomingHttpHeaders): Headers {
 export function requestAtAddress(request: AddressRequest): Promise<AddressAnswer | undefined> {
 	return new Promise((resolve) => {
 		let settled = false;
+		let outgoing: http.ClientRequest | undefined;
 		const finish = (answer: AddressAnswer | undefined) => {
 			if (settled) return;
 			settled = true;
+			clearTimeout(timer);
 			request.signal?.removeEventListener("abort", abort);
-			outgoing.destroy();
+			outgoing?.destroy();
 			resolve(answer);
 		};
 		const abort = () => finish(undefined);
+		// Wall-clock deadline: Bun's node:http `timeout` option does not fire on hanging TCP connects.
+		const timer = setTimeout(() => finish(undefined), request.timeoutMs);
 		const options = {
 			host: request.ip,
 			port: request.port ?? (request.scheme === "https" ? 443 : 80),
@@ -70,7 +74,7 @@ export function requestAtAddress(request: AddressRequest): Promise<AddressAnswer
 			response.once("end", () => finish({ status: response.statusCode ?? 0, headers: headersOf(response.headers), body: Buffer.concat(chunks, bytes) }));
 			response.once("error", () => finish(undefined));
 		};
-		const outgoing = request.scheme === "https"
+		outgoing = request.scheme === "https"
 			? https.request({ ...options, servername: request.host, rejectUnauthorized: false }, onResponse)
 			: http.request(options, onResponse);
 		outgoing.once("timeout", () => finish(undefined));

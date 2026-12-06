@@ -138,7 +138,7 @@ export async function discoverOriginHost(params: { reportId: bigint; targetId: b
 	if (!reference.served.length && !reference.rendered.length && !reference.kitFiles.length) return record("no_reference", { proxy });
 
 	const found = await originCandidates({ domain, reportId: report.id, ...(signal ? { signal } : {}) }, dependencies.candidates);
-	const proofs = await mapConcurrent(found.candidates, 4, async (candidate) => {
+	const proofs = await mapConcurrent(found.candidates, 6, async (candidate) => {
 		signal?.throwIfAborted();
 		const proof = await proveOrigin({ ip: candidate.ip, domain, url, reference, ...(report.reportedUserAgent ? { userAgent: report.reportedUserAgent } : {}), ...(signal ? { signal } : {}) }, dependencies.proof);
 		return proof ? { candidate, proof } : undefined;

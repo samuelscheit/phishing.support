@@ -7,7 +7,7 @@ import { sha256Hex } from "../../util/hash";
 import { htmlFingerprints } from "../../website/page_fingerprint";
 import { presentedCertificate, type PresentedCertificate, type TlsProbe } from "./sweep";
 
-const REQUEST_TIMEOUT_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 8_000;
 const MAX_PAGE_BYTES = 4 * 1024 * 1024;
 /** Redirects followed on the address itself (`/` to `/login`); one to another host leaves it. */
 const MAX_SAME_HOST_REDIRECTS = 3;

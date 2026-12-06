@@ -122,11 +122,13 @@ function tlsHandshake<T>(ip: string, serverName: string | undefined, timeoutMs: 
 		const finish = (value: T | undefined) => {
 			if (settled) return;
 			settled = true;
+			clearTimeout(timer);
 			options.signal?.removeEventListener("abort", abort);
 			socket.destroy();
 			resolve(value);
 		};
 		const abort = () => finish(undefined);
+		const timer = setTimeout(() => finish(undefined), timeoutMs);
 		// Without a server name the address answers with its default certificate, as it does for a client that sends no SNI.
 		// The name is never checked here: `authorized` then says only whether a publicly trusted authority issued the chain.
 		const socket = tls.connect({ host: ip, port: options.port ?? 443, ...(serverName ? { servername: serverName } : {}), rejectUnauthorized: false, checkServerIdentity: () => undefined, timeout: timeoutMs }, () => {
