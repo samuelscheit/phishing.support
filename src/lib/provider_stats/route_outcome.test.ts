@@ -150,6 +150,15 @@ describe("routeOutcomeOf", () => {
 		expect(routeOutcomeOf(facts({ messages: [...refused, sent(13)] }))).toMatchObject({ verdict: "no_reply", sentAt: at(13), outbound: 1 });
 		expect(routeOutcomeOf(facts({ status: "delivery_failed", messages: [...refused, { ...sent(13), status: "failed" }, reply(13.01, "bounce", "bounce")] })))
 			.toMatchObject({ verdict: "bounced", sentAt: at(0.01) });
+		// A late second notice about the refused send changes nothing.
+		expect(routeOutcomeOf(facts({ messages: [...refused, sent(13), reply(16, "bounce", "bounce")] })).verdict).toBe("no_reply");
+	});
+
+	test("an uncorrelated bounce is a bounce whatever its Date header says, also after a later notice", () => {
+		// The DSN's Date: header can be a second before our send record settled; the send stays sent, the route ends.
+		const early = [sent(0.0003), reply(0, "bounce", "bounce")];
+		expect(routeOutcomeOf(facts({ status: "provider_rejected", messages: early })).verdict).toBe("bounced");
+		expect(routeOutcomeOf(facts({ status: "provider_rejected", messages: [...early, sent(24, "follow-up:1:x")] })).verdict).toBe("bounced");
 	});
 
 	test("a bounce is not a reply", () => {

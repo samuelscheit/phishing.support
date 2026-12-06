@@ -82,11 +82,15 @@ describe("an operator's follow-up on a route", () => {
 		// abuse@as210558.net (Proton) refused the report of direktlieferung.click as spam; a follow-up naming it as a link would be refused again.
 		const { site } = await seed();
 		const host = await routeOf(site.reportId, "origin-host-email");
-		const run = (await AbuseRepository.getLatestProviderRunForRoute(host.id))!;
+		const run = (await AbuseRepository.getProviderRunByCorrelationKey(`email-run:${host.id}`))!;
 		await (await getDb()).update(abuseProviderRuns).set({ providerPayload: { ...asRecord(run.providerPayload), hostsUnlinked: true } }).where(eq(abuseProviderRuns.id, run.id));
 		const { send, sent } = recordingSend();
-		await sendRouteNotice(host, { body: "Hello,\n\nhttps://trylevo.app/ still serves the kit; see https://phishing.support/submissions/1.", attachments: [], correlationKey: "test:unlinked" }, { send });
+		const json = { filename: "payload.json", mimeType: "application/json", content: Buffer.from("{}") };
+		await sendRouteNotice(host, { body: "Hello,\n\nhttps://trylevo.app/ still serves the kit; see https://phishing.support/submissions/1.", attachments: [PNG, json], correlationKey: "test:unlinked" }, { send });
 		expect(sent[0]!.body).toBe("Hello,\n\ntrylevo . app/ still serves the kit; see https://phishing.support/submissions/1.");
+		expect(sent[0]!.subject).not.toContain("trylevo.app");
+		// The files that carry the hosts as links stay out.
+		expect(sent[0]!.attachments!.map((file) => file.filename)).toEqual(["recheck.png"]);
 		// A route whose report went out with its links keeps them.
 		const cloudflare = await routeOf(site.reportId, "cloudflare");
 		await sendRouteNotice(cloudflare, { body: "https://trylevo.app/ still serves the kit.", attachments: [], correlationKey: "test:linked" }, { send });

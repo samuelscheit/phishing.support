@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 import { getDb } from "../../db";
 import { generateId } from "../../db/ids";
@@ -236,6 +236,8 @@ describe("escalating a report nobody acts on", () => {
 	test("a report that bounced was never received: that route does not climb", async () => {
 		const { reportId, targetId, host, registrar } = await reported();
 		(await getDb()).insert(abuseMailMessages).values({ id: generateId(), reportId, routeId: host, direction: "inbound", kind: "bounce", status: "received", fromAddress: "MAILER-DAEMON@hosting.example", toAddresses: [], subject: "Undeliverable", textBody: "550 5.1.1 mailbox unavailable", occurredAt: day(0.1) }).run();
+		// Settled as a bounce settles the send it names.
+		(await getDb()).update(abuseMailMessages).set({ status: "failed" }).where(and(eq(abuseMailMessages.routeId, host), eq(abuseMailMessages.direction, "outbound"))).run();
 		const { sent, send } = relay();
 		await work(targetId, { verify: { site: site("kit"), isShared: async () => false }, send, providerFor: () => undefined, now: () => day(2) });
 		expect(await steps(reportId)).toEqual([`follow_up@${registrar}:no_channel`]);

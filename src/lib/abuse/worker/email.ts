@@ -147,7 +147,7 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 			evidence: attachments,
 			...(accessSteps ? { accessSteps } : {}),
 		});
-		draft = hostsUnlinked ? unlinkedDraft(created, { target: target.normalizedTarget, keepUrls: [serviceIdentity.url, report.legalBrandUrl] }) : created;
+		draft = hostsUnlinked ? unlinkedDraft(created, { reported: [target.normalizedTarget, ...target.observedUrls], keepUrls: [serviceIdentity.url, report.legalBrandUrl] }) : created;
 		providerPayload = verifiedEmailProviderPayload({
 			target: target.normalizedTarget,
 			observedUrls: target.observedUrls,

@@ -43,7 +43,8 @@ async function route(owner: Owner, params: {
 	}).run();
 	if (params.run) {
 		db.insert(abuseProviderRuns).values({
-			id: generateId(), reportId: owner.reportId, routeId: id, providerPayload: { adapter: params.key }, payloadHash: sha256Hex(String(id)), correlationKey: `run:${id}`, attemptCount: 1,
+			// A mail route's run is keyed like the sender keys it (worker/email.ts).
+			id: generateId(), reportId: owner.reportId, routeId: id, providerPayload: { adapter: params.key }, payloadHash: sha256Hex(String(id)), correlationKey: params.type === "email" ? `email-run:${id}` : `run:${id}`, attemptCount: 1,
 			executionStatus: params.run.status, confirmationId: params.run.confirmationId ?? null, confirmationText: params.run.confirmationText ?? null, createdAt, updatedAt: createdAt,
 		}).run();
 	}

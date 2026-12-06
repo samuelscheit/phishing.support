@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { parse } from "tldts";
 
 import { registrableDomain } from "../security/security";
-import { isContentRefusal, unlinkedDraft, unlinkedHost } from "./content_refusal";
+import { isContentRefusal, unlinkedDraft, unlinkedHost, unlinkedTexts } from "./content_refusal";
 
 describe("isContentRefusal", () => {
 	test("a spam filter's refusal of the mail, or of a blocklisted URL in it", () => {
@@ -64,7 +64,7 @@ const refused = {
 };
 
 describe("unlinkedDraft", () => {
-	const draft = unlinkedDraft(refused, { target: "direktlieferung.click", keepUrls: ["https://phishing.support", "https://www.ups.com/"] });
+	const draft = unlinkedDraft(refused, { reported: ["direktlieferung.click"], keepUrls: ["https://phishing.support", "https://www.ups.com/"] });
 
 	test("leaves no reported host a link extractor reads, in the subject or the body", () => {
 		expect(readHosts(draft.subject)).toEqual([]);
@@ -103,7 +103,7 @@ describe("unlinkedDraft", () => {
 			subject: "Abuse report for 185.241.208.131",
 			body: "Hello,\n\nObserved URLs:\n- https://evil.example.net/a\n- http://185.241.208.131/b\n\nRegards",
 			recipientLabel: "Host",
-		}, { target: "185.241.208.131", keepUrls: ["https://phishing.support"] });
+		}, { reported: ["185.241.208.131"], keepUrls: ["https://phishing.support"] });
 		expect(ipDraft.subject).toBe("Abuse report for 185.241.208.131");
 		expect(ipDraft.body).toContain("- evil . example . net/a\n- http://185.241.208.131/b");
 		expect(ipDraft.body).toContain("(evil . example . net)");
@@ -111,7 +111,16 @@ describe("unlinkedDraft", () => {
 
 	test("a draft naming no host to unlink comes back as it is", () => {
 		const plain = { subject: "Abuse report for 185.241.208.131", body: "Hello,\n\nCase details: https://phishing.support/submissions/1\n\nRegards", recipientLabel: "Host" };
-		expect(unlinkedDraft(plain, { target: "185.241.208.131", keepUrls: ["https://phishing.support"] })).toBe(plain);
+		expect(unlinkedDraft(plain, { reported: ["185.241.208.131"], keepUrls: ["https://phishing.support"] })).toBe(plain);
+	});
+
+	test("a later message's texts are unlinked together, also hosts an IP target's observed URLs name without a link", () => {
+		const params = { reported: ["185.241.208.131", "https://direktlieferung.click/index.php"], keepUrls: ["https://phishing.support"] };
+		expect(unlinkedTexts(["Re: report for direktlieferung.click", "Hello,\n\nhttps://direktlieferung.click/index.php is still up."], params))
+			.toEqual(["Re: report for direktlieferung . click", "Hello,\n\ndirektlieferung . click/index.php is still up."]);
+		// A host the subject alone names is unlinked because the body links it.
+		expect(unlinkedTexts(["Re: evil.example.net", "See https://evil.example.net/a"], { reported: ["185.241.208.131"], keepUrls: [] }))
+			.toEqual(["Re: evil . example . net", "See evil . example . net/a"]);
 	});
 });
 

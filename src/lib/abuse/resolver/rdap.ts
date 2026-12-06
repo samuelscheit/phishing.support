@@ -153,12 +153,16 @@ export function entityOrganization(entity: unknown): JsonRecord | undefined {
  * registrants (LEGACO's 185.241.208.0/22: `nl-legaco-1-mnt` before
  * `ORG-LNB4-RIPE` "Legaco Networks B.V."), and its abuse role is named for
  * the role object ("Role object for Legaco Networks B.V."), not the holder.
- * A maintainer (`lir-de-1337services-1-MNT` on AS210558) never names it.
+ * A registrant of kind `individual` never names it: RIPE publishes its
+ * maintainers so (`lir-de-1337services-1-MNT` on AS210558, `MNT-HOSTINGER`
+ * on 2.57.91.0, `HOS-GUN` on Hetzner's 95.216.0.0), and a record without an
+ * organisation has no holder name. APNIC's registrants carry no kind.
  */
 export function holderOrganization(record: unknown): JsonRecord | undefined {
-	const registrants = asArray(asRecord(record)?.entities).map(asRecord)
-		.filter((entity): entity is JsonRecord => Boolean(entity) && entityRoles(entity!).includes("registrant") && !/-MNT$/i.test(text(entity!.handle) ?? ""));
-	const holder = registrants.find((entity) => text(vcardValues(entity).kind)?.toLowerCase() === "org") ?? registrants[0];
+	const kinds = asArray(asRecord(record)?.entities).map(asRecord)
+		.filter((entity): entity is JsonRecord => Boolean(entity) && entityRoles(entity!).includes("registrant"))
+		.map((entity) => ({ entity, kind: text(vcardValues(entity).kind)?.toLowerCase() }));
+	const holder = (kinds.find(({ kind }) => kind === "org") ?? kinds.find(({ kind }) => kind !== "individual"))?.entity;
 	return holder ? entityOrganization(holder) : undefined;
 }
 

@@ -50,17 +50,24 @@ function unlinkHosts(text: string, domains: ReadonlySet<string>): string {
 	);
 }
 
-/** What a mail unlinks: the reported target's hosts and every linked host, but for those of `keepUrls` (our case page, the impersonated brand's site), which are no blocklisted names and stay links. */
-type UnlinkParams = { target: string; keepUrls: readonly (string | null | undefined)[] };
+/**
+ * What a mail unlinks: the hosts of `reported` (the target and its observed
+ * URLs, which name the site also when the target is its address) and every
+ * linked host, but for those of `keepUrls` (our case page, the impersonated
+ * brand's site), which are no blocklisted names and stay links.
+ */
+type UnlinkParams = { reported: readonly string[]; keepUrls: readonly (string | null | undefined)[] };
 
-/** The hosts `text` names, the target first, and the registrable domains among them to unlink. */
+const hostOf = (value: string) => value.match(URL_HOST)?.[1] ?? value;
+
+/** The hosts `text` names, the reported ones first, and the registrable domains among them to unlink. */
 function reportedDomains(text: string, params: UnlinkParams): { named: string[]; domains: Set<string> } {
 	const kept = new Set(params.keepUrls.flatMap((url) => {
 		const host = url?.match(URL_HOST)?.[1];
 		const domain = host && registrableDomain(host);
 		return domain ? [domain] : [];
 	}));
-	const named = [params.target, ...text.match(URL_PATTERN)?.map((url) => url.match(URL_HOST)?.[1] ?? "") ?? []];
+	const named = [...params.reported.map(hostOf), ...text.match(URL_PATTERN)?.map(hostOf) ?? []];
 	const domains = new Set(named.flatMap((host) => {
 		const domain = registrableDomain(host.toLowerCase());
 		return domain && !kept.has(domain) ? [domain] : [];
@@ -69,14 +76,15 @@ function reportedDomains(text: string, params: UnlinkParams): { named: string[];
 }
 
 /**
- * A later message on a route whose report went out unlinked (a follow-up, a
- * host-move or retraction notice), unlinked the same way: the filter that
- * refused the report would refuse it too. The resend's note already told the
- * provider how the names are written.
+ * The texts of a later message on a route whose report went out unlinked (a
+ * follow-up, a host-move or retraction notice, an answer to a decision),
+ * unlinked the same way and together, so a host one names is unlinked in all:
+ * the filter that refused the report would refuse them too. The resend's note
+ * already told the provider how the names are written.
  */
-export function unlinkedText(text: string, params: UnlinkParams): string {
-	const { domains } = reportedDomains(text, params);
-	return domains.size ? unlinkHosts(text, domains) : text;
+export function unlinkedTexts(texts: readonly string[], params: UnlinkParams): string[] {
+	const { domains } = reportedDomains(texts.join("\n"), params);
+	return domains.size ? texts.map((text) => unlinkHosts(text, domains)) : [...texts];
 }
 
 /**

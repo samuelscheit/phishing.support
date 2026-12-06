@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { serviceIdentity } from "../../network/service_identity";
 import { errorText as describeError } from "../../util/error_text";
 import { asRecord } from "../../util/values";
-import { unlinkedText } from "../mail/content_refusal";
+import { isFilteredFile } from "../mail/attachment_policy";
+import { unlinkedTexts } from "../mail/content_refusal";
 import { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
 import { verifiedDomainsForEmailRoute } from "../providers/email";
@@ -21,7 +22,7 @@ const NOTICE_CLAIM_MS = 30 * 60_000;
 
 /** A message on a route after its report: an answer to the provider's decision, or news about the reported site. */
 export type RouteMessage = {
-	route: Pick<AbuseProviderRoute, "id" | "reportId">;
+	route: Pick<AbuseProviderRoute, "id" | "reportId" | "targetId">;
 	runId: bigint;
 	confirmationId: string;
 	/** The URLs the route's report named. */
@@ -33,11 +34,28 @@ export type RouteMessage = {
 	correlationKey: string;
 };
 
+/**
+ * The message as a mail on its route may carry it. A route whose report a
+ * spam filter refused went out with the reported hosts unlinked
+ * (worker/email.ts `hostsUnlinked`, on its `email-run` run): every later mail
+ * on it is unlinked the same way and leaves out the files that hold them as
+ * links, or the same filter refuses it.
+ */
+async function asRouteMail(message: RouteMessage): Promise<Pick<RouteMessage, "subject" | "body" | "attachments">> {
+	const run = await AbuseRepository.getProviderRunByCorrelationKey(`email-run:${message.route.id.toString()}`);
+	const target = asRecord(run?.providerPayload)?.hostsUnlinked === true ? await AbuseRepository.getTarget(message.route.targetId) : undefined;
+	if (!target) return message;
+	const report = await AbuseRepository.getReport(message.route.reportId);
+	const [subject, body] = unlinkedTexts([message.subject, message.body], { reported: [target.normalizedTarget, ...target.observedUrls], keepUrls: [serviceIdentity.url, report?.legalBrandUrl] });
+	return { subject: subject!, body: body!, attachments: message.attachments.filter((file) => !isFilteredFile(file)) };
+}
+
 /** Mail the message; its outbound record, under its correlation key, keeps it from being sent twice. */
 export async function messageByMail(
 	message: RouteMessage & { recipient: string; replyAddress?: string; inReplyTo?: string; references?: string[] },
 	send: typeof sendAbuseEmailRoute = sendAbuseEmailRoute,
 ): Promise<string | null> {
+	const mail = await asRouteMail(message);
 	const result = await send({
 		...(message.replyAddress ? { replyAddress: message.replyAddress } : {}),
 		...(message.inReplyTo ? { inReplyTo: message.inReplyTo } : {}),
@@ -46,9 +64,9 @@ export async function messageByMail(
 		runId: message.runId,
 		reportId: message.route.reportId,
 		recipient: message.recipient,
-		subject: message.subject,
-		body: message.body,
-		attachments: message.attachments,
+		subject: mail.subject,
+		body: mail.body,
+		attachments: mail.attachments,
 		correlationKey: message.correlationKey,
 	});
 	if (result.status === "unknown_external_state") throw new UnknownExternalStateError(`The message to ${message.recipient} may have been sent: ${result.error ?? "SMTP outcome unknown"}`);
@@ -99,8 +117,7 @@ export async function messageThroughForm(message: RouteMessage & { channel: Extr
  * or a report not delivered yet.
  */
 type NoticeChannel =
-	// `hostsUnlinked`: the report went out with the reported hosts unlinked, after the mailbox's spam filter refused it.
-	| { kind: "email"; recipient: string; subject: string; runId: bigint; confirmationId: string; replyAddress?: string; inReplyTo?: string; references?: string[]; hostsUnlinked?: true }
+	| { kind: "email"; recipient: string; subject: string; runId: bigint; confirmationId: string; replyAddress?: string; inReplyTo?: string; references?: string[] }
 	| { kind: "form"; recipient: string; channel: Extract<DecisionAnswerChannel, { kind: "form" }>; subject: string; runId: bigint; confirmationId: string };
 
 /** Accept an inbound reply address only when it belongs to the same registrable domain as the route's verified mailbox and is not a no-reply address. */
@@ -223,7 +240,6 @@ async function noticeChannelOf(
 			...(thread.replyAddress ? { replyAddress: thread.replyAddress } : {}),
 			...(thread.inReplyTo ? { inReplyTo: thread.inReplyTo } : {}),
 			...(thread.references.length ? { references: thread.references } : {}),
-			...(asRecord(run.providerPayload)?.hostsUnlinked === true ? { hostsUnlinked: true as const } : {}),
 		};
 	}
 	const channel = providerNoticeChannel(route, run.confirmationId, notice.attachments.length > 0, providerFor);
@@ -283,12 +299,7 @@ export async function sendRouteNotice(route: AbuseProviderRoute, notice: RouteNo
 		const channel = await pendingNotice(route, notice, dependencies.providerFor);
 		if (typeof channel === "string") return { status: channel };
 		const target = await AbuseRepository.getTarget(route.targetId);
-		// A route whose report a spam filter refused takes every later mail unlinked too.
-		const unlink = channel.kind === "email" && channel.hostsUnlinked && target
-			? { target: target.normalizedTarget, keepUrls: [serviceIdentity.url, (await AbuseRepository.getReport(route.reportId))?.legalBrandUrl] }
-			: undefined;
-		const unlinked = (text: string) => (unlink ? unlinkedText(text, unlink) : text);
-		const message = { route, runId: channel.runId, confirmationId: channel.confirmationId, reportedUrls: notice.reportedUrls ?? target?.observedUrls ?? [], subject: unlinked(channel.subject), body: unlinked(notice.body), attachments: notice.attachments, correlationKey: notice.correlationKey };
+		const message = { route, runId: channel.runId, confirmationId: channel.confirmationId, reportedUrls: notice.reportedUrls ?? target?.observedUrls ?? [], subject: channel.subject, body: notice.body, attachments: notice.attachments, correlationKey: notice.correlationKey };
 		const messageId = channel.kind === "email"
 			? await messageByMail({
 				...message,

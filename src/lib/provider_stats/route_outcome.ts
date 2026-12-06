@@ -100,6 +100,8 @@ const UNDELIVERED_AS: Record<AbuseRouteStatus, "not_delivered" | "pending" | "de
 	awaiting_provider_reply: "delivered",
 	acknowledged: "delivered",
 };
+/** Where a bounce leaves a route it ended: a correlated one fails the send, an uncorrelated one ends the wait. */
+const BOUNCE_ENDED: ReadonlySet<AbuseRouteStatus> = new Set(["delivery_failed", "provider_rejected"]);
 const DECISIVE: ReadonlySet<AbuseMailClassification> = new Set(["action_taken", "acknowledged", "rejected", "not_monitored", "needs_more_information"]);
 const CONTESTED: ReadonlySet<RouteVerdict> = new Set(["rejected", "needs_more_information", "not_monitored"]);
 /** Verdicts that take the report on. */
@@ -158,10 +160,11 @@ export function routeOutcomeOf(facts: RouteFacts): RouteOutcome {
 	const filedAt = facts.routeType === "email" && hasOutbound ? undefined : changedTo(["submitted", "awaiting_provider_reply"]);
 	// A bounce shows a send reached a mail server; a send that went out after it is when the report arrived.
 	const deliveredAt = earliest(report?.occurredAt, filedAt, replies[0]?.occurredAt) ?? bounces[0]?.occurredAt;
-	// A route bounced when its last send did: a resend that went out after the bounce
-	// (unlinked after a spam filter's refusal, retried after a temporary failure) reached the provider.
-	const lastSentAt = sentOutbound.at(-1)?.occurredAt.getTime() ?? Number.NEGATIVE_INFINITY;
-	const bounced = bounces.some((bounce) => bounce.occurredAt.getTime() >= lastSentAt);
+	// A bounce settles the send it names as failed; a resend that went out after it (unlinked after a spam
+	// filter's refusal, retried after a temporary failure) reached the provider, and a late notice about the
+	// failed send changes nothing. An uncorrelated bounce fails no send but ends the route.
+	const lastSend = messages.findLast((message) => message.direction === "outbound");
+	const bounced = bounces.length > 0 && (lastSend?.status !== "sent" || BOUNCE_ENDED.has(facts.status));
 	const undelivered = UNDELIVERED_AS[facts.status];
 	if (!deliveredAt && (facts.statusChanges.length || undelivered !== "delivered")) {
 		return { ...base, verdict: undelivered === "delivered" ? "pending" : undelivered, overturnedByFollowUp: false };
