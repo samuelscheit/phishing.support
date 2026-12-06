@@ -218,8 +218,14 @@ async function saveDiscovered(brand: UnknownBrand, domains: ReadonlySet<string>,
 	if (sameChannel) {
 		return saveBrandOwner({ ...sameChannel, domains: [...new Set([...sameChannel.domains, ...domains])] }, "discovery", `${brand.domain} names the same channel on ${candidate.sourceUrl}`);
 	}
+	const id = slugOf(brand.domain);
+	const existing = directory.byId(id);
+	// A search running at the same time wrote it already.
+	if (existing?.domains.includes(brand.domain)) return existing;
+	// An entry of that id owns other domains: a new brand never takes it over.
+	if (existing) throw new OperatorActionError(`An entry ${id} exists already for ${existing.domains.join(", ")}.`);
 	return saveBrandOwner({
-		id: slugOf(brand.domain),
+		id,
 		name: brand.name.slice(0, 120),
 		domains: [...domains],
 		channel: candidate.channel === "email" ? { kind: "email", address: value } : { kind: "form", url: candidate.value },

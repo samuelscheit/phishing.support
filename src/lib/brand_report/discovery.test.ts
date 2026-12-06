@@ -114,6 +114,14 @@ describe("brand channel discovery", () => {
 		expect((await listBrandOwnerChanges("regiobank")).at(-1)).toMatchObject({ actor: "discovery", reason: expect.stringContaining("regiobank-nord.de names the same channel") });
 	});
 
+	test("a brand whose slug is taken by an entry of other domains never takes it over", async () => {
+		await saveBrandOwner({ id: "kleine-bank-de", name: "Other", domains: ["other-bank.de"], channel: { kind: "email", address: "phishing@other-bank.de" }, confidence: "verified", source: "https://other-bank.de/", quote: "Phishing an phishing@other-bank.de", checkedAt: NOW }, "operator", "x");
+		const discovery = await discoverBrandChannel(BRAND, deps());
+		expect(discovery?.status).toBe("rejected");
+		expect(discovery?.rejection).toContain("An entry kleine-bank-de exists already for other-bank.de");
+		expect((await loadDirectory()).byId("kleine-bank-de")).toMatchObject({ name: "Other", domains: ["other-bank.de"] });
+	});
+
 	test("two searches of one brand at once write one entry", async () => {
 		const [a, b] = await Promise.all([discoverBrandChannel(BRAND, deps()), discoverBrandChannel(BRAND, deps())]);
 		expect([a?.status, b?.status]).toEqual(["found", "found"]);
