@@ -1,8 +1,7 @@
 import type { ParsedMail } from "mailparser";
 
-import { flattenAddresses } from "../../imap/rfc";
 import { registrableDomain } from "../security/security";
-import { normalizeMailbox } from "./shared";
+import { fromAddressesOf } from "./sender";
 
 /** The correlation key of a message or review-state record (`status:…` ids) a provider returned from its own API. */
 export function providerApiCorrelationKey(providerRegistryKey: string, providerMessageId: string): string {
@@ -64,7 +63,8 @@ export function canonicalSubject(subject: string | undefined | null): string {
  * was written by the sender, so a forged result there is ignored.
  */
 export function authenticatedSender(parsed: ParsedMail, trustedAuthservId: string): string | undefined {
-	const senders = flattenAddresses(parsed.from).map((entry) => normalizeMailbox(entry.address)).filter((address): address is string => Boolean(address));
+	// A mail relayed to a Hide My Email alias is vouched for under its original sender, as iCloud authenticated it.
+	const senders = fromAddressesOf(parsed);
 	if (senders.length !== 1) return undefined;
 	const sender = senders[0]!;
 	const senderDomain = registrableDomain(sender.slice(sender.lastIndexOf("@") + 1));

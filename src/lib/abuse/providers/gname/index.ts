@@ -13,6 +13,7 @@ import { gnameDraft, prepareGnameExternalSubmission, submitGnameSubmission } fro
 export const gnameProvider = defineProvider({
 	definition: GNAME_PROVIDER,
 	available: () => gnameReporter() !== undefined,
+	reporterMailbox: () => gnameReporter()?.email,
 	draft: gnameDraft,
 	preview: (context) => makeGnameDescription({
 		target: context.target,
@@ -23,9 +24,11 @@ export const gnameProvider = defineProvider({
 	}),
 	// The code lives in the preflight's browser session.
 	external: { prepare: prepareGnameExternalSubmission, submit: submitGnameSubmission },
-	// GNAME mails its case number when it receives and when it settles a complaint.
+	// GNAME mails its case number when it receives and when it settles a
+	// complaint, to the reporter alias, from its system senders (gname@gname.net
+	// sends its codes) or gname.com.
 	inbound: {
-		senderDomains: ["gname.com"],
+		senderDomains: [...new Set(["gname.com", ...GNAME_PROVIDER.codeMail.senderDomains])],
 		confirmationIds: (text) => [...new Set([...text.matchAll(/\bcase\s*(?:no\.?|number)\s*[:：]?\s*([A-Z0-9-]{6,40})\b/gi)].map((match) => match[1]!))],
 	},
 });

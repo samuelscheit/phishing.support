@@ -1,8 +1,8 @@
 import type { ParsedMail } from "mailparser";
 
 import { serviceIdentity } from "../../network/service_identity";
-import { flattenAddresses, headerStrings } from "../../imap/rfc";
-import { normalizeMailbox } from "./shared";
+import { headerStrings } from "../../imap/rfc";
+import { fromAddressesOf } from "./sender";
 
 /**
  * Whether a mail server will ever take the report. A temporary failure is
@@ -35,7 +35,7 @@ function isDeliveryReport(parsed: ParsedMail): boolean {
 	// Exim marks every bounce it writes, Exchange every non-delivery report.
 	// Exchange writes its marker without a value, which only the raw header lines keep.
 	if (headerStrings(parsed, "x-failed-recipients").length || headerStrings(parsed, "x-ms-exchange-message-is-ndr").length) return true;
-	const sender = flattenAddresses(parsed.from).map((entry) => normalizeMailbox(entry.address))[0] ?? "";
+	const sender = fromAddressesOf(parsed)[0] ?? "";
 	if (/^mailer-daemon@/.test(sender)) return true;
 	// A postmaster mailbox or an auto-reply may be a person or an out-of-office
 	// notice: only a failure subject makes it a delivery report.

@@ -70,6 +70,11 @@ export function getProviderSubmissionProviderForRegistrarId(registrarId: number 
 	return registry.getForRegistrarId(registrarId);
 }
 
+/** The deployment's own mailboxes, other than the service's, that providers mail (`reporterMailbox`). */
+export function providerReporterMailboxes(): string[] {
+	return [...new Set(registry.list().flatMap((provider) => provider.reporterMailbox?.() ?? []))];
+}
+
 export function listSupplementalProviderSubmissionProvidersForTarget(target: {
 	targetType: AbuseTargetType;
 	observedUrls: readonly string[];

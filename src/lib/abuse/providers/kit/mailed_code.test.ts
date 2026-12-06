@@ -4,7 +4,7 @@ import type { ImapConfig } from "../../../mail/config";
 
 import { ALIBABA_CLOUD_PROVIDER } from "../alibaba_cloud/definition";
 import { GNAME_PROVIDER } from "../gname/definition";
-import { mailedCodeFrom, mailedCodeReader, mailSender, type MailedCodeIo, type MailedCodeSpec } from "./mailed_code";
+import { mailedCodeFrom, mailedCodeReader, type MailedCodeIo, type MailedCodeSpec } from "./mailed_code";
 
 type FakeMessage = { uid: number; date?: Date; from: string; subject: string; html?: string; text?: string; hideMyEmail?: string[] };
 
@@ -277,40 +277,5 @@ describe("mailedCodeReader against the mailbox", () => {
 	test("a spec with several sender domains matches any of them", async () => {
 		server.folders.INBOX = [code(1, { from: "noreply@mail.other-sender.com", subject: "Verification code", html: "Please enter the code to verify your account. 777777" })];
 		await expect(mailedCodeReader({ ...spec, senderDomains: ["alibabacloud.com", "other-sender.com"] }, io)(requestedAt)).resolves.toBe("777777");
-	});
-});
-
-describe("mailSender", () => {
-	const relay = "gname_at_gname_net_qx63d5d6x3092w_5f8q0838@icloud.com";
-	const hme = (sender: string) => `p=chrome_hedger.4f@icloud.com; d=; f=samuel.scheit@me.com; r=to; s=${sender}`;
-
-	test("a Hide My Email relay address gives the sender it spells out and its one X-ICLOUD-HME field names", () => {
-		expect(mailSender(relay, [hme("gname@gname.net")])).toBe("gname@gname.net");
-		expect(mailSender(relay.toUpperCase(), [hme("GName@GName.net")])).toBe("gname@gname.net");
-		// The field's parameters in any order, `s` first included.
-		expect(mailSender(relay, ["s=gname@gname.net; p=chrome_hedger.4f@icloud.com"])).toBe("gname@gname.net");
-		// A sender with dots and hyphens in its own name: Alibaba Cloud's code to an alias.
-		expect(mailSender("system-sg_at_notice_alibabacloud_com_ab12cd34ef56_78gh90ij@icloud.com", [hme("system-sg@notice.alibabacloud.com")])).toBe("system-sg@notice.alibabacloud.com");
-	});
-
-	test("any other mail keeps its own sender", () => {
-		// Not relayed: the field is ignored, whatever it names.
-		expect(mailSender("Attacker@Evil.Example", [hme("gname@gname.net")])).toBe("attacker@evil.example");
-		expect(mailSender("gname@gname.net")).toBe("gname@gname.net");
-		// An iCloud address that is not GNAME's relay address, or a field naming a sender the relay address does not spell out.
-		expect(mailSender("friend@icloud.com", [hme("gname@gname.net")])).toBe("friend@icloud.com");
-		expect(mailSender("attacker_at_evil_example_ab12_cd34@icloud.com", [hme("gname@gname.net")])).toBe("attacker_at_evil_example_ab12_cd34@icloud.com");
-		// The relay address must continue after the sender: a prefix of it, or the bare spelled-out sender, is not it.
-		expect(mailSender("gname_at_gname_net@icloud.com", [hme("gname@gname.net")])).toBe("gname_at_gname_net@icloud.com");
-		expect(mailSender("gname_at_gname_net_tok@icloud.com", [hme("gname@gname.netx")])).toBe("gname_at_gname_net_tok@icloud.com");
-		// Not exactly one field: none, two (a sender's own beside iCloud's), or one without `s`, or with no mailbox in it.
-		expect(mailSender(relay)).toBe(relay);
-		expect(mailSender(relay, [hme("gname@gname.net"), hme("gname@gname.net")])).toBe(relay);
-		expect(mailSender(relay, ["p=chrome_hedger.4f@icloud.com; r=to"])).toBe(relay);
-		expect(mailSender(relay, ["s=gname"])).toBe(relay);
-		expect(mailSender(relay, ["s=a@b@gname.net"])).toBe(relay);
-		// iCloud's own domain only: a lookalike is an ordinary sender.
-		expect(mailSender("gname_at_gname_net_tok@icloud.com.evil.example", [hme("gname@gname.net")])).toBe("gname_at_gname_net_tok@icloud.com.evil.example");
-		expect(mailSender("", [hme("gname@gname.net")])).toBe("");
 	});
 });

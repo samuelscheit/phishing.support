@@ -1,5 +1,6 @@
 import { ImapFlow, type FetchMessageObject } from "imapflow";
 
+import { providerReporterMailboxes } from "../abuse/providers";
 import { imapConfig, replyDomain, type ImapConfig } from "../mail/config";
 import { reportProductionError } from "../monitoring";
 import { ingestFetchedMail } from "./ingest";
@@ -9,15 +10,37 @@ function noConnection(error: unknown): boolean {
 	return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "NoConnection");
 }
 
-type MailboxConnection = Omit<ImapConfig, "mailboxes" | "sharedMailboxes"> & {
-	mailbox: string;
-	/** For a folder shared with the owner's own mail: the only domain whose mail is read from it. */
-	onlyAddressedTo?: string;
+/** Who mail read from a folder shared with the owner's own mail must be addressed to. */
+export type SharedFolderRecipients = {
+	/** The service's domain: any mailbox at it. */
+	domain: string;
+	/** The deployment's own mailboxes elsewhere that providers mail (a Hide My Email alias), exactly. */
+	mailboxes: readonly string[];
 };
 
-/** Whether the message's To or Cc names a mailbox at `domain`. */
-export function addressedTo(envelope: FetchMessageObject["envelope"], domain: string): boolean {
-	return [...(envelope?.to ?? []), ...(envelope?.cc ?? [])].some((recipient) => recipient.address?.trim().toLowerCase().endsWith(`@${domain}`));
+type MailboxConnection = Omit<ImapConfig, "mailboxes" | "sharedMailboxes"> & {
+	mailbox: string;
+	/** For a folder shared with the owner's own mail: the only recipients whose mail is read from it. */
+	onlyAddressedTo?: SharedFolderRecipients;
+};
+
+/** Whether the message's To or Cc names a mailbox at the service's domain or one of its own mailboxes elsewhere. */
+export function addressedTo(envelope: FetchMessageObject["envelope"], recipients: SharedFolderRecipients): boolean {
+	const mailboxes = new Set(recipients.mailboxes.map((mailbox) => mailbox.toLowerCase()));
+	return [...(envelope?.to ?? []), ...(envelope?.cc ?? [])].some((recipient) => {
+		const address = recipient.address?.trim().toLowerCase();
+		return Boolean(address && (address.endsWith(`@${recipients.domain}`) || mailboxes.has(address)));
+	});
+}
+
+/**
+ * The server-side searches that find a shared folder's candidates: iCloud
+ * matches only whole tokens, so a TO search on the bare domain finds nothing
+ * and TEXT does; a whole mailbox it finds either way (TEXT, so one query
+ * shape serves both).
+ */
+export function sharedFolderSearches(recipients: SharedFolderRecipients): { text: string }[] {
+	return [...new Set([recipients.domain, ...recipients.mailboxes])].map((text) => ({ text }));
 }
 
 /**
@@ -73,19 +96,19 @@ class MailboxListener {
 						// UID 1:* is deliberate: a provider reply may already be marked
 						// read. The terminal ledger makes the scan idempotent. IMAPFlow
 						// forbids commands inside its fetch iterator, so flags wait.
-						// A shared folder is searched on the server for our domain first
-						// (iCloud matches only whole tokens, so a TO search on the bare
-						// domain finds nothing; TEXT does). Only the envelopes of those
-						// matches are read, and only mail addressed to the domain is
-						// downloaded: the owner's own mail is never fetched.
-						const domain = this.config.onlyAddressedTo;
+						// A shared folder is searched on the server for our domain and
+						// our own mailboxes elsewhere first (`sharedFolderSearches`).
+						// Only the envelopes of those matches are read, and only mail
+						// addressed to them is downloaded: the owner's own mail is never fetched.
+						const recipients = this.config.onlyAddressedTo;
 						let uids: number[] | undefined;
-						if (domain) {
-							const matches = await client.search({ text: domain }, { uid: true });
-							if (!matches || matches.length === 0) return;
+						if (recipients) {
+							const matches = new Set<number>();
+							for (const query of sharedFolderSearches(recipients)) for (const uid of (await client.search(query, { uid: true })) || []) matches.add(uid);
+							if (matches.size === 0) return;
 							uids = [];
-							for await (const candidate of client.fetch(matches.join(","), { uid: true, envelope: true }, { uid: true })) {
-								if (candidate.uid && addressedTo(candidate.envelope, domain)) uids.push(candidate.uid);
+							for await (const candidate of client.fetch([...matches].join(","), { uid: true, envelope: true }, { uid: true })) {
+								if (candidate.uid && addressedTo(candidate.envelope, recipients)) uids.push(candidate.uid);
 							}
 							if (uids.length === 0) return;
 						}
@@ -195,10 +218,10 @@ export function startMailboxListener(): boolean {
 	if (!config) return false;
 	if (listeners.length === 0) {
 		const { mailboxes, sharedMailboxes, ...connection } = config;
-		const domain = replyDomain();
+		const recipients: SharedFolderRecipients = { domain: replyDomain(), mailboxes: providerReporterMailboxes() };
 		listeners = [
 			...mailboxes.map((mailbox) => new MailboxListener({ ...connection, mailbox })),
-			...sharedMailboxes.map((mailbox) => new MailboxListener({ ...connection, mailbox, onlyAddressedTo: domain })),
+			...sharedMailboxes.map((mailbox) => new MailboxListener({ ...connection, mailbox, onlyAddressedTo: recipients })),
 		];
 	}
 	for (const listener of listeners) listener.start();

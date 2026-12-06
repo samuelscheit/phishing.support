@@ -26,6 +26,7 @@ import { mkdtemp, mkdir, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { inboundMail, noIntake } from "./test_helpers";
+import { gnameRelayedMail } from "../abuse/mail/fixtures/hide_my_email";
 import { readProviderMessage, verdictOfDecision } from "../abuse/providers/message_decision";
 import { nameSiloDecision, nameSiloReportedDomains } from "../abuse/providers/namesilo/inbound";
 
@@ -943,6 +944,39 @@ describe("provider notifications", () => {
 		expect(verdictOfDecision(nameSiloDecision({ text: "Thank you for reporting domain: trylevo.app. We are reviewing it." }))).toBeUndefined();
 	});
 
+	/** GNAME's case notice to the reporter alias, relayed by Hide My Email into the shared INBOX, in production's header shape. */
+	function gnameNotice(uid: number, caseNumber: string, overrides: Partial<Parameters<typeof gnameRelayedMail>[0]> = {}) {
+		return ingestFetchedMail({
+			uid,
+			source: gnameRelayedMail({
+				subject: "GNAME: Your complaint has been received",
+				body: `<div>Hello,<br/>Your complaint has been submitted successfully! Case No.: ${caseNumber}. The system will process it soon.</div>`,
+				messageId: `gname-notice-${uid}@alibaba.com`,
+				...overrides,
+			}),
+		}, { ...config, mailbox: "INBOX" }, { createIntakeSubmission: noIntake });
+	}
+
+	test("GNAME's case notice relayed to the reporter alias attaches to the route whose case it names, from gname@gname.net", async () => {
+		const gname = await submittedRoute({ key: "gname", displayName: "GNAME Abuse Complaint" }, "sd33dd1111.cc", "GN2026120612345");
+		const other = await submittedRoute({ key: "gname", displayName: "GNAME Abuse Complaint" }, "cg2.sd33dd1111.cc", "GN2026120699999");
+		expect(await gnameNotice(18701, "GN2026120612345")).toMatchObject({ route: "reply", reason: "stored_provider_reply" });
+		const [notice] = (await AbuseRepository.listMailForReport(gname.reportId)).filter((message) => message.routeId === gname.route.id);
+		// Stored under its original sender: the classifier and any answer see GNAME, not iCloud's relay.
+		expect(notice).toMatchObject({ kind: "notification", fromAddress: "gname@gname.net", toAddresses: ["chrome_hedger.4f@icloud.com"] });
+		expect((await AbuseRepository.listMailForReport(other.reportId)).filter((message) => message.direction === "inbound")).toEqual([]);
+		expect(await gnameNotice(18701, "GN2026120612345")).toMatchObject({ reason: "terminal_ledger_record" });
+	});
+
+	test("a relayed notice whose sender iCloud's relay does not vouch for attaches to nothing", async () => {
+		const gname = await submittedRoute({ key: "gname", displayName: "GNAME Abuse Complaint" }, "lure-hme.cc", "GN2026120654321");
+		// A second X-ICLOUD-HME field (the sender's own), another sender's relay address, or no field: the relay address is the sender, which nobody vouches for.
+		expect(await gnameNotice(18702, "GN2026120654321", { hideMyEmail: ["p=chrome_hedger.4f@icloud.com; s=gname@gname.net", "p=chrome_hedger.4f@icloud.com; d=; f=samuel.scheit@me.com; r=to; s=gname@gname.net"] })).toMatchObject({ route: "ignored", reason: "no_report_match" });
+		expect(await gnameNotice(18703, "GN2026120654321", { from: "attacker_at_evil_example_ab12_cd34@icloud.com" })).toMatchObject({ route: "ignored", reason: "no_report_match" });
+		expect(await gnameNotice(18704, "GN2026120654321", { hideMyEmail: [] })).toMatchObject({ route: "ignored", reason: "no_report_match" });
+		expect((await AbuseRepository.listMailForReport(gname.reportId)).filter((message) => message.direction === "inbound")).toEqual([]);
+	});
+
 	test("Netcraft's analysis update attaches to the route whose receipt it links", async () => {
 		const netcraft = await netcraftRoute("xArh9S0UgpbG6onJF7a965QeNKP0dTwj");
 		const result = await ingestFetchedMail({
@@ -1077,5 +1111,10 @@ describe("correlation helpers", () => {
 			"Authentication-Results: mx.evil.example; dmarc=pass header.from=regtons.com",
 			"From: abuse@regtons.com",
 		]), "icloud.com")).toBeUndefined();
+		// A mail relayed to a Hide My Email alias is vouched for under its original sender, which iCloud authenticated.
+		const relayed = (from?: string) => simpleParser(gnameRelayedMail({ subject: "s", body: "b", messageId: "m@alibaba.com", ...(from ? { from } : {}) }));
+		expect(authenticatedSender(await relayed(), "icloud.com")).toBe("gname@gname.net");
+		// Another sender's relay address naming GNAME in the field: iCloud's verdicts for gname.net do not align with it.
+		expect(authenticatedSender(await relayed("attacker_at_evil_example_ab12_cd34@icloud.com"), "icloud.com")).toBeUndefined();
 	});
 });

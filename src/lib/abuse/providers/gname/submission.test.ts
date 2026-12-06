@@ -2,9 +2,8 @@ import { describe, expect, test } from "bun:test";
 
 import type { AbuseArtifact } from "../../schema";
 import { mailedCodeFrom } from "../kit/mailed_code";
-import { getProviderSubmissionProviderForMailbox, getProviderSubmissionProviderForRegistrarId } from "../submission_registry_default";
+import { getProviderSubmissionProvider, getProviderSubmissionProviderForMailbox, getProviderSubmissionProviderForRegistrarId, providerReporterMailboxes } from "../submission_registry_default";
 import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
-import { getProviderSubmissionProvider } from "../submission_registry_default";
 import { GNAME_PROVIDER, gnameReporter } from "./definition";
 import { gnameProvider } from "./index";
 import { selectProviderEvidenceImageArtifact } from "../kit/evidence";
@@ -121,6 +120,15 @@ describe("GNAME abuse complaint form", () => {
 		}
 		// A misconfigured mailbox is an error, not a silent fallback.
 		expect(() => withReporterEnvironment("not a mailbox", () => getProviderSubmissionProviderForRegistrarId(1923))).toThrow("GNAME_REPORTER_EMAIL must be one valid mailbox.");
+	});
+
+	test("the reporter alias is a mailbox the listener reads from the shared folders, and GNAME's system senders are its notification senders", () => {
+		expect(withReporterEnvironment(REPORTER_EMAIL, () => providerReporterMailboxes())).toContain(REPORTER_EMAIL);
+		expect(withReporterEnvironment(" <Gname-Codes@iCloud.Example> ", () => gnameProvider.reporterMailbox?.())).toBe(REPORTER_EMAIL);
+		expect(withReporterEnvironment(undefined, () => providerReporterMailboxes())).not.toContain(REPORTER_EMAIL);
+		expect(withReporterEnvironment(undefined, () => gnameProvider.reporterMailbox?.())).toBeUndefined();
+		// Its codes come from gname@gname.net; its case notices from the same senders or gname.com.
+		expect([...gnameProvider.inboundMail!.senderDomains].sort()).toEqual(["gname.com", "gname.net", "gname.vip", "share-dns.net"]);
 	});
 
 	test("the reporter mailbox is read from the environment, canonical, and never on the service's own domain, which GNAME sends no code to", () => {

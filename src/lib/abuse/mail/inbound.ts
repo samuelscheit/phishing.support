@@ -1,6 +1,7 @@
-import { simpleParser, type ParsedMail } from "mailparser";
+import { simpleParser } from "mailparser";
 
 import { AbuseRepository } from "../repository";
+import { fromAddressesOf } from "./sender";
 import { attachmentFilename, inboundBodyText, isRfcMessageId } from "./shared";
 
 /**
@@ -25,12 +26,8 @@ export async function persistInboundAbuseMail(params: {
 	uid: number;
 }): Promise<{ messageId: bigint; created: boolean }> {
 	const parsed = await simpleParser(params.rawMime);
-	const addressList = (value: ParsedMail["to"]): string[] => {
-		if (!value) return [];
-		const entries = Array.isArray(value) ? value.flatMap((item) => item.value) : value.value;
-		return entries.map((entry) => entry.address).filter((entry): entry is string => Boolean(entry));
-	};
-	const from = addressList(parsed.from).join(", ") || undefined;
+	// The original sender of a mail relayed to a Hide My Email alias: the classifier and any answer go to it, not to iCloud's relay.
+	const from = fromAddressesOf(parsed).join(", ") || undefined;
 	const stored = await AbuseRepository.persistInboundMailWithArtifacts({
 		reportId: params.reportId,
 		routeId: params.routeId,

@@ -293,6 +293,13 @@ export type ProviderSubmissionProvider = ProviderSubmissionFiling & {
 	 */
 	readonly available?: () => boolean;
 	/**
+	 * The deployment's own mailbox, other than the service's, that the provider
+	 * mails (GNAME's reporter alias, which its codes and case notices go to).
+	 * The listener reads mail addressed to it from the shared folders, where it
+	 * arrives beside the owner's own mail.
+	 */
+	readonly reporterMailbox?: () => string | undefined;
+	/**
 	 * Pre-marker validation and payload construction. It must not make an
 	 * irreversible provider request; generic execution writes the durable
 	 * marker immediately before calling the provider's irreversible call.

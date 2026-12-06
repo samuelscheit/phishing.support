@@ -5,6 +5,7 @@ export {
 	getProviderSubmissionProviderForRegistrarId,
 	listProviderSubmissionProviders,
 	listSupplementalProviderSubmissionProvidersForTarget,
+	providerReporterMailboxes,
 } from "./submission_registry_default";
 export { executeProviderSubmission } from "./submission_execution";
 export { verifiedDomainsForEmailRoute } from "./email";

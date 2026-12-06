@@ -35,7 +35,7 @@ export function registrarPreview(rules: {
 	};
 }
 
-type Rest = Pick<ProviderSubmissionProvider, "available" | "fetchCorrespondence" | "findSubmission" | "reportedUrls" | "reviewVerdicts" | "noticeChannel" | "decisionFollowUp" | "decisionOf" | "channel">;
+type Rest = Pick<ProviderSubmissionProvider, "available" | "reporterMailbox" | "fetchCorrespondence" | "findSubmission" | "reportedUrls" | "reviewVerdicts" | "noticeChannel" | "decisionFollowUp" | "decisionOf" | "channel">;
 
 type Filing<Payload> =
 	| {
