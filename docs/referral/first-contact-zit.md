@@ -79,7 +79,12 @@ Fast alle diese Anbieter haben einen Adressaten in der EU. Kunden-, Zahlungs- un
 
 **Was wir liefern können**
 
-Je Kampagne eine Strafanzeige gegen Unbekannt. Sie enthält:
+Wir wissen, dass die ZIT gebündelte Verfahren führt und keine Einzelanzeigen sammelt. Deshalb bieten wir zwei Formen an:
+
+- einen laufenden, maschinenlesbaren Datenfeed aller bestätigten Phishing-Seiten und Kampagnen (MISP/STIX oder CSV), aus dem Sie selbst auswählen, was für ein Verfahren taugt;
+- auf Ihre Anforderung je Kampagne eine Strafanzeige gegen Unbekannt.
+
+Die Anzeige enthält:
 
 - alle Seiten mit Zeitpunkt, Registrar, Hoster und Stand der Sperrung;
 - die Merkmale, die die Seiten verbinden: identische Programmdateien, derselbe Telegram-Bot oder Sammelserver, an den die Eingaben gehen, dieselben Zahlungsempfänger;
@@ -102,7 +107,7 @@ Wir rufen dabei nur öffentlich erreichbare Inhalte ab und geben ausschließlich
 3. Können Sie uns eine Ansprechperson oder ein Funktionspostfach für Anzeigen und Nachträge nennen?
 4. Ab welcher Größe ist eine Kampagne für Sie relevant, etwa nach Zahl der Seiten, Dauer, gemeinsamen Telegram-Bots oder Zahlungsempfängern? Dann schicken wir nur, was Ihren Kriterien entspricht.
 5. Sollen wir bei Kampagnen, zu denen ein Verfahren läuft, Sperrmeldungen an Anbieter auf Ihren Wunsch zurückhalten oder mit Ihnen abstimmen? Eine Sperrung warnt die Täter.
-6. In welcher Form sollen die Beweismittel kommen? Vorgesehen sind CSV-Anhänge mit allen Seiten und Prüfsummen sowie ein ZIP-Archiv über einen Download-Link. Zusätzlich können wir maschinenlesbare Indikatoren (MISP/STIX) liefern, auch laufend als Datenfeed.
+6. Ist der Datenfeed für Sie nutzbar, und in welchem Format (MISP, STIX/TAXII, CSV)? Für Anzeigen sind CSV-Anhänge mit allen Seiten und Prüfsummen sowie ein ZIP-Archiv über einen Download-Link vorgesehen.
 7. Sollen wir die Anbieter um vorsorgliche Datensicherung bitten, sobald ein Aktenzeichen vorliegt? Manche löschen Kundendaten schon 30 Tage nach Vertragsende.
 8. Wäre Ihnen ein vorbereiteter Anhang je Staat hilfreich, mit der dort gelegenen Infrastruktur und den Angaben, die eine Herausgabeanordnung, ein Sicherungsersuchen oder ein Ersuchen um Übernahme der Strafverfolgung braucht? Wenn ja, in welcher Form und Sprache?
 
