@@ -1,0 +1,272 @@
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+
+import { SubmissionsEntity } from "../../../db/entities/submissions";
+import { useTemporaryDatabase } from "../../../db/test_helpers";
+import { type FetchLike } from "../../../http/fetch";
+import { primePopularDomains } from "../../origin/popular_domains_testing";
+import { AbuseRepository } from "../../repository";
+import { resolveAbuseTarget } from "../../resolver";
+import { reportConfirmedEmailPhishing } from "../../submission_reports";
+import { findProviderReceipt } from "../../worker/receipt";
+import { routeContext } from "../../worker/shared";
+import { routeFixture, jsonResponse } from "../kit/testing";
+import { defineProvider } from "../kit/provider";
+import { makeNetcraftReason } from "../netcraft/payload";
+import { ProviderSubmissionRetryLaterError } from "../submission_contracts";
+import { executeProviderSubmission } from "../submission_execution";
+import { getProviderSubmissionProvider, listSupplementalProviderSubmissionProvidersForTarget } from "../submission_registry_default";
+import { SPAMHAUS_PROVIDER } from "./definition";
+import { storedSpamhausSubmissionPayload } from "./payload";
+import { findSpamhausSubmission, prepareSpamhausExternalSubmission, spamhausDraft, spamhausReportedObjects, submitSpamhausSubmission } from "./submission";
+import type { WebsiteAccessStep } from "../../../website/types";
+
+useTemporaryDatabase();
+
+const KEY = "spamhaus-test-key";
+const ENVIRONMENT = { SPAMHAUS_SUBMISSION_API_KEY: KEY };
+const ID = (digit: string) => digit.repeat(64);
+const POPULAR = "popular-brand.com";
+
+beforeAll(async () => {
+	await primePopularDomains([POPULAR]);
+});
+
+const savedKey = process.env.SPAMHAUS_SUBMISSION_API_KEY;
+afterEach(() => {
+	if (savedKey === undefined) delete process.env.SPAMHAUS_SUBMISSION_API_KEY;
+	else process.env.SPAMHAUS_SUBMISSION_API_KEY = savedKey;
+});
+
+type Request = { url: string; method: string; authorization: string | null; body: { threat_type: string; reason: string; source: { object: string } } | undefined };
+
+/** Spamhaus's API, faked: `answer` decides each request; every request is recorded. */
+function spamhausApi(answer: (request: Request, index: number) => Response | Promise<Response>) {
+	const requests: Request[] = [];
+	const fetch: FetchLike = async (input, init) => {
+		const headers = new Headers(init?.headers);
+		const request: Request = { url: String(input), method: init?.method ?? "GET", authorization: headers.get("authorization"), body: init?.body ? JSON.parse(String(init.body)) : undefined };
+		requests.push(request);
+		return answer(request, requests.length - 1);
+	};
+	return { fetch, requests, posts: () => requests.filter((request) => request.method === "POST") };
+}
+
+const echo = (id: string) => (request: Request) => jsonResponse({ ...request.body, id, submission_type: request.url.split("/").pop() });
+
+/** The provider as the registry wires it, with Spamhaus's API and the environment replaced. */
+const providerWith = (fetch: FetchLike, environment: Record<string, string | undefined> = ENVIRONMENT) => defineProvider({
+	definition: SPAMHAUS_PROVIDER,
+	draft: spamhausDraft,
+	external: {
+		prepare: (context, verified) => prepareSpamhausExternalSubmission(context, verified, { environment }),
+		submit: (context, preflight) => submitSpamhausSubmission(context, preflight, { fetch }),
+	},
+	findSubmission: (context) => findSpamhausSubmission(context, { fetch, environment }),
+	reportedUrls: spamhausReportedObjects,
+});
+
+const webRoute = (target: string, observedUrls: string[]) => routeFixture({ mailbox: { supplemental: SPAMHAUS_PROVIDER.key }, providerName: "Spamhaus", target, observedUrls });
+
+async function settled(routeId: bigint) {
+	const route = await AbuseRepository.getRoute(routeId);
+	const run = await AbuseRepository.getLatestProviderRunForRoute(routeId);
+	return { status: route?.status, confirmationId: run?.confirmationId ?? null, failureReason: run?.failureReason ?? null, payload: storedSpamhausSubmissionPayload(run?.providerPayload) };
+}
+
+describe("Spamhaus submissions", () => {
+	test("an attacker-registered host is filed once as its domain with the pinned threat type, the key only in the header", async () => {
+		const { route } = await webRoute("secure-login.examplebank-verify.com", ["https://secure-login.examplebank-verify.com/signin", "https://secure-login.examplebank-verify.com/otp"]);
+		const api = spamhausApi(echo(ID("a")));
+		await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) })).resolves.toMatchObject({ outcome: "submitted" });
+		expect(api.requests).toHaveLength(1);
+		const [request] = api.requests;
+		expect(request).toMatchObject({ url: "https://submit.spamhaus.org/portal/api/v1/submissions/add/domain", method: "POST", authorization: `Bearer ${KEY}` });
+		expect(request!.body).toEqual({ threat_type: "phish", reason: expect.any(String), source: { object: "examplebank-verify.com" } });
+		expect(request!.body!.reason).toContain("secure-login.examplebank-verify.com");
+		expect(request!.body!.reason).toContain("https://secure-login.examplebank-verify.com/otp");
+		const result = await settled(route.id);
+		expect(result).toMatchObject({ status: "submitted", confirmationId: ID("a") });
+		expect(JSON.stringify(result.payload)).not.toContain(KEY);
+	});
+
+	test("a platform tenant, a popular site and an IP are filed as their first observed URL", async () => {
+		for (const [target, urls, expected] of [
+			["kit.onrender.com", ["https://kit.onrender.com/login", "https://kit.onrender.com/otp"], "https://kit.onrender.com/login"],
+			["kit-abc.vercel.app", ["https://kit-abc.vercel.app/"], "https://kit-abc.vercel.app/"],
+			[`forms.${POPULAR}`, [`https://forms.${POPULAR}/d/kit`], `https://forms.${POPULAR}/d/kit`],
+			["45.33.32.156", ["http://45.33.32.156/wp/login.php"], "http://45.33.32.156/wp/login.php"],
+		] as const) {
+			const { route } = await webRoute(target, [...urls]);
+			const api = spamhausApi(echo(ID("b")));
+			await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) }), target).resolves.toMatchObject({ outcome: "submitted" });
+			expect(api.requests.map((request) => [request.url.split("/").pop(), request.body?.source.object]), target).toEqual([["url", expected]]);
+		}
+	});
+
+	test("an answer of 'already reported' settles as submitted and adopts the receipt of our earlier run for the same domain", async () => {
+		const first = await webRoute("a.examplebank-verify.com", ["https://a.examplebank-verify.com/"]);
+		const api = spamhausApi((_request, index) => index === 0 ? echo(ID("c"))(_request) : new Response(JSON.stringify({ status: 208, message: "submission already reported" }), { status: 208 }));
+		await executeProviderSubmission({ routeId: first.route.id, provider: providerWith(api.fetch) });
+		const second = await webRoute("b.examplebank-verify.com", ["https://b.examplebank-verify.com/"]);
+		await expect(executeProviderSubmission({ routeId: second.route.id, provider: providerWith(api.fetch) })).resolves.toMatchObject({ outcome: "submitted" });
+		expect(await settled(second.route.id)).toMatchObject({ status: "submitted", confirmationId: ID("c") });
+		expect(api.posts()).toHaveLength(2);
+	});
+
+	test("'already reported' as a 2xx body without an earlier run of ours settles as submitted without a receipt", async () => {
+		const { route } = await webRoute("kit.workers.dev", ["https://kit.workers.dev/verify"]);
+		const api = spamhausApi(() => jsonResponse({ status: 208, message: "submission already reported" }));
+		await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) })).resolves.toMatchObject({ outcome: "submitted" });
+		const result = await settled(route.id);
+		expect(result).toMatchObject({ status: "submitted", confirmationId: null });
+		const run = await AbuseRepository.getLatestProviderRunForRoute(route.id);
+		expect(run?.confirmationText).toBe(`Spamhaus already had a submission of url https://kit.workers.dev/verify ("submission already reported").`);
+	});
+
+	test("a named refusal settles without retrying: an invalid object is rejected, a revoked key or a stale threat type goes to a person", async () => {
+		for (const [status, body, expected, reason] of [
+			[400, { status: 400, message: "invalid domain address provided" }, "provider_rejected", "invalid domain address provided"],
+			[400, { status: 400, message: "threat_type invalid" }, "needs_human", 'pinned threat type "phish"'],
+			[401, { status: 401, message: "user is not authorized" }, "needs_human", "Renew SPAMHAUS_SUBMISSION_API_KEY"],
+			[403, { status: 403, message: "forbidden" }, "needs_human", "Renew SPAMHAUS_SUBMISSION_API_KEY"],
+		] as const) {
+			const { route } = await webRoute("refused-kit.com", ["https://refused-kit.com/"]);
+			const api = spamhausApi(() => jsonResponse(body, status));
+			await executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) }).catch(() => undefined);
+			const result = await settled(route.id);
+			expect(result.status, `${status} ${body.message}`).toBe(expected);
+			expect(result.failureReason).toContain(reason);
+			expect(api.posts()).toHaveLength(1);
+		}
+	});
+
+	test("a rate limit files the same run later, after Spamhaus's Retry-After", async () => {
+		const { route } = await webRoute("limited-kit.com", ["https://limited-kit.com/"]);
+		const api = spamhausApi((request, index) => index === 0 ? new Response(JSON.stringify({ status: 429, message: "too many requests" }), { status: 429, headers: { "retry-after": "120" } }) : echo(ID("d"))(request));
+		const error = await executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) }).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((error as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(120_000);
+		expect((await settled(route.id)).status).not.toBe("submitted");
+		await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) })).resolves.toMatchObject({ outcome: "submitted" });
+		expect(await settled(route.id)).toMatchObject({ status: "submitted", confirmationId: ID("d") });
+		expect(api.posts()).toHaveLength(2);
+	});
+
+	test("a lost answer is found in the submission list by its object since the run began, and never filed twice", async () => {
+		const { route } = await webRoute("lost-answer-kit.com", ["https://lost-answer-kit.com/login"]);
+		const entry = (id: string, kind: string, object: string, at: string) => ({ threat_type: "phish", reason: "r", id, submission_type: kind, source: { object }, listed: null, last_check: null, submission_ts: at });
+		const now = new Date().toISOString();
+		const api = spamhausApi((request) => {
+			if (request.method === "POST") return new Response("bad gateway", { status: 502 });
+			const page = new URL(request.url).searchParams.get("page");
+			if (page === "1") {
+				return jsonResponse([
+					// Unrelated, an older submission of the same domain (before this run), and the same name as another kind.
+					...Array.from({ length: 97 }, (_, index) => entry(index.toString(16).padStart(64, "0"), "url", `https://other-${index}.com/`, now)),
+					entry(ID("e"), "domain", "lost-answer-kit.com", "2020-01-01T00:00:00Z"),
+					entry(ID("f"), "url", "lost-answer-kit.com", now),
+					{ id: "not-a-receipt", submission_type: "domain", source: { object: "lost-answer-kit.com" }, submission_ts: now },
+				]);
+			}
+			return jsonResponse(page === "2" ? [entry(ID("9"), "domain", "LOST-ANSWER-KIT.com", now)] : []);
+		});
+		const provider = providerWith(api.fetch);
+		await expect(executeProviderSubmission({ routeId: route.id, provider })).rejects.toThrow("HTTP 502");
+		expect((await settled(route.id)).status).toBe("unknown_external_state");
+		const run = await AbuseRepository.getLatestProviderRunForRoute(route.id);
+		await findProviderReceipt({ runId: run!.id, jobId: 1n, providerFor: () => provider });
+		expect(await settled(route.id)).toMatchObject({ status: "submitted", confirmationId: ID("9") });
+		expect(api.posts()).toHaveLength(1);
+		expect(api.requests.filter((request) => request.method === "GET").every((request) => request.authorization === `Bearer ${KEY}`)).toBe(true);
+	});
+
+	test("a route pinned while the key was set goes to a person once it is gone, with nothing sent", async () => {
+		const { route } = await webRoute("keyless-kit.com", ["https://keyless-kit.com/"]);
+		const api = spamhausApi(echo(ID("1")));
+		await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch, {}) })).resolves.toMatchObject({ outcome: "needs_human" });
+		expect((await settled(route.id)).failureReason).toContain("SPAMHAUS_SUBMISSION_API_KEY");
+		expect(api.requests).toHaveLength(0);
+	});
+
+	test("a report Spamhaus has no threat type for (malware) is not submitted", async () => {
+		const malware = await routeFixture({ mailbox: { supplemental: SPAMHAUS_PROVIDER.key }, providerName: "Spamhaus", target: "payload-host.com", observedUrls: ["https://payload-host.com/a.exe"], allegationCategory: "malware" });
+		const api = spamhausApi(echo(ID("5")));
+		await expect(executeProviderSubmission({ routeId: malware.route.id, provider: providerWith(api.fetch) })).resolves.toEqual({ outcome: "insufficient_evidence", reason: "spamhaus_has_no_threat_type_for_malware" });
+		expect(api.requests).toHaveLength(0);
+	});
+
+	test("routes go to Spamhaus only while the deployment has a key", () => {
+		const web = { targetType: "domain" as const, observedUrls: ["https://kit.onrender.com/"] };
+		const keys = () => listSupplementalProviderSubmissionProvidersForTarget(web).map((provider) => provider.definition.key);
+		delete process.env.SPAMHAUS_SUBMISSION_API_KEY;
+		expect(keys()).not.toContain("spamhaus");
+		expect(getProviderSubmissionProvider("spamhaus")?.available?.()).toBe(false);
+		process.env.SPAMHAUS_SUBMISSION_API_KEY = KEY;
+		expect(keys()).toContain("spamhaus");
+		expect(listSupplementalProviderSubmissionProvidersForTarget({ targetType: "ip", observedUrls: ["http://45.33.32.156/"] }).map((provider) => provider.definition.key)).toContain("spamhaus");
+		// A web target nobody saw serve a page is no submission.
+		expect(listSupplementalProviderSubmissionProvidersForTarget({ targetType: "domain", observedUrls: [] }).map((provider) => provider.definition.key)).not.toContain("spamhaus");
+	});
+});
+
+describe("Spamhaus email submissions", () => {
+	async function emailRoute(eml: string, submissionId: bigint) {
+		process.env.SPAMHAUS_SUBMISSION_API_KEY = KEY;
+		await SubmissionsEntity.create({ id: submissionId, kind: "email", data: { kind: "email" }, dedupeKey: `spamhaus-mail-${submissionId.toString()}` });
+		const report = await reportConfirmedEmailPhishing({ submissionId, analysisText: "A phishing email impersonating a bank.", redactedEml: eml, reporter: {} });
+		const [target] = await AbuseRepository.listTargets(report.reportId);
+		const resolved = await resolveAbuseTarget(target!);
+		expect(resolved.routes.map((route) => route.providerRegistryKey).sort()).toEqual(["netcraft_mail", "spamhaus"]);
+		return AbuseRepository.upsertResolvedRoute(target!.id, resolved.routes.find((route) => route.providerRegistryKey === "spamhaus")!);
+	}
+
+	test("the recipient-redacted message is filed as it is stored", async () => {
+		const eml = "From: Bank <notice@examplebank-verify.com>\r\nTo: [redacted]\r\nSubject: Verify your account\r\n\r\nhttps://secure-login.examplebank-verify.com/\r\n";
+		const route = await emailRoute(eml, 371157972019056901n);
+		const api = spamhausApi(echo(ID("2")));
+		await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) })).resolves.toMatchObject({ outcome: "submitted" });
+		expect(api.requests).toHaveLength(1);
+		expect(api.requests[0]!.url).toBe("https://submit.spamhaus.org/portal/api/v1/submissions/add/email");
+		expect(api.requests[0]!.body).toMatchObject({ threat_type: "phish", source: { object: eml } });
+		expect(api.requests[0]!.body!.reason).toContain("email is being submitted");
+		const result = await settled(route.id);
+		expect(result).toMatchObject({ status: "submitted", confirmationId: ID("2") });
+		// The draft pins the message; its bytes stay in the evidence artifact.
+		expect(JSON.stringify(result.payload)).not.toContain("Verify your account");
+	});
+
+	test("a message above Spamhaus's 150 KB is not submitted", async () => {
+		const eml = `From: a@examplebank-verify.com\r\nSubject: x\r\n\r\n${"x".repeat(150_001)}`;
+		const route = await emailRoute(eml, 371157972019056902n);
+		const api = spamhausApi(echo(ID("3")));
+		await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) })).resolves.toEqual({ outcome: "insufficient_evidence", reason: "spamhaus_message_exceeds_150_kb" });
+		expect(api.requests).toHaveLength(0);
+	});
+});
+
+describe("canary values", () => {
+	const CANARY_EMAIL = "lena.hofmann.k7q2@example-canary.org";
+	const CANARY_PASSWORD = "Zq8!vRm2#pLx";
+	const CANARY_CARD = "4539 1488 0343 6467";
+	const steps: WebsiteAccessStep[] = [
+		{ actor: "agent", pageUrl: "https://kit.onrender.com/login", action: "type", field: "Email", value: CANARY_EMAIL, synthetic: "email", at: "2026-12-01T10:00:00Z" },
+		{ actor: "agent", pageUrl: "https://kit.onrender.com/login", action: "type", field: "Password", value: CANARY_PASSWORD, synthetic: "password", at: "2026-12-01T10:00:01Z" },
+		{ actor: "agent", pageUrl: "https://kit.onrender.com/card", action: "type", field: "Card number", value: CANARY_CARD, synthetic: "card", at: "2026-12-01T10:00:02Z" },
+		{ actor: "agent", pageUrl: "https://kit.onrender.com/card", action: "click", field: "Continue", at: "2026-12-01T10:00:03Z" },
+	];
+	const withSteps = async (routeId: bigint) => ({ ...await routeContext(routeId), accessSteps: steps });
+
+	test("the values our visit typed into the kit never reach Spamhaus, though a provider's desk gets them as reproduction steps", async () => {
+		const { route } = await webRoute("kit.onrender.com", ["https://kit.onrender.com/login", "https://kit.onrender.com/card"]);
+		const preparation = await spamhausDraft.prepare({ routeId: route.id, payload: {} }, { loadRouteContext: withSteps });
+		expect(preparation.outcome).toBe("ready");
+		const text = JSON.stringify(preparation);
+		// A provider's desk does get them, as reproduction steps: the canaries are where a leak would come from.
+		expect(makeNetcraftReason({ target: "kit.onrender.com", observedUrls: ["https://kit.onrender.com/login"], description: "A login page.", accessSteps: steps })).toContain(CANARY_EMAIL);
+		const preview = getProviderSubmissionProvider("spamhaus")!.buildReportPreview!({ target: "kit.onrender.com", observedUrls: ["https://kit.onrender.com/login"], description: "A login page.", accessSteps: steps, caseUrl: "https://phishing.support/c/1" })!;
+		for (const canary of [CANARY_EMAIL, CANARY_PASSWORD, CANARY_CARD, "lena.hofmann", "Zq8", "4539"]) {
+			expect(text).not.toContain(canary);
+			expect(preview).not.toContain(canary);
+		}
+	});
+});

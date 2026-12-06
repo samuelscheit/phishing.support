@@ -23,6 +23,7 @@ const KNOWN: ReadonlyArray<Organisation & { role: ProviderRole; providerKeys?: r
 	{ slug: "cloudflare", name: "Cloudflare", role: "cdn", providerKeys: ["cloudflare", "cloudflare_abuse"], mailDomains: ["cloudflare.com"] },
 	{ slug: "netcraft", name: "Netcraft", role: "blocklist", providerKeys: ["netcraft", "netcraft_mail"], mailDomains: ["netcraft.com"] },
 	{ slug: "apwg", name: "APWG", role: "blocklist", providerKeys: ["apwg_report_mail"], mailDomains: ["apwg.org"] },
+	{ slug: "spamhaus", name: "Spamhaus", role: "blocklist", providerKeys: ["spamhaus"], site: "spamhaus.org" },
 	{ slug: "google-safe-browsing", name: "Google Safe Browsing", role: "blocklist", providerKeys: ["google_safe_browsing"], site: "google.com" },
 	{ slug: "google", name: "Google", role: "host", providerKeys: ["google_cloud"], mailDomains: ["google.com"] },
 	{ slug: "amazon", name: "Amazon", role: "host", providerKeys: ["aws_trust_safety"], mailDomains: ["amazon.com", "aws.com", "amazonaws.com"], site: "aws.com" },

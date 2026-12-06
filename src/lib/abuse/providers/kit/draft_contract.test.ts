@@ -9,6 +9,7 @@ import { AbuseRepository } from "../../repository";
 import { resolveAbuseTarget } from "../../resolver";
 import { abuseEvents, abuseProviderRoutes, abuseTargets } from "../../schema";
 import { reportConfirmedEmailPhishing } from "../../submission_reports";
+import { primePopularDomains } from "../../origin/popular_domains_testing";
 import { executeProviderSubmission } from "../submission_execution";
 import { getProviderSubmissionProvider, listProviderSubmissionProviders } from "../submission_registry_default";
 import type { ProviderSubmissionContext, ProviderSubmissionProvider } from "../submission_contracts";
@@ -31,7 +32,9 @@ const ENVIRONMENT: Record<string, string> = {
 	ABUSE_TRACKING_TOKEN_SECRET: "draft-contract-test-secret-of-32-bytes",
 };
 const saved = new Map<string, string | undefined>();
-beforeAll(() => {
+beforeAll(async () => {
+	// Spamhaus reads the Tranco ranking before it drafts a domain submission.
+	await primePopularDomains();
 	for (const [name, value] of Object.entries(ENVIRONMENT)) {
 		saved.set(name, process.env[name]);
 		process.env[name] = value;
@@ -104,7 +107,7 @@ type Row = {
 	/** The reason for a target the provider does not take. */
 	targetReason: string;
 	/** A target type the provider refuses (default `ip`). */
-	refusedTargetType?: "email";
+	refusedTargetType?: "email" | "service_account";
 	/** A well-formed draft whose free text no longer is what the builder writes. */
 	tamper: (payload: any) => unknown;
 	/** Where the draft carries the route's reference, when it does. */
@@ -140,6 +143,7 @@ const ROWS: Row[] = [
 	{ key: "netcraft", route: { mailbox: { supplemental: "netcraft" }, providerName: "Netcraft" }, reasonPrefix: "netcraft", targetReason: "netcraft_requires_a_web_target", refusedTargetType: "email", tamper: (p) => ({ ...p, report: { ...p.report, reason: edited(p.report.reason) } }) },
 	{ key: "netcraft_mail", route: emailFixture("netcraft_mail"), reasonPrefix: "netcraft_mail", targetReason: "netcraft_mail_requires_an_email_target", tamper: (p) => ({ ...p, message: { ...p.message, sha256: "0".repeat(64) } }) },
 	{ key: "apwg_report_mail", route: emailFixture("apwg_report_mail"), reasonPrefix: "apwg_report_mail", targetReason: "apwg_report_mail_requires_an_email_target", tamper: (p) => ({ ...p, mail: { ...p.mail, body: `${p.mail.body} edited` } }) },
+	{ key: "spamhaus", route: { mailbox: { supplemental: "spamhaus" }, providerName: "Spamhaus" }, reasonPrefix: "spamhaus", targetReason: "spamhaus_requires_a_web_or_email_target", refusedTargetType: "service_account", tamper: (p) => ({ ...p, report: { ...p.report, reason: edited(p.report.reason) } }) },
 	{ key: "discord_webhook", route: webhookFixture("discord_webhook"), reasonPrefix: "discord_webhook", targetReason: "discord_webhook_requires_a_webhook_target", tamper: (p) => ({ ...p, webhook: { ...p.webhook, token: "x".repeat(40) } }) },
 	{ key: "discord_dsa", route: webhookFixture("discord_dsa"), reasonPrefix: "discord_dsa", targetReason: "discord_dsa_requires_a_webhook_target", tamper: (p) => ({ ...p, report: { ...p.report, description: `${p.report.description} edited` } }) },
 ];

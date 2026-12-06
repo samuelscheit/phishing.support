@@ -89,6 +89,7 @@ export type ProviderReportProfile =
 	| "cloudflare"
 	| "google_cloud"
 	| "netcraft"
+	| "spamhaus"
 	| "namesilo"
 	| "tencent"
 	| "eranet"
@@ -232,7 +233,14 @@ export function allegationLabel(allegationCategory: string | undefined): string 
 	return allegationCategory === "malware" ? "malware distribution" : "phishing";
 }
 
-function profileCopy(provider: ProviderReportProfile, target: string, observedUrlCount: number, allegation: string, source: "page" | "email"): { lead: string; action: string; urlContext: string } {
+/**
+ * A profile's sentences. `preservation: false` leaves out the ask to suspend
+ * rather than delete and to keep records: it is for a party that holds the
+ * site's account, not for a blocklist that only lists it.
+ */
+type ProfileCopy = { lead: string; action: string; urlContext: string; preservation?: false };
+
+function profileCopy(provider: ProviderReportProfile, target: string, observedUrlCount: number, allegation: string, source: "page" | "email"): ProfileCopy {
 	const urlContext = observedUrlCount === 1
 		? "The submitted form identifies one observed URL."
 		: observedUrlCount > 1
@@ -258,6 +266,15 @@ function profileCopy(provider: ProviderReportProfile, target: string, observedUr
 				lead: `A suspected ${allegation} URL report is being submitted to Netcraft for ${target}.`,
 				action: "Please investigate the URL and associated infrastructure.",
 				urlContext,
+			};
+		case "spamhaus":
+			return {
+				lead: source === "email"
+					? `A ${allegation} email is being submitted to the Spamhaus Threat Intel Community.`
+					: `A suspected ${allegation} site is being submitted to the Spamhaus Threat Intel Community for ${target}.`,
+				action: "Please review it for listing.",
+				urlContext,
+				preservation: false,
 			};
 		case "tencent":
 			return {
@@ -381,6 +398,7 @@ type NarrativeParts = {
 	access?: { steps: readonly WebsiteAccessStep[]; caseUrl?: string };
 	reference: string;
 	action: string;
+	preservation?: false;
 };
 
 /** Fields up to this size get the one-sentence notice that points to the case page, not the steps. */
@@ -388,6 +406,7 @@ const ACCESS_STEPS_MINIMUM_FIELD = 1_000;
 
 function fitNarrative(parts: NarrativeParts, maximumLength: number): string {
 	const narrative = fitNarrativeParts(parts, maximumLength);
+	if (parts.preservation === false) return narrative;
 	const withPreservation = `${narrative} ${PRESERVATION_REQUEST_SHORT}`;
 	return withPreservation.length <= maximumLength ? withPreservation : narrative;
 }
@@ -480,7 +499,7 @@ export function buildProviderReportNarrative(params: ProviderReportNarrativeInpu
 		// and verdict), not phishing keywords; it names no impersonated brand.
 		const room = params.maximumLength - copy.lead.length - copy.action.length - 2;
 		const facts = boundedEvidence(params.description, room) ?? "";
-		return fitNarrative({ lead: copy.lead, urlContext: copy.urlContext, facts, ...access, reference: "", action: copy.action }, params.maximumLength);
+		return fitNarrative({ ...copy, facts, ...access, reference: "" }, params.maximumLength);
 	}
 	const brand = extractedBrandName(extractionDescription);
 	// Small provider fields should never end halfway through an allegation.
@@ -494,5 +513,5 @@ export function buildProviderReportNarrative(params: ProviderReportNarrativeInpu
 	const referenceLabel = compactProviderText(params.legalBrandLabel ?? "Impersonated brand") || "Impersonated brand";
 	const reference = legalBrandUrl ? `${referenceLabel}: ${conciseProviderUrl(legalBrandUrl)}.` : "";
 
-	return fitNarrative({ lead: copy.lead, urlContext: copy.urlContext, facts, ...access, reference, action: copy.action }, params.maximumLength);
+	return fitNarrative({ ...copy, facts, ...access, reference }, params.maximumLength);
 }

@@ -22,6 +22,7 @@ import type { ProviderSubmissionProvider } from "./submission_contracts";
 import { tencentProvider } from "./tencent";
 import { newfoldProvider } from "./newfold";
 import { publicDomainRegistryProvider } from "./publicdomainregistry";
+import { spamhausProvider } from "./spamhaus";
 import { squarespaceProvider } from "./squarespace";
 import { tucowsProvider } from "./tucows";
 
@@ -44,6 +45,7 @@ const registry = createProviderSubmissionRegistry([
 	netcraftProvider,
 	netcraftMailProvider,
 	apwgReportMailProvider,
+	spamhausProvider,
 	discordWebhookProvider,
 	discordDsaProvider,
 	tucowsProvider,

@@ -1,24 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { isPopularSite, loadPopularDomains, POPULAR_DOMAIN_COUNT, resetPopularDomains } from "./popular_domains";
-
-const LATEST = "https://tranco-list.eu/api/lists/date/latest";
-
-/** Tranco's two endpoints: the latest list's id, then its top domains as `rank,domain` lines. */
-function tranco(options: { listId?: string; available?: boolean; domains?: string[]; failLatest?: number } = {}) {
-	const requests: string[] = [];
-	let failures = options.failLatest ?? 0;
-	const domains = options.domains ?? ["google.com", "x.com", ...Array.from({ length: POPULAR_DOMAIN_COUNT - 2 }, (_, index) => `site-${index}.com`)];
-	const fetch = async (url: string) => {
-		requests.push(url);
-		if (url === LATEST) {
-			if (failures-- > 0) return new Response("unavailable", { status: 503 });
-			return Response.json({ list_id: options.listId ?? "Y895G", available: options.available ?? true, download: "ignored" });
-		}
-		return new Response(domains.map((domain, index) => `${index + 1},${domain}`).join("\r\n"), { headers: { "content-type": "text/csv" } });
-	};
-	return { fetch, requests };
-}
+import { tranco, TRANCO_LATEST_URL as LATEST } from "./popular_domains_testing";
 
 // The list is shared by the whole process: another file's lookups may have loaded it before these run.
 beforeEach(() => resetPopularDomains());

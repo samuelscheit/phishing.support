@@ -44,7 +44,7 @@ export function reportUrls(host: string, observedUrls: readonly string[], rules:
 }
 
 /** The `Reported URLs` block of a free-text field. */
-const urlBlock = (urls: readonly string[]) => `Reported URLs:\n${urls.map((url) => `- ${url}`).join("\n")}`;
+export const urlBlock = (urls: readonly string[]) => `Reported URLs:\n${urls.map((url) => `- ${url}`).join("\n")}`;
 
 export type NarrativeInput = Pick<ReportInput, "target" | "description" | "allegationCategory" | "legalBrandUrl" | "accessSteps" | "caseUrl"> & {
 	observedUrls: readonly string[];
