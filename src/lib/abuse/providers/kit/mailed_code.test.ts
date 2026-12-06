@@ -3,15 +3,17 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import type { ImapConfig } from "../../../mail/config";
 
 import { ALIBABA_CLOUD_PROVIDER } from "../alibaba_cloud/definition";
-import { mailedCodeFrom, mailedCodeReader, type MailedCodeIo, type MailedCodeSpec } from "./mailed_code";
+import { GNAME_PROVIDER } from "../gname/definition";
+import { mailedCodeFrom, mailedCodeReader, mailSender, type MailedCodeIo, type MailedCodeSpec } from "./mailed_code";
 
-type FakeMessage = { uid: number; date?: Date; from: string; subject: string; html?: string; text?: string };
+type FakeMessage = { uid: number; date?: Date; from: string; subject: string; html?: string; text?: string; hideMyEmail?: string[] };
 
 /** The mailbox the fake IMAP server serves, and what the reader asked of it. */
 const server = {
 	folders: {} as Record<string, FakeMessage[]>,
 	searches: [] as Array<{ folder: string; query: Record<string, unknown> }>,
 	sourceFetches: [] as number[][],
+	headerFetches: [] as string[][],
 	locks: [] as Array<{ folder: string; readOnly?: boolean; released: boolean }>,
 	loggedOut: 0,
 	connected: 0,
@@ -45,11 +47,14 @@ class FakeImapFlow {
 		const matching = uids.filter((uid) => uid >= from);
 		return matching.length > 0 || uids.length === 0 ? matching : [Math.max(...uids)];
 	}
-	async *fetch(uids: number[], query: { source?: boolean }) {
+	async *fetch(uids: number[], query: { source?: boolean; headers?: string[] }) {
 		if (query.source) server.sourceFetches.push(uids);
+		if (query.headers) server.headerFetches.push(query.headers);
 		for (const message of server.folders[this.folder] ?? []) {
 			if (!uids.includes(message.uid)) continue;
-			yield { uid: message.uid, envelope: { date: message.date, from: [{ address: message.from }], subject: message.subject }, ...(query.source ? { source: rfc822(message) } : {}) };
+			// As imapflow answered for GNAME's relayed code in production: the named fields only, the name lower-cased, and a blank line.
+			const headers = query.headers ? Buffer.from(`${(message.hideMyEmail ?? []).map((value) => `x-icloud-hme: ${value}\r\n`).join("")}\r\n`) : undefined;
+			yield { uid: message.uid, envelope: { date: message.date, from: [{ address: message.from }], subject: message.subject }, ...(headers ? { headers } : {}), ...(query.source ? { source: rfc822(message) } : {}) };
 		}
 	}
 }
@@ -66,6 +71,7 @@ beforeEach(() => {
 	server.folders = {};
 	server.searches = [];
 	server.sourceFetches = [];
+	server.headerFetches = [];
 	server.locks = [];
 	server.loggedOut = 0;
 	server.connected = 0;
@@ -233,8 +239,78 @@ describe("mailedCodeReader against the mailbox", () => {
 		expect(queries.slice(1).every((query) => query.uid === "1:*")).toBeTrue();
 	}, 15_000);
 
+	/** GNAME's code of 2026-12-06 09:51 UTC, relayed by Hide My Email to its reporter alias, as it reached INBOX (production 2026-12-06). */
+	const GNAME_RELAY = "gname_at_gname_net_qx63d5d6x3092w_5f8q0838@icloud.com";
+	const GNAME_HME = "p=chrome_hedger.4f@icloud.com; d=; f=samuel.scheit@me.com; r=to; s=gname@gname.net";
+	const gnameCode = (uid: number, overrides: Partial<FakeMessage> = {}): FakeMessage => ({
+		uid,
+		date: at(4_000),
+		from: GNAME_RELAY,
+		subject: "GNAME: Verify your email address",
+		html: "<div> Hello,<br/><br/> Here's your verification code: <strong>752253</strong><br/> This code is valid for 10 minutes.</div>",
+		hideMyEmail: [GNAME_HME],
+		...overrides,
+	});
+	const gname: MailedCodeSpec = { ...GNAME_PROVIDER.codeMail, waitMs: 200 };
+
+	test("a code relayed to a Hide My Email alias is read under its original sender, which the relay address spells out", async () => {
+		server.folders.Shared = [gnameCode(18681)];
+		await expect(mailedCodeReader(gname, io)(requestedAt)).resolves.toBe("752253");
+		// The relay field is read with the envelope, before any mail is downloaded.
+		expect(server.headerFetches).toEqual([["x-icloud-hme"]]);
+		expect(server.sourceFetches).toEqual([[18681]]);
+	});
+
+	test("a relayed mail whose relay address does not spell out the named sender is no code: a forged or doubled header names no one", async () => {
+		server.folders.Shared = [
+			// Another sender's relay address, with GNAME named in the header.
+			gnameCode(1, { from: "attacker_at_evil_example_ab12cd34_5678efgh@icloud.com", html: "Here's your verification code: <strong>666666</strong>" }),
+			// A sender's own field beside iCloud's, both naming GNAME.
+			gnameCode(2, { hideMyEmail: [GNAME_HME, GNAME_HME], html: "Here's your verification code: <strong>777777</strong>" }),
+			// No field at all.
+			gnameCode(3, { hideMyEmail: [], html: "Here's your verification code: <strong>888888</strong>" }),
+		];
+		await expect(mailedCodeReader({ ...gname, waitMs: 1 }, io)(requestedAt)).rejects.toThrow("GNAME's verification code did not arrive in time.");
+		expect(server.sourceFetches).toEqual([]);
+	}, 15_000);
+
 	test("a spec with several sender domains matches any of them", async () => {
 		server.folders.INBOX = [code(1, { from: "noreply@mail.other-sender.com", subject: "Verification code", html: "Please enter the code to verify your account. 777777" })];
 		await expect(mailedCodeReader({ ...spec, senderDomains: ["alibabacloud.com", "other-sender.com"] }, io)(requestedAt)).resolves.toBe("777777");
+	});
+});
+
+describe("mailSender", () => {
+	const relay = "gname_at_gname_net_qx63d5d6x3092w_5f8q0838@icloud.com";
+	const hme = (sender: string) => `p=chrome_hedger.4f@icloud.com; d=; f=samuel.scheit@me.com; r=to; s=${sender}`;
+
+	test("a Hide My Email relay address gives the sender it spells out and its one X-ICLOUD-HME field names", () => {
+		expect(mailSender(relay, [hme("gname@gname.net")])).toBe("gname@gname.net");
+		expect(mailSender(relay.toUpperCase(), [hme("GName@GName.net")])).toBe("gname@gname.net");
+		// The field's parameters in any order, `s` first included.
+		expect(mailSender(relay, ["s=gname@gname.net; p=chrome_hedger.4f@icloud.com"])).toBe("gname@gname.net");
+		// A sender with dots and hyphens in its own name: Alibaba Cloud's code to an alias.
+		expect(mailSender("system-sg_at_notice_alibabacloud_com_ab12cd34ef56_78gh90ij@icloud.com", [hme("system-sg@notice.alibabacloud.com")])).toBe("system-sg@notice.alibabacloud.com");
+	});
+
+	test("any other mail keeps its own sender", () => {
+		// Not relayed: the field is ignored, whatever it names.
+		expect(mailSender("Attacker@Evil.Example", [hme("gname@gname.net")])).toBe("attacker@evil.example");
+		expect(mailSender("gname@gname.net")).toBe("gname@gname.net");
+		// An iCloud address that is not GNAME's relay address, or a field naming a sender the relay address does not spell out.
+		expect(mailSender("friend@icloud.com", [hme("gname@gname.net")])).toBe("friend@icloud.com");
+		expect(mailSender("attacker_at_evil_example_ab12_cd34@icloud.com", [hme("gname@gname.net")])).toBe("attacker_at_evil_example_ab12_cd34@icloud.com");
+		// The relay address must continue after the sender: a prefix of it, or the bare spelled-out sender, is not it.
+		expect(mailSender("gname_at_gname_net@icloud.com", [hme("gname@gname.net")])).toBe("gname_at_gname_net@icloud.com");
+		expect(mailSender("gname_at_gname_net_tok@icloud.com", [hme("gname@gname.netx")])).toBe("gname_at_gname_net_tok@icloud.com");
+		// Not exactly one field: none, two (a sender's own beside iCloud's), or one without `s`, or with no mailbox in it.
+		expect(mailSender(relay)).toBe(relay);
+		expect(mailSender(relay, [hme("gname@gname.net"), hme("gname@gname.net")])).toBe(relay);
+		expect(mailSender(relay, ["p=chrome_hedger.4f@icloud.com; r=to"])).toBe(relay);
+		expect(mailSender(relay, ["s=gname"])).toBe(relay);
+		expect(mailSender(relay, ["s=a@b@gname.net"])).toBe(relay);
+		// iCloud's own domain only: a lookalike is an ordinary sender.
+		expect(mailSender("gname_at_gname_net_tok@icloud.com.evil.example", [hme("gname@gname.net")])).toBe("gname_at_gname_net_tok@icloud.com.evil.example");
+		expect(mailSender("", [hme("gname@gname.net")])).toBe("");
 	});
 });

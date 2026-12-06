@@ -38,6 +38,33 @@ function senderMatches(spec: MailedCodeSpec, from: string): boolean {
 	return spec.senderDomains.some((sender) => domain === sender || domain.endsWith(`.${sender}`));
 }
 
+/** The domain iCloud's Hide My Email relays mail to an alias from. */
+const HIDE_MY_EMAIL_DOMAIN = "icloud.com";
+
+/**
+ * Who sent a mail. iCloud's Hide My Email delivers mail for an alias (GNAME's
+ * reporter mailbox) under a relay address of its own that spells out the
+ * sender, `gname_at_gname_net_qx63d5d6x3092w_5f8q0838@icloud.com`, and names
+ * the original in `X-ICLOUD-HME: p=<alias>; …; s=gname@gname.net`. The
+ * original counts only when the relay address spells it out, a relay address
+ * only iCloud gives out, and the mail carries that one field iCloud adds: a
+ * second one is a sender's own, written to pass as another.
+ */
+export function mailSender(from: string, hideMyEmailHeaders: readonly string[] = []): string {
+	const address = from.trim().toLowerCase();
+	const separator = address.lastIndexOf("@");
+	if (separator < 0 || address.slice(separator + 1) !== HIDE_MY_EMAIL_DOMAIN || hideMyEmailHeaders.length !== 1) return address;
+	const original = /(?:^|;)\s*s=([^;\s]+)/i.exec(hideMyEmailHeaders[0]!)?.[1]?.toLowerCase();
+	const relay = address.slice(0, separator);
+	return original && /^[^@]+@[^@]+$/.test(original) && relay.startsWith(`${original.replace("@", "_at_").replace(/\./g, "_")}_`) ? original : address;
+}
+
+/** The values of every `X-ICLOUD-HME` field in a raw header block. */
+function hideMyEmailHeadersIn(headers: Buffer | undefined): string[] {
+	if (!headers) return [];
+	return [...headers.toString("utf8").replace(/\r?\n[ \t]+/g, " ").matchAll(/^x-icloud-hme:(.*)$/gim)].map((match) => match[1]!.trim());
+}
+
 /** The code in one decoded mail, if it is the provider's verification mail. */
 export function mailedCodeFrom(spec: MailedCodeSpec, mail: { from: string; subject: string; body: string }): string | undefined {
 	if (!senderMatches(spec, mail.from)) return undefined;
@@ -63,7 +90,9 @@ export type MailedCodeIo = {
  * bookkeeping is untouched; the newest matching code wins. The sender is
  * matched here, from the envelope: iCloud's IMAP FROM search matches only a
  * sender's full host, so a code from a subdomain (Alibaba Cloud's
- * system-sg@notice.alibabacloud.com) was never found by a search for its domain.
+ * system-sg@notice.alibabacloud.com) was never found by a search for its domain,
+ * and a code relayed to a Hide My Email alias names iCloud as its sender
+ * (`mailSender`).
  */
 export function mailedCodeReader(spec: MailedCodeSpec, io: MailedCodeIo = {}): MailedCodeReader {
 	const openImap = io.imap ?? ((options) => new ImapFlow(options));
@@ -90,19 +119,21 @@ export function mailedCodeReader(spec: MailedCodeSpec, io: MailedCodeIo = {}): M
 						const uids = (found || []).filter((uid) => last === undefined || uid > last);
 						if (uids.length > 0) seen.set(mailbox, Math.max(last ?? 0, ...uids));
 						else if (last === undefined) seen.set(mailbox, 0);
-						const candidates: number[] = [];
-						if (uids.length > 0) for await (const message of client.fetch(uids, { envelope: true }, { uid: true })) {
+						// The provider's mails, by UID, with who sent them.
+						const candidates = new Map<number, string>();
+						if (uids.length > 0) for await (const message of client.fetch(uids, { envelope: true, headers: ["x-icloud-hme"] }, { uid: true })) {
 							const at = message.envelope?.date ? new Date(message.envelope.date).getTime() : 0;
 							if (at < requestedAt.getTime() - 5_000 || at > requestedAt.getTime() + spec.maxAgeMs) continue;
-							if (senderMatches(spec, message.envelope?.from?.[0]?.address ?? "")) candidates.push(message.uid);
+							const sender = mailSender(message.envelope?.from?.[0]?.address ?? "", hideMyEmailHeadersIn(message.headers));
+							if (senderMatches(spec, sender)) candidates.set(message.uid, sender);
 						}
 						let newest: { at: number; code: string } | undefined;
-						if (candidates.length > 0) for await (const message of client.fetch(candidates, { envelope: true, source: true }, { uid: true })) {
+						if (candidates.size > 0) for await (const message of client.fetch([...candidates.keys()], { envelope: true, source: true }, { uid: true })) {
 							const at = message.envelope?.date ? new Date(message.envelope.date).getTime() : 0;
 							if (!message.source) continue;
 							const parsed = await simpleParser(message.source);
 							const code = mailedCodeFrom(spec, {
-								from: message.envelope?.from?.[0]?.address ?? "",
+								from: candidates.get(message.uid) ?? "",
 								subject: message.envelope?.subject ?? "",
 								body: typeof parsed.html === "string" && parsed.html ? parsed.html : parsed.text ?? "",
 							});
