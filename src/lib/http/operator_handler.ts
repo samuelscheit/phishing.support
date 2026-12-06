@@ -1,6 +1,6 @@
 import { OperatorActionError } from "../abuse/approval/drafted_mail";
 import { errorText } from "../util/error_text";
-import { isOperatorAuthorization, operatorChallenge } from "./operator_auth";
+import { isOperatorRequest, operatorChallenge } from "./operator_auth";
 
 const MAX_ID = 2n ** 63n - 1n;
 
@@ -19,7 +19,7 @@ export function parseId(value: string): bigint | undefined {
  * message the page shows as it is.
  */
 export async function operatorHandler(request: Request, handler: () => Promise<Response>): Promise<Response> {
-	if (!isOperatorAuthorization(request.headers.get("authorization"))) return operatorChallenge();
+	if (!isOperatorRequest(request)) return operatorChallenge();
 	try {
 		return await handler();
 	} catch (error) {
