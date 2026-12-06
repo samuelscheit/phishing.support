@@ -137,7 +137,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		};
 
 		// Every walk of the link, the first one's as route 0: a link that rotates offers per click takes each walk down another.
-		const walkRoute = async (route: number, browser: RotationBrowser, walk: Pick<Parameters<typeof visitWebsite>[0], "browser" | "networks" | "egress" | "stored" | "onInitialPage" | "control">): Promise<WalkedRoute | undefined> => {
+		const walkRoute = async (route: number, browser: RotationBrowser, walk: Pick<Parameters<typeof visitWebsite>[0], "browser" | "networks" | "egress" | "stored" | "onInitialPage" | "control" | "keepsDevice">): Promise<WalkedRoute | undefined> => {
 			const visited = await visitWebsite({ submissionId, route, url, ...(instructions ? { instructions } : {}), dependencies, ...walk });
 			if (!visited) return undefined;
 			const confirmed = visited.reportable.flatMap((site) => {
@@ -216,6 +216,8 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 					},
 					networks: [ROTATION_EGRESS],
 					egress: ROTATION_EGRESS,
+					// Each sampled walk is one browser's click; the phone is one of the browsers sampled.
+					keepsDevice: true,
 					// A visit that only shows a known route ends at its first page; a new one is walked in the same browser.
 					onInitialPage: async (first) => {
 						if (!isNew(first)) return false;

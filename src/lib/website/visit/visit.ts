@@ -33,7 +33,8 @@ import { challengeInconclusive, CHALLENGE_RETRY_EGRESS, continuedRevisit } from 
 import type { WebsiteAnalysisDependencies, WebsiteCapture } from "../analysis/analysis_types";
 import type { ReporterInstructions } from "../../submissions/instructions";
 import { brandOwnedEndpoints, brandOwnSiteVerdict, checkBrandAffiliation, withBrandOwnership } from "../analysis/brand_affiliation";
-import type { BrandOwnership } from "../types";
+import { WEBSITE_DEVICE_LABEL, type BrandOwnership } from "../types";
+import { extractFunnel } from "../../abuse/funnel/extract";
 
 /** Every page's kit files, once per hash. */
 function mergedKitResources(...captures: WebsiteCapture[]): WebsiteKitResource[] {
@@ -182,8 +183,14 @@ type WalkParams = {
 	control?: VisitControl;
 	/** The address the walk loads; the stored page's, else the submitted URL. */
 	start?: string;
-	/** The device the walk presents: a phone after a site turned desktops away. */
+	/** The device the walk presents: a phone after a site turned desktops away or showed a desktop nothing reportable. */
 	device?: WebsiteDevice;
+	/**
+	 * The walk is one browser's view (a sampled visit of a rotating link, whose
+	 * browsers include the phone): a desktop shown nothing reportable is not
+	 * walked again as a phone.
+	 */
+	keepsDevice?: boolean;
 	/** The revisit that led to this walk, when it is one. */
 	revisit?: Revisit;
 	/** A visit before this one was blocked by a challenge and opened again from another network; it is not repeated twice. */
@@ -211,7 +218,8 @@ const liveEvents = (submissionId: bigint) => (event: SiteVisitLiveEvent) => { vo
  * was shown, with the synthetic values it sent off and the file it made the
  * visitor download. Each site's verdict is its first reportable page, else
  * its last page shown; a site already found reportable is not judged again.
- * A site that turns desktops away is visited again as a phone. Returns
+ * A site that turns desktops away is visited again as a phone, and so is one
+ * that showed a desktop nothing reportable (device cloaking). Returns
  * nothing when `onInitialPage` stopped the walk at its first page.
  */
 export async function visitWebsite(params: WalkParams): Promise<WebsiteVisitResult | undefined> {
@@ -233,8 +241,8 @@ async function walkLive(params: WalkParams): Promise<LiveWalk | undefined> {
 		const canaries = createExfiltrationCanaries();
 		let stopped = false;
 		const visit = await (dependencies.visitSite ?? visitSite)({
-			url: params.start ?? (stored && isNetworkDocument(stored.url) ? stored.url : undefined) ?? params.url,
-			...params.browser({ device: params.device ?? stored?.device, egress: params.egress }),
+			url: walkStart(params),
+			...params.browser({ device: walkDevice(params), egress: params.egress }),
 			control,
 			...(dependencies.signal ? { signal: dependencies.signal } : {}),
 			walk: async (initial) => {
@@ -253,6 +261,16 @@ async function walkLive(params: WalkParams): Promise<LiveWalk | undefined> {
 	}
 }
 
+/** The device a walk asks its browser for: the one it was given, else the stored page's. */
+function walkDevice({ device, stored }: WalkParams): WebsiteDevice | undefined {
+	return device ?? stored?.device;
+}
+
+/** The address a walk loads: the one it was given, else the stored page's, else the submitted URL. */
+function walkStart({ start, stored, url }: WalkParams): string {
+	return start ?? (stored && isNetworkDocument(stored.url) ? stored.url : undefined) ?? url;
+}
+
 /**
  * Whether a captured snapshot holds observable page content or visitor-observed
  * activity. An empty DOM-wiped snapshot (e.g. `<html style="display: none;"><body></body></html>`
@@ -268,9 +286,25 @@ function hasCapturedContent(archive: WebsiteCapture): boolean {
 		|| Boolean(archive.dataSent?.length);
 }
 
+/**
+ * Whether the walk presented a desktop: no phone was asked for, and the
+ * reporter's browser, when it was presented, is not a phone's or a tablet's.
+ */
+function presentsDesktop(browser: WalkBrowser, device: WebsiteDevice | undefined): boolean {
+	const presented = browser(device ? { device } : {});
+	return (presented.device ?? "desktop") === "desktop" && (!presented.visitor || presented.visitor.screen === "desktop");
+}
+
 /** Judge what one live walk recorded, and walk again (as a phone, from another network) when the site asks for it. */
 async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVisitResult> {
 	const { submissionId, url, dependencies } = params;
+	/** Walk again; a failure other than the case's own abort is logged and handed to `failed`, and leaves this walk's result. */
+	const tryWalkLive = (next: WalkParams, attempt: string, failed?: (error: string) => void) => walkLive(next).catch((error: unknown) => {
+		dependencies.signal?.throwIfAborted();
+		console.warn(`${attempt} failed: ${errorText(error)}`);
+		failed?.(errorText(error));
+		return undefined;
+	});
 	const { first, canaries } = walk;
 	const recording = walk.recording ?? notWalked;
 
@@ -368,7 +402,8 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	// A site this visit did not reach again keeps the earlier visit's verdict.
 	const siteVerdicts = new Map<string, SiteVerdict>([...(params.revisit?.verdicts ?? []), ...[...verdicts].map(([site, { capturedHop, classification }]) => [site, { judgedHopIndex: capturedHop.index, classification }] as const)]);
 	const assessments = chainSiteAssessments(chain, siteVerdicts);
-	const again = (from: WebsiteNavigationHop, revisit: WebsiteRevisit): Revisit => ({ hops: chain, from, revisit, pages: shownPages, verdicts: siteVerdicts });
+	// A revisit goes on from the chain's last hop, past any blank snapshot after the judged page: no hop of this walk stays the captured one.
+	const again = (reopened: string, revisit: WebsiteRevisit): Revisit => ({ hops: chain, from: { ...chain.at(-1)!, url: reopened }, revisit, pages: shownPages, verdicts: siteVerdicts });
 	const reportable = [...verdicts.values()]
 		.filter(({ classification }) => isReportable(classification))
 		.sort((a, b) => a.position - b.position)
@@ -398,7 +433,6 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		const answered = [...(params.cloaked?.answered ?? []), walk.egress ?? params.egress ?? WEBSITE_CAPTURE_EGRESS[0]!];
 		const notTried = [...(params.cloaked?.notTried ?? [])];
 		const startedAt = params.cloaked?.startedAt ?? walk.startedAt;
-		const reopened = { ...capturedHop, url: first.url };
 		// Every network the visit would try, in its order.
 		for (const egress of (params.networks ?? WEBSITE_CAPTURE_EGRESS).filter((candidate) => !answered.includes(candidate) && !notTried.some(({ network }) => network === FABRIC_EGRESS_LABEL[candidate]))) {
 			const network = FABRIC_EGRESS_LABEL[egress];
@@ -407,13 +441,8 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 				continue;
 			}
 			await emitStep(submissionId, "revisit_cloaked_destination", 72);
-			const next = walkAgain({ egress, cloaked: { answered, notTried, startedAt }, revisit: again(reopened, { reason: "destination_cloaked", route: network, site: cloak.site }) });
-			const retried = await walkLive(next).catch((error: unknown) => {
-				dependencies.signal?.throwIfAborted();
-				console.warn(`Walking ${first.url} again from the ${network} failed: ${errorText(error)}`);
-				notTried.push({ network, reason: errorText(error) });
-				return undefined;
-			});
+			const next = walkAgain({ egress, cloaked: { answered, notTried, startedAt }, revisit: again(first.url, { reason: "destination_cloaked", route: network, site: cloak.site }) });
+			const retried = await tryWalkLive(next, `Walking ${first.url} again from the ${network}`, (reason) => notTried.push({ network, reason }));
 			if (retried) return judgeWalk(next, retried);
 		}
 		const cloakedRecord: WebsiteCloakedDestination = { host: cloak.host, site: cloak.site, answered: answered.map((egress) => FABRIC_EGRESS_LABEL[egress]), notTried };
@@ -422,7 +451,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	// A site that turns desktops away shows the phone something else.
 	if (asksForPhone && !first.device) {
 		await emitStep(submissionId, "revisit_as_phone", 72);
-		const next = walkAgain({ device: "iphone", revisit: again(capturedHop, { reason: "phone", device: "iphone" }) });
+		const next = walkAgain({ device: "iphone", revisit: again(capturedHop.url, { reason: "phone", device: "iphone" }) });
 		return judgeWalk(next, (await walkLive(next))!);
 	}
 	// A challenge that would not clear for this network may let the residential exit through.
@@ -432,15 +461,9 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	if (challenge && !params.challengeRetried && walk.egress !== CHALLENGE_RETRY_EGRESS && (params.networks ?? WEBSITE_CAPTURE_EGRESS).includes(CHALLENGE_RETRY_EGRESS)) {
 		await emitStep(submissionId, "revisit_from_other_exit", 72);
 		// The page reopened is the one the visit started at, which the blocked page was reached from.
-		const reopened = { ...capturedHop, url: first.url };
-		const next = walkAgain({ challengeRetried: true, egress: CHALLENGE_RETRY_EGRESS, revisit: again(reopened, { reason: "challenge", route: FABRIC_EGRESS_LABEL[CHALLENGE_RETRY_EGRESS] }) });
-		const retried = await walkLive(next).catch((error: unknown) => {
-			dependencies.signal?.throwIfAborted();
-			// The other network failing, whatever the reason, leaves the blocked visit's result.
-			console.warn(`Revisiting ${first.url} from the ${FABRIC_EGRESS_LABEL[CHALLENGE_RETRY_EGRESS]} failed: ${errorText(error)}`);
-			unreached = errorText(error);
-			return undefined;
-		});
+		const next = walkAgain({ challengeRetried: true, egress: CHALLENGE_RETRY_EGRESS, revisit: again(first.url, { reason: "challenge", route: FABRIC_EGRESS_LABEL[CHALLENGE_RETRY_EGRESS] }) });
+		// The other network failing, whatever the reason, leaves the blocked visit's result.
+		const retried = await tryWalkLive(next, `Revisiting ${first.url} from the ${FABRIC_EGRESS_LABEL[CHALLENGE_RETRY_EGRESS]}`, (reason) => { unreached = reason; });
 		if (retried) return judgeWalk(next, retried);
 	}
 	// A visit that did not get past the site's challenge or ended on a failed navigation saw nothing of the site behind it.
@@ -448,6 +471,19 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		: recording.agent.endedOnError ? recording.agent.endedOnError
 		: challenge ? challengeInconclusive(recording.agent.report!.stoppedReason, { retried: params.challengeRetried === true, unreached })
 		: undefined;
+	// A desktop that finished the flow and was shown nothing reportable, on the site or off to another one, may have been
+	// cloaked by device: the walk starts again as the phone, once, which decides the case. It starts where this walk did,
+	// before the redirects the desktop was sent off by. The phone failing leaves the desktop's result.
+	// Whether it was a desktop is what the walk asked its browser for, so the phone's own walk is never repeated.
+	// A chain through an affiliate tracking link is judged as one funnel, and its link is sampled again as other
+	// browsers, the phone among them: walking it again here would double the funnel it is judged as.
+	if (!inconclusive && !params.keepsDevice && presentsDesktop(params.browser, walkDevice(params)) && !extractFunnel({ hops: chain, pages: shownPages }).trackingHops.length) {
+		await emitStep(submissionId, "revisit_device_cloaking", 72);
+		const start = walkStart(params);
+		const next = walkAgain({ start, device: "iphone", revisit: again(start, { reason: "device_cloaked", device: "iphone", shown: capturedHop.url }) });
+		const retried = await tryWalkLive(next, `Walking ${start} again as ${WEBSITE_DEVICE_LABEL.iphone}`);
+		if (retried) return judgeWalk(next, retried);
+	}
 	return { ...judged, archive, capturedHop, classification, ...(inconclusive ? { inconclusive } : {}) };
 }
 

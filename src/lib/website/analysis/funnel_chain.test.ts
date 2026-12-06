@@ -208,7 +208,7 @@ describe("a deceptive affiliate funnel, analyzed as one case", () => {
 		const id = await websiteSubmission(383000000000000004n, blog);
 		await analyzeWebsite({ submissionId: id, url: blog }, dependencies(capture, calls));
 		const submission = (await SubmissionsEntity.get(id))!;
-		expect(calls.map(({ kind }) => kind)).toEqual(["site", "site", "narrative"]);
+		expect(calls.map(({ kind }) => kind)).toEqual(["site", "site", "site", "site", "narrative"]);
 		expect(submission.data.kind === "website" && submission.data.website.routes![0]!.funnel).toBeUndefined();
 	});
 });

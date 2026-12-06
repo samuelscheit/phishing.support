@@ -124,6 +124,7 @@ export function humanizeAnalysisStep(value: string): string {
 		classification: "Assessing risk",
 		site_visit: "Walking the site as its victim would, with made-up data",
 		revisit_as_phone: "Opening the page again as an iPhone, since it turns desktops away",
+		revisit_device_cloaking: "Opening the page again as an iPhone, since a desktop was shown nothing reportable",
 		revisit_from_other_exit: "Opening the page again from another network, since a CAPTCHA or browser check blocked the visit",
 		revisit_cloaked_destination: "Walking the site again from another network, since the site its flow leads to answered with nothing",
 		sample_rotation: "Opening the link again as another visitor, since it passed a tracking link that may rotate offers",

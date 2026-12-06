@@ -74,8 +74,11 @@ function phishingModel(): AnalysisClient {
 
 /** Classifies the captured page as harmless, as the model did for the Wikipedia decoy of submission 376291398434951215. */
 function benignModel(): AnalysisClient {
+	const benign = JSON.stringify({ finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false });
+	// The desktop's classification, the iPhone revisit's, then the narrative.
 	return scriptedModel([
-		JSON.stringify({ finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false }),
+		benign,
+		benign,
 		"The page is a Wikipedia language and search landing page.",
 	]);
 }
@@ -136,7 +139,8 @@ describe("a brand's own site on a domain other than its main one", () => {
 		expect(user.content[0]!.text).toContain("domain_registration:");
 		expect(user.content[0]!.text).toContain("registrant: \"Amazon Technologies, Inc.\"");
 		expect(user.content[0]!.text).toContain("brandProtectionRegistrar: true");
-		expect(lookups).toEqual(["signin.amazonaws-us-gov.com"]);
+		// The desktop page and the iPhone revisit's page are each looked up.
+		expect(lookups).toEqual(["signin.amazonaws-us-gov.com", "signin.amazonaws-us-gov.com"]);
 		expect((await SubmissionsEntity.get(id))?.status).toBe("invalid");
 		expect(await AbuseRepository.getReportForSubmission(id)).toBeUndefined();
 	});
@@ -322,7 +326,10 @@ describe("website redirects", () => {
 		expect(websiteOf(submission)?.cloaking).toBeUndefined();
 		expect(verdicts(submission)).toEqual([
 			{ hopIndex: 0, finding: "insufficient_evidence", judgedHopIndex: undefined },
-			{ hopIndex: 1, finding: "benign", judgedHopIndex: 1 },
+			{ hopIndex: 1, finding: "benign", judgedHopIndex: 3 },
+			// The benign desktop walk was walked once more as an iPhone, whose own hops follow.
+			{ hopIndex: 2, finding: "insufficient_evidence", judgedHopIndex: undefined },
+			{ hopIndex: 3, finding: "benign", judgedHopIndex: 3 },
 		]);
 	});
 });
@@ -650,7 +657,10 @@ describe("cloaked websites", () => {
 		// The decoy was judged where it was reached; no other case is opened for it.
 		expect(verdicts(submission)).toEqual([
 			{ hopIndex: 0, finding: "insufficient_evidence", judgedHopIndex: undefined },
-			{ hopIndex: 1, finding: "benign", judgedHopIndex: 1 },
+			{ hopIndex: 1, finding: "benign", judgedHopIndex: 3 },
+			// The benign desktop walk was walked once more as an iPhone, whose own hops follow.
+			{ hopIndex: 2, finding: "insufficient_evidence", judgedHopIndex: undefined },
+			{ hopIndex: 3, finding: "benign", judgedHopIndex: 3 },
 		]);
 		expect((await SubmissionsEntity.listSitemapEntries(10)).map((entry) => entry.id)).toEqual([id]);
 		expect(await AbuseRepository.getReportForSubmission(id)).toBeUndefined();
@@ -697,7 +707,13 @@ describe("scripted jumps of the residential exit to another site", () => {
 		const detail = `${uniform(decoyUrl).detail}, which shows nothing reportable`;
 		expect(submission?.info).toBe(`Cloaking suspected: ${detail}. No verdict or report was made from the decoy; retry to visit the site again.`);
 		expect(websiteOf(submission)?.cloaking).toEqual({ outcome: "unresolved", detail });
-		expect(websiteOf(submission)?.routes?.[0]?.hops).toEqual(archive.navigationHops);
+		// The desktop chain's last hop records the iPhone revisit, whose hops follow.
+		expect(websiteOf(submission)?.routes?.[0]?.hops).toEqual([
+			archive.navigationHops[0],
+			{ ...archive.navigationHops[1], contentCaptured: false, redirectTo: cloakerUrl, revisit: { reason: "device_cloaked", device: "iphone", shown: decoyUrl } },
+			{ ...archive.navigationHops[0], index: 2 },
+			{ ...archive.navigationHops[1], index: 3 },
+		]);
 		expect(await AbuseRepository.getReportForSubmission(id)).toBeUndefined();
 	});
 

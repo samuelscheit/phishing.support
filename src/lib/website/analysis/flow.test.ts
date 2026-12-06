@@ -451,7 +451,7 @@ describe("a visit through a multi-page kit", () => {
 		})]);
 	});
 
-	test("every live capture of the case presents the reporter's own browser; a report without one keeps the default", async () => {
+	test("every desktop capture of the case presents the reporter's own browser, the iPhone revisit presents the iPhone; a report without one keeps the default", async () => {
 		// Production case 380697679325302795: macmorrow.app showed its Terminal command
 		// only to Macs, and the reporter's Chrome on macOS was one.
 		const reporterHeaders = {
@@ -462,13 +462,14 @@ describe("a visit through a multi-page kit", () => {
 		const captures: SiteVisitOptions[] = [];
 		// One live visit loads the page and walks on in the same browser (no separate capture first).
 		await analyzeWebsite({ submissionId: await websiteSubmission(380697679325302795n, CONSENT), url: CONSENT, reporterHeaders }, dependencies({ captures, capture: (options) => liveCapture(options.url) }));
-		expect(captures.length).toBe(1);
-		expect(captures.map(({ visitor }) => visitor)).toEqual([reporterBrowserIdentity(reporterHeaders)]);
+		// The benign desktop walk is walked once more as an iPhone: `device` makes that capture present the iPhone, not the reporter's browser.
+		expect(captures.map(({ device }) => device)).toEqual([undefined, "iphone"]);
+		expect(captures.map(({ visitor }) => visitor)).toEqual([reporterBrowserIdentity(reporterHeaders), reporterBrowserIdentity(reporterHeaders)]);
 		expect(captures[0]!.visitor?.override.platform).toBe("MacIntel");
 
 		const anonymous: SiteVisitOptions[] = [];
 		await analyzeWebsite({ submissionId: await websiteSubmission(380697679325302796n, CONSENT), url: CONSENT }, dependencies({ captures: anonymous, capture: (options) => liveCapture(options.url) }));
-		expect(anonymous.length).toBe(1);
+		expect(anonymous.map(({ device }) => device)).toEqual([undefined, "iphone"]);
 		expect(anonymous.every((options) => !("visitor" in options))).toBe(true);
 	});
 
@@ -486,7 +487,7 @@ describe("a visit through a multi-page kit", () => {
 		expect(started[0]!.archivedUrl).toBe(RECOVERY);
 		expect(started[0]!.mhtmlSnapshot?.toString("utf8")).toContain(`Snapshot-Content-Location: ${RECOVERY}`);
 		expect(started[0]!.reuseEvidenceArtifacts).toBe(true);
-		expect(started[0]!.navigationHops?.filter((hop) => hop.visitorStep)).toHaveLength(2);
+		expect(started[0]!.navigationHops?.filter((hop) => hop.visitorStep)).toHaveLength(4); // the desktop walk's two moves and the iPhone revisit's two
 	});
 
 	test("a visit whose flow reaches another site before anything reportable reports that site in the same case", async () => {
@@ -596,7 +597,7 @@ describe("the raw answers of a chain across the pages of a visit", () => {
 			capture: () => visited(samePage, { steps: [liveCapture(CONSENT), liveCapture(CONSENT), changedPage, liveCapture(GET_STARTED)] }).archive,
 		}));
 
-		expect(calls.filter((call) => call.kind === "classification").map((call) => call.url)).toEqual([CONSENT, GET_STARTED]);
+		expect(calls.filter((call) => call.kind === "classification").map((call) => call.url)).toEqual([CONSENT, GET_STARTED, CONSENT, GET_STARTED]);
 	});
 
 	test("a later DOM-wiped blank snapshot on the same site does not overwrite an earlier non-empty capture or verdict", async () => {
@@ -634,10 +635,16 @@ describe("the raw answers of a chain across the pages of a visit", () => {
 		}));
 
 		// The blank wiped step 2 was neither re-classified nor chosen over step 1.
-		expect(calls.filter((call) => call.kind === "classification").map((call) => call.url)).toEqual([TARGET]);
+		expect(calls.filter((call) => call.kind === "classification").map((call) => call.url)).toEqual([TARGET, TARGET]);
 		const submission = await SubmissionsEntity.get(id);
 		const website = websiteData(submission);
-		expect(website?.routes?.[0]?.siteAssessments?.[0]?.judgedHopIndex).toBe(0);
+		// The iPhone revisit (hops 2 and 3) is the case's walk: its intact first page (hop 2) is the one judged, never the blank hop 3.
+		expect(website?.routes?.[0]?.siteAssessments?.map(({ hopIndex, judgedHopIndex }) => ({ hopIndex, judgedHopIndex }))).toEqual([
+			{ hopIndex: 0, judgedHopIndex: 2 },
+			{ hopIndex: 1, judgedHopIndex: 2 },
+			{ hopIndex: 2, judgedHopIndex: 2 },
+			{ hopIndex: 3, judgedHopIndex: 2 },
+		]);
 		// Step 1's real page text and documentHtml anti-DevTools evasion signal reach the analysis narrative.
 		const analysisPrompt = prompts.find((entry) => entry.kind === "analysis")?.prompt ?? "";
 		expect(analysisPrompt).toContain("Download for macOS");

@@ -160,7 +160,7 @@ describe("a flow whose destination answers empty and sends the visit back", () =
 
 	test("is not walked again once the time budget is used up, and says so", async () => {
 		const { captures, submission, website } = await analyze(382166397712601144n, { first: cloaked, retries: { phishing: landing } }, { cloakedFlowBudgetMs: 0 });
-		expect(captures).toHaveLength(1);
+		expect(captures.map(({ egress, device }) => ({ egress, device }))).toEqual([{ egress: undefined, device: undefined }]);
 		expect(submission?.status).toBe("invalid");
 		expect(website?.cloakedDestination?.answered).toEqual(["residential exit"]);
 		expect(website?.cloakedDestination?.notTried.map(({ network }) => network)).toEqual(["Tor exit", "server IP"]);
@@ -180,7 +180,8 @@ describe("flows that are not cloaked by their destination", () => {
 	for (const [name, flow] of [["a same-site 204", sameSite204], ["a same-site redirect", sameSiteRedirect], ["an ordinary redirect through another site", otherSite302], ["an in-page 204 beacon request", beacon], ["a page with no further navigation", (() => ({ steps: [] })) as Flow]] as const) {
 		test(`${name} is not retried`, async () => {
 			const { captures, submission, website } = await analyze(BigInt(382166397712601200n) + BigInt(name.length), { first: flow, retries: { reporting: landing, residential: landing } });
-			expect(captures).toHaveLength(1);
+			// No network retry: the benign desktop walk is only walked once more as an iPhone.
+			expect(captures.map(({ egress, device }) => ({ egress, device }))).toEqual([{ egress: undefined, device: undefined }, { egress: undefined, device: "iphone" }]);
 			expect(submission?.status).toBe("invalid");
 			expect(website?.cloakedDestination).toBeUndefined();
 			expect(submission?.info).not.toContain("answered every network");

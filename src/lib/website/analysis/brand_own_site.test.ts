@@ -133,12 +133,12 @@ describe("a page the classifier took for phishing on the imitated brand's own do
 		const reason = "dialogpay.net is DialogPay's own domain: https://dialogpay.com/ links to it (https://dialogpay.net/register)";
 		expect(submission?.status).toBe("invalid");
 		expect(submission?.info).toBe(`The classifier took ${OWN_SIGN_IN} for phishing that imitates DialogPay, but ${reason}. A page of the brand's own sends what visitors enter where the brand chose: no host it sent data to is a data drop. No report was created.`);
-		expect(data?.routes![0]!.siteAssessments).toEqual([{
-			hopIndex: 0,
-			judgedHopIndex: 0,
-			finding: "benign",
-			brandOwnSite: { signal: "backlink", evidence: "https://dialogpay.com/ links to it (https://dialogpay.net/register)", brand: "DialogPay", officialUrl: OFFICIAL },
-		}]);
+		// The benign desktop walk is walked once more as an iPhone: the phone's page is judged too and is the case's.
+		const brandOwnSite = { signal: "backlink", evidence: "https://dialogpay.com/ links to it (https://dialogpay.net/register)", brand: "DialogPay", officialUrl: OFFICIAL };
+		expect(data?.routes![0]!.siteAssessments).toEqual([
+			{ hopIndex: 0, judgedHopIndex: 1, finding: "benign", brandOwnSite },
+			{ hopIndex: 1, judgedHopIndex: 1, finding: "benign", brandOwnSite },
+		]);
 		// The API host is on an address of its own that neither site links to: nothing ties it to DialogPay by itself.
 		expect(data?.routes![0]!.visit?.dataSent).toEqual([{ url: "https://dialog-pay.com/api/v1/auth/login", method: "POST", fields: ["email", "password"], sameSite: false }]);
 		// The written analysis explains the decided finding.

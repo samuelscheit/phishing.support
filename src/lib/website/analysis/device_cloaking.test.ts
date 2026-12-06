@@ -1,0 +1,285 @@
+import { describe, expect, test } from "bun:test";
+import sharp from "sharp";
+
+import type { AnalysisClient } from "../../analysis/run";
+import { AbuseRepository } from "../../abuse/repository";
+import { IPHONE_USER_AGENT } from "../../browser/page";
+import { SubmissionsEntity } from "../../db/entities/submissions";
+import { useTemporaryDatabase } from "../../db/test_helpers";
+import { websiteSubmissionDedupeKey } from "../../submissions/website";
+import { analyzeWebsite } from "./ai";
+import { buildWebsiteReportEvidence } from "./classification";
+import { scriptedSiteVisit, type ScriptedPage, type ScriptedVisit } from "../../site_visit/test_helpers";
+import type { SiteVisitOptions } from "../archive/types";
+import type { WebsiteNavigationHop } from "../types";
+
+useTemporaryDatabase();
+
+/**
+ * Issue #7: a kit that cloaks by device shows a desktop browser a harmless
+ * page, or sends it off to a legitimate site, and serves its phishing page
+ * only to phones.
+ */
+const PAGE = "https://secure-parcel-update.top/track";
+const ELSEWHERE = "https://www.dhl.com/";
+const KIT_TEXT = "DHL Express\nYour parcel is on hold\nSign in to release it\nEmail\nPassword\nContinue";
+const KIT_HTML = `<html><head><title>DHL Express</title></head><body><h1>Your parcel is on hold</h1><p>Sign in to release it</p><form><input type="email" id="email" placeholder="Email"><input type="password" id="password" placeholder="Password"><button>Continue</button></form></body></html>`;
+const DECOY_TEXT = "Welcome to our blog\nRecipes for every season";
+const DECOY_HTML = "<html><head><title>Seasonal recipes</title></head><body><h1>Welcome to our blog</h1><p>Recipes for every season</p></body></html>";
+const LEGIT_TEXT = "DHL - Global Logistics\nTrack a shipment";
+const LEGIT_HTML = "<html><head><title>DHL - Global Logistics</title></head><body><h1>DHL - Global Logistics</h1><p>Track a shipment</p></body></html>";
+
+const PNG = await sharp({ create: { width: 32, height: 24, channels: 3, background: "#ffffff" } }).png().toBuffer();
+
+const MAC_SAFARI = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15";
+const ANDROID_CHROME = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36";
+const IPAD_SAFARI = "Mozilla/5.0 (iPad; CPU OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1";
+
+type Shown = "kit" | "decoy" | "offsite";
+
+/** A page as the capture records it, after the hops that led to it. */
+function page(shown: Shown, options: SiteVisitOptions, walk: ScriptedVisit = {}): ScriptedPage {
+	const host = new URL(options.url).hostname;
+	const offsite = shown === "offsite";
+	const url = offsite ? ELSEWHERE : options.url;
+	const text = shown === "kit" ? KIT_TEXT : offsite ? LEGIT_TEXT : DECOY_TEXT;
+	const html = shown === "kit" ? KIT_HTML : offsite ? LEGIT_HTML : DECOY_HTML;
+	const navigationHops: WebsiteNavigationHop[] = offsite
+		? [
+			{ index: 0, url: options.url, hostname: host, status: 302, redirectTo: ELSEWHERE, contentCaptured: false },
+			{ index: 1, url: ELSEWHERE, hostname: "www.dhl.com", status: 200, contentType: "text/html", contentCaptured: true },
+		]
+		: [{ index: 0, url: options.url, hostname: host, status: 200, contentType: "text/html", contentCaptured: true }];
+	return {
+		requestedUrl: options.url,
+		url,
+		hostname: new URL(url).hostname,
+		navigationHops,
+		archivedAt: new Date("2026-11-20T09:00:00Z"),
+		route: "Tor exit",
+		screenshotPng: PNG,
+		mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${url}\r\n\r\n${html}`, "utf8"),
+		html: Buffer.from(html, "utf8"),
+		text: Buffer.from(text, "utf8"),
+		userAgent: options.device === "iphone" ? IPHONE_USER_AGENT : options.visitor?.override.userAgent ?? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/141.0.0.0 Safari/537.36",
+		...(options.device === "iphone" ? { device: "iphone" as const } : {}),
+		walk,
+	};
+}
+
+type Answer = Record<string, unknown>;
+const NOTHING: Answer = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false };
+const BENIGN: Answer = { ...NOTHING, finding: "benign" };
+const PHISHING: Answer = { ...NOTHING, finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to release it", collectionFieldRefs: ["f1", "f2"] };
+
+/** Answers each page by what it shows: the kit, the decoy on the kit's own host, or the legitimate site. */
+function model(answers: Record<Shown, Answer>, prompts: string[]): AnalysisClient {
+	let call = 0;
+	return {
+		responses: {
+			create: async (options: { input: unknown; text?: unknown }) => {
+				const prompt = JSON.stringify(options.input);
+				prompts.push(prompt);
+				const answer = prompt.includes("Sign in to release it") ? answers.kit : prompt.includes("Global Logistics") ? answers.offsite : answers.decoy;
+				const text = options.text ? JSON.stringify(answer) : "The page asks for the visitor's email and password to release a parcel.";
+				call++;
+				return (async function* () {
+					yield { type: "response.completed", response: { id: `response-${call}`, status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage: { total_tokens: 10 } } };
+				})();
+			},
+		},
+	} as unknown as AnalysisClient;
+}
+
+type Scenario = {
+	/** What a desktop and an iPhone are shown. */
+	desktop: Shown;
+	iphone: Shown;
+	answers?: Partial<Record<Shown, Answer>>;
+	reporterUserAgent?: string;
+	/** The desktop walk's script: its agent's report or failure. */
+	desktopWalk?: ScriptedVisit;
+	/** The iPhone's browser fails to open the page. */
+	iphoneFails?: boolean;
+};
+
+let nextId = 389_000_000_000_000_000n;
+
+async function analyze(scenario: Scenario) {
+	const id = nextId++;
+	const calls: SiteVisitOptions[] = [];
+	const prompts: string[] = [];
+	await SubmissionsEntity.create({ id, kind: "website", data: { kind: "website", website: { url: PAGE } }, dedupeKey: websiteSubmissionDedupeKey(`${PAGE}#${id}`), status: "running", source: PAGE });
+	await analyzeWebsite({ submissionId: id, url: PAGE, ...(scenario.reporterUserAgent ? { reporterHeaders: { "user-agent": scenario.reporterUserAgent } } : {}) }, {
+		getInfo: async () => ({ ip_rdaps: [] }),
+		analysisClient: model({ kit: PHISHING, decoy: NOTHING, offsite: BENIGN, ...scenario.answers }, prompts),
+		domainRegistration: async () => undefined,
+		brandAffiliation: async () => undefined,
+		timestampEvidence: async () => undefined,
+		browserBackoffMs: [1],
+		bareVisit: { fetch: (async () => new Response("ok")) as unknown as typeof fetch, assertPublicHost: async () => {} },
+		visitSite: scriptedSiteVisit((options) => {
+			if (options.device === "iphone") {
+				if (scenario.iphoneFails) throw new Error("The iPhone's browser lease was refused.");
+				return page(scenario.iphone, options);
+			}
+			return page(scenario.desktop, options, scenario.desktopWalk);
+		}, { calls }),
+	});
+	const submission = await SubmissionsEntity.get(id);
+	const website = submission?.data.kind === "website" ? submission.data.website : undefined;
+	const hops = website?.routes?.[0]?.hops?.map(({ index, url, status, redirectTo, revisit, contentCaptured }) => ({ index, url, status, redirectTo, revisit, contentCaptured }));
+	return { calls, prompts, submission, website, hops };
+}
+
+const devices = (calls: SiteVisitOptions[]) => calls.map(({ device }) => device);
+
+describe("a site that serves its phishing page only to phones (device cloaking, issue #7)", () => {
+	test("a desktop shown a harmless page on the kit's host is followed by one iPhone walk, whose phishing page decides the case and its report", async () => {
+		const { calls, prompts, submission, website, hops } = await analyze({ desktop: "decoy", iphone: "kit" });
+
+		expect(devices(calls)).toEqual([undefined, "iphone"]);
+		expect(calls.map(({ url }) => url)).toEqual([PAGE, PAGE]);
+		expect(submission?.status).toBe("reported");
+		expect(website?.device).toBe("iphone");
+		expect(hops).toEqual([
+			{ index: 0, url: PAGE, status: 200, redirectTo: PAGE, revisit: { reason: "device_cloaked", device: "iphone", shown: PAGE }, contentCaptured: false },
+			{ index: 1, url: PAGE, status: 200, redirectTo: undefined, revisit: undefined, contentCaptured: true },
+		]);
+		expect(website?.routes?.[0]?.analyzedHopIndex).toBe(1);
+
+		// The classifier is told how the iPhone reached the page.
+		const iphonePrompt = prompts.find((prompt) => prompt.includes("Sign in to release it"))!;
+		expect(iphonePrompt).toContain(`it was opened again as Safari on an iPhone (iOS 18.6.2)`);
+		expect(iphonePrompt).toContain("a desktop browser opening it was shown nothing reportable");
+
+		// The report rests on the phone's capture and says why a desktop reviewer sees nothing.
+		const report = await AbuseRepository.getReportForSubmission(submission!.id);
+		expect(report?.allegationCategory).toBe("phishing");
+		expect(report?.description).toContain(`The site serves this page only to phones (device cloaking): a desktop browser opening ${PAGE} was shown ${PAGE}, nothing reportable, so it was captured as Safari on an iPhone (iOS 18.6.2); open it with that device's User-Agent to see what we saw.`);
+		expect(report?.description).not.toContain("turns desktop visitors away");
+		expect(report?.description).not.toContain("browser of the person who reported it");
+		const evidence = (await AbuseRepository.getReportInput(report!.id))!.evidenceArtifacts.map(({ name }) => name);
+		expect(evidence[0]).toBe("website-step2.png");
+	});
+
+	test("a desktop sent off to the legitimate brand's site and a phone shown the kit: both chains are kept, the phone's page is reported", async () => {
+		const { calls, submission, website, hops } = await analyze({ desktop: "offsite", iphone: "kit" });
+
+		// The phone opens the reported link, not the legitimate site the desktop landed on.
+		expect(calls.map(({ url, device }) => ({ url, device }))).toEqual([{ url: PAGE, device: undefined }, { url: PAGE, device: "iphone" }]);
+		expect(submission?.status).toBe("reported");
+		expect(website?.device).toBe("iphone");
+		// The desktop's redirect off to dhl.com, where the walk started again as a phone, then the phone's page on the kit's host.
+		expect(hops).toEqual([
+			{ index: 0, url: PAGE, status: 302, redirectTo: ELSEWHERE, revisit: undefined, contentCaptured: false },
+			{ index: 1, url: ELSEWHERE, status: 200, redirectTo: PAGE, revisit: { reason: "device_cloaked", device: "iphone", shown: ELSEWHERE }, contentCaptured: false },
+			{ index: 2, url: PAGE, status: 200, redirectTo: undefined, revisit: undefined, contentCaptured: true },
+		]);
+		const assessments = website?.routes?.[0]?.siteAssessments;
+		expect(assessments?.map(({ finding }) => finding)).toEqual(["phishing", "benign", "phishing"]);
+
+		const report = await AbuseRepository.getReportForSubmission(submission!.id);
+		expect(report?.description).toContain(`a desktop browser opening ${PAGE} was shown ${ELSEWHERE}, nothing reportable`);
+		// The legitimate site is not reported.
+		expect(report?.description).not.toContain("dhl.com/ is reported");
+	});
+
+	test("a phone shown the same harmless page leaves the case unreported, after exactly one iPhone walk", async () => {
+		const { calls, submission, website, hops } = await analyze({ desktop: "decoy", iphone: "decoy" });
+
+		expect(devices(calls)).toEqual([undefined, "iphone"]);
+		expect(submission?.status).toBe("invalid");
+		expect(website?.device).toBe("iphone");
+		expect(hops?.[0]?.revisit).toEqual({ reason: "device_cloaked", device: "iphone", shown: PAGE });
+		expect(await AbuseRepository.getReportForSubmission(submission!.id)).toBeUndefined();
+	});
+
+	test("a desktop and a phone both sent off to the legitimate site: one iPhone walk, nothing reported", async () => {
+		const { calls, submission } = await analyze({ desktop: "offsite", iphone: "offsite" });
+		expect(devices(calls)).toEqual([undefined, "iphone"]);
+		expect(submission?.status).toBe("invalid");
+	});
+
+	test("a desktop already shown the phishing page is reported as captured, without a phone walk", async () => {
+		const { calls, submission, website, hops } = await analyze({ desktop: "kit", iphone: "decoy" });
+		expect(devices(calls)).toEqual([undefined]);
+		expect(submission?.status).toBe("reported");
+		expect(website?.device).toBeUndefined();
+		expect(hops?.some(({ revisit }) => revisit)).toBe(false);
+	});
+
+	test("the reporter's desktop browser is walked first and the phone after it; the phone presents the iPhone, not the reporter's browser", async () => {
+		const { calls, submission } = await analyze({ desktop: "decoy", iphone: "kit", reporterUserAgent: MAC_SAFARI });
+		expect(calls.map(({ device, visitor }) => ({ device, screen: visitor?.screen }))).toEqual([
+			{ device: undefined, screen: "desktop" },
+			{ device: "iphone", screen: "desktop" },
+		]);
+		expect(submission?.status).toBe("reported");
+		const report = await AbuseRepository.getReportForSubmission(submission!.id);
+		// The capture is the phone's: the reporter's User-Agent is not what a reviewer must present.
+		expect(report?.description).not.toContain(MAC_SAFARI);
+	});
+
+	for (const [reporter, userAgent] of [["an iPhone", IPHONE_USER_AGENT], ["an Android phone", ANDROID_CHROME], ["an iPad", IPAD_SAFARI]] as const) {
+		test(`a reporter on ${reporter} was a phone or tablet already: nothing reportable is not walked again`, async () => {
+			const { calls, submission, website } = await analyze({ desktop: "decoy", iphone: "kit", reporterUserAgent: userAgent });
+			expect(devices(calls)).toEqual([undefined]);
+			expect(calls[0]!.visitor?.override.userAgent).toBe(userAgent);
+			expect(submission?.status).toBe("invalid");
+			expect(website?.routes?.[0]?.hops?.some(({ revisit }) => revisit)).toBe(false);
+		});
+	}
+
+	test("a page that tells desktops to use a phone keeps its own hand-off: one iPhone walk, worded as a hand-off", async () => {
+		const { calls, submission, hops } = await analyze({ desktop: "decoy", iphone: "kit", answers: { decoy: { ...NOTHING, mobileHandoff: true } } });
+		expect(devices(calls)).toEqual([undefined, "iphone"]);
+		expect(hops?.[0]?.revisit).toEqual({ reason: "phone", device: "iphone" });
+		const report = await AbuseRepository.getReportForSubmission(submission!.id);
+		expect(report?.description).toContain("The page turns desktop visitors away to a phone; it was captured as Safari on an iPhone (iOS 18.6.2).");
+		expect(report?.description).not.toContain("device cloaking");
+	});
+
+	test("a hand-off whose phone is shown nothing reportable is not walked a third time", async () => {
+		const { calls, submission } = await analyze({ desktop: "decoy", iphone: "decoy", answers: { decoy: { ...NOTHING, mobileHandoff: true } } });
+		expect(devices(calls)).toEqual([undefined, "iphone"]);
+		expect(submission?.status).toBe("invalid");
+	});
+
+	test("a desktop walk that did not finish the site's flow is inconclusive, not a reason to walk as a phone", async () => {
+		const { calls, submission } = await analyze({ desktop: "decoy", iphone: "kit", desktopWalk: { agent: { outcome: "failed", failure: "The browser stopped responding." } } });
+		expect(devices(calls)).toEqual([undefined]);
+		expect(submission?.status).not.toBe("reported");
+		expect(submission?.info).toContain("Inconclusive");
+	});
+
+	test("an iPhone walk that fails to open leaves the desktop's result", async () => {
+		const { calls, submission, website, hops } = await analyze({ desktop: "decoy", iphone: "kit", iphoneFails: true });
+		expect(devices(calls)).toEqual([undefined, "iphone"]);
+		expect(submission?.status).toBe("invalid");
+		expect(website?.device).toBeUndefined();
+		expect(hops).toEqual([{ index: 0, url: PAGE, status: 200, redirectTo: undefined, revisit: undefined, contentCaptured: true }]);
+	});
+});
+
+describe("the report of a page captured as a phone", () => {
+	const classification = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to release it" } as const;
+	const captured: WebsiteNavigationHop = { index: 1, url: PAGE, hostname: "secure-parcel-update.top", status: 200, contentCaptured: true };
+
+	test("a phone the case presented from the start (a sampled browser) is named, not explained as a hand-off or cloaking", () => {
+		const text = buildWebsiteReportEvidence(classification, { navigationHops: [{ ...captured, index: 0 }], device: "iphone" });
+		expect(text).toContain("It was captured as Safari on an iPhone (iOS 18.6.2).");
+		expect(text).not.toContain("turns desktop visitors away");
+		expect(text).not.toContain("device cloaking");
+	});
+
+	test("the revisit's step names the page opened again, not the off-site page the desktop ended on", () => {
+		const hops: WebsiteNavigationHop[] = [
+			{ index: 0, url: ELSEWHERE, hostname: "www.dhl.com", status: 200, redirectTo: PAGE, revisit: { reason: "device_cloaked", device: "iphone", shown: ELSEWHERE }, contentCaptured: false },
+			captured,
+		];
+		const text = buildWebsiteReportEvidence(classification, { navigationHops: hops, device: "iphone" });
+		expect(text).toContain(`opening ${PAGE} again as Safari on an iPhone (iOS 18.6.2), since a desktop browser opening it was shown nothing reportable (its visit ended on ${ELSEWHERE})`);
+		expect(text).not.toContain(`opening ${ELSEWHERE} again`);
+	});
+});

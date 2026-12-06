@@ -389,13 +389,13 @@ export function buildWebsiteReportEvidence(
 		// The steps themselves, where the visit had to sign in or click through: they say more than the pages it passed.
 		hasAccessSteps(capture.accessSteps) ? accessStepsText(capture.accessSteps, { maxLength: MAX_ACCESS_STEPS_LENGTH, ...(capture.caseUrl ? { caseUrl: capture.caseUrl } : {}) }) : undefined,
 		capture.providerWarning ? `${capture.providerWarning.provider} already shows its "${capture.providerWarning.warning}" warning before the site.` : undefined,
-		capture.device && capture.device !== "desktop" ? `The page turns desktop visitors away to a phone; it was captured as ${WEBSITE_DEVICE_LABEL[capture.device]}.` : undefined,
+		capture.device && capture.device !== "desktop" ? phoneCaptureStatement(capture.device, hops) : undefined,
 		capture.reporterUserAgent && (!capture.device || capture.device === "desktop")
 			? `It was captured with the browser of the person who reported it, User-Agent "${capture.reporterUserAgent}"; such pages show their content only to the platforms they target, so open it with that User-Agent to see what we saw.`
 			: undefined,
 		steps.length && !hasAccessSteps(capture.accessSteps)
 			? `Visitors reach the page through the site's own earlier pages: ${steps.map((hop) => (hop.revisit
-				? `opening ${hop.url} again ${revisitWording(hop.revisit).opened}, since ${revisitWording(hop.revisit).cause}`
+				? `opening ${hop.redirectTo ?? hop.url} again ${revisitWording(hop.revisit).opened}, since ${revisitWording(hop.revisit).cause}`
 				: hop.visitorStep?.submitted.length
 					? `${hop.url}, where our visit entered a synthetic ${canaryFieldList(hop.visitorStep.submitted)} and submitted`
 					: hop.url)).join(", then ")}.`
@@ -642,6 +642,20 @@ function impersonatedBrand(result: { impersonatedBrand?: unknown; brandOfficialU
 	// The "official" site is the reported site itself, or the kit's own parent domain.
 	if (capturedPageUrl && isSameOwnedSite(official.hostname, new URL(capturedPageUrl).hostname)) return {};
 	return { impersonatedBrand: { name, officialUrl: `${official.origin}/` } };
+}
+
+/**
+ * Why a page captured as a phone was: it turned desktops away to one, or
+ * showed a desktop nothing reportable (device cloaking), which the chain's
+ * phone revisit says; else the phone was the browser the case presented.
+ */
+function phoneCaptureStatement(device: Exclude<WebsiteDevice, "desktop">, hops: readonly WebsiteNavigationHop[]): string {
+	const label = WEBSITE_DEVICE_LABEL[device];
+	const reopened = hops.findLast((hop) => hop.revisit?.reason === "phone" || hop.revisit?.reason === "device_cloaked");
+	if (reopened?.revisit?.reason === "device_cloaked") {
+		return `The site serves this page only to phones (device cloaking): a desktop browser opening ${reopened.redirectTo ?? reopened.url} was shown ${reopened.revisit.shown}, nothing reportable, so it was captured as ${label}; open it with that device's User-Agent to see what we saw.`;
+	}
+	return reopened ? `The page turns desktop visitors away to a phone; it was captured as ${label}.` : `It was captured as ${label}.`;
 }
 
 /** Whether the classifier found that the page turns desktops away to a phone. */

@@ -169,9 +169,11 @@ describe("country-pinned Tor fallback after residential decoy", () => {
 			},
 		});
 
-		expect(calls.map(({ egress, egressCountry }) => ({ egress, egressCountry }))).toEqual([
-			{ egress: undefined, egressCountry: "PL" },
-			{ egress: "phishing", egressCountry: "PL" },
+		// The decoy walk is benign on a desktop, so it is walked once more as an iPhone before the Tor retry.
+		expect(calls.map(({ egress, egressCountry, device }) => ({ egress, egressCountry, device }))).toEqual([
+			{ egress: undefined, egressCountry: "PL", device: undefined },
+			{ egress: undefined, egressCountry: "PL", device: "iphone" },
+			{ egress: "phishing", egressCountry: "PL", device: undefined },
 		]);
 		expect(submission?.status).toBe("reported");
 		expect(website?.cloaking).toBeUndefined();
@@ -211,9 +213,11 @@ describe("country-pinned Tor fallback after residential decoy", () => {
 			},
 		});
 
-		expect(calls.map(({ egress, egressCountry }) => ({ egress, egressCountry }))).toEqual([
-			{ egress: undefined, egressCountry: "PL" },
-			{ egress: "phishing", egressCountry: "PL" },
+		// The decoy walk is benign on a desktop, so it is walked once more as an iPhone before the Tor retry.
+		expect(calls.map(({ egress, egressCountry, device }) => ({ egress, egressCountry, device }))).toEqual([
+			{ egress: undefined, egressCountry: "PL", device: undefined },
+			{ egress: undefined, egressCountry: "PL", device: "iphone" },
+			{ egress: "phishing", egressCountry: "PL", device: undefined },
 		]);
 		expect(submission?.status).toBe("reported");
 		expect(website?.analyzedRoute).toBe(1);
@@ -238,8 +242,10 @@ describe("country-pinned Tor fallback after residential decoy", () => {
 			}),
 		});
 
-		expect(calls).toHaveLength(1);
-		expect(calls[0]?.egressCountry).toBeUndefined();
+		expect(calls.map(({ egress, egressCountry, device }) => ({ egress, egressCountry, device }))).toEqual([
+			{ egress: undefined, egressCountry: undefined, device: undefined },
+			{ egress: undefined, egressCountry: undefined, device: "iphone" },
+		]);
 		expect(submission?.status).toBe("failed");
 		expect(website?.cloaking?.outcome).toBe("unresolved");
 	});
@@ -267,7 +273,11 @@ describe("country-pinned Tor fallback after residential decoy", () => {
 			},
 		});
 
-		expect(calls).toHaveLength(2);
+		expect(calls.map(({ egress, device }) => ({ egress, device }))).toEqual([
+			{ egress: undefined, device: undefined },
+			{ egress: undefined, device: "iphone" },
+			{ egress: "phishing", device: undefined },
+		]);
 		expect(submission?.status).toBe("failed");
 		expect(website?.cloaking?.outcome).toBe("unresolved");
 		expect(website?.routes).toHaveLength(1);
@@ -287,7 +297,10 @@ describe("country-pinned Tor fallback after residential decoy", () => {
 			}),
 		});
 
-		expect(calls).toHaveLength(1);
+		expect(calls.map(({ egress, device }) => ({ egress, device }))).toEqual([
+			{ egress: undefined, device: undefined },
+			{ egress: undefined, device: "iphone" },
+		]);
 		expect(submission?.status).toBe("invalid");
 	});
 });

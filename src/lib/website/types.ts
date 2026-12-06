@@ -34,6 +34,13 @@ export type WebsiteNavigationHop = {
 export type WebsiteRevisit =
 	/** The page turned desktop visitors away to a phone (a QR code, a link to copy, "not available on desktop"): opened again as that phone. */
 	| { reason: "phone"; device: WebsiteMobileDevice }
+	/**
+	 * A desktop browser was shown nothing reportable: the site's page, or a
+	 * redirect off to another site (`shown`, where the desktop visit ended).
+	 * Kits that cloak by device serve their page only to phones: the visit was
+	 * walked again from its start as that phone.
+	 */
+	| { reason: "device_cloaked"; device: WebsiteMobileDevice; shown: string }
 	/** A CAPTCHA or browser check still blocked the visit after waiting, as it does for the network the visit came from: opened again from `route`. */
 	| { reason: "challenge"; route: string }
 	/** The site the flow led to answered with nothing and sent the visit back, as a traffic filter does for a visitor it turns away: the whole flow is walked again from `route`. */
@@ -113,6 +120,8 @@ export function revisitWording(revisit: WebsiteRevisit): { cause: string; opened
 	switch (revisit.reason) {
 		case "phone":
 			return { cause: "it turns desktop visitors away to a phone", opened: `as ${WEBSITE_DEVICE_LABEL[revisit.device]}` };
+		case "device_cloaked":
+			return { cause: `a desktop browser opening it was shown nothing reportable (its visit ended on ${revisit.shown}), as sites that serve their page only to phones do`, opened: `as ${WEBSITE_DEVICE_LABEL[revisit.device]}` };
 		case "challenge":
 			return { cause: "a CAPTCHA or browser check blocked our visit from the network it first came from", opened: `from the ${revisit.route}` };
 		case "destination_cloaked":
