@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
 import type { DossierSite } from "../referral/dossier";
-import { campaignBrand, guideVisitor, reachableOnDomain, registrableDomain, sameBrand, type GuidanceBrand, type GuidanceInput } from "./guidance";
+import { registrableDomain } from "../abuse/security/security";
+import { campaignBrand, guideVisitor, reachableOnDomain, sameBrand, type GuidanceBrand, type GuidanceInput } from "./guidance";
 import type { CampaignFacts } from "./summary";
 
 const google: GuidanceBrand = { name: "Google", officialUrl: "https://www.google.com/", domain: "google.com" };

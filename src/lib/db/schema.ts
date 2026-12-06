@@ -294,3 +294,4 @@ export * from "../abuse/schema";
 export * from "../campaign/schema";
 export * from "../liveness/schema";
 export * from "../favicon/schema";
+export * from "../brand_report/schema";

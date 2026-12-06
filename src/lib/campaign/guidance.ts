@@ -1,10 +1,12 @@
-import { getDomain } from "tldts";
 import { z } from "zod";
+
+import { registrableDomain } from "../abuse/security/security";
 
 import { optionalOpenAIClient } from "../openai/client";
 import { optionalResponseText } from "../openai/response";
 import { defaultResponseModel } from "../openai/client";
 import type { Dossier } from "../referral/dossier";
+import { campaignOwnDomains, officialBrandDomain } from "./brand_domain";
 import { sortKinds, visitorKinds, type VisitorKind } from "./kinds";
 import { boundedFacts, type CampaignFacts } from "./summary";
 
@@ -43,11 +45,6 @@ const MAX_REDIRECTS = 5;
 /** Statuses that say a page does not exist; anything else below 500 (a login wall, a bot check) is a page. */
 const GONE = new Set([404, 410]);
 
-/** The registrable domain of a URL or host, never a private suffix such as `github.io`. */
-export function registrableDomain(urlOrHost: string): string | undefined {
-	return getDomain(urlOrHost, { allowPrivateDomains: false }) ?? undefined;
-}
-
 /** Two brands are the same when their name and official URL are. */
 export function sameBrand(a: Pick<GuidanceBrand, "name" | "officialUrl"> | undefined, b: Pick<GuidanceBrand, "name" | "officialUrl"> | undefined): boolean {
 	return Boolean(a && b && a.name === b.name && a.officialUrl === b.officialUrl);
@@ -61,16 +58,12 @@ export function sameBrand(a: Pick<GuidanceBrand, "name" | "officialUrl"> | undef
  * the public page would show it as the real address and link to it.
  */
 export function campaignBrand(dossier: Pick<Dossier, "sites">): GuidanceBrand | undefined {
-	// A host verified to be the brand's own (its real API a kit relays to) is the brand's, not the campaign's.
-	const used = new Set(dossier.sites.flatMap((site) => [site.host, ...(site.dataDestinations ?? []).filter((destination) => !destination.brandOwned).map((destination) => destination.url)])
-		.filter((value): value is string => Boolean(value))
-		.map((value) => registrableDomain(value))
-		.filter((domain): domain is string => Boolean(domain)));
+	const own = campaignOwnDomains(dossier);
 	const counts = new Map<string, { brand: GuidanceBrand; count: number }>();
 	for (const site of dossier.sites) {
 		const impersonates = site.verdict?.impersonates;
-		const domain = impersonates && registrableDomain(impersonates.officialUrl);
-		if (!impersonates || !domain || used.has(domain)) continue;
+		const domain = officialBrandDomain(site, own);
+		if (!impersonates || !domain) continue;
 		const key = `${impersonates.name.trim().toLowerCase()}\n${domain}`;
 		const entry = counts.get(key) ?? { brand: { name: impersonates.name, officialUrl: impersonates.officialUrl, domain }, count: 0 };
 		entry.count += 1;

@@ -261,6 +261,8 @@ export const abuseProviderRoutes = sqliteTable(
 		uniqueIndex("abuse_provider_routes_target_route_key_unique").on(table.targetId, table.routeKey),
 		index("abuse_provider_routes_report_status_idx").on(table.reportId, table.status),
 		index("abuse_provider_routes_target_idx").on(table.targetId),
+		// What one recipient (an authority, a brand) was sent about any campaign.
+		index("abuse_provider_routes_registry_key_idx").on(table.providerRegistryKey),
 	]
 );
 
