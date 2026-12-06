@@ -27,7 +27,7 @@ function what(step: UpcomingEscalationStep): string {
 		case "follow_up": return `${step.to && !step.to.address.includes("@") ? `Again through ${step.to.address}` : `Again to ${to ?? step.provider}`}, with proof the site still serves it`;
 		case "next_contact": return `New report to ${to}, ${step.provider}'s next published contact`;
 		case "upstream": return `Draft report to ${to}, BGP-connected to ${step.provider}, for your approval`;
-		case "oversight": return "Drafts to the national CERT, an EU host's DSA notice, the brand, and the ICANN complaint, for your approval";
+		case "oversight": return "Drafts to the national CERT and an EU host's DSA notice, and the ICANN complaint, for your approval";
 		case "exhausted": return "Nothing automatic is left: decide on a criminal referral";
 	}
 }

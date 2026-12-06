@@ -21,9 +21,9 @@ import type { AbuseProviderRoute, AbuseReport, AbuseTarget } from "../schema";
 import { routeToContact } from "../worker/mail";
 import { UnknownExternalStateError } from "../worker/shared";
 import { contactForStep, ESCALATION_EVENT, ESCALATION_HELD_EVENT, escalates, escalationJobKey, firstSentAt, takenSteps, targetLadder, type LadderRouteState } from "./ladder";
-import { brandDraft, certDraft, dsaNoticeDraft, followUpNotice, hostingOf, icannComplaintText, plannedFacts, type Draft, type EscalationFacts, type RedirectorEscalationContext, type UnactedProvider } from "./notice";
+import { certDraft, dsaNoticeDraft, followUpNotice, hostingOf, icannComplaintText, plannedFacts, type Draft, type EscalationFacts, type RedirectorEscalationContext, type UnactedProvider } from "./notice";
 import { escalationPlan, ESCALATED_ROLES, type EscalationStep } from "./policy";
-import { brandRecipient, DSA_COUNTRIES, ICANN_COMPLAINT, isGenericTld, NATIONAL_CERTS } from "./recipients";
+import { DSA_COUNTRIES, ICANN_COMPLAINT, isGenericTld, NATIONAL_CERTS } from "./recipients";
 
 export type EscalationDependencies = {
 	verify?: ContentVerificationDependencies;
@@ -166,8 +166,6 @@ async function oversight(context: StepContext): Promise<Record<string, unknown>>
 			drafts.push({ kind: "dsa_notice", to: state.route.verifiedEmail!, label: state.view.organisation, draft: dsaNoticeDraft({ host: unacted(state), facts }), reason: `${state.view.organisation} has not acted on our report, and ${network} is registered in ${country} (EU/EEA): a notice under Art. 16 DSA obliges a host serving the EU to decide on it. Check that it serves EU users.` });
 		}
 	}
-	const brand = brandRecipient((await AbuseRepository.getReport(target.reportId))?.legalBrandUrl);
-	if (brand) drafts.push({ kind: "brand", to: brand.email, label: brand.name, draft: brandDraft({ brand, facts, unacted: providers }), reason: `The site impersonates ${brand.name}, which takes reports of fake sites at ${brand.email} (${brand.source}).` });
 
 	const drafted = [];
 	for (const { kind, to, label, draft, reason } of drafts) {

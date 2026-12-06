@@ -15,7 +15,7 @@ import { DAY_MS } from "../../util/date_time";
  *    cannot distinguish transit providers from peers).
  * 4. `oversight` (7 days, once per site): drafts to the bodies above the
  *    providers (the national CERT of the hosting country, a DSA notice to an
- *    EU host, the impersonated brand) that the operator approves, and the
+ *    EU host) that the operator approves, and the
  *    ICANN complaint against a gTLD registrar, which only a person can file.
  * 5. `exhausted` (14 days, once per site): nothing automatic is left; the
  *    operator decides (a criminal referral of the campaign).

@@ -86,11 +86,12 @@ export function slugify(value: string): string {
  * The organisation behind a provider route. Mail routes are grouped by their
  * mailbox's registrable domain, because their display names are mostly
  * generic RDAP role names ("Abuse-C Role", "Abuse team"); provider
- * integrations by their registry key. Authorities are each their own.
+ * integrations by their registry key. Authorities and brand owners are each
+ * their own, named as the directory names them.
  */
 export function organisationOf(route: { providerRegistryKey: string; providerDisplayName: string; verifiedEmail: string | null }): Organisation {
 	const key = route.providerRegistryKey;
-	if (key.startsWith("authority:")) return { slug: slugify(key), name: route.providerDisplayName };
+	if (key.startsWith("authority:") || key.startsWith("brand:")) return { slug: slugify(key), name: route.providerDisplayName };
 	const known = byProviderKey.get(key);
 	if (known) return knownOrganisation(known);
 	const email = route.verifiedEmail?.trim().toLowerCase() || undefined;

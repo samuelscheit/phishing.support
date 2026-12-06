@@ -69,7 +69,7 @@ describe("the planned escalation steps on the case page", () => {
 		expect(draft).toContain(`On 20 Nov 2026 10:00 UTC we reported the phishing page at ${URL_}`);
 		expect(draft).toContain("[Our check of the site right before sending:");
 		expect(draft).toContain("Hosting: 203.0.113.10 (AS64500 EXAMPLE-HOSTING)");
-		expect(draft).toContain("Impersonated brand: PayPal");
+		expect(draft).toContain("Impersonated brand: paypal.com");
 		expect(draft).toMatch(/Case with screenshots, captures and timestamps: \S+\/submissions\/\d+/);
 		// The registrar's form takes no follow-up and has no further contact: its steps would reach no one.
 		expect(report.routes.find((route) => route.id === registrar)!.escalation).toEqual([]);

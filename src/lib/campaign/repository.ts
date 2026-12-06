@@ -335,6 +335,18 @@ export const CampaignRepository = {
 		});
 	},
 
+	/** Every current campaign (not merged away) that has members, newest first. */
+	async listCurrentCampaignIds(): Promise<bigint[]> {
+		const db = await getDb();
+		return db.selectDistinct({ id: campaigns.id })
+			.from(campaigns)
+			.innerJoin(campaignMembers, eq(campaignMembers.campaignId, campaigns.id))
+			.where(isNull(campaigns.mergedInto))
+			.orderBy(desc(campaigns.id))
+			.all()
+			.map((row) => row.id);
+	},
+
 	/** Current campaigns, most recently grown first. */
 	async listCampaigns(limit = 200): Promise<CampaignSummary[]> {
 		const db = await getDb();

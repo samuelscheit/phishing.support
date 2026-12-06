@@ -10,6 +10,7 @@ export const ROLE_TITLE: Record<ProviderRole, string> = {
 	email: "Email services",
 	platform: "Platforms",
 	authority: "Authorities",
+	brand: "Brand owners",
 	other: "Other contacts",
 };
 
@@ -21,6 +22,7 @@ export const ROLE_LABEL: Record<ProviderRole, string> = {
 	email: "email service",
 	platform: "platform",
 	authority: "authority",
+	brand: "brand owner",
 	other: "other",
 };
 
@@ -33,6 +35,7 @@ export const ROLE_MEASURE: Record<ProviderRole, string> = {
 	email: "The mail services phishing messages were sent through. Counted: the reported site went down by any means.",
 	platform: "Services whose accounts the scams use. Counted: the reported site went down by any means.",
 	authority: "Police and prosecutors receiving criminal complaints. Counted: the reported site went down by any means.",
+	brand: "The owners of the brands a campaign imitates, told about the campaign as a whole; they run their own takedown and fraud processes. Counted: the reported site went down by any means.",
 	other: "Contacts whose part is unknown. Counted: the reported site went down by any means.",
 };
 

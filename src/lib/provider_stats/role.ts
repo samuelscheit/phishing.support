@@ -12,10 +12,13 @@ import type { Organisation } from "./organisation";
  * - `email`: the mail service a phishing message was sent through.
  * - `platform`: a service whose account the scam uses (a chat bot, a webhook).
  * - `authority`: police and prosecutors receiving a criminal complaint, and
- *   the oversight an escalation reaches (CERTs, brands, DSA notices).
+ *   the oversight an escalation reaches (CERTs, DSA notices).
+ * - `brand`: the owner of the brand a campaign imitates, told about the
+ *   campaign as a whole (brand_report); it removes nothing itself but runs
+ *   its own takedown and fraud processes.
  * - `other`: a contact whose part is unknown.
  */
-export const providerRoles = ["registrar", "host", "cdn", "blocklist", "email", "platform", "authority", "other"] as const;
+export const providerRoles = ["registrar", "host", "cdn", "blocklist", "email", "platform", "authority", "brand", "other"] as const;
 export type ProviderRole = (typeof providerRoles)[number];
 
 /** Where the resolver found the contact, by `resolverProvenance.source`. */
@@ -37,9 +40,10 @@ const ROLE_BY_SOURCE: Readonly<Record<string, ProviderRole>> = {
 	funnel_holder_whois: "platform",
 	funnel_platform_vendor: "platform",
 	authority_registry: "authority",
-	// A CERT, a brand or a host notified under the DSA by an escalation the operator approved: oversight, not a provider's own report.
+	// A CERT or a host notified under the DSA by an escalation the operator approved: oversight, not a provider's own report.
 	escalation_oversight: "authority",
 	campaign_takedown_reports: "authority",
+	brand_directory: "brand",
 };
 
 /**
@@ -56,6 +60,7 @@ export function roleOf(
 ): ProviderRole {
 	if (organisation.role === "blocklist") return "blocklist";
 	if (route.providerRegistryKey.startsWith("authority:")) return "authority";
+	if (route.providerRegistryKey.startsWith("brand:")) return "brand";
 	const source = typeof route.resolverProvenance.source === "string" ? route.resolverProvenance.source : undefined;
 	const bySource = source ? ROLE_BY_SOURCE[source] : undefined;
 	if (source === "domain_infrastructure_ip" && organisation.role === "cdn") return "cdn";

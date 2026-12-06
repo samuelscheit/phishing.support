@@ -1,13 +1,14 @@
 import { abuseCaseTag } from "../abuse/mail/correlation";
-import { draftMailRoute, OperatorActionError } from "../abuse/approval/drafted_mail";
+import { OperatorActionError } from "../abuse/approval/drafted_mail";
 import { AbuseRepository } from "../abuse/repository";
 import type { AbuseProviderRoute } from "../abuse/schema";
+import { draftCampaignMail, ensureCampaignReport, nextRouteKey } from "../campaign/mail";
 import { CampaignRepository } from "../campaign/repository";
 import { authorityById, type Authority } from "./authorities";
 import { dossierAttachments } from "./archive";
 import { configuredComplainant, type Complainant } from "./complainant";
 import { buildReferralDossier, type Dossier, type DossierDependencies } from "./dossier";
-import { complaintDraft, preservationNoticeDraft, supplementDraft, type ReferralDraft } from "./drafts";
+import { complaintDraft, preservationNoticeDraft, supplementDraft } from "./drafts";
 import {
 	authorityIdOf,
 	authorityRegistryKey,
@@ -20,7 +21,6 @@ import {
 	SENT_STATUSES,
 	type ReferralMailKind,
 } from "./routes";
-import { hashStableJson } from "../util/hash";
 
 export class ReferralError extends OperatorActionError {
 	constructor(message: string) {
@@ -33,44 +33,6 @@ export type ReferralDependencies = {
 	dossier?: DossierDependencies;
 	complainant?: () => Complainant;
 };
-
-/** The campaign's referral report and its one target, created on first use. */
-async function ensureReferralReport(campaignId: bigint): Promise<{ reportId: bigint; targetId: bigint }> {
-	const reportId = (await AbuseRepository.getCampaignReport(campaignId))?.id ?? await createReferralReport(campaignId);
-	const [target] = await AbuseRepository.listTargets(reportId);
-	if (!target) throw new ReferralError("The referral report has no target.");
-	return { reportId, targetId: target.id };
-}
-
-async function createReferralReport(campaignId: bigint): Promise<bigint> {
-	try {
-		return (await AbuseRepository.createReport({
-		campaignId,
-		reporter: {},
-		request: {
-			originalRequest: { kind: "criminal_referral", campaignId: campaignId.toString() },
-			targets: [{
-				ordinal: 0,
-				originalInput: `campaign:${campaignId.toString()}`,
-				originalInputs: [`campaign:${campaignId.toString()}`],
-				normalizedTarget: `campaign:${campaignId.toString()}`,
-				targetType: "campaign",
-				observedUrls: [],
-			}],
-			allegationCategory: "phishing",
-			description: `Criminal referral of phishing campaign ${campaignId.toString()}.`,
-			observedUrls: [],
-			evidence: [],
-			requestPayloadHash: hashStableJson({ kind: "criminal_referral", campaignId: campaignId.toString() }),
-		},
-	})).reportId;
-	} catch (error) {
-		// A concurrent first referral created it; the unique campaign index kept it to one.
-		const created = await AbuseRepository.getCampaignReport(campaignId);
-		if (created) return created.id;
-		throw error;
-	}
-}
 
 async function currentCampaign(campaignId: bigint): Promise<bigint> {
 	const current = await CampaignRepository.currentCampaignId(campaignId);
@@ -88,51 +50,10 @@ async function referralRoutes(reportId: bigint): Promise<AbuseProviderRoute[]> {
 	return (await AbuseRepository.listRoutes(reportId)).filter((route) => isAuthorityRoute(route) || isPreservationRoute(route));
 }
 
-/**
- * Store one drafted referral mail as a route that waits for approval, with
- * its CSV attachments. Every mail is its own route, so each is approved,
- * sent and answered on its own.
- */
-async function draftRoute(params: {
-	reportId: bigint;
-	targetId: bigint;
-	routeKey: string;
-	registryKey: string;
-	recipient: string;
-	recipientLabel: string;
-	kind: ReferralMailKind;
-	draft: ReferralDraft;
-	/** The campaign members the mail reports, by `memberKey`. */
-	memberKeys: string[];
-	provenance: Record<string, unknown>;
-	attachments: Array<{ name: string; mimeType: string; content: Buffer }>;
-}): Promise<AbuseProviderRoute> {
-	const route = await draftMailRoute({
-		targetId: params.targetId,
-		routeKey: params.routeKey,
-		registryKey: params.registryKey,
-		recipient: params.recipient,
-		recipientLabel: params.recipientLabel,
-		draft: params.draft,
-		provenance: params.provenance,
-		snapshot: { referralMailKind: params.kind, memberKeys: params.memberKeys },
-	});
-	for (const attachment of params.attachments) {
-		await AbuseRepository.saveRouteArtifactOnce({
-			reportId: params.reportId,
-			routeId: route.id,
-			targetId: params.targetId,
-			name: attachment.name,
-			kind: "referral_attachment",
-			mimeType: attachment.mimeType,
-			buffer: attachment.content,
-		});
-	}
-	return route;
-}
-
-function nextRouteKey(routes: readonly AbuseProviderRoute[], prefix: string): string {
-	return `${prefix}:${routes.filter((route) => route.routeKey.startsWith(`${prefix}:`)).length + 1}`;
+/** Store one referral mail as a route of the campaign report that waits for approval. */
+function draftRoute(params: Omit<Parameters<typeof draftCampaignMail>[0], "snapshot"> & { kind: ReferralMailKind }): Promise<AbuseProviderRoute> {
+	const { kind, ...mail } = params;
+	return draftCampaignMail({ ...mail, snapshot: { referralMailKind: kind } });
 }
 
 /** Draft the criminal complaint of a campaign to one authority. */
@@ -142,7 +63,7 @@ export async function prepareComplaint(campaignId: bigint, authorityId: string, 
 	const current = await currentCampaign(campaignId);
 	const dossier = await buildReferralDossier(current, dependencies.dossier);
 	if (!dossier.sites.length) throw new ReferralError("The campaign has no sites.");
-	const { reportId, targetId } = await ensureReferralReport(current);
+	const { reportId, targetId } = await ensureCampaignReport(current);
 	const routes = await referralRoutes(reportId);
 	if (routes.some((route) => authorityIdOf(route) === authority.id && referralMailKind(route) === "complaint" && LIVE_STATUSES.has(route.status))) {
 		throw new ReferralError(`A complaint to ${authority.name} is already drafted or sent; send new sites as a supplement.`);
@@ -180,7 +101,7 @@ export async function prepareSupplement(campaignId: bigint, authorityId: string,
 	const authority = requireAuthority(authorityId);
 	const complainant = (dependencies.complainant ?? configuredComplainant)();
 	const current = await currentCampaign(campaignId);
-	const { reportId, targetId } = await ensureReferralReport(current);
+	const { reportId, targetId } = await ensureCampaignReport(current);
 	const routes = await referralRoutes(reportId);
 	const complaint = routes.find((route) => authorityIdOf(route) === authority.id && referralMailKind(route) === "complaint" && SENT_STATUSES.has(route.status));
 	if (!complaint) throw new ReferralError(`No complaint to ${authority.name} was sent yet.`);
@@ -224,7 +145,7 @@ export async function prepareSupplement(campaignId: bigint, authorityId: string,
 export async function preparePreservationNotices(campaignId: bigint, dependencies: ReferralDependencies = {}): Promise<AbuseProviderRoute[]> {
 	const complainant = (dependencies.complainant ?? configuredComplainant)();
 	const current = await currentCampaign(campaignId);
-	const { reportId, targetId } = await ensureReferralReport(current);
+	const { reportId, targetId } = await ensureCampaignReport(current);
 	const routes = await referralRoutes(reportId);
 	const withReference = routes
 		.filter((route) => isAuthorityRoute(route) && route.caseReference)

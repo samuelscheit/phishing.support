@@ -16,6 +16,7 @@ import { deliveryReport } from "../mail/delivery_report";
 import { caseReferenceCandidates } from "../../referral/case_reference";
 import { queueRelayResend } from "./email";
 import { isAuthorityRoute } from "../../referral/routes";
+import { disableBrandAfterBounces } from "../../brand_report/bounces";
 import { draftBgpContactRoute } from "../approval/drafted_mail";
 import { approvalDraftOf } from "../persistence/approvals";
 import type { AbuseMailMessage, AbuseProviderRoute } from "../schema";
@@ -188,7 +189,11 @@ async function settleDeliveryFailure(message: AbuseMailMessage, route: AbuseProv
 			: { retry: false, failureReason });
 	// The mailbox will never accept the report; move on to the target's next
 	// published abuse contact.
-	if (retryAfterMs === undefined && settlement !== "unchanged") await routeToNextContact(route.id);
+	if (retryAfterMs === undefined && settlement !== "unchanged") {
+		await routeToNextContact(route.id);
+		// A brand whose mailbox keeps refusing us is switched off until it is fixed.
+		await disableBrandAfterBounces(route);
+	}
 }
 
 /**

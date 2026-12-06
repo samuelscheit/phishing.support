@@ -19,6 +19,7 @@ import { runJoinedCaseInvestigation, runReportInvestigation } from "../../invest
 import { setInvestigationStatus } from "../../investigation/status";
 import { followUpProviderDecision, readDecisionFollowUpPayload } from "../followup/decision";
 import { describeCampaignIfChanged } from "../../campaign/link";
+import { runBrandReportsJob } from "../../brand_report/job";
 import { searchCampaignKits } from "../../campaign/kit_search";
 import { linkSiteToCampaign } from "../../campaign/sweep";
 import { runLivenessCheck } from "../../liveness/schedule";
@@ -93,6 +94,8 @@ export const JOB_POLICY: Readonly<Record<JobType, JobPolicy>> = {
 	escalate_target: { lane: "external", supplementary: true, minTimeoutMs: 30 * MINUTE },
 	// Writes a campaign's public title and summary with the model.
 	describe_campaign: { lane: "external", supplementary: true, passive: true },
+	// Builds a campaign's dossier and queues its brand mails; the mails themselves go out as send_email jobs.
+	send_brand_reports: { lane: "external", supplementary: true, passive: true },
 	report_origin_host: { lane: "sweep", supplementary: true },
 	link_campaign: { lane: "link", supplementary: true },
 	search_campaign_kits: { lane: "discovery", supplementary: true },
@@ -226,6 +229,7 @@ export const JOB_HANDLERS: Readonly<Record<JobType, JobHandler>> = {
 	watch_redirector: (job, { signal }) => watchRedirector({ job, signal }),
 	link_campaign: (job) => linkSiteToCampaign({ submissionId: parseJobBigInt(job.payload?.submissionId, "payload.submissionId"), reportId: idFrom(job.reportId, "reportId") }),
 	describe_campaign: (job) => describeCampaignIfChanged(parseJobBigInt(job.payload?.campaignId, "payload.campaignId")),
+	send_brand_reports: (job) => runBrandReportsJob({ campaignId: parseJobBigInt(job.payload?.campaignId, "payload.campaignId"), jobId: job.id }),
 	check_site_liveness: (job, { signal }) => runLivenessCheck({ jobId: job.id, targetId: parseJobBigInt(job.payload?.targetId, "payload.targetId"), dependencies: signal ? { signal } : {} }),
 	report_host_move: (job) => reportHostMove({ reportId: idFrom(job.reportId, "reportId"), key: String(job.payload?.key ?? "") }),
 	escalate_target: (job, { signal }) => runEscalation({ targetId: parseJobBigInt(job.payload?.targetId, "payload.targetId"), jobId: job.id, ...(signal ? { signal } : {}) }),

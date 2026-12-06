@@ -97,7 +97,8 @@ const STATE: Readonly<Record<string, string>> = {
 	needs_human: "under manual review",
 };
 
-function reportLine(report: DossierSite["reports"][number]): string {
+/** What became of one takedown report of a site, in English. */
+export function reportLine(report: DossierSite["reports"][number]): string {
 	const state = STATE[report.status] ?? report.status.replaceAll("_", " ");
 	return `${report.provider}${report.contact ? ` <${report.contact}>` : ""}: ${report.reportedAt ? `reported ${utc(report.reportedAt)}, ` : ""}${state}${report.confirmationId ? `, ticket ${report.confirmationId}` : ""}`;
 }

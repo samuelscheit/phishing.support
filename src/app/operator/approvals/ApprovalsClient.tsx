@@ -21,7 +21,6 @@ const KIND_LABEL: Record<string, string> = {
 	upstream: "BGP-connected network",
 	cert: "National CERT",
 	dsa_notice: "DSA notice to the host",
-	brand: "Impersonated brand",
 	complaint: "Criminal complaint",
 	supplement: "Supplement",
 	preservation_notice: "Preservation notice",

@@ -8,6 +8,7 @@ import { linkSiteMember, type LinkDependencies } from "./link";
 import { headlineSite, type CampaignMember } from "./members";
 import { linkJob } from "./queue";
 import { CampaignRepository } from "./repository";
+import { queueBrandReports } from "../brand_report/job";
 
 /**
  * Bump when what a site's indicators are, or where they come from, changes:
@@ -18,6 +19,8 @@ export const CAMPAIGN_RULES_VERSION = 10;
 const SWEEP_SPACING_MS = 20_000;
 /** Sites of one campaign arrive in bursts: it is described once the burst settles. */
 const DESCRIBE_AFTER_MS = 5 * 60_000;
+/** Brands hear about a campaign once its burst is described. */
+const BRAND_REPORTS_AFTER_MS = DESCRIBE_AFTER_MS + 5 * 60_000;
 
 /**
  * Queue the link job of every site every reported case confirmed (its own
@@ -88,6 +91,8 @@ export async function linkSiteToCampaign(params: CampaignMember, dependencies: L
 		dedupeKey: `campaign-describe:${campaignId.toString()}`,
 		nextAttemptAt: new Date(Date.now() + DESCRIBE_AFTER_MS),
 	});
+	// After the description, so a brand's first mail can carry the campaign's summary.
+	await queueBrandReports(campaignId, new Date(Date.now() + BRAND_REPORTS_AFTER_MS));
 	if (await CampaignRepository.searchState(params) !== searchedBefore) await armCampaignKitSearch(campaignId);
 	return campaignId;
 }

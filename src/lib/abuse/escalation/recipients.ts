@@ -1,5 +1,3 @@
-import { registrableDomain } from "../security/security";
-
 /**
  * Bodies above the providers that an unanswered report can be escalated to,
  * each checked against its own publication (docs/research/escalation-recipients.md,
@@ -36,29 +34,6 @@ export const NATIONAL_CERTS: Readonly<Record<string, Recipient>> = {
 	UA: { name: "CERT-UA", email: "cert@cert.gov.ua", source: "https://www.first.org/members/teams/cert-ua" },
 	VN: { name: "VNCERT/CC", email: "ir@vncert.vn", source: "https://www.apcert.org/about/structure/members.html" },
 };
-
-/**
- * Phishing mailboxes brands publish on their own pages for fake sites too,
- * by the brand's registrable domain. A mailbox only for spoofed email
- * (Amazon's stop-spoofing@) is not one.
- */
-const BRAND_PHISHING_MAILBOXES: Readonly<Record<string, Recipient>> = {
-	"apple.com": { name: "Apple", email: "reportphishing@apple.com", source: "https://support.apple.com/en-us/102568" },
-	"dhl.com": { name: "DHL", email: "phishing@dhl.com", source: "https://www.dhl.com/global-en/home/footer/fraud-awareness.html" },
-	"netflix.com": { name: "Netflix", email: "phishing@netflix.com", source: "https://help.netflix.com/en/node/65674" },
-	"paypal.com": { name: "PayPal", email: "phishing@paypal.com", source: "https://www.paypal.com/us/security/report-suspicious-activity" },
-};
-
-/** The brand a report says the site impersonates, when the brand publishes a phishing mailbox. */
-export function brandRecipient(brandUrl: string | null | undefined): Recipient | undefined {
-	if (!brandUrl) return undefined;
-	try {
-		const domain = registrableDomain(new URL(brandUrl).hostname);
-		return domain ? BRAND_PHISHING_MAILBOXES[domain] : undefined;
-	} catch {
-		return undefined;
-	}
-}
 
 /** Where the Digital Services Act applies to a host: the EU and the EEA states that took it over. */
 export const DSA_COUNTRIES: ReadonlySet<string> = new Set([

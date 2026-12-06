@@ -240,7 +240,7 @@ export function plannedStepText(step: PlannedEscalationStep, organisation?: stri
 		follow_up: `We'll write to ${provider} again${via}, on its own report, with proof that the site still serves the reported content.`,
 		next_contact: `We'll report the site to ${to ?? "the next abuse contact"}, the next abuse contact ${provider} publishes for its network.`,
 		upstream: `We'll draft a report to ${to ?? "a BGP-connected network"}, which appears adjacent to ${provider}'s network in public BGP routing data; our team reviews it before it goes out.`,
-		oversight: "We'll draft reports to the bodies above the providers (the national CERT of the hosting country, the impersonated brand, a notice under the EU's Digital Services Act to an EU host) and prepare a complaint to ICANN about a gTLD registrar; our team reviews each before it goes out.",
+		oversight: "We'll draft reports to the bodies above the providers (the national CERT of the hosting country, a notice under the EU's Digital Services Act to an EU host) and prepare a complaint to ICANN about a gTLD registrar; our team reviews each before it goes out.",
 		exhausted: "Nothing automatic is left after this: our team decides what to do next, such as a criminal referral.",
 	}[step.step];
 	const condition = step.step === "oversight" ? "if no provider has acted" : step.step === "exhausted" ? "if the site is still up" : `if ${provider} hasn't acted`;

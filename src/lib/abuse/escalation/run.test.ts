@@ -62,7 +62,7 @@ describe("escalating a report nobody acts on", () => {
 		expect(sent[0]).toMatchObject({ recipient: "abuse@hosting.example", subject: `Re: [Phishing Support] Abuse report for ${DOMAIN}`, replyAddress: "abuse-r1@reply.phishing.support", correlationKey: `escalation:${host}:1` });
 		expect(sent[0]!.body).toContain(`On 20 Nov 2026 10:00 UTC we reported the phishing page at ${URL_}`);
 		expect(sent[0]!.body).toMatch(/Checked 22 Nov 2026 10:00 UTC with a plain request:\n- https:\/\/paypal-verify-account\.com\/signin serves a page built from the same template as the one we captured when we reported it \(structure SHA-256 [a-f0-9]{64}\)\./);
-		expect(sent[0]!.body).toContain("Impersonated brand: PayPal");
+		expect(sent[0]!.body).toContain("Impersonated brand: paypal.com");
 		const verified = (await AbuseRepository.listEvents(reportId)).filter((event) => event.eventType === "site.content_verified");
 		expect(verified.map((event) => (event.data as { verdict: string; tier: string })).map(({ verdict, tier }) => `${verdict}/${tier}`)).toEqual(["served/fetch"]);
 		expect(await queued(targetId)).toEqual([day(4)]);
@@ -89,13 +89,14 @@ describe("escalating a report nobody acts on", () => {
 		expect(transitDraft.body).toContain("If AS64500 is your downstream customer, please pass this report to them");
 		expect(transitDraft.body).not.toContain("your downstream customer, whose traffic you carry as its upstream transit provider");
 
-		// Day 7: drafts to the Dutch CERT, a DSA notice to the EU host and PayPal, none sent; the ICANN complaint is prepared for the operator.
+		// Day 7: drafts to the Dutch CERT and a DSA notice to the EU host, none sent; the ICANN complaint is prepared for the operator.
+		// The brand is not among them: it hears about the site's campaign from the brand report (brand_report).
 		await work(targetId, dependencies(day(7)));
 		const oversight = (await AbuseRepository.listEvents(reportId)).find((event) => event.eventType === ESCALATION_EVENT && (event.data as { step: string }).step === "oversight")!;
 		expect(oversight.data).toMatchObject({ level: 4, action: "drafted", country: "NL", manual: [{ kind: "icann_complaint", formUrl: "https://www.icann.org/compliance/complaint", registrar: "NameSilo" }] });
 		expect(countries).toEqual([64500]);
 		const drafts = (await routes(reportId)).filter((route) => route.status === "awaiting_approval");
-		expect(drafts.map((route) => `${route.providerRegistryKey} ${route.verifiedEmail}`).sort()).toEqual(["email:transit.example noc@transit.example", "escalation:brand phishing@paypal.com", "escalation:cert cert@ncsc.nl", "escalation:dsa_notice abuse@hosting.example"]);
+		expect(drafts.map((route) => `${route.providerRegistryKey} ${route.verifiedEmail}`).sort()).toEqual(["email:transit.example noc@transit.example", "escalation:cert cert@ncsc.nl", "escalation:dsa_notice abuse@hosting.example"]);
 		const dsa = approvalDraftOf(drafts.find((route) => route.providerRegistryKey === "escalation:dsa_notice")!)!;
 		expect(dsa.subject).toContain("Article 16 Regulation (EU) 2022/2065");
 		expect(dsa.body).toContain("2. Exact location (Art. 16(2)(b)): https://paypal-verify-account.com/signin, served from 203.0.113.10 (AS64500 EXAMPLE-HOSTING)");
@@ -121,11 +122,10 @@ describe("escalating a report nobody acts on", () => {
 		// The operator sees the drafts still waiting and the steps only a person can take, and settles each once.
 		const { listDraftedMails } = await import("../approval/drafted_mail");
 		const waiting = (await listDraftedMails()).filter((mail) => mail.target === DOMAIN);
-		expect(waiting.map((mail) => `${mail.kind} ${mail.recipient}`).sort()).toEqual(["brand phishing@paypal.com", "dsa_notice abuse@hosting.example", "upstream noc@transit.example"]);
+		expect(waiting.map((mail) => `${mail.kind} ${mail.recipient}`).sort()).toEqual(["dsa_notice abuse@hosting.example", "upstream noc@transit.example"]);
 		// Each says why it goes to its recipient, and where its case is.
 		expect(waiting.find((mail) => mail.kind === "upstream")).toMatchObject({ reason: expect.stringContaining("Confirm that Transit Carrier is an upstream transit provider rather than a BGP peer before approving."), context: { label: "case", href: expect.stringMatching(/^\/submissions\/\d+$/) } });
 		expect(waiting.find((mail) => mail.kind === "dsa_notice")).toMatchObject({ reason: expect.stringContaining("AS64500 is registered in NL (EU/EEA)"), context: { label: "case", href: expect.stringMatching(/^\/submissions\/\d+$/) } });
-		expect(waiting.find((mail) => mail.kind === "brand")!.reason).toBe("The site impersonates PayPal, which takes reports of fake sites at phishing@paypal.com (https://www.paypal.com/us/security/report-suspicious-activity).");
 		const { openEscalationSteps, resolveEscalationStep } = await import("./manual");
 		const open = (await openEscalationSteps()).filter((step) => step.reportId === reportId.toString());
 		expect(open.map((step) => step.kind)).toEqual(["icann_complaint", "decision"]);
@@ -228,7 +228,7 @@ describe("escalating a report nobody acts on", () => {
 		for (const at of [day(4), day(5), day(7)]) await work(targetId, dependencies(at));
 		// No DSA notice to the old host, and it is not named as the host that failed to act.
 		const drafts = (await routes(reportId)).filter((route) => route.status === "awaiting_approval");
-		expect(drafts.map((route) => route.providerRegistryKey).sort()).toEqual(["escalation:brand", "escalation:cert"]);
+		expect(drafts.map((route) => route.providerRegistryKey).sort()).toEqual(["escalation:cert"]);
 		expect(approvalDraftOf(drafts[0]!)!.body).not.toContain("Example Hosting");
 		expect((await routes(reportId)).some((route) => route.verifiedEmail === "abuse@parent-net.example")).toBe(false);
 	});

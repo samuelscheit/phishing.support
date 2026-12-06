@@ -16,6 +16,7 @@ const ROLE_NOUN: Record<ProviderRole, string> = {
 	email: "email service",
 	platform: "platform",
 	authority: "authority",
+	brand: "brand owner",
 	other: "contact",
 };
 

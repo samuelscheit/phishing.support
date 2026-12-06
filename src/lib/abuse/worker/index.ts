@@ -19,6 +19,7 @@ import { setInvestigationStatus } from "../../investigation/status";
 import { startSamplePurgeSchedule } from "../../exfiltration/downloads/sample_purge_job";
 import { startFaviconRefresh } from "../../favicon/refresh";
 import { enqueueRulesSweep } from "../../campaign/sweep";
+import { enqueueBrandReportSweep } from "../../brand_report/job";
 import { ensureLivenessChecks } from "../../liveness/schedule";
 import { sleep } from "../../util/sleep";
 import { raceTimeout } from "../../util/async";
@@ -207,6 +208,8 @@ export class AbuseWorker {
 		await ensureWebsiteVisitJobs();
 		// Every confirmed site is linked again once whenever the campaign rules change.
 		await enqueueRulesSweep();
+		// Every current campaign is checked for brand mails once per brand sweep version.
+		await enqueueBrandReportSweep();
 		// Provider/browser work gets its own lane. A stuck CAPTCHA or browser can
 		// therefore never consume the capacity reserved for resolution,
 		// reconciliation, and inbound correspondence jobs.

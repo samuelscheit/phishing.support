@@ -104,6 +104,8 @@ export const jobTypes = [
 	"watch_redirector",
 	"link_campaign",
 	"describe_campaign",
+	/** Report a campaign to the brands it imitates, as far as each is due (brand_report). */
+	"send_brand_reports",
 	/** Visit a reported site on its schedule after the report and record whether it is still up. */
 	"check_site_liveness",
 	/** Tell the new host, the CDN the site left and the registrar that a reported site moved and still serves what was reported. */

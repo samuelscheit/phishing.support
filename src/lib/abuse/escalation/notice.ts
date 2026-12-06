@@ -2,7 +2,8 @@ import type { ContentMatch, ContentVerification } from "../../liveness/content";
 import type { SiteHosting } from "../../liveness/hosting";
 import { serviceIdentity } from "../../network/service_identity";
 import { SIGNATURE, utc } from "../host_move/notice";
-import { brandRecipient, type Recipient } from "./recipients";
+import { registrableDomain } from "../security/security";
+import type { Recipient } from "./recipients";
 
 /** Operational context for a redirector or doorway report: prior destination takedown and rotated hosts. */
 export type RedirectorEscalationContext = {
@@ -38,6 +39,16 @@ export function hostingOf(hosting: SiteHosting | null | undefined): { text: stri
 	return { text: `${address.ip}${network}${address.cdn ? `, behind ${address.cdn}` : ""}`, ...(address.asn !== undefined && !address.cdn ? { asn: address.asn } : {}) };
 }
 
+/** The impersonated brand as the texts name it: the registrable domain of its official site. */
+function brandDomain(brandUrl: string | null | undefined): string | undefined {
+	if (!brandUrl) return undefined;
+	try {
+		return registrableDomain(new URL(brandUrl).hostname);
+	} catch {
+		return undefined;
+	}
+}
+
 /** What every escalation text says about the site and our report of it, before the check that confirms it is still served. */
 export function plannedFacts(params: {
 	domain: string;
@@ -50,7 +61,7 @@ export function plannedFacts(params: {
 	redirector?: RedirectorEscalationContext;
 }): PlannedFacts {
 	const hosting = hostingOf(params.hosting);
-	const brand = brandRecipient(params.brandUrl);
+	const brand = brandDomain(params.brandUrl);
 	return {
 		domain: params.domain,
 		url: params.url,
@@ -58,7 +69,7 @@ export function plannedFacts(params: {
 		reportedAt: params.reportedAt,
 		...(params.caseUrl ? { caseUrl: params.caseUrl } : {}),
 		...(hosting ? { hosting: hosting.text } : {}),
-		...(brand ? { brand: brand.name } : {}),
+		...(brand ? { brand } : {}),
 		...(params.redirector ? { redirector: params.redirector } : {}),
 	};
 }
@@ -197,29 +208,6 @@ export function dsaNoticeDraft(params: { host: UnactedProvider; facts: Escalatio
 			"4. Statement (Art. 16(2)(d)): we confirm our bona fide belief that the information and allegations in this notice are accurate and complete.",
 			"",
 			`We first reported this to you on ${utc(host.reportedAt.toISOString())}${host.reference ? ` (reference ${host.reference})` : ""}. We consider this notice sufficiently substantiated to give rise to actual knowledge of the illegal content under Article 16(3). Please confirm receipt (Art. 16(4)), disable access to it expeditiously, and tell us your decision (Art. 16(5)).`,
-			"",
-			...SIGNATURE,
-		].join("\n"),
-	};
-}
-
-/** To the brand the site impersonates: its own abuse team often gets it down faster. */
-export function brandDraft(params: { brand: Recipient; facts: EscalationFacts; unacted: readonly UnactedProvider[] }): Draft {
-	const { facts } = params;
-	return {
-		subject: `Phishing site impersonating ${params.brand.name} still online: ${facts.domain}`,
-		body: [
-			`Hello ${params.brand.name} anti-phishing team,`,
-			"",
-			`The ${siteKind(facts.allegation, facts.redirector?.role)} below impersonates ${params.brand.name}. We reported it to the providers responsible for it, and they have not taken it down:`,
-			"",
-			...unactedLines(params.unacted),
-			"",
-			...verificationLines(facts.verification),
-			"",
-			...caseLines({ ...facts, brand: undefined }),
-			"",
-			"We are passing it on in case your own takedown process can get it removed sooner.",
 			"",
 			...SIGNATURE,
 		].join("\n"),

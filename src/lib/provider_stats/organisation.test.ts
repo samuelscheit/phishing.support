@@ -133,4 +133,11 @@ describe("roleOf", () => {
 		expect(roleOf(legacy, "domain", unknown)).toBe("other");
 		expect(roleOf(route(undefined, "authority:by-zac"), "campaign", unknown)).toBe("authority");
 	});
+
+	test("a brand owner's mail is the brand's, by its registry key or its provenance, and named as the directory names it", () => {
+		expect(roleOf(route(undefined, "brand:dhl"), "campaign", unknown)).toBe("brand");
+		expect(roleOf(route("brand_directory"), "campaign", unknown)).toBe("brand");
+		// Its mailbox's domain does not make it another company: phishing@dhl.com is DHL Group as the directory names it.
+		expect(organisationOf({ providerRegistryKey: "brand:dhl", providerDisplayName: "DHL Group", verifiedEmail: "phishing@dhl.com" })).toEqual({ slug: "brand-dhl", name: "DHL Group" });
+	});
 });

@@ -56,7 +56,12 @@ export async function saveApprovalDraft(routeId: bigint, draft: ApprovalDraft): 
  * becomes `verified`, and its delivery job is queued in one transaction, so
  * an approved mail is always sent and an unapproved one never is.
  */
-export async function approveDraftedRoute(routeId: bigint, draft: ApprovalDraft): Promise<boolean> {
+/**
+ * Fix a drafted mail's text and queue its delivery. `reason` says who let it
+ * go: the operator, or a mail the service sends on its own after composing it
+ * (a brand report).
+ */
+export async function approveDraftedRoute(routeId: bigint, draft: ApprovalDraft, reason: "operator_approved" | "sent_automatically" = "operator_approved"): Promise<boolean> {
 	const db = await getDb();
 	return db.transaction((tx) => {
 		const route = tx.select().from(abuseProviderRoutes).where(eq(abuseProviderRoutes.id, routeId)).get();
@@ -68,9 +73,9 @@ export async function approveDraftedRoute(routeId: bigint, draft: ApprovalDraft)
 			.returning({ id: abuseProviderRoutes.id })
 			.get();
 		if (!updated) return false;
-		recordEvent(tx, { reportId: route.reportId, targetId: route.targetId, routeId, eventType: "route.status_changed", data: { from: "awaiting_approval", to: "verified", reason: "operator_approved" } });
+		recordEvent(tx, { reportId: route.reportId, targetId: route.targetId, routeId, eventType: "route.status_changed", data: { from: "awaiting_approval", to: "verified", reason } });
 		insertQueuedJob(tx, { jobType: "send_email", reportId: route.reportId, routeId, dedupeKey: `email:${routeId.toString()}` });
-		recomputeReportStatusInTransaction(tx, route.reportId, { reason: "operator_approved", routeId: routeId.toString() });
+		recomputeReportStatusInTransaction(tx, route.reportId, { reason, routeId: routeId.toString() });
 		return true;
 	}, { behavior: "immediate" });
 }
