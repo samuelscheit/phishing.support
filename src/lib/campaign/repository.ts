@@ -1,5 +1,5 @@
 import type { CapturePage } from "../website/visit/capture_files";
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
 
 import { getDb, type DbExecutor, type Transaction } from "../db";
 import { generateId } from "../db/ids";
@@ -333,6 +333,19 @@ export const CampaignRepository = {
 				indicators: indicators.filter((indicator) => indicator.submissionId === member.submissionId && indicator.reportId === member.reportId),
 			};
 		});
+	},
+
+	/** Current campaigns with a site first seen at or after `since`, newest first. */
+	async listCampaignIdsSeenSince(since: Date): Promise<bigint[]> {
+		const db = await getDb();
+		return db.selectDistinct({ id: campaigns.id })
+			.from(campaigns)
+			.innerJoin(campaignMembers, eq(campaignMembers.campaignId, campaigns.id))
+			.innerJoin(submissions, eq(submissions.id, campaignMembers.submissionId))
+			.where(and(isNull(campaigns.mergedInto), gte(submissions.createdAt, since)))
+			.orderBy(desc(campaigns.id))
+			.all()
+			.map((row) => row.id);
 	},
 
 	/** Every current campaign (not merged away) that has members, newest first. */
