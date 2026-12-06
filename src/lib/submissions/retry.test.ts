@@ -278,7 +278,7 @@ describe("the operator's retried cases", () => {
 
 		for (const response of [await list(), await list(basic("wrong-password-0123456789xyz")), await list("Bearer " + PASSWORD)]) {
 			expect(response.status).toBe(401);
-			expect(response.headers.get("www-authenticate")).toContain("Basic");
+			expect(response.headers.get("www-authenticate")).toBeNull();
 			expect(await response.text()).not.toContain("40");
 		}
 		const allowed = await list(basic(PASSWORD));
