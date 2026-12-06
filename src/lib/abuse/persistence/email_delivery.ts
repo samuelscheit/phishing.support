@@ -407,3 +407,85 @@ export async function reopenRouteForMisreadBounces(params: { routeId: bigint; bo
 		{ behavior: "immediate" },
 	);
 }
+
+/**
+ * Return email routes stranded in `unknown_external_state` to `verified` and
+ * queue their send again, when their run proves no mail left: its failure is
+ * exactly `neverSentFailure` (one the worker raises before it hands a mail to
+ * SMTP) and the run has no outbound mail. The run is closed as failed and its
+ * correlation key moved aside, so the next send opens a fresh run with the
+ * route's own key and drafts anew. Only `routeIds` are considered; any route
+ * that does not match exactly, or whose run is not its latest, is left as is.
+ */
+export async function requeueNeverSentEmailRuns(params: {
+	routeIds: readonly bigint[];
+	neverSentFailure: string;
+	reason: string;
+}): Promise<bigint[]> {
+	if (!params.routeIds.length) return [];
+	const db = await getDb();
+	return db.transaction(
+		(tx) => {
+			const requeued: bigint[] = [];
+			const routes = tx.select().from(abuseProviderRoutes)
+				.where(and(inArray(abuseProviderRoutes.id, [...params.routeIds]), eq(abuseProviderRoutes.routeType, "email"), eq(abuseProviderRoutes.status, "unknown_external_state")))
+				.all();
+			for (const route of routes) {
+				const correlationKey = `email-run:${route.id.toString()}`;
+				const run = tx.select().from(abuseProviderRuns)
+					.where(eq(abuseProviderRuns.routeId, route.id))
+					.orderBy(desc(abuseProviderRuns.createdAt), desc(abuseProviderRuns.id))
+					.limit(1)
+					.get();
+				if (!run || run.correlationKey !== correlationKey || run.executionStatus !== "unknown_external_state" || run.failureReason !== params.neverSentFailure) continue;
+				const outbound = tx.select({ id: abuseMailMessages.id }).from(abuseMailMessages)
+					.where(and(eq(abuseMailMessages.runId, run.id), eq(abuseMailMessages.direction, "outbound")))
+					.get();
+				if (outbound) continue;
+				const timestamp = now();
+				const retiredKey = `${correlationKey}:never-sent:${run.id.toString()}`;
+				tx.update(abuseProviderRuns)
+					.set({ executionStatus: "failed", correlationKey: retiredKey, updatedAt: timestamp })
+					.where(eq(abuseProviderRuns.id, run.id))
+					.run();
+				tx.update(abuseProviderRoutes)
+					.set({ status: "verified", updatedAt: timestamp })
+					.where(eq(abuseProviderRoutes.id, route.id))
+					.run();
+				const unresolvedJobs = tx.select({ id: jobs.id }).from(jobs)
+					.where(and(eq(jobs.routeId, route.id), eq(jobs.jobType, "send_email"), eq(jobs.status, "unknown_external_state")))
+					.all();
+				for (const job of unresolvedJobs) {
+					tx.update(jobs)
+						.set({ status: "queued", leaseOwner: null, leaseExpiresAt: null, unknownExternalState: false, lastError: null, retryCount: 0, nextAttemptAt: timestamp, updatedAt: timestamp })
+						.where(eq(jobs.id, job.id))
+						.run();
+				}
+				const dedupeKey = `email:${route.id.toString()}`;
+				const queued = unresolvedJobs.length || activeJobByDedupeKey(tx, dedupeKey)
+					? undefined
+					: insertQueuedJob(tx, { jobType: "send_email", reportId: route.reportId, routeId: route.id, payload: {}, dedupeKey });
+				recordEvent(tx, {
+					reportId: route.reportId,
+					targetId: route.targetId,
+					routeId: route.id,
+					runId: run.id,
+					eventType: "provider_run.requeued_never_sent",
+					data: { failureReason: params.neverSentFailure, retiredCorrelationKey: retiredKey, jobIds: [...unresolvedJobs.map((job) => job.id), ...(queued ? [queued.id] : [])].map(String), reason: params.reason },
+				});
+				recordEvent(tx, {
+					reportId: route.reportId,
+					targetId: route.targetId,
+					routeId: route.id,
+					runId: run.id,
+					eventType: "route.status_changed",
+					data: { from: "unknown_external_state", to: "verified", reason: "email_run_requeued_never_sent" },
+				});
+				recomputeReportStatusInTransaction(tx, route.reportId, { reason: "email_run_requeued_never_sent", routeId: route.id.toString() });
+				requeued.push(route.id);
+			}
+			return requeued;
+		},
+		{ behavior: "immediate" },
+	);
+}

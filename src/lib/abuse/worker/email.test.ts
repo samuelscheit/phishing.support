@@ -8,7 +8,10 @@ import { AbuseRepository } from "../repository";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { emailRoute } from "../providers";
 import { reportConfirmedEmailPhishing } from "../submission_reports";
-import { sendEmail } from "./email";
+import { EMAIL_DRAFT_INTEGRITY_FAILURE, requeueEmailRoutesWithUnreadableDraft, sendEmail } from "./email";
+import { getDb } from "../../db";
+import { jobs } from "../schema";
+import { eq } from "drizzle-orm";
 import { resolveReport } from "./resolution";
 
 useTemporaryDatabase();
@@ -324,6 +327,99 @@ describe("email worker draft boundary", () => {
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "unknown_external_state" });
 		expect(await AbuseRepository.getProviderRun(execution.run.id)).toMatchObject({ executionStatus: "unknown_external_state" });
 		expect(await AbuseRepository.getReport(created.reportId)).toMatchObject({ status: "failed" });
+	});
+});
+
+describe("a draft that fails its own read-back", () => {
+	// Routes 387585192157519514 and 17 others (2026-11-27 to 12-05): the access steps told the reviewer to
+	// open the kit's blob: document; the link check read the https URL inside it as unapproved.
+	const unreadable: AbuseEmailDraft = {
+		subject: "[Phishing Support] Abuse report for example.com",
+		body: "Hello Provider Example LLC Abuse Team,\n\nHow to reach the content:\n1. Open blob:https://kit.example/0b4cdbae-10cb-4b48-929f-18ee4d23afa9#\n2. Click \"Next\"\n\nRegards,\nThe phishing.support team",
+		recipientLabel: "Provider Example LLC",
+	};
+	const readable: AbuseEmailDraft = { ...unreadable, body: "Hello Provider Example LLC Abuse Team,\n\nObserved URLs:\n- https://login.example.com/collect\n\nRegards,\nThe phishing.support team" };
+	const sendJobsOf = async (routeId: bigint) => (await getDb()).select().from(jobs).where(eq(jobs.routeId, routeId)).all().filter((job) => job.jobType === "send_email");
+
+	/** A route whose send stopped on the draft, as the worker leaves it: route, run and job unresolved. */
+	async function strandedRoute(recipient = "abuse@provider.example") {
+		const { created, route } = await setupRoute(recipient);
+		const job = await AbuseRepository.enqueueJob({ jobType: "send_email", reportId: created.reportId, routeId: route.id, payload: {}, dedupeKey: `email:${route.id.toString()}` });
+		const claimed = await AbuseRepository.claimNextJob("test-worker", 60_000, { jobTypes: ["send_email"] });
+		expect(claimed?.id).toBe(job.id);
+		let sends = 0;
+		await expect(sendEmail(route.id, {
+			markUnknownExternal: (params) => AbuseRepository.markUnknownExternalState(params),
+			createDraft: async () => unreadable,
+			send: async () => {
+				sends += 1;
+				return { messageId: 1n, status: "sent" as const, rfcMessageId: "<never@phishing.support>" };
+			},
+		})).rejects.toThrow(EMAIL_DRAFT_INTEGRITY_FAILURE);
+		await AbuseRepository.markJobUnknownExternalState({ jobId: job.id, owner: "test-worker", error: EMAIL_DRAFT_INTEGRITY_FAILURE });
+		expect(sends).toBe(0);
+		const run = await AbuseRepository.getProviderRunByCorrelationKey(`email-run:${route.id.toString()}`);
+		expect(run).toMatchObject({ executionStatus: "unknown_external_state", failureReason: EMAIL_DRAFT_INTEGRITY_FAILURE });
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "unknown_external_state" });
+		return { created, route, run: run!, job };
+	}
+
+	test("is sent anew once requeued: the stranded run is retired, the job queued again, and the next send opens a fresh run", async () => {
+		const { created, route, run, job } = await strandedRoute();
+		expect(await AbuseRepository.getReport(created.reportId)).toMatchObject({ status: "failed" });
+
+		expect(await requeueEmailRoutesWithUnreadableDraft([route.id], "blob: access steps fixed")).toEqual([route.id]);
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "verified" });
+		expect(await AbuseRepository.getProviderRun(run.id)).toMatchObject({ executionStatus: "failed", correlationKey: `email-run:${route.id.toString()}:never-sent:${run.id.toString()}` });
+		expect(await sendJobsOf(route.id)).toEqual([expect.objectContaining({ id: job.id, status: "queued", unknownExternalState: false, lastError: null, retryCount: 0 })]);
+		expect(await AbuseRepository.getReport(created.reportId)).not.toMatchObject({ status: "failed" });
+		const events = await AbuseRepository.listEvents(created.reportId);
+		expect(events.find((event) => event.eventType === "provider_run.requeued_never_sent")?.data).toMatchObject({ jobIds: [job.id.toString()], reason: "blob: access steps fixed" });
+
+		const sent: string[] = [];
+		await sendEmail(route.id, {
+			markUnknownExternal: (params) => AbuseRepository.markUnknownExternalState(params),
+			createDraft: async () => readable,
+			send: async (params) => {
+				sent.push(params.body);
+				return { messageId: 2n, status: "sent" as const, rfcMessageId: "<sent@phishing.support>" };
+			},
+		});
+		expect(sent).toEqual([readable.body]);
+		const fresh = await AbuseRepository.getProviderRunByCorrelationKey(`email-run:${route.id.toString()}`);
+		expect(fresh).toMatchObject({ executionStatus: "delivered" });
+		expect(fresh!.id).not.toBe(run.id);
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "awaiting_provider_reply" });
+		// Done once: the route is no longer stranded.
+		expect(await requeueEmailRoutesWithUnreadableDraft([route.id], "again")).toEqual([]);
+	});
+
+	test("queues a send when the stranded route has no unresolved job", async () => {
+		const { route, job } = await strandedRoute();
+		(await getDb()).update(jobs).set({ status: "failed" }).where(eq(jobs.id, job.id)).run();
+		expect(await requeueEmailRoutesWithUnreadableDraft([route.id], "fixed")).toEqual([route.id]);
+		const queued = (await sendJobsOf(route.id)).filter((candidate) => candidate.status === "queued");
+		expect(queued).toEqual([expect.objectContaining({ dedupeKey: `email:${route.id.toString()}`, payload: {} })]);
+		expect(queued[0]!.id).not.toBe(job.id);
+	});
+
+	test("leaves a route alone that was not named, whose run holds an outbound mail, or that failed otherwise", async () => {
+		const unnamed = await strandedRoute("abuse@unnamed.example");
+		const mailed = await strandedRoute("abuse@mailed.example");
+		await AbuseRepository.createOutboundMail({
+			reportId: mailed.created.reportId, routeId: mailed.route.id, runId: mailed.run.id, fromAddress: "support@phishing.support", toAddresses: ["abuse@mailed.example"],
+			subject: unreadable.subject, textBody: unreadable.body, messageId: "<maybe@phishing.support>", replyAddress: "abuse-maybe@phishing.support", correlationKey: mailed.run.correlationKey,
+			rawArtifactId: await AbuseRepository.saveArtifact({ reportId: mailed.created.reportId, routeId: mailed.route.id, runId: mailed.run.id, name: "outbound.eml", kind: "outbound_mail_mime", mimeType: "message/rfc822", buffer: Buffer.from("raw") }), attachmentArtifactIds: [],
+		});
+		const { route: other } = await setupRoute("abuse@other.example");
+		const execution = await AbuseRepository.beginEmailDelivery({ routeId: other.id, correlationKey: `email-run:${other.id.toString()}`, providerPayload: { kind: "verified_email_report", email: readable } });
+		await AbuseRepository.markUnknownExternalState({ routeId: other.id, runId: execution!.run.id, error: "SMTP delivery may have crossed the provider boundary: socket closed", reason: "smtp_delivery_ambiguous" });
+
+		expect(await requeueEmailRoutesWithUnreadableDraft([mailed.route.id, other.id], "fixed")).toEqual([]);
+		expect(await requeueEmailRoutesWithUnreadableDraft([], "fixed")).toEqual([]);
+		for (const routeId of [unnamed.route.id, mailed.route.id, other.id]) expect(await AbuseRepository.getRoute(routeId)).toMatchObject({ status: "unknown_external_state" });
+		expect(await AbuseRepository.getProviderRun(mailed.run.id)).toMatchObject({ executionStatus: "unknown_external_state", correlationKey: `email-run:${mailed.route.id.toString()}` });
+		expect(await sendJobsOf(mailed.route.id)).toEqual([expect.objectContaining({ status: "unknown_external_state" })]);
 	});
 });
 

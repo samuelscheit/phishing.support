@@ -1,4 +1,5 @@
 import type { WebsiteAccessAction, WebsiteAccessStep } from "../website/types";
+import { isNetworkDocument } from "../website/visit/tab_recording";
 import type { VisitAgentAction } from "./agent";
 
 /** A page the visit showed, from when on (`VisitPage.shownFrom` with its archive's URL). */
@@ -58,13 +59,30 @@ function syntheticOf(action: VisitAgentAction): string | undefined {
  * in the page or moved between pages. An agent action names the page it
  * acted on; a person's is matched to the page shown when they did it.
  * Refused agent actions and a field typed into and erased again are left out.
+ *
+ * A step's page is one a person can open: a network document. A document a
+ * kit swaps in from a script (`blob:https://kit.example/<uuid>`) or a browser
+ * error page exists only in the visit's tab; a person reaches it by opening
+ * the network document it replaced, the page the visit archived while it
+ * showed (live_page.ts). That page is taken when the document first shows in
+ * the actions, so every step done in it names the same page.
  */
 export function visitAccessSteps(actions: readonly VisitAgentAction[], pages: readonly ShownPage[]): WebsiteAccessStep[] {
+	const openable = pages.filter((page) => isNetworkDocument(page.url));
 	const pageAt = (at: string | undefined) => {
 		const time = at ? Date.parse(at) : Number.NaN;
-		return (Number.isNaN(time) ? undefined : pages.findLast((page) => page.shownFrom.getTime() <= time))?.url ?? pages[0]?.url ?? "";
+		return (Number.isNaN(time) ? undefined : openable.findLast((page) => page.shownFrom.getTime() <= time))?.url ?? openable[0]?.url ?? "";
+	};
+	const replaced = new Map<string, string>();
+	const pageOf = (action: VisitAgentAction) => {
+		if (!action.page) return pageAt(action.at);
+		if (isNetworkDocument(action.page)) return action.page;
+		if (!replaced.has(action.page)) replaced.set(action.page, pageAt(action.at));
+		return replaced.get(action.page)!;
 	};
 	return actions.flatMap((action): WebsiteAccessStep[] => {
+		// Every action that names a swapped-in document dates it, also one that is no step.
+		const pageUrl = pageOf(action);
 		const kind = ACTIONS[action.actor][action.kind];
 		if (!kind || action.failed) return [];
 		const value = valueOf(action, kind);
@@ -73,7 +91,7 @@ export function visitAccessSteps(actions: readonly VisitAgentAction[], pages: re
 		const synthetic = kind === "type" ? syntheticOf(action) : undefined;
 		const step: WebsiteAccessStep = {
 			actor: action.actor,
-			pageUrl: action.page ?? pageAt(action.at),
+			pageUrl,
 			action: kind,
 			...(field ? { field } : {}),
 			...(value ? { value } : {}),

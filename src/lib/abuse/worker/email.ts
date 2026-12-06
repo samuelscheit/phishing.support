@@ -45,6 +45,18 @@ export async function ensureRelayRefusalResends(): Promise<void> {
 	for (const route of await AbuseRepository.listRelayRefusedRoutes()) await queueRelayResend(route);
 }
 
+/** The draft a send would use failed its read-back: raised before the mail is handed to SMTP, so nothing was sent. */
+export const EMAIL_DRAFT_INTEGRITY_FAILURE = "The durable email draft is missing or unsafe to resend; automatic SMTP delivery was stopped.";
+
+/**
+ * Send again the routes in `routeIds` whose draft failed its read-back once the
+ * cause is fixed: each is drafted anew (requeueNeverSentEmailRuns). A route
+ * whose run sent anything, or failed otherwise, is left as it is.
+ */
+export function requeueEmailRoutesWithUnreadableDraft(routeIds: readonly bigint[], reason: string): Promise<bigint[]> {
+	return AbuseRepository.requeueNeverSentEmailRuns({ routeIds, neverSentFailure: EMAIL_DRAFT_INTEGRITY_FAILURE, reason });
+}
+
 type EmailWorkerServices = Pick<WorkerServices, "markUnknownExternal"> & {
 	/** Injectable for deterministic worker tests; production uses the canonical draft builder. */
 	createDraft?: typeof createAbuseEmailDraft;
@@ -119,9 +131,8 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 			allowedUrls: allowedDraftUrls,
 		});
 		if (!existing || !persisted) {
-			const message = "The durable email draft is missing or unsafe to resend; automatic SMTP delivery was stopped.";
-			await worker.markUnknownExternal({ routeId: route.id, runId: existing?.id, error: message, reason: "email_draft_integrity_failure" });
-			throw new UnknownExternalStateError(message);
+			await worker.markUnknownExternal({ routeId: route.id, runId: existing?.id, error: EMAIL_DRAFT_INTEGRITY_FAILURE, reason: "email_draft_integrity_failure" });
+			throw new UnknownExternalStateError(EMAIL_DRAFT_INTEGRITY_FAILURE);
 		}
 		draft = persisted;
 		providerPayload = existing.providerPayload;
@@ -183,9 +194,8 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 		allowedUrls: allowedDraftUrls,
 	});
 	if (!persistedDraft) {
-		const message = "The durable email draft is missing or unsafe to resend; automatic SMTP delivery was stopped.";
-		await worker.markUnknownExternal({ routeId: route.id, runId: run.id, error: message, reason: "email_draft_integrity_failure" });
-		throw new UnknownExternalStateError(message);
+		await worker.markUnknownExternal({ routeId: route.id, runId: run.id, error: EMAIL_DRAFT_INTEGRITY_FAILURE, reason: "email_draft_integrity_failure" });
+		throw new UnknownExternalStateError(EMAIL_DRAFT_INTEGRITY_FAILURE);
 	}
 	let retryReplyAddress: string | undefined;
 	if (!delivery.created) {

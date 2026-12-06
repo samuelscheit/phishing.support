@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { accessField, visitAccessSteps, type ShownPage } from "./access_steps";
 import type { VisitAgentAction } from "./agent";
+import { accessStepsText, accessStepUrls } from "../website/visit/access_steps_text";
+import { readVerifiedEmailDraft } from "../abuse/mail/draft";
 
 const pages: ShownPage[] = [
 	{ url: "https://kit.example/login", shownFrom: new Date("2026-11-17T10:00:00.000Z") },
@@ -79,6 +81,62 @@ describe("the access steps of a visit", () => {
 			{ actor: "human", pageUrl: pages[0]!.url, action: "drag", field: "div.slider", at: "" },
 		]);
 		expect(visitAccessSteps([human("click", "Clicked", "2026-11-17T10:00:00.000Z")], [])).toEqual([{ actor: "human", pageUrl: "", action: "click", at: "2026-11-17T10:00:00.000Z" }]);
+	});
+
+	describe("in a document the kit swapped in from a script", () => {
+		// Submission 387584461073554924 (2026-12-05): index.html replaced itself with a blob: copy before
+		// DOMContentLoaded; the agent acted in the blob: document, the visit archived index.html.
+		const landing = "https://globalcargo-logistic.com/index.html";
+		const blob = "blob:https://globalcargo-logistic.com/0b4cdbae-10cb-4b48-929f-18ee4d23afa9#";
+		const kitPages: ShownPage[] = [
+			{ url: landing, shownFrom: new Date("2026-12-05T12:42:32.982Z") },
+			{ url: landing, shownFrom: new Date("2026-12-05T12:42:50.819Z") },
+			{ url: "https://globalcargo-logistic.com/next.html", shownFrom: new Date("2026-12-05T12:43:05.000Z") },
+		];
+		const kitSteps = () => visitAccessSteps([
+			agent("wait", "waited 5s", { page: blob, at: "2026-12-05T12:42:44.277Z" }),
+			agent("type", "typed into textbox \"Email or phone\"; its value is now \"probe.9ae585f515d3326f@probe-canary.invalid\"", { selector: "textbox \"Email or phone\"", value: "probe.9ae585f515d3326f@probe-canary.invalid", page: blob, at: "2026-12-05T12:42:49.763Z" }),
+			agent("click", "clicked button \"Next\"", { selector: "button \"Next\"", page: blob, at: "2026-12-05T12:42:56.950Z" }),
+			// Reported after it navigated: its time lies in the next page's window, yet it was done in the blob: document.
+			agent("click", "clicked button \"Next\"; the page navigated", { selector: "button \"Next\"", page: blob, at: "2026-12-05T12:43:10.631Z" }),
+		], kitPages);
+
+		test("names the network page it replaced, the same one for every step done in it", () => {
+			expect(kitSteps().map((step) => step.pageUrl)).toEqual([landing, landing, landing]);
+		});
+
+		test("renders steps a reviewer can follow, whose every link the mail's link check approves", () => {
+			const steps = kitSteps();
+			const text = accessStepsText(steps, { maxLength: 2_000 });
+			expect(text).toStartWith(`How to reach the content (every value was made up by us and belongs to no one):\n1. Open ${landing}\n2. In "Email or phone" enter`);
+			expect(text).not.toContain("blob:");
+			const approved = accessStepUrls(steps);
+			for (const url of text.match(/https?:\/\/[^\s<>'"`]+/g) ?? []) expect(approved).toContain(url);
+			// The production mail failed its own read-back on the blob: line; with the steps as recorded now it is read back.
+			const body = `Hello WindowsVPS-Host Abuse Team,\n\nTarget: 001.davidwylde.com\nObserved URLs:\n- https://001.davidwylde.com/e\n\n${text}\n\nRegards,\nThe phishing.support team`;
+			const payload = { kind: "verified_email_report", target: "001.davidwylde.com", observedUrls: ["https://001.davidwylde.com/e"], recipient: "report@abuseradar.com", email: { subject: "Abuse report for 001.davidwylde.com", body, recipientLabel: "WindowsVPS-Host" } };
+			const read = (allowedUrls: string[]) => readVerifiedEmailDraft(payload, { recipient: "report@abuseradar.com", description: "Collector host 001.davidwylde.com.", target: "001.davidwylde.com", observedUrls: ["https://001.davidwylde.com/e"], allowedUrls });
+			expect(read(["https://001.davidwylde.com/e", ...approved])).toMatchObject({ body });
+			expect(read(["https://001.davidwylde.com/e"])).toBeUndefined();
+		});
+
+		test("a browser error page and a swapped-in document without a time name the network page shown, never themselves", () => {
+			const steps = visitAccessSteps([
+				agent("click", "clicked e1", { selector: "button \"Retry\"", page: "chrome-error://chromewebdata/", at: "2026-11-17T10:01:30.000Z" }),
+				{ id: "b", kind: "click", text: "clicked e2", actor: "agent", selector: "button \"Go\"", page: "blob:https://kit.example/1" },
+			], pages);
+			expect(steps.map((step) => step.pageUrl)).toEqual([pages[1]!.url, pages[0]!.url]);
+		});
+
+		test("a page shown that is no network document is never a step's page; without any, the page is unknown", () => {
+			const shown: ShownPage[] = [
+				{ url: "https://kit.example/login", shownFrom: new Date("2026-11-17T10:00:00.000Z") },
+				{ url: "blob:https://kit.example/2", shownFrom: new Date("2026-11-17T10:01:00.000Z") },
+			];
+			const click = human("click", "Clicked a \"More\"", "2026-11-17T10:02:00.000Z", { selector: "a \"More\"" });
+			expect(visitAccessSteps([click], shown).map((step) => step.pageUrl)).toEqual(["https://kit.example/login"]);
+			expect(visitAccessSteps([click, agent("click", "clicked e1", { selector: "button \"Go\"", page: "blob:https://kit.example/2" })], [shown[1]!]).map((step) => step.pageUrl)).toEqual(["", ""]);
+		});
 	});
 
 	test("name an element by its label, else its name, id or description; an agent ref names nothing", () => {

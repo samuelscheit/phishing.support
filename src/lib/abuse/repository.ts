@@ -20,6 +20,7 @@ import {
 	listEmailRoutesByLastStatusChange,
 	reopenRouteForMisreadBounces,
 	recoverEmailPreparationFailure,
+	requeueNeverSentEmailRuns,
 	settleCorrelatedEmailBounce,
 	settleEmailDelivery,
 } from "./persistence/email_delivery";
@@ -166,6 +167,7 @@ export const AbuseRepository = {
 	startBrowserTask,
 	settleEmailDelivery,
 	recoverEmailPreparationFailure,
+	requeueNeverSentEmailRuns,
 	settleCorrelatedEmailBounce,
 	listRelayRefusedRoutes,
 	listEmailRoutesByLastStatusChange,
