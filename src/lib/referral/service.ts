@@ -14,8 +14,10 @@ import {
 	isAuthorityRoute,
 	isPreservationRoute,
 	preservationRegistryKey,
+	LIVE_STATUSES,
 	referralMailKind,
-	reportedSubmissionIds,
+	reportedMembers,
+	SENT_STATUSES,
 	type ReferralMailKind,
 } from "./routes";
 import { hashStableJson } from "../util/hash";
@@ -31,10 +33,6 @@ export type ReferralDependencies = {
 	dossier?: DossierDependencies;
 	complainant?: () => Complainant;
 };
-
-/** Route statuses of a referral mail that reached, or is on its way to, its recipient. */
-const SENT_STATUSES = new Set(["verified", "queued", "running", "submitted", "awaiting_provider_reply", "acknowledged", "provider_rejected", "delivery_failed", "unknown_external_state"]);
-const LIVE_STATUSES = new Set([...SENT_STATUSES, "awaiting_approval"]);
 
 /** The campaign's referral report and its one target, created on first use. */
 async function ensureReferralReport(campaignId: bigint): Promise<{ reportId: bigint; targetId: bigint }> {
@@ -104,7 +102,8 @@ async function draftRoute(params: {
 	recipientLabel: string;
 	kind: ReferralMailKind;
 	draft: ReferralDraft;
-	submissionIds: string[];
+	/** The campaign members the mail reports, by `memberKey`. */
+	memberKeys: string[];
 	provenance: Record<string, unknown>;
 	attachments: Array<{ name: string; mimeType: string; content: Buffer }>;
 }): Promise<AbuseProviderRoute> {
@@ -116,7 +115,7 @@ async function draftRoute(params: {
 		recipientLabel: params.recipientLabel,
 		draft: params.draft,
 		provenance: params.provenance,
-		snapshot: { referralMailKind: params.kind, submissionIds: params.submissionIds },
+		snapshot: { referralMailKind: params.kind, memberKeys: params.memberKeys },
 	});
 	for (const attachment of params.attachments) {
 		await AbuseRepository.saveRouteArtifactOnce({
@@ -158,7 +157,7 @@ export async function prepareComplaint(campaignId: bigint, authorityId: string, 
 		recipientLabel: authority.name,
 		kind: "complaint",
 		draft,
-		submissionIds: dossier.sites.map((site) => site.submissionId),
+		memberKeys: dossier.sites.map((site) => site.key),
 		provenance: { source: "authority_registry", authorityId: authority.id, authoritySource: authority.source },
 		attachments: dossierAttachments(dossier),
 	});
@@ -171,12 +170,9 @@ function caseReferenceFor(routes: readonly AbuseProviderRoute[], authorityId: st
 		.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())[0]?.caseReference ?? undefined;
 }
 
-/** Sites of the campaign no live mail to this authority has reported yet. */
-export function unreportedSites(dossier: Dossier, routes: readonly AbuseProviderRoute[], authorityId: string) {
-	const reported = new Set(routes
-		.filter((route) => authorityIdOf(route) === authorityId && LIVE_STATUSES.has(route.status))
-		.flatMap(reportedSubmissionIds));
-	return dossier.sites.filter((site) => !reported.has(site.submissionId));
+/** Sites of the campaign that are not among the `reported` members (`reportedMembers`). */
+export function unreportedSites(dossier: Dossier, reported: ReadonlySet<string>) {
+	return dossier.sites.filter((site) => !reported.has(site.key));
 }
 
 /** Draft a supplement with the sites the authority has not received yet. */
@@ -192,7 +188,7 @@ export async function prepareSupplement(campaignId: bigint, authorityId: string,
 		throw new ReferralError(`A mail to ${authority.name} still waits for approval; approve or discard it first.`);
 	}
 	const dossier = await buildReferralDossier(current, dependencies.dossier);
-	const newSites = unreportedSites(dossier, routes, authority.id);
+	const newSites = unreportedSites(dossier, await reportedMembers(authorityRegistryKey(authority.id)));
 	if (!newSites.length) throw new ReferralError(`${authority.name} has received every site of this campaign.`);
 	const caseReference = caseReferenceFor(routes, authority.id);
 	const draft = supplementDraft({
@@ -213,7 +209,7 @@ export async function prepareSupplement(campaignId: bigint, authorityId: string,
 		recipientLabel: authority.name,
 		kind: "supplement",
 		draft,
-		submissionIds: newSites.map((site) => site.submissionId),
+		memberKeys: newSites.map((site) => site.key),
 		provenance: { source: "authority_registry", authorityId: authority.id, authoritySource: authority.source },
 		attachments: dossierAttachments(dossier),
 	});
@@ -260,7 +256,7 @@ export async function preparePreservationNotices(campaignId: bigint, dependencie
 			recipientLabel: label,
 			kind: "preservation_notice",
 			draft,
-			submissionIds: sites.map((site) => site.submissionId),
+			memberKeys: sites.map((site) => site.key),
 			provenance: { source: "campaign_takedown_reports", authorityId: authority.id, caseReference: withReference.caseReference },
 			attachments: [],
 		}));

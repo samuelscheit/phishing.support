@@ -93,6 +93,22 @@ export async function setCaseReference(routeId: bigint, caseReference: string | 
 	}, { behavior: "immediate" });
 }
 
+/**
+ * Every route of any campaign's report whose registry key is `registryKey`
+ * (`authority:by-zcb`, `brand:dhl`): what one recipient was sent about any
+ * campaign, also one that was merged away or split off since.
+ */
+export async function listCampaignRoutesByRegistryKey(registryKey: string): Promise<AbuseProviderRoute[]> {
+	const db = await getDb();
+	return db.select({ route: abuseProviderRoutes })
+		.from(abuseProviderRoutes)
+		.innerJoin(abuseReports, eq(abuseReports.id, abuseProviderRoutes.reportId))
+		.where(and(eq(abuseProviderRoutes.providerRegistryKey, registryKey), isNotNull(abuseReports.campaignId)))
+		.orderBy(asc(abuseProviderRoutes.createdAt))
+		.all()
+		.map((row) => row.route);
+}
+
 /** The referral report of a campaign, if one was opened. */
 export async function getCampaignReport(campaignId: bigint) {
 	const db = await getDb();

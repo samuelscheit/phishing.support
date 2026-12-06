@@ -25,6 +25,7 @@ import { describeIndicatorEnglish } from "./archive_text";
 import { describeIndicator } from "./render";
 import { getPublicCampaign } from "../campaign/public_view";
 import { listSubmissionItems } from "../submissions/list";
+import { websiteReportSubject } from "../abuse/persistence/reports";
 
 useTemporaryDatabase();
 
@@ -371,7 +372,7 @@ describe("criminal referral of a campaign", () => {
 		expect(draft.body).toContain("Sie gibt sich als www.dhl.de aus.");
 		expect(draft.body).toMatch(/Die Website wurde am \d\d\.\d\d\.\d{4}, \d\d:\d\d Uhr erfasst\./);
 		expect(draft.body).toMatch(/Hostinger International Ltd\.: gemeldet am \d\d\.\d\d\.\d{4}, Antwort ausstehend/);
-		expect(supplement.resolutionSnapshot.submissionIds).toEqual(["14"]);
+		expect(supplement.resolutionSnapshot.memberKeys).toEqual([`14:${memberOf(14n).reportId.toString()}`]);
 		await expect(prepareSupplement(campaignId, "by-zcb", dependencies)).rejects.toThrow("still waits for approval");
 
 		// A discarded supplement leaves the site unreported, so it can be drafted again.
@@ -384,6 +385,68 @@ describe("criminal referral of a campaign", () => {
 		const overview = await getCampaignOverview(campaignId);
 		expect(overview?.authorities.find((authority) => authority.id === "by-zcb")).toMatchObject({ hasComplaint: true, unreportedSiteCount: 0, caseReference: "401 UJs 12345/26" });
 		expect(overview?.mails.map((mail) => mail.status).sort()).toEqual(["awaiting_approval", "awaiting_provider_reply", "discarded"]);
+	});
+
+	test("a site reported under a campaign that merged into another is not sent again", async () => {
+		await reportedSite(11n, "dhl-paket-zustellung.com");
+		await CampaignRepository.recordIndicators(memberOf(11n), [kit("a".repeat(64))]);
+		await reportedSite(12n, "dhl-sendung-pruefen.net");
+		await CampaignRepository.recordIndicators(memberOf(12n), [kit("b".repeat(64))]);
+		const [first, second] = [await campaignOf(11n), await campaignOf(12n)];
+		expect(first).not.toBe(second);
+		for (const campaignId of [first, second]) {
+			const complaint = await prepareComplaint(campaignId, "by-zcb", dependencies);
+			await approveDraftedMail(complaint.id);
+			await deliver(complaint.id);
+		}
+
+		// Site 13 bridges both campaigns: they merge, and only 13 is new to the authority.
+		await reportedSite(13n, "paket-dhl-info.org");
+		await CampaignRepository.recordIndicators(memberOf(13n), [kit("a".repeat(64)), kit("b".repeat(64))]);
+		const merged = await campaignOf(13n);
+		expect(await campaignOf(11n)).toBe(merged);
+		expect(await campaignOf(12n)).toBe(merged);
+		const supplement = await prepareSupplement(merged, "by-zcb", dependencies);
+		expect(supplement.resolutionSnapshot.memberKeys).toEqual([`13:${memberOf(13n).reportId.toString()}`]);
+		const overview = await getCampaignOverview(merged);
+		expect(overview?.authorities.find((authority) => authority.id === "by-zcb")?.unreportedSiteCount).toBe(0);
+	});
+
+	test("a campaign split off a reported one has nothing unreported, and a mail that never arrived reported nothing", async () => {
+		const campaignId = await campaignWithThreeSites();
+		const complaint = await prepareComplaint(campaignId, "by-zcb", dependencies);
+		await approveDraftedMail(complaint.id);
+		await deliver(complaint.id);
+
+		// Site 12 no longer shares the kit file: site 13 leaves for a campaign of its own.
+		await CampaignRepository.recordIndicators(memberOf(12n), [telegram("7001")]);
+		const splitOff = await campaignOf(13n);
+		expect(splitOff).not.toBe(await campaignOf(11n));
+		const overview = await getCampaignOverview(splitOff);
+		expect(overview?.authorities.find((authority) => authority.id === "by-zcb")?.unreportedSiteCount).toBe(0);
+		expect(overview?.authorities.find((authority) => authority.id === "by-zac")?.unreportedSiteCount).toBe(1);
+
+		// The complaint bounced: none of its sites counts as reported any more.
+		expect(await AbuseRepository.transitionRouteStatus({ routeId: complaint.id, from: "awaiting_provider_reply", to: "delivery_failed" })).toBeTruthy();
+		const after = await getCampaignOverview(splitOff);
+		expect(after?.authorities.find((authority) => authority.id === "by-zcb")?.unreportedSiteCount).toBe(1);
+	});
+
+	test("two sites one case confirmed are two members of the mail", async () => {
+		await reportedSite(11n, "dhl-paket-zustellung.com");
+		const request = await validateAbuseReportRequest({
+			targets: ["dhl-zweite-seite.com"],
+			allegationCategory: "phishing",
+			description: "The chain's second site.",
+			observedUrls: [{ target: "dhl-zweite-seite.com", urls: ["https://dhl-zweite-seite.com/pay"] }],
+		});
+		const second = await AbuseRepository.createReport({ request, reporter: {}, submissionId: 11n, subject: websiteReportSubject("https://dhl-zweite-seite.com/pay") });
+		const secondMember = { submissionId: 11n, reportId: second.reportId };
+		await CampaignRepository.recordIndicators(memberOf(11n), [kit("a".repeat(64))]);
+		await CampaignRepository.recordIndicators(secondMember, [kit("a".repeat(64))]);
+		const campaignId = await campaignOf(11n);
+		const complaint = await prepareComplaint(campaignId, "by-zcb", dependencies);
+		expect([...(complaint.resolutionSnapshot.memberKeys as string[])].sort()).toEqual([`11:${memberOf(11n).reportId.toString()}`, `11:${second.reportId.toString()}`].sort());
 	});
 
 	test("preservation notices go to every provider mailbox once the case has a file number", async () => {

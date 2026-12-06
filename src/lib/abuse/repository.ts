@@ -25,7 +25,7 @@ import {
 	settleEmailDelivery,
 } from "./persistence/email_delivery";
 import { appendEvent, getEvent, listEvents, listEventsOfType } from "./persistence/events";
-import { approveDraftedRoute, getCampaignReport, listRoutesAwaitingApproval, saveApprovalDraft, setCaseReference } from "./persistence/approvals";
+import { approveDraftedRoute, getCampaignReport, listCampaignRoutesByRegistryKey, listRoutesAwaitingApproval, saveApprovalDraft, setCaseReference } from "./persistence/approvals";
 import {
 	advanceQueuedJobsForReport,
 	claimNextJob,
@@ -225,4 +225,5 @@ export const AbuseRepository = {
 	listRoutesAwaitingApproval,
 	setCaseReference,
 	getCampaignReport,
+	listCampaignRoutesByRegistryKey,
 };

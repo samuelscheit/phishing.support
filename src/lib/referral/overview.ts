@@ -4,7 +4,7 @@ import { CampaignRepository } from "../campaign/repository";
 import { AUTHORITIES, authorityById } from "./authorities";
 import { buildDossier, type Dossier } from "./dossier";
 import { describeIndicatorEnglish } from "./archive_text";
-import { authorityIdOf, isAuthorityRoute, isPreservationRoute, referralMailKind, reportedSubmissionIds } from "./routes";
+import { authorityIdOf, authorityRegistryKey, isAuthorityRoute, isPreservationRoute, referralMailKind, reportedMemberKeys, reportedMembers } from "./routes";
 import { unreportedSites } from "./service";
 
 export type ReferralMailView = {
@@ -63,7 +63,7 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 			status: route.status,
 			...(route.caseReference ? { caseReference: route.caseReference } : {}),
 			...(draft ? { subject: draft.subject, body: draft.body } : {}),
-			siteCount: reportedSubmissionIds(route).length,
+			siteCount: reportedMemberKeys(route).length,
 			createdAt: route.createdAt.toISOString(),
 			updatedAt: route.updatedAt.toISOString(),
 			...(typeof route.resolutionSnapshot.approvedAt === "string" ? { approvedAt: route.resolutionSnapshot.approvedAt } : {}),
@@ -89,7 +89,7 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 		siteCount: indicator.sites.length,
 		description: describeIndicatorEnglish(indicator),
 	}));
-	const authorities = AUTHORITIES.map((authority) => {
+	const authorities = await Promise.all(AUTHORITIES.map(async (authority) => {
 		const own = routes.filter((route) => authorityIdOf(route) === authority.id);
 		const caseReference = own.find((route) => route.caseReference)?.caseReference ?? undefined;
 		return {
@@ -100,10 +100,10 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 			source: authority.source,
 			hasComplaint: own.some((route) => referralMailKind(route) === "complaint" && !["discarded"].includes(route.status)),
 			hasDraftAwaitingApproval: own.some((route) => route.status === "awaiting_approval"),
-			unreportedSiteCount: unreportedSites(dossier, routes, authority.id).length,
+			unreportedSiteCount: unreportedSites(dossier, await reportedMembers(authorityRegistryKey(authority.id))).length,
 			...(caseReference ? { caseReference } : {}),
 		};
-	});
+	}));
 	return {
 		campaignId: campaign.id.toString(),
 		...(report ? { reportId: report.id.toString() } : {}),
