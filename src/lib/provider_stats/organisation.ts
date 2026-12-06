@@ -32,6 +32,7 @@ const KNOWN: ReadonlyArray<Organisation & { role: ProviderRole; providerKeys?: r
 	{ slug: "name-com", name: "Name.com", role: "registrar", providerKeys: ["name_com"], mailDomains: ["name.com"] },
 	{ slug: "discord", name: "Discord", role: "platform", providerKeys: ["discord_dsa", "discord_webhook"], mailDomains: ["discord.com"] },
 	{ slug: "gname", name: "Gname", role: "registrar", providerKeys: ["gname"], mailDomains: ["gname.com"] },
+	{ slug: "juming", name: "Juming", role: "registrar", providerKeys: ["juming"], mailDomains: ["juming.com"] },
 	{ slug: "namesilo", name: "NameSilo", role: "registrar", providerKeys: ["namesilo"], mailDomains: ["namesilo.com"] },
 	{ slug: "eranet", name: "Eranet", role: "registrar", providerKeys: ["eranet"], mailDomains: ["eranet.com"] },
 	{ slug: "namecheap", name: "Namecheap", role: "registrar", mailDomains: ["namecheap.com", "namecheaphosting.com"] },

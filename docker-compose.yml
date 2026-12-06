@@ -41,6 +41,8 @@ services:
       ABUSE_CLOUDFLARE_ACCOUNT_ID: ${ABUSE_CLOUDFLARE_ACCOUNT_ID:-}
       ABUSE_CLOUDFLARE_LOGIN_EMAIL: ${ABUSE_CLOUDFLARE_LOGIN_EMAIL:-}
       ABUSE_CLOUDFLARE_LOGIN_PASSWORD: ${ABUSE_CLOUDFLARE_LOGIN_PASSWORD:-}
+      # The service's contact phone (E.164) for forms that require one (Juming).
+      ABUSE_REPORTER_PHONE: ${ABUSE_REPORTER_PHONE:-}
       # Cloudflare host disclosures trigger a bounded origin TLS sweep. Matching
       # captured kit files are searched on urlscan; anonymous quota is the fallback.
       URLSCAN_API_KEY: ${URLSCAN_API_KEY:-}

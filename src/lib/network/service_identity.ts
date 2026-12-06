@@ -14,6 +14,19 @@ export const serviceIdentity = {
 	countryName: "Germany",
 } as const;
 
+/** E.164: `+` and 7 to 15 digits, the first not 0; single spaces or hyphens may group them. */
+const INTERNATIONAL_PHONE = /^\+[1-9](?:[ -]?\d){6,14}$/;
+
+/**
+ * The service's contact phone, for a provider form that requires one
+ * (Juming's `lxdh`): `ABUSE_REPORTER_PHONE` in international format, or
+ * undefined while it is unset or not such a number.
+ */
+export function serviceContactPhone(environment: Readonly<Record<string, string | undefined>> = process.env): string | undefined {
+	const phone = environment.ABUSE_REPORTER_PHONE?.trim();
+	return phone && INTERNATIONAL_PHONE.test(phone) ? phone : undefined;
+}
+
 function canonicalServiceDomain(value: string | undefined): string | undefined {
 	if (!value) return undefined;
 	const trimmed = value.trim().replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "");

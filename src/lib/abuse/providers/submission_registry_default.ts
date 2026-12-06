@@ -9,6 +9,7 @@ import { dynadotProvider } from "./dynadot";
 import { eranetProvider } from "./eranet";
 import { gnameProvider } from "./gname";
 import { goDaddyProvider } from "./godaddy";
+import { jumingProvider } from "./juming";
 import { googleCloudProvider } from "./google_cloud";
 import { nameSiloProvider } from "./namesilo";
 import { microsoftProvider } from "./microsoft";
@@ -37,6 +38,7 @@ const registry = createProviderSubmissionRegistry([
 	nameSiloProvider,
 	eranetProvider,
 	gnameProvider,
+	jumingProvider,
 	googleCloudProvider,
 	netcraftProvider,
 	netcraftMailProvider,

@@ -27,6 +27,7 @@ const ENVIRONMENT: Record<string, string> = {
 	DISCORD_DSA_REPORTER_NAME: "Test Reporter",
 	DISCORD_DSA_REPORTER_COUNTRY: "Germany",
 	GNAME_REPORTER_EMAIL: "gname-codes@icloud.example",
+	ABUSE_REPORTER_PHONE: "+49 89 1234567",
 	ABUSE_TRACKING_TOKEN_SECRET: "draft-contract-test-secret-of-32-bytes",
 };
 const saved = new Map<string, string | undefined>();
@@ -121,6 +122,7 @@ const ROWS: Row[] = [
 	{ key: "microsoft_msrc", route: { mailbox: "abuse@microsoft.com", providerName: "Microsoft" }, reasonPrefix: "microsoft", targetReason: "microsoft_requires_a_web_target", refusedTargetType: "email", tamper: (p) => ({ ...p, report: { ...p.report, notes: `${p.report.notes} edited` } }), reference: (p) => p.report.reference },
 	{ key: "eranet", route: { mailbox: "abuse@eranet.com", providerName: "Eranet", screenshot: PNG }, reasonPrefix: "eranet", targetReason: "eranet_requires_a_domain_target", tamper: (p) => ({ ...p, report: { ...p.report, description: `${p.report.description} edited` } }) },
 	{ key: "gname", route: { mailbox: "complaint@gname.com", providerName: "GNAME", screenshot: PNG }, reasonPrefix: "gname", targetReason: "gname_requires_a_domain_target", tamper: (p) => ({ ...p, report: { ...p.report, description: `${p.report.description} edited` } }) },
+	{ key: "juming", route: { mailbox: "ymn@juming.com", providerName: "Juming", screenshot: PNG }, reasonPrefix: "juming", targetReason: "juming_requires_a_domain_target", tamper: (p) => ({ ...p, report: { ...p.report, description: edited(p.report.description) } }) },
 	{ key: "google_cloud", route: { mailbox: "network-abuse@google.com", providerName: "Google Cloud" }, reasonPrefix: "google_cloud", targetReason: "google_cloud_requires_a_web_target", refusedTargetType: "email", tamper: (p) => ({ ...p, report: { ...p.report, abuseDetails: `${p.report.abuseDetails} edited` } }) },
 	{ key: "cloudflare", route: { mailbox: "abuse@cloudflare.com", providerName: "Cloudflare" }, reasonPrefix: "cloudflare", targetReason: "cloudflare_phishing_report_requires_domain_target", tamper: (p) => ({ ...p, report: { ...p.report, justification: edited(p.report.justification) } }) },
 	{ key: "alibaba_cloud", route: { mailbox: "domainabuse@service.aliyun.com", providerName: "Alibaba Cloud", screenshot: PNG }, reasonPrefix: "alibaba_cloud", targetReason: "alibaba_cloud_requires_a_web_target", refusedTargetType: "email", tamper: (p) => ({ ...p, report: { ...p.report, reportReason: `${p.report.reportReason} edited` } }) },
