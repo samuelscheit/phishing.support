@@ -500,6 +500,20 @@ describe("an official site behind a bot check", () => {
 		expect(browsed).toHaveLength(1);
 	});
 
+	test("Cloudflare blocking our network outright (its 403 \"Attention Required\" page, no challenge header) is passed in a browser too", async () => {
+		// What rollingslots.com answers the production server: the edge's block page, never the site.
+		const blocked = () => new Response("<html><head><title>Attention Required! | Cloudflare</title></head><body>Sorry, you have been blocked</body></html>", { status: 403, headers: { "content-type": "text/html", server: "cloudflare", "cf-ray": "a65c34822d17d379-FRA" } });
+		const browsed: string[] = [];
+		const { check } = stubbed({ pages: { [ROLLING.officialUrl]: blocked }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, {
+			readInBrowser: async (url) => {
+				browsed.push(url);
+				return read("https://rollingslots97.com/de", [ROLLING.officialUrl, "https://rollingslots97.com/de"]);
+			},
+		});
+		expect(await check("rollingslots97.com", ROLLING)).toEqual({ signal: "backlink", evidence: "https://rollingslots.com/ redirects to it (https://rollingslots97.com/de)" });
+		expect(browsed).toEqual([ROLLING.officialUrl]);
+	});
+
 	test("a challenge that answers with a success status (AWS WAF's 202) is waited out in a browser too", async () => {
 		const waf = () => new Response("<html><body><script src=\"https://x.token.awswaf.com/challenge.js\"></script></body></html>", { status: 202, headers: { "content-type": "text/html", "x-amzn-waf-action": "challenge" } });
 		const { check } = stubbed({ pages: { [ROLLING.officialUrl]: waf }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => read("https://rollingslots97.com/de", [ROLLING.officialUrl, "https://rollingslots97.com/de"]) });
@@ -512,6 +526,9 @@ describe("an official site behind a bot check", () => {
 		let browsed = false;
 		const forbidden = stubbed({ pages: { [ROLLING.officialUrl]: () => new Response("Forbidden", { status: 403, headers: { server: "nginx" } }) }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => { browsed = true; return undefined; } });
 		expect(await forbidden.check("rollingslots97.com", ROLLING)).toBeUndefined();
+		// A Cloudflare-fronted site's own 404 is the site's answer, not the edge's refusal.
+		const missing = stubbed({ pages: { [ROLLING.officialUrl]: () => new Response("Not found", { status: 404, headers: { server: "cloudflare", "cf-ray": "1-FRA" } }) }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => { browsed = true; return undefined; } });
+		expect(await missing.check("rollingslots97.com", ROLLING)).toBeUndefined();
 		expect(browsed).toBeFalse();
 		const broken = stubbed({ pages: { [ROLLING.officialUrl]: CHALLENGE }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => { throw new Error("Browser service unavailable"); } });
 		expect(await broken.check("rollingslots97.com", ROLLING)).toBeUndefined();

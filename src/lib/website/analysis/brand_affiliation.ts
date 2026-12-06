@@ -17,7 +17,7 @@ import { canonicalHost } from "../../network/url";
 import { DAY_MS } from "../../util/date_time";
 import { errorText } from "../../util/error_text";
 import { readInBrowser } from "../archive/browser_read";
-import { challengeOfHeaders } from "../archive/interstitial";
+import { edgeBarrierOf } from "../archive/interstitial";
 import { lookupDomainRegistration, type DomainRegistration, type DomainRegistrationLookup } from "../info/domain_registration";
 import { CHALLENGE_RETRY_EGRESS } from "../visit/revisit";
 import type { BrandAffiliation, BrandOwnership, VisitDataSent, WebsiteSiteClassification } from "../types";
@@ -244,34 +244,35 @@ export function brandAffiliationCheck(dependencies: BrandAffiliationDependencies
 
 	/**
 	 * The official site's home page as it answers now; undefined when it
-	 * cannot be read safely. A CDN's bot check answering the plain request
-	 * instead of the site (`cf-mitigated: challenge` with a 403, AWS WAF's
-	 * `x-amzn-waf-action: challenge` with a 202) is waited out in a browser,
-	 * from the network challenges trust most: the page, its redirects and
-	 * links are the official site's own word all the same.
+	 * cannot be read safely. A CDN answering the plain request instead of the
+	 * site, with a bot check (`cf-mitigated: challenge` with a 403, AWS WAF's
+	 * `x-amzn-waf-action: challenge` with a 202) or a block of our network
+	 * (Cloudflare's "Attention Required" 403), is passed in a browser from
+	 * the network CDNs trust most: the page, its redirects and links are the
+	 * official site's own word all the same.
 	 */
 	const homePage = (officialUrl: string, signal: AbortSignal): Promise<SafeResponse | undefined> => homePages.get(officialUrl, async () => {
-		let challenge: string | undefined;
+		let barrier: string | undefined;
 		try {
 			const response = await safeFetch(officialUrl, { accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5", maxBytes: MAX_HOME_PAGE_BYTES, userAgent: browserUserAgent, signal }, {
 				...dependencies,
 				httpTimeoutMs: dependencies.httpTimeoutMs ?? HOME_PAGE_TIMEOUT_MS,
 				httpRetryAttempts: dependencies.httpRetryAttempts ?? 1,
 			});
-			challenge = challengeOfHeaders(response.headers);
-			if (!challenge) return response.status === 404 ? undefined : response;
+			barrier = edgeBarrierOf(response.status, response.headers);
+			if (!barrier) return response.status === 404 ? undefined : response;
 		} catch (error) {
-			challenge = error instanceof HttpStatusError ? challengeOfHeaders(error.headers) : undefined;
-			if (!challenge) {
+			barrier = error instanceof HttpStatusError ? edgeBarrierOf(error.status, error.headers) : undefined;
+			if (!barrier) {
 				console.warn(`Reading the official site ${officialUrl} failed: ${errorText(error)}`);
 				return undefined;
 			}
 		}
 		const read = await browserRead(officialUrl, AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS)).catch((browserError: unknown) => {
-			console.warn(`Reading the official site ${officialUrl} in a browser, past its ${challenge} challenge, failed: ${errorText(browserError)}`);
+			console.warn(`Reading the official site ${officialUrl} in a browser, past its ${barrier}, failed: ${errorText(browserError)}`);
 			return undefined;
 		});
-		if (!read) console.warn(`The official site ${officialUrl} stayed behind its ${challenge} challenge in a browser too.`);
+		if (!read) console.warn(`The official site ${officialUrl} stayed behind its ${barrier} in a browser too.`);
 		return read && read.status !== 404 ? read : undefined;
 	});
 

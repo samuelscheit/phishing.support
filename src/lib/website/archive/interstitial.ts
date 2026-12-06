@@ -97,6 +97,25 @@ export function challengeOfHeaders(headers: Headers | Record<string, string>): s
 	return CHALLENGE_HEADERS.find(([header]) => /challenge|captcha/i.test(value(header)))?.[1];
 }
 
+/** CDN edges by the header their own answers always carry, so a refusal with it is the edge's, not the origin's. */
+const EDGE_HEADERS: Array<[header: string, vendor: string]> = [["cf-ray", "Cloudflare"], ["x-amz-cf-id", "CloudFront"], ["x-akamai-request-id", "Akamai"], ["x-iinfo", "Imperva"]];
+const EDGE_REFUSAL_STATUSES = new Set([403, 429, 503]);
+
+/**
+ * The CDN that refused the request itself (a Cloudflare "Attention
+ * Required" block of the client's network, a rate limit): the site never
+ * saw it, so the refusal says nothing about the site; a challenge header
+ * names a bot check the same way. Undefined for the origin's own refusal.
+ */
+export function edgeBarrierOf(status: number, headers: Headers | Record<string, string>): string | undefined {
+	const challenge = challengeOfHeaders(headers);
+	if (challenge) return `${challenge} challenge`;
+	if (!EDGE_REFUSAL_STATUSES.has(status)) return undefined;
+	const value = (name: string) => (headers instanceof Headers ? headers.get(name) : headers[name]) ?? "";
+	const edge = EDGE_HEADERS.find(([header]) => value(header))?.[1];
+	return edge && `${edge} block (HTTP ${status})`;
+}
+
 /**
  * The vendor whose bot check the document is: the browser's solver working
  * on it, or a page without anything to fill in that carries a vendor's
