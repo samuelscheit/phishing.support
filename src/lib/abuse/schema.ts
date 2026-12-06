@@ -108,6 +108,8 @@ export const jobTypes = [
 	"send_brand_reports",
 	/** Look for the channel an unknown brand publishes for phishing reports, and write it to the brand directory (brand_report/discovery). */
 	"discover_brand_channel",
+	/** Draft a campaign's next sharing mail to CERT-Bund when it meets the threshold (sharing/certbund). */
+	"share_campaign",
 	/** Visit a reported site on its schedule after the report and record whether it is still up. */
 	"check_site_liveness",
 	/** Tell the new host, the CDN the site left and the registrar that a reported site moved and still serves what was reported. */

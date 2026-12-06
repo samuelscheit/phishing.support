@@ -8,6 +8,7 @@ import { getReportsByIds } from "../../submissions/abuse_details";
 import { DAY_MS } from "../../util/date_time";
 import { asRecord } from "../../util/values";
 import { websiteSite } from "../../website/info/site";
+import { sharedSiteMail } from "../../sharing/certbund";
 import { draftMailRoute } from "../approval/drafted_mail";
 import { reportSubjectOf } from "../case_report_subject";
 import { sendRouteNotice } from "../followup/route_notice";
@@ -160,7 +161,10 @@ async function oversight(context: StepContext): Promise<Record<string, unknown>>
 	const drafts: Array<{ kind: string; to: string; draft: Draft; label: string; reason: string }> = [];
 	const network = context.hosting?.asn !== undefined ? `AS${context.hosting.asn}` : "the hosting network";
 	const cert = country ? NATIONAL_CERTS[country] : undefined;
-	if (cert && country) drafts.push({ kind: "cert", to: cert.email, label: cert.name, draft: certDraft({ cert, country, facts, unacted: providers }), reason: `${network} is registered in ${country}; ${cert.name} is its national CERT (${cert.source}).` });
+	if (cert && country) {
+		const sharedIn = await sharedSiteMail(cert.email, target.reportId);
+		drafts.push({ kind: "cert", to: cert.email, label: cert.name, draft: certDraft({ cert, country, facts, unacted: providers, ...(sharedIn ? { sharedIn } : {}) }), reason: `${network} is registered in ${country}; ${cert.name} is its national CERT (${cert.source}).` });
+	}
 	if (country && DSA_COUNTRIES.has(country)) {
 		for (const state of unanswered.filter((candidate) => candidate.ladder.role === "host" && candidate.route.verifiedEmail)) {
 			drafts.push({ kind: "dsa_notice", to: state.route.verifiedEmail!, label: state.view.organisation, draft: dsaNoticeDraft({ host: unacted(state), facts }), reason: `${state.view.organisation} has not acted on our report, and ${network} is registered in ${country} (EU/EEA): a notice under Art. 16 DSA obliges a host serving the EU to decide on it. Check that it serves EU users.` });

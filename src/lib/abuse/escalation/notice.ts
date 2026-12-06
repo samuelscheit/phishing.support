@@ -167,9 +167,13 @@ function unactedLines(providers: readonly UnactedProvider[]): string[] {
 
 export type Draft = { subject: string; body: string };
 
-/** To a national CERT of the country the site is hosted in: the providers there do not act. */
-export function certDraft(params: { cert: Recipient; country: string; facts: EscalationFacts; unacted: readonly UnactedProvider[] }): Draft {
-	const { facts } = params;
+/**
+ * To a national CERT of the country the site is hosted in: the providers
+ * there do not act. A site the CERT already got with its campaign
+ * (`sharing/`) is named by that mail's case tag, which holds its indicators.
+ */
+export function certDraft(params: { cert: Recipient; country: string; facts: EscalationFacts; unacted: readonly UnactedProvider[]; sharedIn?: { caseTag: string; sentAt: string } }): Draft {
+	const { facts, sharedIn } = params;
 	return {
 		subject: `Unmitigated ${siteKind(facts.allegation, facts.redirector?.role)} on a network registered in ${params.country}: ${facts.domain}`,
 		body: [
@@ -179,6 +183,7 @@ export function certDraft(params: { cert: Recipient; country: string; facts: Esc
 			"",
 			...unactedLines(params.unacted),
 			"",
+			...(sharedIn ? [`We already shared this site with you on ${utc(sharedIn.sentAt)} as part of the phishing campaign it belongs to, in our mail [${sharedIn.caseTag}]; that mail lists the campaign's other sites and what links them.`, ""] : []),
 			...verificationLines(facts.verification),
 			"",
 			...caseLines(facts),

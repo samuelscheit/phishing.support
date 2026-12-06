@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Download, FileText, Gavel, Inbox, Mail, ShieldCheck } from "lucide-react";
+import { Download, FileText, Gavel, Inbox, Mail, Share2, ShieldCheck } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -19,6 +19,8 @@ const KIND_LABEL: Record<string, string> = {
 	preservation_notice: "Preservation notice",
 	brand_report: "Brand report",
 	brand_supplement: "Brand supplement",
+	sharing_report: "Campaign shared",
+	sharing_supplement: "Campaign update",
 };
 
 const STATUS_LABEL: Record<string, string> = {
@@ -70,6 +72,37 @@ function AuthorityCard({ authority, campaignId }: { authority: CampaignOverview[
 							: "Draft complaint"}
 				</Button>
 				<a href={authority.source} target="_blank" rel="noreferrer" className="text-xs text-muted-foreground underline-offset-4 hover:underline">Source</a>
+			</div>
+			<ErrorLine error={error} />
+		</div>
+	);
+}
+
+function ShareCard({ recipient, campaignId }: { recipient: CampaignOverview["sharing"][number]; campaignId: string }) {
+	const { busy, error, run } = useOperatorAction();
+	const disabled = busy || recipient.hasDraftAwaitingApproval || recipient.unsharedSiteCount === 0;
+	return (
+		<div className="flex flex-col gap-3 rounded-lg border bg-background p-4">
+			<div className="space-y-1">
+				<p className="font-medium leading-snug">{recipient.name}</p>
+				<p className="font-mono text-xs text-muted-foreground">{recipient.email}</p>
+				<p className="text-sm text-muted-foreground">
+					{recipient.automaticBecause.length
+						? `Drafted automatically when sharing is on: ${recipient.automaticBecause.join(", ")}.`
+						: "Not drafted automatically for this campaign; share by hand."}
+					{recipient.lastSentAt ? ` Last mail ${formatUtcDateTime(recipient.lastSentAt)}.` : ""}
+				</p>
+			</div>
+			<div className="mt-auto flex flex-wrap items-center gap-2">
+				<Button size="sm" variant={recipient.hasSent ? "outline" : "default"} disabled={disabled} onClick={() => run(`/api/operator/campaigns/${campaignId}/sharing`, { recipient: recipient.id })}>
+					<Share2 />
+					{recipient.hasDraftAwaitingApproval
+						? "Draft waiting for approval"
+						: recipient.unsharedSiteCount === 0
+							? "Has every site"
+							: recipient.hasSent ? `Send supplement (${recipient.unsharedSiteCount} new)` : `Share with ${recipient.name}`}
+				</Button>
+				{recipient.source && <a href={recipient.source} target="_blank" rel="noreferrer" className="text-xs text-muted-foreground underline-offset-4 hover:underline">Source</a>}
 			</div>
 			<ErrorLine error={error} />
 		</div>
@@ -196,6 +229,15 @@ export function CampaignPageClient({ overview }: { overview: CampaignOverview })
 					</div>
 				)}
 			</section>
+
+			{overview.sharing.length > 0 && (
+				<section className="space-y-3">
+					<h2 className="text-lg font-semibold">Sharing</h2>
+					<div className="grid gap-3 md:grid-cols-3">
+						{overview.sharing.map((recipient) => <ShareCard key={recipient.id} recipient={recipient} campaignId={overview.campaignId} />)}
+					</div>
+				</section>
+			)}
 
 			{overview.mails.length > 0 && (
 				<section className="space-y-3">

@@ -53,7 +53,17 @@ export const LIVE_STATUSES: ReadonlySet<AbuseRouteStatus> = new Set<AbuseRouteSt
  */
 export async function reportedMembers(registryKey: string, routes?: readonly AbuseProviderRoute[]): Promise<Set<string>> {
 	const all = routes ?? await AbuseRepository.listCampaignRoutesByRegistryKey(registryKey);
-	return new Set(all
-		.filter((route) => route.providerRegistryKey === registryKey && LIVE_STATUSES.has(route.status) && route.status !== "delivery_failed")
-		.flatMap(reportedMemberKeys));
+	return new Set(all.filter((route) => route.providerRegistryKey === registryKey && reports(route)).flatMap(reportedMemberKeys));
+}
+
+/** Whether a mail reports its members: sent or waiting for approval, and not undelivered. */
+export function reports(route: Pick<AbuseProviderRoute, "status">): boolean {
+	return LIVE_STATUSES.has(route.status) && route.status !== "delivery_failed";
+}
+
+/** The mails among `routes` that reported any of these members, oldest first. */
+export function mailsCarrying(routes: readonly AbuseProviderRoute[], keys: ReadonlySet<string>): AbuseProviderRoute[] {
+	return routes
+		.filter((route) => reports(route) && reportedMemberKeys(route).some((key) => keys.has(key)))
+		.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
 }

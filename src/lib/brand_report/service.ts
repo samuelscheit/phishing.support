@@ -7,7 +7,7 @@ import { draftCampaignMail, ensureCampaignReport, nextRouteKey } from "../campai
 import { CampaignRepository } from "../campaign/repository";
 import { listSiteChecksForTargets } from "../liveness/repository";
 import { buildDossier, type Dossier, type DossierDependencies, type DossierSite } from "../referral/dossier";
-import { LIVE_STATUSES, reportedMemberKeys, reportedMembers } from "../referral/routes";
+import { mailsCarrying, reportedMembers } from "../referral/routes";
 import { DAY_MS } from "../util/date_time";
 import { loadDirectory, type BrandOwner } from "./directory";
 import { brandAttachments, brandReportDraft, brandSupplementDraft, type BrandMailKind } from "./drafts";
@@ -82,13 +82,6 @@ async function isActive(sites: readonly DossierSite[], now: Date, siteOnline: (s
 	return false;
 }
 
-/** The mails to a brand that carried any of these members, oldest first. */
-function earlierMails(routes: readonly AbuseProviderRoute[], keys: ReadonlySet<string>): AbuseProviderRoute[] {
-	return routes
-		.filter((route) => LIVE_STATUSES.has(route.status) && route.status !== "delivery_failed" && reportedMemberKeys(route).some((key) => keys.has(key)))
-		.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
-}
-
 /**
  * Send one brand what it has not had of a campaign: the first report, or a
  * supplement with the new sites once a week has passed since its last mail
@@ -111,7 +104,7 @@ async function sendToBrand(params: {
 	const reported = await reportedMembers(registryKey, routes);
 	const newSites = brand.sites.filter((site) => !reported.has(site.key));
 	if (!newSites.length) return { brandId, kind: "up_to_date" };
-	const earlier = earlierMails(routes, new Set(brand.sites.map((site) => site.key)));
+	const earlier = mailsCarrying(routes, new Set(brand.sites.map((site) => site.key)));
 	if (!params.force) {
 		const last = earlier.at(-1);
 		if (last && now.getTime() - last.createdAt.getTime() < SUPPLEMENT_INTERVAL_MS) {

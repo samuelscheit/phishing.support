@@ -24,6 +24,10 @@ const KIND_LABEL: Record<string, string> = {
 	complaint: "Criminal complaint",
 	supplement: "Supplement",
 	preservation_notice: "Preservation notice",
+	brand_report: "Brand report",
+	brand_supplement: "Brand supplement",
+	sharing_report: "Campaign shared with a CERT",
+	sharing_supplement: "Campaign update to a CERT",
 };
 
 function ContextLink({ href, label }: { href: string; label: string }) {

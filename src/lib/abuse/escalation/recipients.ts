@@ -15,7 +15,7 @@ export const NATIONAL_CERTS: Readonly<Record<string, Recipient>> = {
 	CH: { name: "NCSC (antiphishing.ch)", email: "reports@antiphishing.ch", source: "https://www.ncsc.admin.ch/ncsc/en/home/cyberbedrohungen/phishing.html" },
 	CN: { name: "CNCERT/CC", email: "cncert@cert.org.cn", source: "https://www.cert.org.cn/" },
 	CZ: { name: "CSIRT.CZ", email: "abuse@csirt.cz", source: "https://www.csirt.cz/en/about-us/contact/" },
-	DE: { name: "CERT-Bund", email: "certbund@bsi.bund.de", source: "https://www.first.org/members/teams/cert-bund" },
+	DE: { name: "CERT-Bund", email: "certbund@bsi.bund.de", source: "https://www.bsi.bund.de/EN/Themen/Unternehmen-und-Organisationen/Cyber-Sicherheitslage/Reaktion/CERT-Bund/Kontakt/kontakt.html" },
 	FI: { name: "NCSC-FI", email: "cert@ncsc.fi", source: "https://www.trusted-introducer.org/trusted-introducer/directory/teams/ncsc-fi/" },
 	FR: { name: "CERT-FR", email: "cert-fr@ssi.gouv.fr", source: "https://www.cert.ssi.gouv.fr/contact/" },
 	HK: { name: "HKCERT", email: "hkcert@hkcert.org", source: "https://www.hkcert.org/incident-reporting" },

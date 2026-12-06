@@ -2,7 +2,7 @@ import { cachedDocument, conditionalResponse, type CachedDocument } from "../htt
 import { csv } from "../util/csv";
 import { envBool } from "../util/env";
 import { sha256Hex } from "../util/hash";
-import { campaignMispEvent, mergedMispEvent, mispManifestEntry, type MispEvent, type MispManifestEntry } from "./misp";
+import { campaignMispEvent, mergedMispEvent, mispEventDocument, mispManifestEntry, type MispEvent, type MispManifestEntry } from "./misp";
 import { loadPublicCampaign, type PublicCampaignDependencies, type PublicCampaignSource } from "./public_view";
 import { CampaignRepository } from "./repository";
 import type { Campaign } from "./schema";
@@ -72,7 +72,7 @@ export async function buildPublicFeed(dependencies: PublicCampaignDependencies =
 	const manifest: Record<string, MispManifestEntry> = {};
 	const events = new Map<string, CachedDocument>();
 	const addEvent = (event: MispEvent, changedAt: Date) => {
-		const document = cachedDocument(JSON.stringify({ Event: event }), JSON_TYPE, changedAt);
+		const document = cachedDocument(mispEventDocument(event), JSON_TYPE, changedAt);
 		events.set(event.uuid, document);
 		manifest[event.uuid] = mispManifestEntry(event, sha256Hex(document.body));
 	};

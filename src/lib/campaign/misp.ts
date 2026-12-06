@@ -183,6 +183,11 @@ function mispEvent(head: Pick<MispEvent, "uuid" | "info" | "date" | "timestamp">
 	return { ...head, threat_level_id: "2", analysis: "2", publish_timestamp: head.timestamp, published: true, distribution: "3", Orgc: ORGC, Tag: TAGS, Attribute: attributes.list() };
 }
 
+/** An event as the MISP feed format stores it, one document per event. */
+export function mispEventDocument(event: MispEvent): string {
+	return JSON.stringify({ Event: event });
+}
+
 /**
  * The event of a campaign another absorbed, closed: MISP never deletes an
  * event a feed stops listing, so a consumer holding it learns from the new

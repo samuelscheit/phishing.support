@@ -276,7 +276,9 @@ export async function findReplyRouteForSender(params: {
 		}
 		if (reportIds.size > 0) {
 			const named = emailedRoutesForSender(tx, params.sender, [...reportIds]);
-			return { route: soleRoute(tx, named.map((message) => message.routeId)), matched: true };
+			// A report that mailed the sender several times (a campaign mail and its supplements) is narrowed by the subject the reply repeats.
+			const answered = new Set(named.map((message) => message.routeId)).size > 1 ? named.filter((message) => subjectRepeats(params.subject, message.subject)) : named;
+			return { route: soleRoute(tx, answered.map((message) => message.routeId)), matched: true };
 		}
 		if (!params.subject) return { route: undefined, matched: false };
 		const bySubject = emailedRoutesForSender(tx, params.sender).filter((message) => subjectRepeats(params.subject, message.subject));

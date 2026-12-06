@@ -41,8 +41,37 @@ export function correspondenceIndexText(site: DossierSite): string {
 	return `${lines.join("\n")}\n`;
 }
 
-/** One indicator as a sentence an investigator can act on. */
+/**
+ * What the kit itself published that grants access to the accounts the
+ * stolen data goes to: a Telegram bot's token and the chat it posts to, a
+ * Discord webhook's token. The IDs beside them identify the accounts
+ * without granting access.
+ */
+export function indicatorSecrets(indicator: Pick<DossierIndicator, "kind" | "evidence">): Array<{ label: string; value: string }> {
+	if (indicator.kind !== "operator_server") return [];
+	const telegram = record(indicator.evidence.telegram);
+	const discord = record(indicator.evidence.discord);
+	if (indicator.evidence.backendKind === "telegram_bot") {
+		return [
+			...(text(telegram.token) ? [{ label: "bot token", value: String(telegram.token) }] : []),
+			...(text(telegram.chatId) ? [{ label: "chat ID", value: String(telegram.chatId) }] : []),
+		];
+	}
+	if (indicator.evidence.backendKind === "discord_webhook" && text(discord.token)) return [{ label: "token", value: String(discord.token) }];
+	return [];
+}
+
+/** One indicator as a sentence an investigator can act on, with the tokens the kit published. */
 export function describeIndicatorEnglish(indicator: DossierIndicator): string {
+	return describeIndicator(indicator, true);
+}
+
+/** The same sentence without the tokens and chat IDs `indicatorSecrets` names, for readers who must not get them. */
+export function describeIndicatorWithoutSecrets(indicator: DossierIndicator): string {
+	return describeIndicator(indicator, false);
+}
+
+function describeIndicator(indicator: DossierIndicator, withSecrets: boolean): string {
 	const evidence = indicator.evidence;
 	const reach = `(${plural(indicator.sites.length, "site", "sites")})`;
 	if (indicator.kind === "operator_server") {
@@ -50,13 +79,13 @@ export function describeIndicatorEnglish(indicator: DossierIndicator): string {
 		if (evidence.backendKind === "telegram_bot") {
 			const telegram = record(evidence.telegram);
 			const username = text(telegram.username) ? ` (@${telegram.username})` : "";
-			const chat = text(telegram.chatId) ? `, chat ID ${telegram.chatId}` : "";
-			const token = text(telegram.token) ? `; bot token ${telegram.token}` : "";
+			const chat = withSecrets && text(telegram.chatId) ? `, chat ID ${telegram.chatId}` : "";
+			const token = withSecrets && text(telegram.token) ? `; bot token ${telegram.token}` : "";
 			return `Telegram bot ${indicator.value.replace(/^telegram-bot:/, "")}${username} receives what visitors enter ${reach}${chat}${token}${observed}.`;
 		}
 		if (evidence.backendKind === "discord_webhook") {
 			const discord = record(evidence.discord);
-			const ids = [text(discord.guildId) && `server ID ${discord.guildId}`, text(discord.channelId) && `channel ID ${discord.channelId}`, text(discord.token) && `token ${discord.token}`].filter(Boolean).join(", ");
+			const ids = [text(discord.guildId) && `server ID ${discord.guildId}`, text(discord.channelId) && `channel ID ${discord.channelId}`, withSecrets && text(discord.token) && `token ${discord.token}`].filter(Boolean).join(", ");
 			return `Discord webhook ${indicator.value.replace(/^discord-webhook:/, "")}${ids ? ` (${ids})` : ""} receives what visitors enter ${reach}${observed}.`;
 		}
 		const roles = operatorServerRoles(evidence);
@@ -101,6 +130,14 @@ const STATE: Readonly<Record<string, string>> = {
 export function reportLine(report: DossierSite["reports"][number]): string {
 	const state = STATE[report.status] ?? report.status.replaceAll("_", " ");
 	return `${report.provider}${report.contact ? ` <${report.contact}>` : ""}: ${report.reportedAt ? `reported ${utc(report.reportedAt)}, ` : ""}${state}${report.confirmationId ? `, ticket ${report.confirmationId}` : ""}`;
+}
+
+/** One site as an English mail lists it: address, when we saw it, the page's own words and its takedown reports. Never the addresses its data goes to, which can carry tokens. */
+export function siteLineEnglish(site: DossierSite, index: number): string {
+	const registered = site.registeredAt ? `, registered ${site.registeredAt.slice(0, 10)}` : "";
+	const quote = site.verdict?.quote ? `\n   page says: "${site.verdict.quote}"` : "";
+	const reports = site.reports.length ? site.reports.map(reportLine).join("; ") : "not reported to a provider yet";
+	return `${index + 1}. ${site.url}\n   first seen ${utc(site.firstSeenAt)}${registered}${quote}\n   takedown reports: ${reports}`;
 }
 
 /**

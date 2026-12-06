@@ -44,6 +44,8 @@ const ROLE_BY_SOURCE: Readonly<Record<string, ProviderRole>> = {
 	escalation_oversight: "authority",
 	campaign_takedown_reports: "authority",
 	brand_directory: "brand",
+	// A campaign shared with a CERT (sharing/certbund).
+	campaign_sharing: "authority",
 };
 
 /**

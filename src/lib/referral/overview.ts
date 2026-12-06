@@ -4,10 +4,11 @@ import { CampaignRepository } from "../campaign/repository";
 import { AUTHORITIES, authorityById } from "./authorities";
 import { buildDossier, type Dossier } from "./dossier";
 import { describeIndicatorEnglish } from "./archive_text";
-import { authorityIdOf, authorityRegistryKey, isAuthorityRoute, isPreservationRoute, referralMailKind, reportedMemberKeys, reportedMembers } from "./routes";
+import { authorityIdOf, authorityRegistryKey, isAuthorityRoute, referralMailKind, reportedMemberKeys, reportedMembers } from "./routes";
 import { unreportedSites } from "./service";
-import { brandMailKind, isBrandRoute } from "../brand_report/routes";
+import { brandMailKind } from "../brand_report/routes";
 import { campaignBrandsView, type CampaignBrandsView } from "../brand_report/overview";
+import { certBundSharingView, sharingMailKind } from "../sharing/certbund";
 
 export type ReferralMailView = {
 	routeId: string;
@@ -38,6 +39,8 @@ export type CampaignOverview = {
 	indicators: Array<{ kind: string; value: string; links: boolean; siteCount: number; description: string }>;
 	mails: ReferralMailView[];
 	authorities: Array<{ id: string; name: string; email: string; scope: string; source: string; hasComplaint: boolean; hasDraftAwaitingApproval: boolean; unreportedSiteCount: number; caseReference?: string }>;
+	/** Who the campaign can be shared with; empty for a merged campaign, whose sites now live in the one it merged into. */
+	sharing: Array<{ id: string; name: string; email: string; source: string; hasSent: boolean; hasDraftAwaitingApproval: boolean; unsharedSiteCount: number; lastSentAt?: string; automaticBecause: string[] }>;
 	canPreparePreservation: boolean;
 	/** The brands the campaign imitates, with their mails, and those the directory has no channel for. */
 	brandOwners: CampaignBrandsView;
@@ -49,7 +52,8 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 	if (!campaign) return undefined;
 	const dossier = await buildDossier(campaignId);
 	const report = await AbuseRepository.getCampaignReport(campaignId);
-	const routes = report ? (await AbuseRepository.listRoutes(report.id)).filter((route) => isAuthorityRoute(route) || isPreservationRoute(route) || isBrandRoute(route)) : [];
+	// Every route of the campaign report is a mail about the campaign: referrals, brand reports and sharing alike.
+	const routes = report ? (await AbuseRepository.listRoutes(report.id)).filter((route) => approvalDraftOf(route)) : [];
 	const messages = report ? await AbuseRepository.listMailForReport(report.id) : [];
 	const events = report ? await AbuseRepository.listEvents(report.id) : [];
 	const mails: ReferralMailView[] = [];
@@ -60,7 +64,7 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 		const attachments = await AbuseRepository.listRouteArtifacts(route.id, ["referral_attachment"]);
 		mails.push({
 			routeId: route.id.toString(),
-			kind: brandMailKind(route) ?? referralMailKind(route) ?? "complaint",
+			kind: referralMailKind(route) ?? brandMailKind(route) ?? sharingMailKind(route) ?? "mail",
 			recipient: route.verifiedEmail ?? "",
 			recipientLabel: route.providerDisplayName,
 			...(authorityIdOf(route) ? { authorityId: authorityIdOf(route) } : {}),
@@ -108,6 +112,7 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 			...(caseReference ? { caseReference } : {}),
 		};
 	}));
+	const sharing = campaign.mergedInto ? [] : [await certBundSharingView(campaign.id, dossier)];
 	return {
 		campaignId: campaign.id.toString(),
 		...(report ? { reportId: report.id.toString() } : {}),
@@ -116,6 +121,7 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 		indicators,
 		mails: mails.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
 		authorities,
+		sharing,
 		canPreparePreservation: routes.some((route) => isAuthorityRoute(route) && Boolean(route.caseReference) && authorityById(authorityIdOf(route) ?? "")),
 		brandOwners: await campaignBrandsView(dossier),
 	};

@@ -12,6 +12,9 @@ import { abuseEvents, abuseReports, jobs, abuseMailMessages, type AbuseProviderR
 import type { sendAbuseEmailRoute } from "../mail/send";
 import { ESCALATION_EVENT, ESCALATION_HELD_EVENT, escalationJobKey } from "./ladder";
 import type { EscalationDependencies } from "./run";
+import { abuseCaseTag } from "../mail/correlation";
+import { CampaignRepository } from "../../campaign/repository";
+import { draftCertBundMail } from "../../sharing/certbund";
 import { scriptedSiteVisit } from "../../site_visit/test_helpers";
 import { day, DOMAIN, relay, reported, SENT, site, unconfirmed, URL_, work } from "./run.fixtures";
 import { listSiteChecksForTargets, livenessJobKey } from "../../liveness/repository";
@@ -304,5 +307,22 @@ describe("escalating a report nobody acts on", () => {
 		const { send } = relay();
 		await work(targetId, { verify: { site: { ...site("kit"), now: () => day(7) }, isShared: async () => false }, send, providerFor: () => undefined, countryOf: async () => "NL", now: () => day(7) });
 		expect(await nextLiveness()).toEqual(day(8));
+	});
+
+	test("the CERT draft for a German network cites the campaign mail that already gave CERT-Bund the site", async () => {
+		const { reportId, targetId } = await reported();
+		const report = (await AbuseRepository.getReport(reportId))!;
+		await CampaignRepository.recordIndicators({ submissionId: report.submissionId!, reportId }, [{ kind: "origin_ip", value: "203.0.113.10", links: false, evidence: { country: "DE", network: "EXAMPLE-HOSTING", asns: [] } }]);
+		const campaignId = (await CampaignRepository.campaignForMember({ submissionId: report.submissionId!, reportId }))!;
+		const shared = await draftCertBundMail(campaignId);
+		await approveDraftedMail(shared.id);
+
+		const { send } = relay();
+		await work(targetId, { verify: { site: { ...site("kit"), now: () => day(7) }, isShared: async () => false }, send, providerFor: () => undefined, countryOf: async () => "DE", now: () => day(7) });
+		const cert = (await routes(reportId)).find((route) => route.providerRegistryKey === "escalation:cert")!;
+		expect(cert.verifiedEmail).toBe("certbund@bsi.bund.de");
+		const { body } = approvalDraftOf(cert)!;
+		expect(body).toContain(`as part of the phishing campaign it belongs to, in our mail [${abuseCaseTag(shared.reportId)}]`);
+		expect(body).toContain("served from a network registered in DE");
 	});
 });

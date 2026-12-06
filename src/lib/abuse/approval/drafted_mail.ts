@@ -12,6 +12,7 @@ import { checkCaseAvailability } from "./case_availability";
 
 /**
  * Mails nothing sends on its own: criminal referrals, preservation notices,
+ * campaigns shared with CERTs,
  * escalations to BGP-connected networks and oversight bodies (`abuse/escalation`).
  * Each is a route of its report that waits in `awaiting_approval` with its
  * draft; the operator edits, approves or discards it, and an approved draft is
@@ -142,7 +143,7 @@ export async function draftBgpContactRoute(params: {
 /** A drafted mail waiting for approval, as the approvals page shows it. */
 export type DraftedMailView = {
 	routeId: string;
-	/** What the mail is: an escalation's (`upstream`, `cert`, `dsa_notice`, `brand`) or a referral's (`complaint`, `supplement`, `preservation_notice`). */
+	/** What the mail is: an escalation's (`upstream`, `cert`, `dsa_notice`, `brand`), a referral's (`complaint`, `supplement`, `preservation_notice`) or another campaign mail's (`sharing_report`, `sharing_supplement`). */
 	kind: string;
 	recipient: string;
 	recipientLabel: string;
@@ -168,7 +169,7 @@ export async function listDraftedMails(): Promise<DraftedMailView[]> {
 		const isEscalation = typeof snapshot.escalationKind === "string";
 		const availability = await checkCaseAvailability(report, { targetId: route.targetId, requireSiteAvailable: isEscalation });
 		if (!availability.available) continue;
-		const kind = isEscalation ? snapshot.escalationKind as string : typeof snapshot.referralMailKind === "string" ? snapshot.referralMailKind : "mail";
+		const kind = isEscalation ? snapshot.escalationKind as string : [snapshot.referralMailKind, snapshot.brandMailKind, snapshot.sharingMailKind].find((value): value is string => typeof value === "string") ?? "mail";
 		const context = report.campaignId
 			? { href: `/operator/campaigns/${report.campaignId.toString()}`, label: "campaign" as const }
 			: { href: reportHref(report), label: "case" as const };

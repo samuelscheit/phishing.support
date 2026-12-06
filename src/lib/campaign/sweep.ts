@@ -1,6 +1,7 @@
 import { AbuseRepository } from "../abuse/repository";
 import { isUrlscanBusy, urlscanRetryAfterMs } from "../abuse/origin/urlscan";
 import { SubmissionsEntity } from "../db/entities/submissions";
+import { queueCampaignSharing } from "../sharing/certbund";
 import { errorSummary } from "../util/error_text";
 import { backfillKitResources, type KitBackfillDependencies } from "./kit_backfill";
 import { armCampaignKitSearch } from "./kit_search";
@@ -93,6 +94,7 @@ export async function linkSiteToCampaign(params: CampaignMember, dependencies: L
 	});
 	// After the description, so a brand's first mail can carry the campaign's summary.
 	await queueBrandReports(campaignId, new Date(Date.now() + BRAND_REPORTS_AFTER_MS));
+	await queueCampaignSharing(campaignId);
 	if (await CampaignRepository.searchState(params) !== searchedBefore) await armCampaignKitSearch(campaignId);
 	return campaignId;
 }
