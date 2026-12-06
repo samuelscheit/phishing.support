@@ -1,6 +1,22 @@
 # Design: sharing detections with CERT-Bund, APWG eCX and other feeds
 
-Status: the "now" items are being implemented, 2026-12-06. The operator's decisions on the open questions:
+Status: the "now" items are implemented and deployed, 2026-12-06.
+
+| Channel | Code | Switch | Production |
+|---|---|---|---|
+| Spamhaus Threat Intel Community | `abuse/providers/spamhaus` | `SPAMHAUS_SUBMISSION_API_KEY` | off: no key yet |
+| APWG `reportphishing@apwg.org` | `abuse/providers/apwg_report_mail` | `APWG_REPORT_MAIL_ENABLED` | on |
+| Public MISP/CSV feed | `campaign/misp.ts`, `campaign/feed.ts`, `/feeds/*` | `PUBLIC_FEEDS_ENABLED` | on |
+| CERT-Bund campaign mail | `sharing/certbund*.ts`, on `campaign/mail.ts` with the brand mails | `CERT_BUND_SHARING_ENABLED` (automatic drafting; the button works without it) | button only |
+
+Where the code differs from the plan below:
+
+- APWG is a supplemental provider that sends through the normal abuse-mail path; the contract has no `fixedMailbox`.
+- Public pages and feeds show URLs through `network/public_url.ts`: query values redacted, and segments naming an e-mail address or a canary replaced. Spamhaus gets scheme, host and path only. Providers and authorities still get the exact URL.
+- `isPlatformHost`/`hostRegistration` (`network/registered_domain.ts`) decide for every caller whether a host is a platform tenant. A canceled report is no campaign member (campaign rules v11).
+- `markInactive`/`withdraw` (eCX) are not built; eCX stays "later".
+
+The operator's decisions on the open questions:
 
 1. Machine-intake mailboxes (APWG, later OpenPhish) are mailed automatically, without per-mail approval.
 2. CERT-Bund: no human first contact. The drafts are in English and are approved per mail.
