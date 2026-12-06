@@ -12,7 +12,11 @@
 - Anonymous form; no login.
 - **Mailed code:** `POST /qt/zxts_fayxyz` with `{ token, email }` mails a 6-digit code. Without a slider token it answers `{"code":-113,"msg":"抱歉，验证失败请重新完成滑动验证！"}`.
 - **Slider:** Juming's own `captcha-sdk` 1.0.0 (`https://tlyzoss.beiyongzhan.com/sdk/captcha/releases/1.0.0/…`), a slide-to-the-end widget: `.captcha-slider`, thumb `.captcha-slider__thumb[role=slider]`, rail `.captcha-slider__track`. It renders in a layer popup when "发送验证码" (`.jb_fsyzm`) is clicked without a token. `POST /captcha/verify` scores the track and returns `{verified, token, session_id, risk_level}`. The page stores `yzm_tlyz = {"code": token, "sessionId": …}` and clicks the button again, which posts the code request. A trusted CDP drag over about 0.6 s, eased, passed it on 2026-12-06 (`risk_level: low`).
-- **Solver:** Browser Fabric's llm-captcha solver (pinned at `aad7c6e1`) has no adapter for this widget. Its slider adapters are `gname-slider`, `generic-drag-verify`, `generic-kit-slider`, Aliyun, DataDome and GeeTest. A `.captcha-slider` adapter (handle `.captcha-slider__thumb`, rail `.captcha-slider__track`, slide to the end) is needed in llm-captcha-solver. Until it exists, the code request times out before the marker: a safe retry that files nothing.
+- **Solver:** Browser Fabric's llm-captcha solver passes it with its `juming-slider` adapter (llm-captcha `f47dbab`). The provider clicks "发送验证码" (`.jb_fsyzm`) once, through the page's jQuery, and then only watches the page: a second click would open a second slider, and leaving the page while `<html data-captcha-state>` reads `solving` loses the solve. In production the code request followed about 7 s after the popup opened; the wait is bounded at 60 s. Outcomes, all before the marker:
+  - `/qt/zxts_fayxyz` answers `code 1`: the code was mailed; it is read over IMAP.
+  - it answers `-113`: the slider token was refused. The page reopens the slider, but nobody solves it again, so this ends the attempt as a safe retry.
+  - `data-captcha-state="failed"`: the solver gave up; the wait throws at once, a safe retry.
+  - no answer within 60 s: a safe retry.
 - **Code mail:** from `"聚名网Juming.Com" <email@chaicp.com>`, subject `邮箱编号(NNN),在线投诉验证邮箱验证码`, body `您的验证码是：<font color="#0000ff">713315</font> [有效期为10分钟]`. The code is valid for 10 minutes.
 
 ## Fields

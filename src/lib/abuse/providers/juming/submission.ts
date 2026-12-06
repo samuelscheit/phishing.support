@@ -1,7 +1,7 @@
 import type { Page } from "rebrowser-puppeteer-core";
 
 import { getBrowser } from "../../../browser";
-import { waitForCaptchaOutcome } from "../../../browser/captcha_state";
+import { waitForCaptchaOutcome, type CaptchaWaitOptions } from "../../../browser/captcha_state";
 import { serviceContactPhone } from "../../../network/service_identity";
 import { snippet } from "../../../util/text";
 import { parseJsonRecord } from "../../../util/values";
@@ -42,16 +42,17 @@ export type JumingDependencies = RouteDeps & {
 
 type JumingPreflightState = { session: JumingSession; code: string; files: string[] };
 
-/** How long the code request may take, the browser's solver passing the slider (and a refused track again) on the way. */
-const CODE_RESPONSE_TIMEOUT_MS = 120_000;
+/**
+ * How long the code request may take: Fabric's `juming-slider` adapter passes
+ * the slider, and the page posts the request about 7 s after its popup opened
+ * (production, 2026-12-06).
+ */
+const CODE_RESPONSE_TIMEOUT_MS = 60_000;
 
 /** Where the form posts: its code request, its screenshot upload and its complaint. */
 const CODE_PATH = "/qt/zxts_fayxyz";
 const UPLOAD_PATH = "/qt/jubao";
 const COMPLAINT_PATH = "/qt/tj_zxts";
-
-/** The code request's answer when the slider's token is missing or refused: the form opens the slider again and posts again. */
-const SLIDER_REFUSED = "-113";
 
 export function jumingSucceeded(response: JumingResponse): boolean {
 	return String(response.code) === "1";
@@ -76,14 +77,18 @@ type LayuiJquery = ((selector: unknown) => {
 }) & { ajax(options: Record<string, unknown>): void };
 
 /**
- * The form's own "发送验证码" button: it opens the slider when it holds no
- * token, and once the slider passes, its callback clicks the button again,
- * which posts the code request. A refused token (`-113`) opens the slider
- * again. The answer is the first code request jQuery completes with anything
- * else.
+ * Click the form's "发送验证码" (`.jb_fsyzm`) once. Without a token it opens
+ * the slider; once Fabric's solver passes it, the page stores `yzm_tlyz`,
+ * closes the popup and clicks the button itself, which posts the code
+ * request. A second click of ours would open a second slider, and leaving the
+ * page while the solver works would lose it, so the page is only watched. The
+ * answer is the first code request jQuery completes: `code` 1 sent the mail,
+ * `-113` is a refused slider token (the page reopens the slider, which nobody
+ * solves again), so it ends the wait like any other refusal, a safe retry.
+ * The solver giving up (`data-captcha-state="failed"`) throws at once.
  */
-async function requestJumingCodeOnPage(page: Page, email: string, signal: AbortSignal | undefined, timeoutMs = CODE_RESPONSE_TIMEOUT_MS): Promise<JumingResponse> {
-	await page.evaluate((address, path, refused) => {
+export async function requestJumingCodeOnPage(page: Pick<Page, "evaluate">, email: string, wait: Omit<CaptchaWaitOptions, "label" | "timeoutMs"> & { timeoutMs?: number } = {}): Promise<JumingResponse> {
+	await page.evaluate((address, path) => {
 		const target = window as unknown as CodeWindow & { layui?: { jquery?: LayuiJquery } };
 		target.__jumingCode = undefined;
 		const jquery = target.layui?.jquery;
@@ -97,22 +102,16 @@ async function requestJumingCodeOnPage(page: Page, email: string, signal: AbortS
 			return;
 		}
 		jquery(document).off("ajaxComplete.jumingCode").on("ajaxComplete.jumingCode", (_event, xhr, settings) => {
-			if (!String(settings.url ?? "").endsWith(path)) return;
-			const text = xhr.responseText ?? "";
-			try {
-				if (String((JSON.parse(text) as { code?: unknown }).code) === refused) return;
-			} catch {
-				// Not JSON: reported as the answer.
-			}
-			target.__jumingCode = { status: xhr.status, text };
+			if (!String(settings.url ?? "").endsWith(path) || target.__jumingCode) return;
+			target.__jumingCode = { status: xhr.status, text: xhr.responseText ?? "" };
 		});
 		jquery("input[name=email]").val(address);
 		button.trigger("click");
-	}, email, CODE_PATH, SLIDER_REFUSED);
+	}, email, CODE_PATH);
 	let answer: CodeWindow["__jumingCode"];
 	// A look that fails (the page navigating under it) is no answer yet.
 	const answered = async () => (answer = await page.evaluate(() => (window as unknown as CodeWindow).__jumingCode).catch(() => undefined)) !== undefined;
-	await waitForCaptchaOutcome(page, answered, { label: "Juming's code request", timeoutMs, ...(signal ? { signal } : {}) });
+	await waitForCaptchaOutcome(page, answered, { label: "Juming's code request", ...wait, timeoutMs: wait.timeoutMs ?? CODE_RESPONSE_TIMEOUT_MS });
 	if (!answer || "error" in answer) throw new Error(`Juming's form could not request a code: ${answer && "error" in answer ? answer.error : "no answer"}`);
 	return parsedResponse(CODE_PATH, answer.status, answer.text);
 }
@@ -156,7 +155,7 @@ async function openJumingBrowserSession(): Promise<JumingSession> {
 				}, UPLOAD_PATH, file);
 				return parsedResponse(UPLOAD_PATH, result.status, result.text);
 			},
-			requestCode: (email, signal) => requestJumingCodeOnPage(page, email, signal),
+			requestCode: (email, signal) => requestJumingCodeOnPage(page, email, signal ? { signal } : {}),
 			close: () => browser.close().catch(() => undefined),
 		};
 	} catch (error) {

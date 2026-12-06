@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { CaptchaError } from "../../../browser/captcha_state";
 import { serviceContactPhone } from "../../../network/service_identity";
 import { sha256Hex } from "../../../util/hash";
 import type { AbuseArtifact } from "../../schema";
@@ -14,6 +15,7 @@ import {
 	jumingComplaintBody,
 	jumingDraft,
 	prepareJumingExternalSubmission as rawPrepareJumingExternalSubmission,
+	requestJumingCodeOnPage,
 	submitJumingSubmission,
 	type JumingDependencies,
 	type JumingResponse,
@@ -253,6 +255,9 @@ describe("Juming abuse complaint form", () => {
 		const noCode = jumingApi({ upload: UPLOADED, code: () => ({ code: -1, msg: "邮箱格式错误" }) });
 		await expect(run(noCode)).rejects.toThrow("Juming did not send its verification code: 邮箱格式错误 (code -1)");
 		expect(noCode.closed()).toBe(1);
+		const refusedToken = jumingApi({ upload: UPLOADED, code: () => ({ code: -113, msg: "抱歉，验证失败请重新完成滑动验证！" }) });
+		await expect(run(refusedToken)).rejects.toThrow("Juming did not send its verification code: 抱歉，验证失败请重新完成滑动验证！ (code -113)");
+		expect(refusedToken.closed()).toBe(1);
 
 		const silent = jumingApi({ upload: UPLOADED, code: CODE_SENT });
 		await expect(run(silent, { readCode: async () => { throw new Error("Juming's verification code did not arrive in time."); } })).rejects.toThrow("did not arrive in time");
@@ -297,6 +302,117 @@ describe("Juming abuse complaint form", () => {
 		// The code mail names no receipt.
 		expect(ids("尊敬的用户，您好！您的验证码是：713315 [有效期为10分钟]")).toEqual([]);
 		expect(jumingProvider.inboundMail!.senderDomains).toEqual(["juming.com", "chaicp.com"]);
+	});
+});
+
+/**
+ * Juming's form page as the code request sees it: the page's jQuery, the
+ * "发送验证码" button, and the `data-captcha-state` Fabric's solver writes on
+ * the document. Each look of the captcha wait plays the next step: the
+ * solver's state changes, and the requests jQuery completes.
+ */
+type PageStep = { captcha?: "solving" | "solved" | "failed"; detail?: string; completes?: { url?: string; status?: number; body: string }[] };
+function jumingFormPage(steps: PageStep[], page: { jquery?: boolean; button?: boolean } = {}) {
+	const clicks: string[] = [];
+	const emails: string[] = [];
+	const attributes = new Map<string, string>();
+	const observers: ((records: unknown[]) => void)[] = [];
+	let ajaxComplete: ((event: unknown, xhr: { status: number; responseText: string }, settings: { url: string }) => void) | undefined;
+	const jquery = Object.assign((selector: unknown) => ({
+		length: selector === ".jb_fsyzm" && page.button === false ? 0 : 1,
+		val: (value: string) => { emails.push(value); },
+		trigger: (event: string) => { clicks.push(`${String(selector)} ${event}`); },
+		off: () => ({ on: (_events: string, handler: typeof ajaxComplete) => { ajaxComplete = handler; } }),
+	}), { ajax: () => undefined });
+	const pageWindow = { layui: page.jquery === false ? {} : { jquery }, addEventListener: () => undefined };
+	const pageDocument = { documentElement: { getAttribute: (name: string) => attributes.get(name) ?? null } };
+	class PageMutationObserver {
+		constructor(callback: (records: unknown[]) => void) { observers.push(callback); }
+		observe() {}
+	}
+	let played = 0;
+	const play = () => {
+		const step = steps[played++];
+		if (!step) return;
+		if (step.captcha) {
+			attributes.set("data-captcha-state", step.captcha);
+			attributes.set("data-captcha-detail", step.detail ?? "");
+			for (const observer of observers) observer([{}]);
+		}
+		for (const request of step.completes ?? []) ajaxComplete?.({}, { status: request.status ?? 200, responseText: request.body }, { url: request.url ?? "https://www.juming.com/qt/zxts_fayxyz" });
+	};
+	const globals = globalThis as Record<string, unknown>;
+	return {
+		clicks,
+		emails,
+		page: {
+			evaluate: async (fn: (...args: unknown[]) => unknown, ...args: unknown[]) => {
+				// The captcha probe's one argument names its token and widget selectors.
+				if (args.length === 1 && typeof args[0] === "object" && args[0] !== null && "widget" in args[0]) play();
+				const saved = { window: globals.window, document: globals.document, MutationObserver: globals.MutationObserver };
+				Object.assign(globals, { window: pageWindow, document: pageDocument, MutationObserver: PageMutationObserver });
+				try {
+					return fn(...args);
+				} finally {
+					Object.assign(globals, saved);
+				}
+			},
+		} as never,
+	};
+}
+
+describe("Juming's code request on its form page", () => {
+	// Each look takes a second; the bound is the production one.
+	const clock = () => {
+		let ms = 0;
+		return { now: () => ms, sleep: async (wait: number) => { ms += wait; }, pollMs: 1_000 };
+	};
+	const SENT = JSON.stringify({ code: "1", msg: "发送成功", data: "" });
+	const REFUSED = JSON.stringify({ code: -113, msg: "抱歉，验证失败请重新完成滑动验证！" });
+
+	test("one click; the solver passes the slider, the page posts the request itself, and its answer is the result", async () => {
+		const form = jumingFormPage([
+			{},
+			{ captcha: "solving", detail: "juming-slider" },
+			{ captcha: "solving", detail: "juming-slider", completes: [{ url: "https://www.juming.com/captcha/verify", body: "{\"verified\":true}" }] },
+			{ captcha: "solved", detail: "juming-slider" },
+			{ completes: [{ body: SENT }] },
+		]);
+		expect(await requestJumingCodeOnPage(form.page, "support@phishing.support", clock())).toEqual({ code: "1", msg: "发送成功", data: "" });
+		expect(form.clicks).toEqual([".jb_fsyzm click"]);
+		expect(form.emails).toEqual(["support@phishing.support"]);
+	});
+
+	test("a refused slider token ends the wait with Juming's -113, never a second click; a later answer does not replace it", async () => {
+		const form = jumingFormPage([
+			{ captcha: "solving", detail: "juming-slider" },
+			{ captcha: "solved", detail: "juming-slider", completes: [{ body: REFUSED }, { body: SENT }] },
+		]);
+		expect(await requestJumingCodeOnPage(form.page, "support@phishing.support", clock())).toEqual({ code: -113, msg: "抱歉，验证失败请重新完成滑动验证！" });
+		expect(form.clicks).toEqual([".jb_fsyzm click"]);
+	});
+
+	test("the solver giving up throws at once, naming its reason", async () => {
+		const form = jumingFormPage([{ captcha: "solving", detail: "juming-slider" }, { captcha: "failed", detail: "juming-slider: track rejected" }, { completes: [{ body: SENT }] }]);
+		const failed = requestJumingCodeOnPage(form.page, "support@phishing.support", clock());
+		await expect(failed).rejects.toThrow(new CaptchaError("Juming's code request: the captcha solver failed (juming-slider: track rejected)", "failed", "juming-slider: track rejected"));
+		expect(form.clicks).toEqual([".jb_fsyzm click"]);
+	});
+
+	test("a slider the solver never passes ends after 60 s, while the page is left alone", async () => {
+		const form = jumingFormPage(Array.from({ length: 200 }, () => ({ captcha: "solving" as const, detail: "juming-slider" })));
+		await expect(requestJumingCodeOnPage(form.page, "support@phishing.support", clock())).rejects.toThrow("Juming's code request: not done within 60 s (solving: juming-slider)");
+		expect(form.clicks).toEqual([".jb_fsyzm click"]);
+	});
+
+	test("an HTTP error or a page without its jQuery or button is no answer Juming gave", async () => {
+		const broken = jumingFormPage([{ completes: [{ status: 502, body: "<html>Bad Gateway</html>" }] }]);
+		await expect(requestJumingCodeOnPage(broken.page, "support@phishing.support", clock())).rejects.toThrow("Juming /qt/zxts_fayxyz failed with HTTP 502");
+		for (const page of [{ jquery: false }, { button: false }]) {
+			const form = jumingFormPage([], page);
+			await expect(requestJumingCodeOnPage(form.page, "support@phishing.support", clock())).rejects.toThrow(`Juming's form could not request a code: the page has no ${page.jquery === false ? "jQuery" : "code button"}`);
+			expect(form.clicks).toEqual([]);
+		}
 	});
 });
 
