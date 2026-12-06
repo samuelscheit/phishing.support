@@ -94,6 +94,38 @@ describe("provider submission registry", () => {
 		expect(() => createProviderSubmissionRegistry([testProvider("broken", [], true, [{ targetType: "service_account", observedUrlPattern: "(" }])])).toThrow();
 	});
 
+	test("a provider that cannot file now is skipped by mailbox, registrar and supplemental resolution, asked each time, and still found by key", () => {
+		let configured = false;
+		let asked = 0;
+		const available = () => { asked += 1; return configured; };
+		const { contentHash: _hash, ...unhashed } = { ...testProvider("needs-config", ["abuse@needs-config.example"]).definition, registrarIds: [4242] };
+		const needsConfig: ProviderSubmissionProvider = { ...testProvider("needs-config", []), definition: { ...unhashed, contentHash: hashStableJson(unhashed) }, available };
+		const supplemental: ProviderSubmissionProvider = { ...testProvider("supplemental-needs-config", [], true), available };
+		const always = testProvider("always", ["abuse@always.example"]);
+		const registry = createProviderSubmissionRegistry([needsConfig, supplemental, always]);
+		const target = { targetType: "domain" as const, observedUrls: ["https://example.com/"] };
+
+		expect(registry.getForMailbox("abuse@needs-config.example")).toBeUndefined();
+		expect(registry.getForRegistrarId(4242)).toBeUndefined();
+		expect(registry.listSupplementalForTarget(target)).toEqual([]);
+		// A pinned route still runs on it, and a provider without the hook is always available.
+		expect(registry.get("needs-config")).toBe(needsConfig);
+		expect(registry.list()).toEqual([needsConfig, supplemental, always]);
+		expect(registry.getForMailbox("abuse@always.example")).toBe(always);
+		expect(asked).toBe(3);
+
+		// Read at resolution time, not at composition: configuring it later is enough.
+		configured = true;
+		expect(registry.getForMailbox("ABUSE@needs-config.example")).toBe(needsConfig);
+		expect(registry.getForRegistrarId(4242)).toBe(needsConfig);
+		expect(registry.listSupplementalForTarget(target)).toEqual([supplemental]);
+		// An unknown mailbox or ID never asks.
+		const before = asked;
+		expect(registry.getForMailbox("abuse@other.example")).toBeUndefined();
+		expect(registry.getForRegistrarId(1)).toBeUndefined();
+		expect(asked).toBe(before);
+	});
+
 	test("rejects a supplemental provider without explicit target eligibility", () => {
 		expect(() => createProviderSubmissionRegistry([
 			testProvider("missing-rules", [], true, []),

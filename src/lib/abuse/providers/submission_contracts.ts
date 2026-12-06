@@ -271,6 +271,13 @@ export type ProviderSubmissionFiling =
 export type ProviderSubmissionProvider = ProviderSubmissionFiling & {
 	readonly definition: ProviderSubmissionDefinition;
 	/**
+	 * Whether new routes may go to this provider now (default: always). One
+	 * that needs configuration the deployment lacks is skipped when a mailbox
+	 * or registrar ID is resolved, so its targets get the generic email route;
+	 * routes already pinned to it still run.
+	 */
+	readonly available?: () => boolean;
+	/**
 	 * Pre-marker validation and payload construction. It must not make an
 	 * irreversible provider request; generic execution writes the durable
 	 * marker immediately before calling the provider's irreversible call.

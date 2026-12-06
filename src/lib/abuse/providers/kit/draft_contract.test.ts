@@ -17,7 +17,7 @@ import { PNG, readyDraftOf, routeFixture, type RouteFixtureOptions } from "./tes
 
 useTemporaryDatabase();
 
-// Providers that log in or sign a notice refuse to draft without their settings.
+// Providers that log in or sign a notice refuse to draft without their settings; GNAME gets no route without its code mailbox.
 const ENVIRONMENT: Record<string, string> = {
 	ABUSE_CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
 	ABUSE_CLOUDFLARE_LOGIN_EMAIL: "reporter@example.org",
@@ -26,6 +26,7 @@ const ENVIRONMENT: Record<string, string> = {
 	ABUSE_ALIBABA_CLOUD_LOGIN_PASSWORD: "password",
 	DISCORD_DSA_REPORTER_NAME: "Test Reporter",
 	DISCORD_DSA_REPORTER_COUNTRY: "Germany",
+	GNAME_REPORTER_EMAIL: "gname-codes@icloud.example",
 	ABUSE_TRACKING_TOKEN_SECRET: "draft-contract-test-secret-of-32-bytes",
 };
 const saved = new Map<string, string | undefined>();

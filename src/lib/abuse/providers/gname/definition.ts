@@ -1,4 +1,6 @@
-import { definePinned, serviceReporter } from "../kit/pin";
+import { serviceIdentity } from "../../../network/service_identity";
+import { normalizeMailbox } from "../../mail/shared";
+import { definePinned } from "../kit/pin";
 
 /** The complaint types this service files: the form's `lx` values. */
 export type GnameComplaintKind = "phishing" | "malware";
@@ -25,12 +27,13 @@ function range(start: number, end: number): number[] {
  * after the form's behavioural slider passes, which the browser's own solver
  * does. Phishing is "Set up phishing
  * and fraud site" (category 2); the form has no malware type, so malware is
- * "Other issue" (category 4).
+ * "Other issue" (category 4). The complaint is filed under the mailbox the
+ * code went to, `gnameReporter`'s, not the service's.
  */
 export const GNAME_PROVIDER = definePinned({
 	key: "gname",
 	displayName: "GNAME Abuse Complaint",
-	version: "2026-11-22.1",
+	version: "2026-12-06.1",
 	exactMailboxes: ["complaint@gname.com"],
 	registrarIds: [...GNAME_REGISTRAR_IDS],
 	supplemental: false,
@@ -60,6 +63,30 @@ export const GNAME_PROVIDER = definePinned({
 	},
 	/** `sm`: "1-1000 digits". */
 	maximumDescriptionLength: 1_000,
-	reporter: serviceReporter,
 });
+
+export type GnameReporter = { name: string; email: string };
+
+/**
+ * Who files GNAME's form: the service, at `GNAME_REPORTER_EMAIL`. GNAME mails
+ * its code only to mainstream mail providers. Its form answered every request
+ * for support@phishing.support "An e-mail has been sent" (both of its sending
+ * lines, `fsxl` 1 and 2), yet no code mail ever arrived there, nor at
+ * report@phishing.support, at another iCloud custom domain or at mail.tm,
+ * while one for an @me.com address arrived within seconds (probe of
+ * 2026-12-06). Alibaba Cloud's and Eranet's codes, sent through the same
+ * Aliyun DirectMail, reach support@phishing.support, so the filter is
+ * GNAME's. The address must be one at a mainstream provider that delivers
+ * into the IMAP account the code reader searches (an @icloud.com alias of
+ * it). Without it GNAME's domains are not routed to the form at all; they get
+ * mail to the registrar's abuse mailbox (complaint@gname.com).
+ */
+export function gnameReporter(environment: Readonly<Record<string, string | undefined>> = process.env): GnameReporter | undefined {
+	const configured = environment.GNAME_REPORTER_EMAIL?.trim();
+	if (!configured) return undefined;
+	const email = normalizeMailbox(configured);
+	if (!email) throw new Error("GNAME_REPORTER_EMAIL must be one valid mailbox.");
+	if (email.endsWith(`@${serviceIdentity.mailbox.split("@")[1]}`)) throw new Error("GNAME_REPORTER_EMAIL must be at a mainstream mail provider: GNAME sends no code to the service's own domain.");
+	return { name: serviceIdentity.name, email };
+}
 

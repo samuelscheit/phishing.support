@@ -3,8 +3,9 @@ import { describe, expect, test } from "bun:test";
 import type { AbuseArtifact } from "../../schema";
 import { mailedCodeFrom } from "../kit/mailed_code";
 import { getProviderSubmissionProviderForMailbox, getProviderSubmissionProviderForRegistrarId } from "../submission_registry_default";
-import { ProviderSubmissionRejectedError } from "../submission_contracts";
-import { GNAME_PROVIDER } from "./definition";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { getProviderSubmissionProvider } from "../submission_registry_default";
+import { GNAME_PROVIDER, gnameReporter } from "./definition";
 import { gnameProvider } from "./index";
 import { selectProviderEvidenceImageArtifact } from "../kit/evidence";
 import { buildGnameSubmissionPayload, GNAME_EVIDENCE_CONTRACT, gnameComplaintKind, gnameDomainEntry, storedGnameSubmissionPayload } from "./payload";
@@ -23,6 +24,24 @@ const artifact = pngArtifact(77n);
 
 const submit = (context: Parameters<typeof submitGnameSubmission>[0], preflight: Parameters<typeof submitGnameSubmission>[1]) =>
 	submitGnameSubmission(context, preflight);
+
+/** A mailbox at a mainstream provider, delivering into the service's IMAP account: the only kind GNAME mails its code to. */
+const REPORTER_EMAIL = "gname-codes@icloud.example";
+const ENVIRONMENT = { GNAME_REPORTER_EMAIL: REPORTER_EMAIL };
+const REPORTER = { name: "Phishing Support", email: REPORTER_EMAIL };
+
+/** The registry reads `process.env` itself; set it only around synchronous checks, so nothing else runs meanwhile. */
+function withReporterEnvironment<T>(value: string | undefined, check: () => T): T {
+	const previous = process.env.GNAME_REPORTER_EMAIL;
+	if (value === undefined) delete process.env.GNAME_REPORTER_EMAIL;
+	else process.env.GNAME_REPORTER_EMAIL = value;
+	try {
+		return check();
+	} finally {
+		if (previous === undefined) delete process.env.GNAME_REPORTER_EMAIL;
+		else process.env.GNAME_REPORTER_EMAIL = previous;
+	}
+}
 
 const SUBMISSION = 377486973465530391n;
 const CASE_PAGE = `https://phishing.support/submissions/${SUBMISSION.toString()}`;
@@ -80,14 +99,68 @@ async function readyPayload(options: Parameters<typeof routeContext>[0] = {}) {
 }
 
 describe("GNAME abuse complaint form", () => {
-	test("GNAME's registrar IDs and RDAP mailbox select its form", () => {
-		for (const registrarId of [1923, 3941, 3950, 3980, 4142, 4164, 4312, 4343, 4542]) {
-			expect(getProviderSubmissionProviderForRegistrarId(registrarId)?.definition.key).toBe("gname");
+	test("with a reporter mailbox configured, GNAME's registrar IDs and RDAP mailbox select its form", () => {
+		withReporterEnvironment(REPORTER_EMAIL, () => {
+			for (const registrarId of [1923, 3941, 3950, 3980, 4142, 4164, 4312, 4343, 4542]) {
+				expect(getProviderSubmissionProviderForRegistrarId(registrarId)?.definition.key).toBe("gname");
+			}
+			for (const registrarId of [1922, 3940, 3951, 4020, 4143, 4543]) {
+				expect(getProviderSubmissionProviderForRegistrarId(registrarId)?.definition.key).not.toBe("gname");
+			}
+			expect(getProviderSubmissionProviderForMailbox("complaint@gname.com")?.definition.key).toBe("gname");
+		});
+	});
+
+	test("without one, nothing new is routed to the form (its domains get mail to complaint@gname.com), but a pinned route still finds it", () => {
+		for (const unset of [undefined, "", "   "]) {
+			withReporterEnvironment(unset, () => {
+				for (const registrarId of [1923, 3941, 4542]) expect(getProviderSubmissionProviderForRegistrarId(registrarId)).toBeUndefined();
+				expect(getProviderSubmissionProviderForMailbox("complaint@gname.com")).toBeUndefined();
+				expect(getProviderSubmissionProvider("gname")?.definition.key).toBe("gname");
+			});
 		}
-		for (const registrarId of [1922, 3940, 3951, 4020, 4143, 4543]) {
-			expect(getProviderSubmissionProviderForRegistrarId(registrarId)?.definition.key).not.toBe("gname");
+		// A misconfigured mailbox is an error, not a silent fallback.
+		expect(() => withReporterEnvironment("not a mailbox", () => getProviderSubmissionProviderForRegistrarId(1923))).toThrow("GNAME_REPORTER_EMAIL must be one valid mailbox.");
+	});
+
+	test("the reporter mailbox is read from the environment, canonical, and never on the service's own domain, which GNAME sends no code to", () => {
+		expect(gnameReporter({})).toBeUndefined();
+		expect(gnameReporter({ GNAME_REPORTER_EMAIL: " \t" })).toBeUndefined();
+		expect(gnameReporter(ENVIRONMENT)).toEqual(REPORTER);
+		expect(gnameReporter({ GNAME_REPORTER_EMAIL: " <Gname-Codes@iCloud.Example> " })).toEqual(REPORTER);
+		for (const invalid of ["gname-codes", "a@b@icloud.example", "Name <a@icloud.example>", "a@icloud.example\r\nBcc: x@y.example"]) {
+			expect(() => gnameReporter({ GNAME_REPORTER_EMAIL: invalid })).toThrow("must be one valid mailbox");
 		}
-		expect(getProviderSubmissionProviderForMailbox("complaint@gname.com")?.definition.key).toBe("gname");
+		for (const own of ["support@phishing.support", "Report@Phishing.Support"]) {
+			expect(() => gnameReporter({ GNAME_REPORTER_EMAIL: own })).toThrow("must be at a mainstream mail provider");
+		}
+		// Only the service's domain itself: a lookalike or a subdomain is another domain.
+		expect(gnameReporter({ GNAME_REPORTER_EMAIL: "x@notphishing.support" })?.email).toBe("x@notphishing.support");
+	});
+
+	test("a route pinned while the mailbox was configured needs a person once it is gone: no browser opens, no code is requested", async () => {
+		const payload = await readyPayload();
+		const api = gnameApi({ upload: UPLOADED, code: CODE_SENT });
+		let artifactReads = 0;
+		const prepare = (environment: Record<string, string | undefined>) => prepareGnameExternalSubmission({ routeId: 5n, payload }, {
+			openSession: api.openSession,
+			loadRouteContext: routeContext(),
+			getArtifact: async () => { artifactReads += 1; return artifact; },
+			readCode: async () => "a1b2c3",
+			environment,
+		});
+		const missing = prepare({});
+		await expect(missing).rejects.toBeInstanceOf(ProviderSubmissionNeedsHumanError);
+		await expect(prepare({})).rejects.toThrow("GNAME mails its verification code only to a mainstream mail provider, and GNAME_REPORTER_EMAIL names none.");
+		await expect(prepare({ GNAME_REPORTER_EMAIL: "support@phishing.support" })).rejects.toThrow("must be at a mainstream mail provider");
+		// Refused before the screenshot is read or a browser opens.
+		expect(artifactReads).toBe(0);
+		expect(api.opened).toEqual([]);
+		expect(api.calls).toEqual([]);
+		// Configured again, the same route files.
+		await prepare(ENVIRONMENT);
+		expect(artifactReads).toBe(1);
+		expect(api.calls.map((call) => call.kind)).toEqual(["upload", "code"]);
 	});
 
 	test("a malware report is an 'Other issue' complaint on category 4: screenshot and mailed code before the marker, one lyts_add after it", async () => {
@@ -108,12 +181,14 @@ describe("GNAME abuse complaint form", () => {
 			getArtifact: async () => artifact,
 			readCode: async (requestedAt) => { codeRequests.push(requestedAt); return "a1b2c3"; },
 			now: () => new Date("2026-11-07T20:30:00Z"),
+			environment: ENVIRONMENT,
 		};
 		const preflight = await prepareGnameExternalSubmission({ routeId: 5n, payload }, deps);
 		expect(api.opened).toEqual(["malware"]);
 		expect(api.calls.map((call) => call.kind)).toEqual(["upload", "code"]);
 		expect(api.calls[0]).toMatchObject({ kind: "upload", lx: 7, file: { mimeType: "image/png", base64: PNG.toString("base64") } });
-		expect(api.calls[1]).toEqual({ kind: "code", email: "support@phishing.support" });
+		// The code goes to the configured mailbox, not the service's own, which GNAME never delivers to.
+		expect(api.calls[1]).toEqual({ kind: "code", email: REPORTER_EMAIL });
 		expect(codeRequests).toEqual([new Date("2026-11-07T20:30:00Z")]);
 
 		const success = await submit({ routeId: 5n, payload }, preflight);
@@ -125,7 +200,8 @@ describe("GNAME abuse complaint form", () => {
 			sm: expect.any(String),
 			zmwj: "",
 			name: "Phishing Support",
-			email: "support@phishing.support",
+			// GNAME checks the code against the address it was sent to.
+			email: REPORTER_EMAIL,
 			eyzm: "a1b2c3",
 			ymlb: [`92haoyun.icu|${Buffer.from("https://92haoyun.icu/").toString("base64")}`],
 			pics: ["/upload/lyts/20261108/abc.png"],
@@ -144,12 +220,12 @@ describe("GNAME abuse complaint form", () => {
 
 	test("a phishing report is 'Set up phishing and fraud site' on category 2 and names the imitated brand, or the case page when none is known", async () => {
 		const withBrand = await readyPayload({ allegationCategory: "phishing", legalBrandUrl: "https://www.okx.com/" });
-		expect(gnameComplaintBody(storedGnameSubmissionPayload(withBrand)!, "x", ["/p.png"])).toMatchObject({ lx: 8, wzdz: "https://www.okx.com/" });
+		expect(gnameComplaintBody(storedGnameSubmissionPayload(withBrand)!, "x", ["/p.png"], REPORTER)).toMatchObject({ lx: 8, wzdz: "https://www.okx.com/", email: REPORTER_EMAIL });
 		const withoutBrand = await readyPayload({ allegationCategory: "phishing" });
-		expect(gnameComplaintBody(storedGnameSubmissionPayload(withoutBrand)!, "x", ["/p.png"])).toMatchObject({ lx: 8, wzdz: CASE_PAGE });
+		expect(gnameComplaintBody(storedGnameSubmissionPayload(withoutBrand)!, "x", ["/p.png"], REPORTER)).toMatchObject({ lx: 8, wzdz: CASE_PAGE });
 
 		const api = gnameApi({ upload: UPLOADED, code: CODE_SENT });
-		await prepareGnameExternalSubmission({ routeId: 5n, payload: withBrand }, { openSession: api.openSession, loadRouteContext: routeContext({ allegationCategory: "phishing", legalBrandUrl: "https://www.okx.com/" }), getArtifact: async () => artifact, readCode: async () => "1234" });
+		await prepareGnameExternalSubmission({ routeId: 5n, payload: withBrand }, { openSession: api.openSession, loadRouteContext: routeContext({ allegationCategory: "phishing", legalBrandUrl: "https://www.okx.com/" }), getArtifact: async () => artifact, readCode: async () => "1234", environment: ENVIRONMENT });
 		expect(api.opened).toEqual(["phishing"]);
 		expect(api.calls[0]).toMatchObject({ kind: "upload", lx: 8 });
 	});
@@ -177,7 +253,7 @@ describe("GNAME abuse complaint form", () => {
 		const payload = await readyPayload();
 		const reject = async (response: GnameResponse) => {
 			const api = gnameApi({ post: () => response });
-			return submit({ routeId: 5n, payload }, { state: { session: api.session, code: "a1b2c3", pics: ["/p.png"] } });
+			return submit({ routeId: 5n, payload }, { state: { session: api.session, code: "a1b2c3", pics: ["/p.png"], reporter: REPORTER } });
 		};
 		await expect(reject({ code: -1, msg: "Verification code error" })).rejects.toThrow(new ProviderSubmissionRejectedError("GNAME rejected the report: Verification code error (code -1)"));
 		await expect(reject({ code: -2, msg: "", data: [{ ym: "92haoyun.icu", msg: "The domain is not registered with GNAME" }] }))
@@ -186,19 +262,25 @@ describe("GNAME abuse complaint form", () => {
 
 		// An accepted complaint without a case number is still accepted.
 		const api = gnameApi({ post: () => ({ code: "1", msg: "ok" }) });
-		expect(await submit({ routeId: 5n, payload }, { state: { session: api.session, code: "a1b2c3", pics: ["/p.png"] } }))
+		expect(await submit({ routeId: 5n, payload }, { state: { session: api.session, code: "a1b2c3", pics: ["/p.png"], reporter: REPORTER } }))
 			.toMatchObject({ confirmationText: "GNAME accepted the complaint." });
-		expect((await submit({ routeId: 5n, payload }, { state: { session: api.session, code: "a1b2c3", pics: ["/p.png"] } })).confirmationId).toBeUndefined();
+		expect((await submit({ routeId: 5n, payload }, { state: { session: api.session, code: "a1b2c3", pics: ["/p.png"], reporter: REPORTER } })).confirmationId).toBeUndefined();
 	});
 
-	test("submit never runs without the preflight's session, code, and uploaded screenshot", async () => {
+	test("submit never runs without the preflight's session, code, uploaded screenshot, and the mailbox the code went to", async () => {
 		const payload = await readyPayload();
 		const api = gnameApi({ post: () => ({ code: 1, data: "GN1" }) });
-		for (const state of [{ code: "a1", pics: ["/p.png"] }, { session: api.session, code: "", pics: ["/p.png"] }, { session: api.session, code: "a1", pics: [] }]) {
+		for (const state of [
+			{ code: "a1", pics: ["/p.png"], reporter: REPORTER },
+			{ session: api.session, code: "", pics: ["/p.png"], reporter: REPORTER },
+			{ session: api.session, code: "a1", pics: [], reporter: REPORTER },
+			{ session: api.session, code: "a1", pics: ["/p.png"] },
+			{ session: api.session, code: "a1", pics: ["/p.png"], reporter: { name: "Phishing Support", email: "" } },
+		]) {
 			await expect(submit({ routeId: 5n, payload }, { state })).rejects.toThrow("prepared verification code");
 		}
 		expect(api.calls).toEqual([]);
-		await expect(submit({ routeId: 5n, payload: { ...payload, adapter: "eranet_phishing_report_v1" } }, { state: { session: api.session, code: "a1", pics: ["/p.png"] } }))
+		await expect(submit({ routeId: 5n, payload: { ...payload, adapter: "eranet_phishing_report_v1" } }, { state: { session: api.session, code: "a1", pics: ["/p.png"], reporter: REPORTER } }))
 			.rejects.toThrow("malformed");
 	});
 
@@ -209,6 +291,7 @@ describe("GNAME abuse complaint form", () => {
 			loadRouteContext: routeContext(),
 			getArtifact: async () => artifact,
 			readCode: async () => "a1b2c3",
+			environment: ENVIRONMENT,
 			...overrides,
 		});
 

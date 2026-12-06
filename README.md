@@ -312,6 +312,7 @@ captured requests is in `docs/providers/`.
 | Newfold: Bluehost, Web.com, Network Solutions, Register.com, Domain.com (`newfold`) | abuse@bluehost.com, abuse@unifiedlayer.com, iarpoc@newfold.com, net-eng-team@newfold.com, domain.operations@web.com; 2, 9, 886 | newfold.com/abuse behind Cloudflare, reCAPTCHA v2 passed by Fabric's solver in the filing page |
 | Dynadot (`dynadot`) | abuse@dynadot.com; 472 | form behind Cloudflare + Turnstile, in a Fabric browser |
 | Name.com (`name_com`) | abuse@name.com; 625 | Zendesk form behind Cloudflare + Turnstile and a CSRF handshake, in a Fabric browser |
+| GNAME (`gname`) | complaint@gname.com; 1923 and its sibling accreditations | www.gname.com/abuse: slider passed by Fabric's solver, then a mailed code. GNAME mails codes only to mainstream mail providers, never to `support@phishing.support` or another custom domain, so the form runs only with `GNAME_REPORTER_EMAIL`; without it GNAME's domains get mail to complaint@gname.com |
 | DigitalOcean (`digitalocean`) | abuse@digitalocean.com | unauthenticated multipart POST `inbound.digitalocean.com/contact_forms/abuse_reports` (201 kept, 422 refused); Source IP only when known; XARF mail when the form does not file it |
 
 - Browser forms share `providers/kit/browser_form.ts`: a Fabric session on the
@@ -409,6 +410,7 @@ IMAP_HOST, IMAP_PORT, IMAP_SECURE, IMAP_USER, IMAP_PASS
 IMAP_MAILBOXES=phishing.report,phishing.support  # every folder that receives intake mail or provider replies
 IMAP_LISTEN_ADDRESS=report@phishing.support
 REPLY_DOMAIN=phishing.support           # must equal the IMAP_LISTEN_ADDRESS domain
+GNAME_REPORTER_EMAIL=<optional>         # an @icloud.com alias of the IMAP account: GNAME mails its form's code only to mainstream providers
 ```
 
 Each abuse email uses `SMTP_FROM` as its visible sender and a new opaque `Reply-To` such as `abuse-<48 hex>@phishing.support`, unique to one route. Bounces go to the envelope sender `SMTP_RETURN_PATH`, which the relay keeps: it files them into `RELAY_BOUNCE_MAILDIR` on the shared data volume, and the app ingests them like IMAP mail (`src/lib/imap/maildir.ts`). They cannot go to the iCloud mailbox, which refuses every bounce notice from our relay (`554 5.7.1 [HM08]`). A server that refuses the attached phishing mail rather than the mailbox gets the report once more with the mail attached as text; servers known to do so get text from the start (`src/lib/abuse/mail/attachment_policy.ts`). iCloud's own SMTP refused reports carrying live phishing URLs (`550 5.7.1 [CS101]`), which is why reports do not go out through the mailbox provider. A refusal by the relay itself is detected (`src/lib/abuse/mail/relay_refusal.ts`) and retried once per relay: changing `SMTP_HOST` resends every report the old relay refused last. `REPLY_DOMAIN` must deliver into one of `IMAP_MAILBOXES` (for iCloud Custom Email Domain, enable **Allow All Incoming Emails**; see Apple's [catch-all guide](https://support.apple.com/guide/icloud/allow-all-incoming-emails-mm9e3ee0680f/icloud)). Do not substitute plus-addressing.

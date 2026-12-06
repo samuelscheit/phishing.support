@@ -9,8 +9,8 @@ import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "
 import { preparedState, withPreflight } from "../kit/session";
 import { snippet } from "../../../util/text";
 import { mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
-import { ProviderSubmissionRejectedError, type ProviderSubmissionContext, type ProviderSubmissionPreflight, type ProviderSubmissionSuccess } from "../submission_contracts";
-import { GNAME_PROVIDER, type GnameComplaintKind } from "./definition";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, type ProviderSubmissionContext, type ProviderSubmissionPreflight, type ProviderSubmissionSuccess } from "../submission_contracts";
+import { GNAME_PROVIDER, gnameReporter, type GnameComplaintKind, type GnameReporter } from "./definition";
 import {
 	buildGnameSubmissionPayload,
 	gnameDomainEntry,
@@ -47,9 +47,12 @@ export type GnameDependencies = RouteDeps & {
 	readCode?: MailedCodeReader;
 	getArtifact?: EvidenceDependencies["getArtifact"];
 	now?: () => Date;
+	/** Where `GNAME_REPORTER_EMAIL` is read from. */
+	environment?: Readonly<Record<string, string | undefined>>;
 };
 
-type GnamePreflightState = { session: GnameSession; code: string; pics: string[] };
+/** The complaint is filed under the mailbox the code went to: GNAME checks the code against it. */
+type GnamePreflightState = { session: GnameSession; code: string; pics: string[]; reporter: GnameReporter };
 
 /** How long `send_email` may take to answer, the browser's solver passing its slider (refused tracks included) on the way. */
 const CODE_RESPONSE_TIMEOUT_MS = 120_000;
@@ -180,6 +183,9 @@ export const gnameDraft = createDraft({
  * failure here is a safe retry.
  */
 export async function prepareGnameExternalSubmission(context: ProviderSubmissionContext, { payload, data }: VerifiedOf<typeof gnameDraft>, dependencies: GnameDependencies = {}): Promise<ProviderSubmissionPreflight> {
+	// A route resolved while the mailbox was configured outlives its removal; no code could reach it.
+	const reporter = gnameReporter(dependencies.environment);
+	if (!reporter) throw new ProviderSubmissionNeedsHumanError("GNAME mails its verification code only to a mainstream mail provider, and GNAME_REPORTER_EMAIL names none.");
 	const { bytes } = await evidenceFileOf(GNAME_EVIDENCE_CONTRACT, "GNAME", payload.evidence, data, dependencies);
 	const { lx } = GNAME_PROVIDER.complaintTypes[payload.report.kind];
 	return withPreflight(() => (dependencies.openSession ?? openGnameBrowserSession)(payload.report.kind), async (session) => {
@@ -187,23 +193,23 @@ export async function prepareGnameExternalSubmission(context: ProviderSubmission
 		const path = asRecord(uploaded.data)?.path;
 		if (!gnameSucceeded(uploaded) || typeof path !== "string" || !path) throw new Error(`GNAME screenshot upload failed: ${failure(uploaded)}`);
 		const requestedAt = (dependencies.now ?? (() => new Date()))();
-		const sent = await session.requestCode(GNAME_PROVIDER.reporter.email, context.signal);
+		const sent = await session.requestCode(reporter.email, context.signal);
 		if (!gnameSucceeded(sent)) throw new Error(`GNAME did not send its verification code: ${failure(sent)}`);
 		const code = await (dependencies.readCode ?? mailedCodeReader(GNAME_PROVIDER.codeMail))(requestedAt, context.signal);
-		return { session, code, pics: [path] } satisfies GnamePreflightState;
+		return { session, code, pics: [path], reporter } satisfies GnamePreflightState;
 	});
 }
 
 /** `lyts_add`'s fields, as the form's submit handler sends them. */
-export function gnameComplaintBody(payload: GnameSubmissionPayload, code: string, pics: readonly string[]): Record<string, unknown> {
+export function gnameComplaintBody(payload: GnameSubmissionPayload, code: string, pics: readonly string[], reporter: GnameReporter): Record<string, unknown> {
 	const type = GNAME_PROVIDER.complaintTypes[payload.report.kind];
 	return {
 		lx: type.lx,
 		sm: payload.report.description,
 		zmwj: "",
 		...(type.legalBrandUrl ? { wzdz: payload.report.legalBrandUrl } : {}),
-		name: GNAME_PROVIDER.reporter.name,
-		email: GNAME_PROVIDER.reporter.email,
+		name: reporter.name,
+		email: reporter.email,
 		eyzm: code,
 		ymlb: [gnameDomainEntry(payload.target)],
 		pics: [...pics],
@@ -220,8 +226,8 @@ function domainRefusals(data: unknown): string {
 /** The one irreversible call: `lyts_add` with the pinned draft and the preflight's code and upload. */
 export async function submitGnameSubmission(context: ProviderSubmissionContext, preflight: ProviderSubmissionPreflight): Promise<ProviderSubmissionSuccess> {
 	const payload = gnameDraft.stored(context);
-	const state = preparedState<GnamePreflightState>(preflight, (candidate) => !!candidate.session && typeof candidate.code === "string" && !!candidate.code && Array.isArray(candidate.pics) && candidate.pics.length > 0, "GNAME submission requires a prepared verification code, an uploaded screenshot, and its browser session.");
-	const created = await state.session.post("/request/lyts_add", gnameComplaintBody(payload, state.code, state.pics));
+	const state = preparedState<GnamePreflightState>(preflight, (candidate) => !!candidate.session && typeof candidate.code === "string" && !!candidate.code && Array.isArray(candidate.pics) && candidate.pics.length > 0 && !!candidate.reporter?.email, "GNAME submission requires a prepared verification code, an uploaded screenshot, the mailbox the code went to, and its browser session.");
+	const created = await state.session.post("/request/lyts_add", gnameComplaintBody(payload, state.code, state.pics, state.reporter));
 	// GNAME names every refusal; a named refusal filed nothing.
 	if (!gnameSucceeded(created)) throw new ProviderSubmissionRejectedError(`GNAME rejected the report: ${failure(created)}${domainRefusals(created.data)}`);
 	const caseNumber = typeof created.data === "string" || typeof created.data === "number" ? String(created.data) : "";

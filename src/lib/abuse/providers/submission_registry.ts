@@ -73,17 +73,19 @@ export function createProviderSubmissionRegistry(providers: readonly ProviderSub
 	}
 
 	const supplementalProviders = registeredProviders.filter((provider) => provider.definition.supplemental);
+	// Resolution picks only a provider that can file now; `get` still finds every one, for routes already pinned to it.
+	const ifAvailable = (provider: ProviderSubmissionProvider | undefined) => provider && (provider.available?.() ?? true) ? provider : undefined;
 	return {
 		list: () => registeredProviders,
 		get: (key) => byKey.get(key),
 		getForMailbox: (mailbox) => {
 			const normalized = normalizeExactMailbox(mailbox);
-			return normalized ? byMailbox.get(normalized) : undefined;
+			return normalized ? ifAvailable(byMailbox.get(normalized)) : undefined;
 		},
-		getForRegistrarId: (registrarId) => registrarId !== undefined && Number.isSafeInteger(registrarId) ? byRegistrarId.get(registrarId) : undefined,
+		getForRegistrarId: (registrarId) => registrarId !== undefined && Number.isSafeInteger(registrarId) ? ifAvailable(byRegistrarId.get(registrarId)) : undefined,
 		listSupplemental: () => supplementalProviders,
 		listSupplementalForTarget: (target) => supplementalProviders.filter((provider) =>
-			provider.definition.supplementalTargets!.some((rule) =>
+			ifAvailable(provider) && provider.definition.supplementalTargets!.some((rule) =>
 				rule.targetType === target.targetType
 				&& (!rule.requiresObservedUrl || target.observedUrls.length > 0)
 				&& (rule.observedUrlPattern === undefined || target.observedUrls.some((url) => new RegExp(rule.observedUrlPattern!).test(url))),

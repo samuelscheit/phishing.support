@@ -1,12 +1,18 @@
 import { defineProvider } from "../kit/provider";
-import { GNAME_PROVIDER } from "./definition";
+import { GNAME_PROVIDER, gnameReporter } from "./definition";
 import { makeGnameDescription } from "./payload";
 import { reportAccess } from "../kit/report_payload";
 import { gnameDraft, prepareGnameExternalSubmission, submitGnameSubmission } from "./submission";
 
-/** GNAME (IANA 1923 and its sibling accreditations) takes abuse complaints through its own form, gated by a slider and a mailed code. */
+/**
+ * GNAME (IANA 1923 and its sibling accreditations) takes abuse complaints
+ * through its own form, gated by a slider and a mailed code; only with a
+ * reporter mailbox its code reaches (`gnameReporter`), otherwise its domains
+ * are mailed to complaint@gname.com.
+ */
 export const gnameProvider = defineProvider({
 	definition: GNAME_PROVIDER,
+	available: () => gnameReporter() !== undefined,
 	draft: gnameDraft,
 	preview: (context) => makeGnameDescription({
 		target: context.target,
