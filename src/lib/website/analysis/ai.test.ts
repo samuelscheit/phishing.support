@@ -100,7 +100,7 @@ const tiktokCardFields = [
 function validateTikTokKit(collectionFieldRefs: unknown, evidenceQuote = "Phương thức thanh toán") {
 	// The production classifier returned this finding, basis, and quote for the kit.
 	return validateWebsiteSiteClassification(
-		{ finding: "phishing", phishingBasis: "payment_fraud", evidenceQuote, collectionFieldRefs, continuationRef: "", hiddenFrameRef: "", mobileHandoff: false },
+		{ finding: "phishing", phishingBasis: "payment_fraud", evidenceQuote, collectionFieldRefs, lureKind: "none", hiddenFrameRef: "", mobileHandoff: false },
 		{ text: tiktokCoinKitArchive.text.toString("utf-8"), html: tiktokCoinKitArchive.html.toString("utf-8") },
 	);
 }
@@ -112,7 +112,7 @@ function capturedPage(url: string, text: string, html: string) {
 }
 
 function classify(page: ReturnType<typeof capturedPage>, response: Record<string, unknown>) {
-	return validateWebsiteSiteClassification({ collectionFieldRefs: [], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false, ...response }, { text: page.archive.text.toString("utf-8"), html: page.archive.html.toString("utf-8") });
+	return validateWebsiteSiteClassification({ collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, ...response }, { text: page.archive.text.toString("utf-8"), html: page.archive.html.toString("utf-8") });
 }
 
 function reportablePage(page: ReturnType<typeof capturedPage>, classification: ReturnType<typeof classify>) {
@@ -191,10 +191,11 @@ test("classification covers lures and malware and lists fields beyond the HTML e
 			finding: { enum: ["phishing", "malware", "benign", "prank_or_troll", "insufficient_evidence"] },
 			phishingBasis: { enum: ["credential_theft", "payment_fraud", "none"] },
 			collectionFieldRefs: { type: "array", items: { type: "string" } },
+			lureKind: { enum: ["navigation", "deceptive_notice", "none"] },
 			hiddenFrameRef: { type: "string" },
 			mobileHandoff: { type: "boolean" },
 		},
-		required: ["finding", "phishingBasis", "evidenceQuote", "collectionFieldRefs", "hiddenFrameRef", "mobileHandoff", "impersonatedBrand", "brandOfficialUrl"],
+		required: ["finding", "phishingBasis", "evidenceQuote", "collectionFieldRefs", "lureKind", "hiddenFrameRef", "mobileHandoff", "impersonatedBrand", "brandOfficialUrl"],
 	});
 });
 
@@ -283,7 +284,7 @@ test("quotes match despite typographic punctuation and invisible characters", ()
 		"PayPal\nYour account has been limited \u2014 \u201Cconfirm\u201D your Pay\u200BPal details to restore access.",
 		"<input type=\"password\">",
 	);
-	expect(classify(page, { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "account has been limited - \"confirm\" your PayPal details", collectionFieldRefs: ["f1"], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false })).toMatchObject({
+	expect(classify(page, { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "account has been limited - \"confirm\" your PayPal details", collectionFieldRefs: ["f1"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false })).toMatchObject({
 		finding: "phishing",
 		collectionFields: [{ ref: "f1", control: "input[type=password]" }],
 	});
@@ -304,7 +305,7 @@ test("an overlong verbatim quote is kept as a bounded verbatim prefix", () => {
 
 test("short quotes in non-Latin scripts are valid evidence", () => {
 	expect(validateWebsiteSiteClassification(
-		{ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "请输入密码", collectionFieldRefs: ["f2"], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false },
+		{ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "请输入密码", collectionFieldRefs: ["f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false },
 		{ text: "中国银行\n账号\n请输入密码\n登录", html: '<div class="login"><input name="account"><input type="password" aria-label="密码"></div>' },
 	)).toEqual({
 		finding: "phishing",
@@ -323,7 +324,7 @@ test("a quote running from a heading into placeholder-only fields is verbatim pa
 </form></body></html>`);
 
 	expect(validateWebsiteSiteClassification(
-		{ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Verificación Microsoft\nCorreo electrónico, teléfono o Skype\nContraseña de correo", collectionFieldRefs: ["f1", "f2"], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false },
+		{ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Verificación Microsoft\nCorreo electrónico, teléfono o Skype\nContraseña de correo", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false },
 		{ text, html },
 	)).toMatchObject({
 		finding: "phishing",
@@ -332,25 +333,64 @@ test("a quote running from a heading into placeholder-only fields is verbatim pa
 	});
 });
 
+test("a phishing page that collects nothing itself says how it sends the visitor on; a page that collects is no lure", () => {
+	// The header of ec-bet365.com (case 386867257256450282): its only fields are a review form's.
+	const page = capturedPage(
+		"https://ec-bet365.com/",
+		"Iniciar sesión Registrarse Bet365 Casino Ecuador. Tu cuenta ha sido suspendida.",
+		'<a href="/go">Iniciar sesión</a><a href="/go">Registrarse</a><form class="review-form"><input name="name" placeholder="Tu nombre"><textarea name="review"></textarea><input type="radio" name="rating" value="5"></form>',
+	);
+	const lure = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Iniciar sesión", lureKind: "navigation" };
+
+	expect(classify(page, lure)).toEqual({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Iniciar sesión", lure: "navigation" });
+	expect(classify(page, { ...lure, evidenceQuote: "Tu cuenta ha sido suspendida", lureKind: "deceptive_notice" })).toMatchObject({ finding: "phishing", lure: "deceptive_notice" });
+	// A page whose cited field exists collects the data itself, whatever kind of lure the model named.
+	expect(classify(page, { ...lure, collectionFieldRefs: ["F1"] })).toEqual({
+		finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Iniciar sesión",
+		collectionFields: [{ ref: "f1", control: "input[type=text]", name: "name", placeholder: "Tu nombre" }],
+	});
+	// A mistyped reference collects nothing: the lure kind decides again.
+	expect(classify(page, { ...lure, collectionFieldRefs: ["f9"] })).toMatchObject({ lure: "navigation" });
+	expect(classify(page, { ...lure, lureKind: "none" })).not.toHaveProperty("lure");
+	expect(classify(page, { finding: "benign", phishingBasis: "none", evidenceQuote: "", lureKind: "navigation" })).toEqual({ finding: "benign" });
+});
+
+test("the classifier is shown where the page's links go, and that linking out to sign up is not phishing", () => {
+	const page = capturedPage(
+		"https://ec-bet365.com/",
+		"Iniciar sesión Registrarse En el sitio web oficial de Bet365",
+		'<header><a href="/go">Iniciar sesión</a><a href="/go">Registrarse</a></header><p>En el sitio web oficial de Bet365</p><a href="https://hombredoliente.org/">Bet365</a>',
+	);
+	const input = buildWebsiteClassificationInput(page.hop, page.archive);
+	const system = input[0].content as string;
+	const text = (input[1].content as Array<{ text: string }>)[0]!.text;
+
+	expect(text).toContain("outbound_links lists the page's links in document order");
+	expect(text).toContain("outbound_links[2]{url,text,same_site}:\n  \"https://ec-bet365.com/go\",Iniciar sesión,true\n  \"https://hombredoliente.org/\",Bet365,false");
+	expect(system).toContain("only links out to sign up, sign in, or pay elsewhere (directly, through an affiliate or tracking redirect, or through a guide on how to register) is not phishing by those links, even when it poses as the brand's official site");
+	expect(system).toContain("set lureKind to how the page sends the visitor to the step that asks for the data");
+	expect(WEBSITE_CLASSIFICATION_FORMAT.schema).toMatchObject({ properties: { lureKind: { type: "string", enum: ["navigation", "deceptive_notice", "none"] } } });
+});
+
 test("phishing claims without a harmful action or verbatim page evidence are not reported", () => {
-	expect(validateWebsiteSiteClassification({ finding: "prank_or_troll", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false }, { text: "You got trolled. Fuck you!", html: "<html></html>" })).toEqual({ finding: "prank_or_troll" });
-	expect(validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "unrelated fabricated evidence", collectionFieldRefs: ["f1"], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false }, { text: "You got trolled. Fuck you!", html: "<html><form><input type=\"password\"></form></html>" })).toEqual({
+	expect(validateWebsiteSiteClassification({ finding: "prank_or_troll", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false }, { text: "You got trolled. Fuck you!", html: "<html></html>" })).toEqual({ finding: "prank_or_troll" });
+	expect(validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "unrelated fabricated evidence", collectionFieldRefs: ["f1"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false }, { text: "You got trolled. Fuck you!", html: "<html><form><input type=\"password\"></form></html>" })).toEqual({
 		finding: "insufficient_evidence",
 		rejectedClaim: "its evidence quote does not appear verbatim in the captured page text",
 	});
-	expect(validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "password asks to verify the unrelated account credentials".repeat(10), collectionFieldRefs: ["f1"], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false }, { text: "password asks to verify the unrelated account credentials", html: "<html><form><input type=\"password\"></form></html>" })).toEqual({
+	expect(validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "password asks to verify the unrelated account credentials".repeat(10), collectionFieldRefs: ["f1"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false }, { text: "password asks to verify the unrelated account credentials", html: "<html><form><input type=\"password\"></form></html>" })).toEqual({
 		finding: "insufficient_evidence",
 		rejectedClaim: "its evidence quote does not appear verbatim in the captured page text",
 	});
-	expect(validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "!", collectionFieldRefs: [], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false }, { text: "Sign in!", html: "<input type=\"password\">" })).toEqual({
+	expect(validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "!", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false }, { text: "Sign in!", html: "<input type=\"password\">" })).toEqual({
 		finding: "insufficient_evidence",
 		rejectedClaim: "its evidence quote contains no text from the captured page text",
 	});
-	expect(validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "none", evidenceQuote: "You got trolled. Fuck you!", collectionFieldRefs: [], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false }, { text: "You got trolled. Fuck you!", html: "<html></html>" })).toEqual({
+	expect(validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "none", evidenceQuote: "You got trolled. Fuck you!", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false }, { text: "You got trolled. Fuck you!", html: "<html></html>" })).toEqual({
 		finding: "insufficient_evidence",
 		rejectedClaim: "it named no credential theft or payment fraud",
 	});
-	expect(() => validateWebsiteSiteClassification({ finding: "suspicious", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false }, { text: "page text", html: "<html></html>" })).toThrow("invalid finding");
+	expect(() => validateWebsiteSiteClassification({ finding: "suspicious", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false }, { text: "page text", html: "<html></html>" })).toThrow("invalid finding");
 	expect(() => validateWebsiteSiteClassification({ finding: "benign", phishingBasis: "none", evidenceQuote: "" }, { text: "page text", html: "<html></html>" })).toThrow("collection field references");
 });
 
@@ -387,7 +427,7 @@ test("a captured credential-collection page remains eligible for an exact-site p
 		finding: "phishing",
 		phishingBasis: "credential_theft",
 		evidenceQuote: "Confirm your delivery address and pay a redelivery fee.",
-		collectionFieldRefs: ["f1"], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false,
+		collectionFieldRefs: ["f1"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false,
 	}, { text: archive.text.toString(), html: archive.html.toString() });
 	const passwordField = { ref: "f1", control: "input[type=password]", name: "password" };
 	expect(classification).toEqual({
@@ -587,7 +627,7 @@ test("a phishing finding names the brand it imitates and that brand's own site, 
 	const page = "Sign in to your Microsoft account\nEnter password";
 	const html = "<html><body><h1>Sign in to your Microsoft account</h1><input type=\"password\"></body></html>";
 	const answer = (brand: string, url: string) => validateWebsiteSiteClassification(
-		{ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Enter password", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: brand, brandOfficialUrl: url },
+		{ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Enter password", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: brand, brandOfficialUrl: url },
 		{ text: page, html, url: "https://microsoft-login.kit-host.example.com/signin" },
 	);
 	expect(answer("  Microsoft ", "https://www.microsoft.com").impersonatedBrand).toEqual({ name: "Microsoft", officialUrl: "https://www.microsoft.com/" });
@@ -597,7 +637,7 @@ test("a phishing finding names the brand it imitates and that brand's own site, 
 	expect(answer("Microsoft", "https://203.0.113.7/").impersonatedBrand).toBeUndefined();
 	expect(answer("M".repeat(81), "https://www.microsoft.com").impersonatedBrand).toBeUndefined();
 	// No brand, or an older answer without the fields, keeps the finding itself.
-	const plain = validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Enter password", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false }, { text: page, html });
+	const plain = validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Enter password", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false }, { text: page, html });
 	expect(plain).toEqual({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Enter password" });
 
 	expect(buildWebsiteReportEvidence({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Enter password", impersonatedBrand: { name: "Microsoft", officialUrl: "https://www.microsoft.com/" } }).split("\n").slice(0, 2)).toEqual([

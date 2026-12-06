@@ -1,6 +1,37 @@
 import { expect, test } from "bun:test";
 
-import { extractWebsiteDataEntryFields } from "./fields";
+import { extractWebsiteDataEntryFields, extractWebsiteOutboundLinks } from "./fields";
+
+test("lists a page's links once each, resolved, with their text and whether they stay on its site", () => {
+	// The header and bonus buttons of ec-bet365.com (case 386867257256450282) all lead to its /go redirect.
+	const links = extractWebsiteOutboundLinks(`<body>
+<a href="#main">Skip</a><a href="/go"><img src="/img/logo.svg" alt="Bet365"></a><a href="/go">Iniciar sesión</a><a href="/go#top">Registrarse</a>
+<a href=" https://hombredoliente.org/ ">Bet365</a><a href="mailto:support@ec-bet365.com">Email</a><a href="javascript:void(0)">Menu</a>
+<a href="https://www.ec-bet365.com/es-ec/" aria-label="Español"></a><a href="http://[bad">broken</a><a href="">empty</a><a title="Términos" href="terms/"></a><a href="/blank"></a>
+</body>`, "https://ec-bet365.com/es/");
+
+	expect(links).toEqual([
+		{ url: "https://ec-bet365.com/go", text: "Bet365", sameSite: true },
+		{ url: "https://hombredoliente.org/", text: "Bet365", sameSite: false },
+		{ url: "https://www.ec-bet365.com/es-ec/", text: "Español", sameSite: true },
+		{ url: "https://ec-bet365.com/es/terms/", text: "Términos", sameSite: true },
+		{ url: "https://ec-bet365.com/blank", text: "", sameSite: true },
+	]);
+});
+
+test("caps the links it lists, filling a listed link's missing text from a later one", () => {
+	const html = `<a href="/start"></a><a href="/start">Start</a>${Array.from({ length: 60 }, (_, index) => `<a href="/page-${index}">Page ${index}</a>`).join("")}`;
+	const links = extractWebsiteOutboundLinks(html, "https://example.org/");
+
+	expect(links).toHaveLength(40);
+	expect(links[0]).toEqual({ url: "https://example.org/start", text: "Start", sameSite: true });
+	expect(links.at(-1)!.url).toBe("https://example.org/page-38");
+});
+
+test("one tenant's links to another tenant of a path-tenant platform leave its site", () => {
+	const links = extractWebsiteOutboundLinks(`<a href="/d/other-form/viewform">Other</a><a href="/forms/d/e/own/viewform?usp=sf_link">Own</a>`, "https://docs.google.com/forms/d/e/own/viewform");
+	expect(links.map(({ text, sameSite }) => ({ text, sameSite }))).toEqual([{ text: "Other", sameSite: false }, { text: "Own", sameSite: true }]);
+});
 
 test("lists data-entry controls of script-driven dialogs that have no form element", () => {
 	const fields = extractWebsiteDataEntryFields(`<body>

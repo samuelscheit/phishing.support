@@ -80,7 +80,7 @@ function capture(options: SiteVisitOptions): ScriptedPage {
 }
 
 type Answer = Record<string, unknown>;
-const NOTHING: Answer = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false };
+const NOTHING: Answer = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
 
 /** Answers the desktop decoy and the page the iPhone is shown, telling them apart by the device statement. */
 function model(answers: { desktop: Answer; iphone: Answer }, prompts: string[] = []): AnalysisClient {
@@ -234,6 +234,9 @@ describe("drive-by classification", () => {
 		expect(() => validate(withoutHandoff)).toThrow("whether the page hands visitors off to a phone");
 		const { hiddenFrameRef: _ref, ...withoutRef } = NOTHING;
 		expect(() => validate(withoutRef)).toThrow("hidden frame reference");
+		const { lureKind: _lure, ...withoutLure } = NOTHING;
+		expect(() => validate(withoutLure)).toThrow("lure kind");
+		expect(() => validate({ ...NOTHING, lureKind: "link" })).toThrow("lure kind");
 		expect(websiteMobileHandoff({ mobileHandoff: true })).toBe(true);
 		expect(websiteMobileHandoff({ mobileHandoff: "yes" })).toBe(false);
 	});

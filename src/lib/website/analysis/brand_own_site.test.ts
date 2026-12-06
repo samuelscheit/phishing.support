@@ -55,7 +55,7 @@ function signInPage(url: string, action: string, walk: ScriptedVisit, hops?: Web
 	};
 }
 
-const PHISHING_ANSWER = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to DialogPay", collectionFieldRefs: ["f1", "f2"], hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "DialogPay", brandOfficialUrl: "https://dialogpay.com" };
+const PHISHING_ANSWER = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to DialogPay", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "DialogPay", brandOfficialUrl: "https://dialogpay.com" };
 
 /** The classifier of the production case: every sign-in page is a phishing page (DialogPay's by default, or what `answer` says of the page it reads); the narrative's input is kept. */
 function model(narratives: string[], answer: object | ((input: string) => object) = PHISHING_ANSWER): AnalysisClient {
@@ -234,7 +234,7 @@ describe("a page the classifier took for phishing on the imitated brand's own do
 			// While the step is shown (the last page): it posts what was entered to the kit's collector.
 			requests: (canaries) => [{ timestamp: "", url: "https://collector.kit.example/p.php", method: "POST", postData: JSON.stringify({ email: canaries.email, password: canaries.password }) }],
 		});
-		const benign = { finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false };
+		const benign = { finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
 
 		await analyzeWebsite({ submissionId: id, url: KIT_SIGN_IN }, dependencies(page, [], dialogPayNetwork(() => html(DIALOGPAY_HOME)), (input) => (input.includes("secure-step.kit.example") ? benign : PHISHING_ANSWER)));
 
@@ -274,7 +274,7 @@ describe("a page the classifier took for phishing on the imitated brand's own do
 			now: () => Date.parse("2026-12-05T19:00:00Z"),
 			popularDomains: async () => new Set(),
 		});
-		const answer = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Jetzt im SpinPanda Casino registrieren", collectionFieldRefs: ["f1", "f2"], hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "SpinPanda Casino", brandOfficialUrl: "https://www.spinpanda.io" };
+		const answer = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Jetzt im SpinPanda Casino registrieren", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "SpinPanda Casino", brandOfficialUrl: "https://www.spinpanda.io" };
 
 		await analyzeWebsite({ submissionId: id, url: mirror }, dependencies(page, narratives, spinPanda, answer));
 

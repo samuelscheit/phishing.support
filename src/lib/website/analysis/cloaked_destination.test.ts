@@ -63,7 +63,7 @@ function lure(options: SiteVisitOptions, egress: FabricEgress, flow: Flow): Scri
 	return page(options.url, LURE_TEXT, [navigationHop(0, options.url, { status: 200, contentCaptured: true })], egress, { steps, ...(requests ? { requests: () => requests } : {}) });
 }
 
-const NOTHING = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false };
+const NOTHING = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
 
 function model(): AnalysisClient {
 	let call = 0;

@@ -45,7 +45,7 @@ function archive(clipboardWrites?: ClipboardWrite[]): WebsiteEvidenceArchive {
 	};
 }
 
-const answer = (evidenceQuote: string, finding = "malware") => ({ finding, phishingBasis: finding === "phishing" ? "credential_theft" : "none", evidenceQuote, collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false });
+const answer = (evidenceQuote: string, finding = "malware") => ({ finding, phishingBasis: finding === "phishing" ? "credential_theft" : "none", evidenceQuote, collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false });
 const page = (clipboardWrites: ClipboardWrite[] = [write(TRYLEVO_PAYLOAD)]) => ({ text: PAGE_TEXT, html: "<html></html>", url: PAGE_URL, clipboardWrites });
 
 describe("what a page put on the clipboard, as evidence", () => {

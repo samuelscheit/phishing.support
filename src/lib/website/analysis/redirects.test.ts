@@ -67,14 +67,14 @@ function archiveOf(hops: WebsiteNavigationHop[], walk: ScriptedVisit = {}): Scri
 /** Streams the classification the production model returned for submission 373426928255766528, then the narrative. */
 function phishingModel(): AnalysisClient {
 	return scriptedModel([
-		JSON.stringify({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign In Email or phone number Password", collectionFieldRefs: ["f1", "f2"], hiddenFrameRef: "", mobileHandoff: false }),
+		JSON.stringify({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign In Email or phone number Password", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false }),
 		"The captured page impersonates Netflix and asks for an email and password.",
 	]);
 }
 
 /** Classifies the captured page as harmless, as the model did for the Wikipedia decoy of submission 376291398434951215. */
 function benignModel(): AnalysisClient {
-	const benign = JSON.stringify({ finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false });
+	const benign = JSON.stringify({ finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false });
 	// The desktop's classification, the iPhone revisit's, then the narrative.
 	return scriptedModel([
 		benign,

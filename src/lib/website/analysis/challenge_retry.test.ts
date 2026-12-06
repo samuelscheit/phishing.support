@@ -59,7 +59,7 @@ function captured(options: SiteVisitOptions, shown: Shown, egress: FabricEgress,
 	return page(options.url, walk ? "note" : shown, { blocked: walk ? true : shown === "challenge" });
 }
 
-const NOTHING = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false };
+const NOTHING = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
 const SIGN_IN_PHISHING = { ...NOTHING, finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to view the shared document", impersonatedBrand: "Microsoft", brandOfficialUrl: "https://www.microsoft.com" };
 
 /** Classifies the sign-in as phishing and the challenge as showing nothing. */

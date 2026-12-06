@@ -57,7 +57,7 @@ function capture(walk: ScriptedVisit): ScriptedPage {
 }
 
 type Answer = Record<string, unknown>;
-const answer = (overrides: Answer): Answer => ({ finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false, ...overrides });
+const answer = (overrides: Answer): Answer => ({ finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, ...overrides });
 
 /** Answers every classification the same way; records every prompt. */
 function model(classification: Answer, prompts: Array<{ kind: string; prompt: string }>): AnalysisClient {

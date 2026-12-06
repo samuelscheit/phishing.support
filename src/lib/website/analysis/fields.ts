@@ -1,12 +1,15 @@
 import { parse, type HTMLElement } from "node-html-parser";
 
-import type { WebsiteDataEntryField } from "../types";
+import { isSameOwnedSite } from "../../network/registered_domain";
+import { isSameWebsite } from "../info/site";
+import type { WebsiteDataEntryField, WebsiteOutboundLink } from "../types";
 
 /** Input types that trigger an action, pick from fixed choices, or declare a site search box. */
 const NON_DATA_ENTRY_INPUT_TYPES = new Set(["button", "checkbox", "color", "hidden", "image", "radio", "range", "reset", "search", "submit"]);
 const EDITABLE_CONTENT_VALUES = new Set(["", "true", "plaintext-only"]);
 const CANDIDATE_CONTROLS = "input, textarea, select, [contenteditable]";
 const MAX_DATA_ENTRY_FIELDS = 50;
+const MAX_OUTBOUND_LINKS = 40;
 const MAX_DESCRIPTOR_LENGTH = 120;
 
 function descriptor(value: string | undefined): string | undefined {
@@ -79,4 +82,43 @@ export function extractWebsiteDataEntryFields(html: string): WebsiteDataEntryFie
 		if (fields.length === MAX_DATA_ENTRY_FIELDS) break;
 	}
 	return fields;
+}
+
+/**
+ * Lists the links of a captured document in document order, each address
+ * once with its first text: where a page's sign-in, registration, or payment
+ * buttons lead tells a page that collects the data apart from one that only
+ * sends its visitors elsewhere. In-page anchors and links that open no web
+ * page (`mailto:`, `javascript:`) are left out.
+ */
+export function extractWebsiteOutboundLinks(html: string, pageUrl: string): WebsiteOutboundLink[] {
+	const page = new URL(pageUrl);
+	// One owner's subdomains are one site; a path-tenant platform's tenants on one host are not.
+	const onPageSite = (url: URL) => (url.hostname === page.hostname ? isSameWebsite(url, page) : isSameOwnedSite(url.hostname, page.hostname));
+	const links = new Map<string, WebsiteOutboundLink>();
+	for (const anchor of parse(html).querySelectorAll("a[href]")) {
+		const href = anchor.getAttribute("href")!.trim();
+		if (!href || href.startsWith("#")) continue;
+		let url: URL;
+		try {
+			url = new URL(href, pageUrl);
+		} catch {
+			continue;
+		}
+		if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+		url.hash = "";
+		const text = descriptor(anchor.textContent)
+			?? descriptor(anchor.getAttribute("aria-label"))
+			?? descriptor(anchor.getAttribute("title"))
+			?? descriptor(anchor.querySelector("img[alt]")?.getAttribute("alt"))
+			?? "";
+		const known = links.get(url.href);
+		if (known) {
+			if (!known.text) known.text = text;
+			continue;
+		}
+		if (links.size === MAX_OUTBOUND_LINKS) continue;
+		links.set(url.href, { url: url.href, text, sameSite: onPageSite(url) });
+	}
+	return [...links.values()];
 }

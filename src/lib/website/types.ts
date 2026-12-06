@@ -431,6 +431,19 @@ export type WebsiteKitResource = {
  */
 export type WebsiteSiteFinding = "phishing" | "malware" | "benign" | "prank_or_troll" | "insufficient_evidence";
 
+/** How a phishing page that collects nothing itself sends the visitor to the step that does. */
+export type WebsiteLureKind = "navigation" | "deceptive_notice";
+
+/** A link of a captured page, as the classifier is shown it. */
+export type WebsiteOutboundLink = {
+	/** The link's address, resolved against the page's. */
+	url: string;
+	/** Its visible text, else its accessible name or image description; empty when it has none. */
+	text: string;
+	/** It stays on the page's own site (where a redirect may still send the visitor elsewhere). */
+	sameSite: boolean;
+};
+
 /** Each finding as a person reads it. */
 export const WEBSITE_FINDING_LABELS: Record<WebsiteSiteFinding, string> = {
 	phishing: "Phishing",
@@ -469,6 +482,15 @@ export type WebsiteSiteClassification = {
 	evidenceQuote?: string;
 	/** Captured data-entry fields through which the page itself collects the data, when it has any. */
 	collectionFields?: WebsiteDataEntryField[];
+	/**
+	 * For phishing that collects nothing itself: how the page sends the
+	 * visitor to the step that does. A `navigation` lure only links there as
+	 * any site does (sign-in, registration or deposit links, a how-to guide)
+	 * and stands only when the walk reached a page that collects the data;
+	 * a `deceptive_notice` (a false suspension, verification, or payment
+	 * notice) stands on its own.
+	 */
+	lure?: WebsiteLureKind;
 	/**
 	 * Set for a drive-by exploit: the hidden frame whose source the quote comes
 	 * from, instead of the page text.

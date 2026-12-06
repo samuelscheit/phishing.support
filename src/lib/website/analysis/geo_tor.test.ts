@@ -25,6 +25,7 @@ const NOTHING = {
 	phishingBasis: "none",
 	evidenceQuote: "",
 	collectionFieldRefs: [],
+	lureKind: "none",
 	hiddenFrameRef: "",
 	mobileHandoff: false,
 };
@@ -36,6 +37,7 @@ const PHISHING = {
 	brandOfficialUrl: "https://www.microsoft.com",
 	evidenceQuote: "Sign in to Example Bank",
 	collectionFieldRefs: [],
+	lureKind: "none",
 	hiddenFrameRef: "",
 	mobileHandoff: false,
 };

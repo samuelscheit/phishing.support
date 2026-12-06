@@ -15,7 +15,7 @@ import type { WebsiteAnalysisDependencies } from "./analysis_types";
 
 export const PNG = await sharp({ create: { width: 32, height: 24, channels: 3, background: "#ffffff" } }).png().toBuffer();
 export const START = Date.parse("2026-11-23T09:14:02.000Z");
-const NOTHING = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false };
+const NOTHING = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
 export const LURE_HTML = `<html><head><title>Your Financial Assist</title></head><body>${LURE_TEXT.split("\n").map((line) => `<p>${line}</p>`).join("")}</body></html>`;
 export const CHECKOUT_HTML = `<html><head><title>Zatos Antivirus - Checkout</title></head><body>${CHECKOUT_TEXT.split("\n").map((line) => `<p>${line}</p>`).join("")}</body></html>`;
 

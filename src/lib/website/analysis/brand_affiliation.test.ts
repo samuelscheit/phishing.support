@@ -211,7 +211,7 @@ describe("hosts of many owners' sites are never vouched for", () => {
 	});
 
 	test("the classifier's official URL keeps only its origin: github.com/<attacker> is github.com", () => {
-		const answer = (url: string) => validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to DialogPay", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "DialogPay", brandOfficialUrl: url }, { text: "Sign in to DialogPay", html: "", url: "https://dialogpay-verify.com/login" }).impersonatedBrand;
+		const answer = (url: string) => validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to DialogPay", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "DialogPay", brandOfficialUrl: url }, { text: "Sign in to DialogPay", html: "", url: "https://dialogpay-verify.com/login" }).impersonatedBrand;
 		expect(answer("https://github.com/attacker/dialogpay")).toEqual({ name: "DialogPay", officialUrl: "https://github.com/" });
 		expect(answer("https://linktr.ee/dialogpay?x=1#y")).toEqual({ name: "DialogPay", officialUrl: "https://linktr.ee/" });
 		expect(answer("https://www.dialogpay.com/en/home")).toEqual({ name: "DialogPay", officialUrl: "https://www.dialogpay.com/" });
@@ -638,7 +638,7 @@ describe("a phishing verdict on the brand's own domain", () => {
 	});
 
 	test("a page on the brand's own site names no brand; one on a shared host under the brand's domain still does", () => {
-		const answer = (url: string) => validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in", collectionFieldRefs: [], hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "Google", brandOfficialUrl: "https://www.google.com" }, { text: "Sign in", html: "", url }).impersonatedBrand;
+		const answer = (url: string) => validateWebsiteSiteClassification({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "Google", brandOfficialUrl: "https://www.google.com" }, { text: "Sign in", html: "", url }).impersonatedBrand;
 		expect(answer("https://accounts.google.com/signin")).toBeUndefined();
 		expect(answer("https://www.google.com/x")).toBeUndefined();
 		// A form someone made on Google's form host imitates Google; Google's own-site rule does not cover it.

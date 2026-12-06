@@ -68,7 +68,7 @@ function page(shown: Shown, options: SiteVisitOptions, walk: ScriptedVisit = {})
 }
 
 type Answer = Record<string, unknown>;
-const NOTHING: Answer = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], continuationRef: "", hiddenFrameRef: "", mobileHandoff: false };
+const NOTHING: Answer = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
 const BENIGN: Answer = { ...NOTHING, finding: "benign" };
 const PHISHING: Answer = { ...NOTHING, finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to release it", collectionFieldRefs: ["f1", "f2"] };
 

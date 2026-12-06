@@ -27,6 +27,7 @@ import { emitStep } from "./progress";
 import { analyzedCaptureStep, type CapturePage } from "./capture_files";
 import { isNetworkDocument } from "./tab_recording";
 import { capturedArchiveHop, chainSiteAssessments, isReportable } from "../info/report_hops";
+import { isNavigationLure, provenLures } from "./lures";
 import { saveVisitEvidence, websiteEvidence } from "../analysis/evidence";
 import { detectPageEvasionSignals } from "../analysis/evasion";
 import { challengeInconclusive, CHALLENGE_RETRY_EGRESS, continuedRevisit } from "./revisit";
@@ -219,7 +220,9 @@ const liveEvents = (submissionId: bigint) => (event: SiteVisitLiveEvent) => { vo
  * loaded it, then judge what the visit recorded: each page in the order it
  * was shown, with the synthetic values it sent off and the file it made the
  * visitor download. Each site's verdict is its first reportable page, else
- * its last page shown; a site already found reportable is not judged again.
+ * its last page shown; a site already found reportable is not judged again,
+ * unless it is only a navigation lure, which stands only when the walk saw
+ * the data it links to collected (`provenLures`).
  * A site that turns desktops away is visited again as a phone, and so is one
  * that showed a desktop nothing reportable (device cloaking). Returns
  * nothing when `onInitialPage` stopped the walk at its first page.
@@ -361,8 +364,14 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		}),
 	];
 
-	// Judge the pages in the order they were shown, each site until one of its pages is reportable.
-	const verdicts = new Map<string, { position: number; capturedHop: WebsiteNavigationHop; classification: WebsiteSiteClassification }>();
+	// Judge the pages in the order they were shown, each site until one of its pages is reportable; a navigation
+	// lure's site goes on being judged, since a later page of it may be the step that collects the data.
+	const pageVerdicts = new Map<string, { position: number; capturedHop: WebsiteNavigationHop; classification: WebsiteSiteClassification }>();
+	const judge = (site: string, verdict: { position: number; capturedHop: WebsiteNavigationHop; classification: WebsiteSiteClassification }) => {
+		const known = pageVerdicts.get(site);
+		// A later page of a lure's site that shows nothing reportable leaves the lure's verdict standing.
+		if (!known || !isReportable(known.classification) || isReportable(verdict.classification)) pageVerdicts.set(site, verdict);
+	};
 	const seenSnapshots = new Map<string, { classification: WebsiteSiteClassification; mobileHandoff: boolean }>();
 	let asksForPhone = recording.agent.report?.asksForPhone === true;
 	for (const [position, archive] of archives.entries()) {
@@ -371,23 +380,25 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		// package; a revisit's first page is a step too.
 		if (position > 0 || params.revisit) await ArtifactsEntity.saveWebsiteArtifacts({ submissionId, archive, evidence: await websiteEvidence(submissionId, url, archive, dependencies, params.route) });
 		const site = websiteSite(capturedHop.url);
-		const known = verdicts.get(site);
-		if (known && isReportable(known.classification)) continue;
+		const known = pageVerdicts.get(site);
+		if (known && isReportable(known.classification) && !isNavigationLure(known.classification)) continue;
 		// Never let a later blank/DOM-wiped snapshot of the same site overwrite a captured page with content.
 		if (known && hasCapturedContent(archives[known.position]!) && !hasCapturedContent(archive)) continue;
 		const snapshotKey = `${site}\n${websiteClassificationFingerprint(capturedHop, archive)}`;
 		const cached = seenSnapshots.get(snapshotKey);
 		if (cached) {
 			asksForPhone ||= cached.mobileHandoff;
-			verdicts.set(site, { position, capturedHop, classification: cached.classification });
+			judge(site, { position, capturedHop, classification: cached.classification });
 			continue;
 		}
 		await emitStep(submissionId, "classification", Math.min(70, 50 + position * 4));
 		const classified = await classifyCapturedPage(submissionId, capturedHop, archive, dependencies, params.instructions?.analysis);
 		seenSnapshots.set(snapshotKey, classified);
 		asksForPhone ||= classified.mobileHandoff;
-		verdicts.set(site, { position, capturedHop, classification: classified.classification });
+		judge(site, { position, capturedHop, classification: classified.classification });
 	}
+	// A navigation lure is phishing only when the walk saw the data it links to collected.
+	const verdicts = provenLures(pageVerdicts, archives);
 
 	// What a site sent to a host of the brand its verdict names went to the brand, not to a data drop of the kit.
 	const brandOwned = new Map<string, BrandOwnership>();
