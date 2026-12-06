@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type dns from "node:dns/promises";
 
+import type { SafeResponse } from "../../abuse/resolver/http";
 import { assertPublicDnsHost } from "../../abuse/security/security";
 import { browserUserAgent } from "../../network/service_identity";
 import type { DomainRegistration } from "../info/domain_registration";
@@ -469,6 +470,63 @@ const spinPandaNetwork = (home = SPINPANDA_HOME) => stubbed({
 	addresses: { "www.spinpanda.io": ["161.104.78.8"], "www.spinpanda17.com": ["161.104.78.6"] },
 	asns: { "161.104.78.8": [208261], "161.104.78.6": [208261] },
 	registrations: { "www.spinpanda.io": { domain: "spinpanda.io", registrar: "Epik LLC", brandProtectionRegistrar: false, registered: "2025-09-17" } },
+});
+
+/**
+ * Rolling Slots Casino as it answered on 2026-12-06: rollingslots.com
+ * (2019) answers a plain request with Cloudflare's challenge; in a browser
+ * from a German address it redirects to its own mirror rollingslots97.com,
+ * which was reported as a Rolling Slots phishing page (case 387304365628592244).
+ */
+const ROLLING: Brand = { name: "Rolling Slots Casino", officialUrl: "https://rollingslots.com/" };
+const CHALLENGE = () => new Response("<html><head><title>Just a moment...</title></head><body><div id=\"challenge-running\"></div></body></html>", { status: 403, headers: { "content-type": "text/html", server: "cloudflare", "cf-mitigated": "challenge" } });
+const ROLLING_REGISTRATION = { "rollingslots.com": { domain: "rollingslots.com", registrar: "NameSilo, LLC", brandProtectionRegistrar: false, registered: "2019-11-28" } };
+const read = (url: string, hops: string[], body = "<html><body>Rolling Slots</body></html>"): SafeResponse => ({ url, hops, status: 200, headers: new Headers({ server: "cloudflare" }), body: Buffer.from(body) });
+
+describe("an official site behind a bot check", () => {
+	test("rollingslots.com, whose challenge refused the plain request, redirects a browser to its own mirror: the mirror is the brand's", async () => {
+		const browsed: string[] = [];
+		const { check, requests } = stubbed({ pages: { [ROLLING.officialUrl]: CHALLENGE }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, {
+			readInBrowser: async (url) => {
+				browsed.push(url);
+				return read("https://rollingslots97.com/de", [ROLLING.officialUrl, "https://rollingslots97.com/de"]);
+			},
+		});
+		expect(await check("rollingslots97.com", ROLLING)).toEqual({ signal: "backlink", evidence: "https://rollingslots.com/ redirects to it (https://rollingslots97.com/de)" });
+		expect(requests).toEqual([ROLLING.officialUrl]);
+		expect(browsed).toEqual([ROLLING.officialUrl]);
+		// The page is kept for every check of the brand: no second browser.
+		expect(await check("rollingslots97.com", ROLLING)).toMatchObject({ signal: "backlink" });
+		expect(browsed).toHaveLength(1);
+	});
+
+	test("a challenge that answers with a success status (AWS WAF's 202) is waited out in a browser too", async () => {
+		const waf = () => new Response("<html><body><script src=\"https://x.token.awswaf.com/challenge.js\"></script></body></html>", { status: 202, headers: { "content-type": "text/html", "x-amzn-waf-action": "challenge" } });
+		const { check } = stubbed({ pages: { [ROLLING.officialUrl]: waf }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => read("https://rollingslots97.com/de", [ROLLING.officialUrl, "https://rollingslots97.com/de"]) });
+		expect(await check("rollingslots97.com", ROLLING)).toMatchObject({ signal: "backlink" });
+	});
+
+	test("a challenge the browser does not pass either, a refusal no bot check names, or a browser that fails vouches for nothing", async () => {
+		const never = stubbed({ pages: { [ROLLING.officialUrl]: CHALLENGE }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => undefined });
+		expect(await never.check("rollingslots97.com", ROLLING)).toBeUndefined();
+		let browsed = false;
+		const forbidden = stubbed({ pages: { [ROLLING.officialUrl]: () => new Response("Forbidden", { status: 403, headers: { server: "nginx" } }) }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => { browsed = true; return undefined; } });
+		expect(await forbidden.check("rollingslots97.com", ROLLING)).toBeUndefined();
+		expect(browsed).toBeFalse();
+		const broken = stubbed({ pages: { [ROLLING.officialUrl]: CHALLENGE }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => { throw new Error("Browser service unavailable"); } });
+		expect(await broken.check("rollingslots97.com", ROLLING)).toBeUndefined();
+	});
+
+	test("what the browser shows vouches only as the official site's own word: its redirect to exactly the host, or its links on its own page", async () => {
+		// The browser ended on another mirror: not the reported host.
+		const elsewhere = stubbed({ pages: { [ROLLING.officialUrl]: CHALLENGE }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => read("https://rollingslots12.com/fr", [ROLLING.officialUrl, "https://rollingslots12.com/fr"]) });
+		expect(await elsewhere.check("rollingslots97.com", ROLLING)).toBeUndefined();
+		// The official page itself, read in a browser, names the host as its German version.
+		const own = stubbed({ pages: { [ROLLING.officialUrl]: CHALLENGE }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, {
+			readInBrowser: async () => read(ROLLING.officialUrl, [ROLLING.officialUrl], `<html><head><link rel="alternate" hreflang="de" href="https://rollingslots97.com/de"></head><body>Rolling Slots</body></html>`),
+		});
+		expect(await own.check("rollingslots97.com", ROLLING)).toEqual({ signal: "backlink", evidence: "https://rollingslots.com/ names it as its version for de (https://rollingslots97.com/de)" });
+	});
 });
 
 describe("a brand's mirror", () => {

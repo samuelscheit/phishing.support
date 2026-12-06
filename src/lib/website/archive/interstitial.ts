@@ -88,8 +88,13 @@ export async function readPageState(page: Page): Promise<PageState | undefined> 
 
 /** The vendor whose challenge the response's headers name. */
 export function headerChallenge(response: HTTPResponse): string | undefined {
-	const headers = response.headers();
-	return CHALLENGE_HEADERS.find(([header]) => /challenge|captcha/i.test(headers[header] ?? ""))?.[1];
+	return challengeOfHeaders(response.headers());
+}
+
+/** The vendor whose challenge a response's headers name (`cf-mitigated: challenge`), from a browser or a plain request. */
+export function challengeOfHeaders(headers: Headers | Record<string, string>): string | undefined {
+	const value = (name: string) => (headers instanceof Headers ? headers.get(name) : headers[name]) ?? "";
+	return CHALLENGE_HEADERS.find(([header]) => /challenge|captcha/i.test(value(header)))?.[1];
 }
 
 /**

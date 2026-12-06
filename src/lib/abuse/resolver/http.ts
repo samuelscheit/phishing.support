@@ -30,6 +30,14 @@ export type SafeResponse = { url: string; hops: string[]; status: number; header
 
 type ServerAnswer = Omit<SafeResponse, "hops">;
 
+/** A server's refusal of a request: its status and headers, which say whose refusal it was (a CDN's bot check). */
+export class HttpStatusError extends Error {
+	constructor(readonly url: string, readonly status: number, readonly headers: Headers) {
+		super(`Request to ${new URL(url).hostname} failed with HTTP ${status}.`);
+		this.name = "HttpStatusError";
+	}
+}
+
 type RequestResult =
 	| { kind: "redirect"; location: string }
 	| { kind: "result"; response: ServerAnswer };
@@ -64,7 +72,7 @@ async function requestOnce(url: URL, request: SafeRequest, dependencies: Resolve
 					return { kind: "redirect", location };
 				}
 				if (response.status === 404) return { kind: "result", response: { url: url.toString(), status: 404, headers: response.headers, body: Buffer.alloc(0) } };
-				if (!response.ok) throw new Error(`Request to ${url.hostname} failed with HTTP ${response.status}.`);
+				if (!response.ok) throw new HttpStatusError(url.toString(), response.status, response.headers);
 				return { kind: "result", response: { url: url.toString(), status: response.status, headers: response.headers, body: await readResponseBody(response, request.maxBytes) } };
 			})(),
 			deadline,

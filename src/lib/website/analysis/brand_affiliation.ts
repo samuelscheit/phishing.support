@@ -2,7 +2,7 @@ import { isIP } from "node:net";
 import { parse, type HTMLElement } from "node-html-parser";
 import { parse as parseDomain } from "tldts";
 
-import { safeFetch, type SafeResponse } from "../../abuse/resolver/http";
+import { HttpStatusError, safeFetch, type SafeResponse } from "../../abuse/resolver/http";
 import type { ResolverDependencies } from "../../abuse/resolver/types";
 import { isPublicIp } from "../../abuse/security/security";
 import { certificateCovers, trustedCertificateNames, type TrustedCertificateProbe } from "../../abuse/origin/sweep";
@@ -16,7 +16,10 @@ import { browserUserAgent } from "../../network/service_identity";
 import { canonicalHost } from "../../network/url";
 import { DAY_MS } from "../../util/date_time";
 import { errorText } from "../../util/error_text";
+import { readInBrowser } from "../archive/browser_read";
+import { challengeOfHeaders } from "../archive/interstitial";
 import { lookupDomainRegistration, type DomainRegistration, type DomainRegistrationLookup } from "../info/domain_registration";
+import { CHALLENGE_RETRY_EGRESS } from "../visit/revisit";
 import type { BrandAffiliation, BrandOwnership, VisitDataSent, WebsiteSiteClassification } from "../types";
 
 /**
@@ -36,7 +39,9 @@ import type { BrandAffiliation, BrandOwnership, VisitDataSent, WebsiteSiteClassi
  *   sponsored or user-generated link) or names it as another version of
  *   itself (a mirror for a language: www.spinpanda17.com, SpinPanda's German
  *   site, reported as a SpinPanda phishing page in case 387671090689743857),
- *   or its own first answer redirects there;
+ *   or its own first answer redirects there (read in a browser when a bot
+ *   check answers the plain request: rollingslots.com sends a browser from
+ *   Germany to its mirror rollingslots97.com, case 387304365628592244);
  * - both domains disclose one registrant, named after the brand, at one registrar;
  * - both are served from one address that is the brand's alone: the
  *   certificate it serves to a client naming no site covers the official domain;
@@ -78,12 +83,20 @@ export type BrandAffiliationDependencies = Pick<ResolverDependencies, "fetch" | 
 	now?: () => number;
 	/** Bounds one whole check; past it, nothing was decided. */
 	checkTimeoutMs?: number;
+	/** The official site's home page as a browser loads it, when a bot check refused the plain request (`readInBrowser`). */
+	readInBrowser?: (url: string, signal: AbortSignal) => Promise<SafeResponse | undefined>;
 };
 
 const MAX_HOME_PAGE_BYTES = 2 * 1024 * 1024;
 const HOME_PAGE_TIMEOUT_MS = 10_000;
 const TLS_TIMEOUT_MS = 5_000;
-const DEFAULT_CHECK_TIMEOUT_MS = 30_000;
+/** Room for an official site read through a browser: a lease, its bot check waited out, the page. */
+const DEFAULT_CHECK_TIMEOUT_MS = 60_000;
+/**
+ * Bounds a browser read of an official site on its own, not by the check
+ * that asked: the answer is kept for every check of the brand.
+ */
+const BROWSER_READ_TIMEOUT_MS = 50_000;
 /** What is known of an official site is kept this long, for this many sites. */
 const OFFICIAL_SITE_TTL_MS = 10 * 60_000;
 const MAX_OFFICIAL_SITES = 64;
@@ -227,14 +240,39 @@ export function brandAffiliationCheck(dependencies: BrandAffiliationDependencies
 
 	const registrationOf = (host: string) => lookupRegistration(host).catch(() => undefined);
 
-	/** The official site's home page as it answers now; undefined when it cannot be read safely. */
-	const homePage = (officialUrl: string, signal: AbortSignal): Promise<SafeResponse | undefined> => homePages.get(officialUrl, () => safeFetch(officialUrl, { accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5", maxBytes: MAX_HOME_PAGE_BYTES, userAgent: browserUserAgent, signal }, {
-		...dependencies,
-		httpTimeoutMs: dependencies.httpTimeoutMs ?? HOME_PAGE_TIMEOUT_MS,
-		httpRetryAttempts: dependencies.httpRetryAttempts ?? 1,
-	}).then((response) => (response.status === 404 ? undefined : response))).catch((error: unknown) => {
-		console.warn(`Reading the official site ${officialUrl} failed: ${errorText(error)}`);
-		return undefined;
+	const browserRead = dependencies.readInBrowser ?? ((url: string, signal: AbortSignal) => readInBrowser(url, { signal, egress: CHALLENGE_RETRY_EGRESS, maxBytes: MAX_HOME_PAGE_BYTES }));
+
+	/**
+	 * The official site's home page as it answers now; undefined when it
+	 * cannot be read safely. A CDN's bot check answering the plain request
+	 * instead of the site (`cf-mitigated: challenge` with a 403, AWS WAF's
+	 * `x-amzn-waf-action: challenge` with a 202) is waited out in a browser,
+	 * from the network challenges trust most: the page, its redirects and
+	 * links are the official site's own word all the same.
+	 */
+	const homePage = (officialUrl: string, signal: AbortSignal): Promise<SafeResponse | undefined> => homePages.get(officialUrl, async () => {
+		let challenge: string | undefined;
+		try {
+			const response = await safeFetch(officialUrl, { accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5", maxBytes: MAX_HOME_PAGE_BYTES, userAgent: browserUserAgent, signal }, {
+				...dependencies,
+				httpTimeoutMs: dependencies.httpTimeoutMs ?? HOME_PAGE_TIMEOUT_MS,
+				httpRetryAttempts: dependencies.httpRetryAttempts ?? 1,
+			});
+			challenge = challengeOfHeaders(response.headers);
+			if (!challenge) return response.status === 404 ? undefined : response;
+		} catch (error) {
+			challenge = error instanceof HttpStatusError ? challengeOfHeaders(error.headers) : undefined;
+			if (!challenge) {
+				console.warn(`Reading the official site ${officialUrl} failed: ${errorText(error)}`);
+				return undefined;
+			}
+		}
+		const read = await browserRead(officialUrl, AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS)).catch((browserError: unknown) => {
+			console.warn(`Reading the official site ${officialUrl} in a browser, past its ${challenge} challenge, failed: ${errorText(browserError)}`);
+			return undefined;
+		});
+		if (!read) console.warn(`The official site ${officialUrl} stayed behind its ${challenge} challenge in a browser too.`);
+		return read && read.status !== 404 ? read : undefined;
 	});
 
 	/** Whether something beyond the classifier's word makes the official site the brand's: a top-ranked site, or a year-old domain named after the brand. */
