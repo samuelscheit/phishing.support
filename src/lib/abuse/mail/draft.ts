@@ -65,6 +65,8 @@ export type VerifiedEmailProviderPayload = {
 	observedUrls: string[];
 	recipient: string;
 	email: AbuseEmailDraft;
+	/** The draft has its reported hosts unlinked (mail/content_refusal.ts): every retry of it goes without the files that hold them as links. */
+	hostsUnlinked?: true;
 };
 
 type AbuseEmailSummaryInput = {
@@ -614,6 +616,7 @@ export function verifiedEmailProviderPayload(params: {
 	observedUrls: string[];
 	recipient: string;
 	email: AbuseEmailDraft;
+	hostsUnlinked?: boolean;
 }): VerifiedEmailProviderPayload {
 	return {
 		kind: "verified_email_report",
@@ -621,6 +624,7 @@ export function verifiedEmailProviderPayload(params: {
 		observedUrls: [...params.observedUrls],
 		recipient: params.recipient,
 		email: params.email,
+		...(params.hostsUnlinked ? { hostsUnlinked: true as const } : {}),
 	};
 }
 

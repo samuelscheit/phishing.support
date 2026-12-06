@@ -1,6 +1,7 @@
 import { classifyProviderReply, extractVerifiedProviderLinks } from "../mail/reply";
 import { isRelayRefusal } from "../mail/relay_refusal";
 import { isAttachmentRefusal } from "../mail/attachment_policy";
+import { isContentRefusal } from "../mail/content_refusal";
 import { getProviderSubmissionProvider, getProviderSubmissionProviderForMailbox } from "../providers";
 import { verifiedDomainsForEmailRoute } from "../providers/email";
 import { AbuseRepository } from "../repository";
@@ -124,6 +125,20 @@ export async function classifyReply(messageId: bigint): Promise<void> {
 }
 
 /**
+ * Permanent refusals of what the report carries, not of the mailbox: the
+ * report goes once more in a form the server may take (worker/email.ts
+ * `readSendEmailPayload`). A second refusal of the same kind is the mailbox's.
+ */
+type Refusal = { text: string; diagnostic: string | undefined; approved: boolean };
+
+const CONTENT_REFUSALS = [
+	// An attached file (the phishing mail, xarf.json): they go as text.
+	{ disposition: "attachment_refusal", retryReason: "attachment_refused", dedupePrefix: "attachment-resend", refused: ({ text }: Refusal) => isAttachmentRefusal(text) },
+	// A spam filter (mail/content_refusal.ts): the reported hosts go unlinked; a mail the operator approved goes only as approved.
+	{ disposition: "content_refusal", retryReason: "content_refused", dedupePrefix: "content-resend", refused: ({ diagnostic, approved }: Refusal) => !approved && diagnostic !== undefined && isContentRefusal(diagnostic) },
+] as const;
+
+/**
  * A delivery report for the route's mail, which ingestion recognised by its
  * structure (mail/delivery_report.ts), never by the reply classifier: an
  * autoresponder reads like a bounce to a model but proves the mailbox works.
@@ -141,20 +156,19 @@ async function settleDeliveryFailure(message: AbuseMailMessage, route: AbuseProv
 		if (settled?.status === "delivery_failed") await queueRelayResend(settled);
 		return;
 	}
-	if (outcome === "permanent" && isAttachmentRefusal(text)) {
-		// The server refused an attached file (the phishing mail, xarf.json), not the mailbox:
-		// the report goes once more with those attached as text. A second such refusal is the mailbox's.
+	const refusal = outcome === "permanent" ? CONTENT_REFUSALS.find((kind) => kind.refused({ text, diagnostic, approved: Boolean(approvalDraftOf(route)) })) : undefined;
+	if (refusal) {
 		const earlier = (await AbuseRepository.listMailForReport(route.reportId))
-			.some((other) => other.routeId === route.id && other.id !== message.id && other.disposition === "attachment_refusal");
+			.some((other) => other.routeId === route.id && other.id !== message.id && other.disposition === refusal.disposition);
 		if (!earlier) {
-			await AbuseRepository.setMailClassification(message.id, "bounce", "attachment_refusal");
+			await AbuseRepository.setMailClassification(message.id, "bounce", refusal.disposition);
 			if (await settleBounce(message.id, route, { retry: false, failureReason }) === "settled") {
 				await AbuseRepository.enqueueJobOnce({
 					jobType: "send_email",
 					reportId: route.reportId,
 					routeId: route.id,
-					payload: { retryReason: "attachment_refused" },
-					dedupeKey: `attachment-resend:${route.id.toString()}`,
+					payload: { retryReason: refusal.retryReason },
+					dedupeKey: `${refusal.dedupePrefix}:${route.id.toString()}`,
 				});
 			}
 			return;

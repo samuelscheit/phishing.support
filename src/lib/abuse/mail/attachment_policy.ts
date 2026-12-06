@@ -27,7 +27,7 @@ export function isAttachmentRefusal(diagnostic: string): boolean {
 }
 
 /** An attached message or a JSON file: what a server's filter refuses where it lets images through. */
-function isFilteredFile(attachment: AbuseMailAttachment): boolean {
+export function isFilteredFile(attachment: AbuseMailAttachment): boolean {
 	const mimeType = attachment.mimeType.toLowerCase();
 	const filename = attachment.filename.toLowerCase();
 	return mimeType === "message/rfc822" || mimeType === "application/json" || filename.endsWith(".eml") || filename.endsWith(".json");

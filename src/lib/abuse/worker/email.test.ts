@@ -54,20 +54,22 @@ async function setupRoute(recipient = "abuse@provider.example") {
 }
 
 describe("attached files", () => {
-	async function sentAttachments(recipient: string, options: { attachmentsAsText?: boolean } = {}) {
+	async function sentAttachments(recipient: string, options: { attachmentsAsText?: boolean; hostsUnlinked?: boolean } = {}) {
 		const { created, route } = await setupRoute(recipient);
 		await AbuseRepository.saveArtifact({ reportId: created.reportId, routeId: route.id, name: "phishing-email.eml", kind: "referral_attachment", mimeType: "message/rfc822", buffer: Buffer.from("Subject: lure\r\n\r\nhttps://login.example.com/collect") });
 		await AbuseRepository.saveArtifact({ reportId: created.reportId, routeId: route.id, name: "website.png", kind: "referral_attachment", mimeType: "image/png", buffer: Buffer.from("png") });
 		const sent: Array<{ filename: string; mimeType: string }> = [];
 		const xarf: unknown[] = [];
 		const names: string[][] = [];
+		const mails: Array<{ subject: string; body: string }> = [];
 		await sendEmail(route.id, {
 			markUnknownExternal: async () => undefined,
 			createDraft: async (input) => {
 				names.push(input.attachmentNames ?? []);
-				return { subject: "[Phishing Support] Abuse report for example.com", body: "Hello,\n\nA report.\n\nRegards,\nThe phishing.support team", recipientLabel: "Provider" };
+				return { subject: "[Phishing Support] Abuse report for example.com", body: "Hello,\n\nA report on https://login.example.com/collect.\n\nAbout us: https://phishing.support\n\nRegards,\nThe phishing.support team", recipientLabel: "Provider" };
 			},
 			send: async (params) => {
+				mails.push({ subject: params.subject, body: params.body });
 				sent.push(...(params.attachments ?? []).map(({ filename, mimeType }) => ({ filename, mimeType })));
 				const report = (params.attachments ?? []).find((file) => file.filename.startsWith("xarf.json"));
 				if (report) xarf.push(JSON.parse(report.content.toString("utf8")));
@@ -75,8 +77,52 @@ describe("attached files", () => {
 				return { messageId: 998n, status: "sent", rfcMessageId: "<attachments@phishing.support>" };
 			},
 		}, options);
-		return { sent: sent.sort((a, b) => a.filename.localeCompare(b.filename)), names: names.flat().sort(), xarf };
+		return { sent: sent.sort((a, b) => a.filename.localeCompare(b.filename)), names: names.flat().sort(), xarf, mails };
 	}
+
+	test("the resend after a spam filter refused the report unlinks the reported hosts and leaves out the files that hold them as links", async () => {
+		const { sent, names, xarf, mails } = await sentAttachments("abuse@provider.example", { hostsUnlinked: true });
+		expect(sent).toEqual([{ filename: "website.png", mimeType: "image/png" }]);
+		expect(names).toEqual(["website.png"]);
+		expect(xarf).toEqual([]);
+		expect(mails).toHaveLength(1);
+		expect(mails[0]!.subject).toBe("[Phishing Support] Abuse report for example . com");
+		expect(mails[0]!.body).toContain("A report on login . example . com/collect.");
+		expect(mails[0]!.body).toContain("About us: https://phishing.support");
+		expect(mails[0]!.body).not.toMatch(/(?:^|[^ ])example\.com/);
+	});
+
+	test("a plain retry of the unlinked resend stays unlinked and still leaves the files out", async () => {
+		const { route } = await setupRoute("abuse@retry-unlinked.example");
+		await AbuseRepository.saveArtifact({ reportId: route.reportId, routeId: route.id, name: "phishing-email.eml", kind: "referral_attachment", mimeType: "message/rfc822", buffer: Buffer.from("Subject: lure\r\n\r\nhttps://login.example.com/collect") });
+		await AbuseRepository.saveArtifact({ reportId: route.reportId, routeId: route.id, name: "website.png", kind: "referral_attachment", mimeType: "image/png", buffer: Buffer.from("png") });
+		const sends: Array<{ body: string; files: string[] }> = [];
+		const worker: Parameters<typeof sendEmail>[1] = {
+			markUnknownExternal: async () => undefined,
+			createDraft: async () => ({ subject: "[Phishing Support] Abuse report for example.com", body: "Hello,\n\nA report on https://login.example.com/collect.\n\nRegards,\nThe phishing.support team", recipientLabel: "Provider" }),
+			send: async (params) => {
+				sends.push({ body: params.body, files: (params.attachments ?? []).map((file) => file.filename).sort() });
+				if (sends.length > 1) return { messageId: 997n, status: "sent", rfcMessageId: "<retry@phishing.support>" };
+				const messageId = await AbuseRepository.createOutboundMail({
+					reportId: params.reportId, routeId: params.routeId, runId: params.runId, fromAddress: "support@phishing.support", toAddresses: [params.recipient],
+					subject: params.subject, textBody: params.body, messageId: "<unlinked@phishing.support>", replyAddress: "abuse-unlinked@phishing.support", correlationKey: params.correlationKey,
+					rawArtifactId: await AbuseRepository.saveArtifact({ reportId: params.reportId, routeId: params.routeId, runId: params.runId, name: "outbound.eml", kind: "outbound_mail_mime", mimeType: "message/rfc822", buffer: Buffer.from("raw") }),
+					attachmentArtifactIds: [],
+				});
+				await AbuseRepository.settleOutboundMail({ messageId, status: "failed", error: "451 try again" });
+				return { messageId, status: "failed", error: "451 try again", rfcMessageId: "<unlinked@phishing.support>" };
+			},
+		};
+		// The unlinked resend meets a failure; the plain retry for it carries no option.
+		await expect(sendEmail(route.id, worker, { redraft: true, hostsUnlinked: true })).rejects.toThrow("451 try again");
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "delivery_failed" });
+		await sendEmail(route.id, worker);
+		expect(sends).toHaveLength(2);
+		for (const send of sends) {
+			expect(send.files).toEqual(["website.png"]);
+			expect(send.body).toContain("A report on login . example . com/collect.");
+		}
+	});
 
 	test("an ordinary mailbox gets the phishing mail, the screenshot and xarf.json, which refers to the files rather than holding them", async () => {
 		const { sent, names, xarf } = await sentAttachments("abuse@provider.example");

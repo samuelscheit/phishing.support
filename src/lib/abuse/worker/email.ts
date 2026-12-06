@@ -2,7 +2,8 @@ import { abuseEmailCaseUrl, createAbuseEmailDraft, hostingAddress, readVerifiedE
 import { isSafeEmailDeliveryFailure, ROUTE_MAIL_ATTACHMENT_KINDS } from "../mail/types";
 import { buildXarfReport, xarfAttachment, xarfMessageOf } from "../mail/xarf";
 import { getProviderSubmissionProviderForMailbox } from "../providers";
-import { attachmentsAsText, refusesAttachedFiles } from "../mail/attachment_policy";
+import { attachmentsAsText, isFilteredFile, refusesAttachedFiles } from "../mail/attachment_policy";
+import { unlinkedDraft } from "../mail/content_refusal";
 import { sendAbuseEmailRoute } from "../mail/send";
 import { smtpRelay } from "../../mail/config";
 import { serviceIdentity } from "../../network/service_identity";
@@ -11,6 +12,7 @@ import { AbuseRepository } from "../repository";
 import { boundedErrorText } from "../../util/error_text";
 import { RetryableDeliveryError, routeContext, UnknownExternalStateError, type WorkerServices } from "./shared";
 import { DAY_MS } from "../../util/date_time";
+import { asRecord } from "../../util/values";
 import { accessStepUrls } from "../../website/visit/access_steps_text";
 import { isDown } from "../../liveness/layer";
 import { listSiteChecksForTargets } from "../../liveness/repository";
@@ -53,13 +55,17 @@ type EmailWorkerServices = Pick<WorkerServices, "markUnknownExternal"> & {
 /**
  * How a send job sends: `redraft` is the resend after our relay refused the
  * report (queueRelayResend), `attachmentsAsText` the resend after the
- * recipient's server refused an attached file (mail/attachment_policy.ts).
+ * recipient's server refused an attached file (mail/attachment_policy.ts),
+ * `hostsUnlinked` the redrafted resend after its spam filter refused the
+ * report (mail/content_refusal.ts): the reported hosts unlinked, and none of
+ * the files that hold them as links (the phishing mail, xarf.json).
  */
-export type SendEmailOptions = { redraft?: boolean; attachmentsAsText?: boolean };
+export type SendEmailOptions = { redraft?: boolean; attachmentsAsText?: boolean; hostsUnlinked?: boolean };
 
 export function readSendEmailPayload(payload: Record<string, unknown> | null | undefined): SendEmailOptions {
 	if (payload?.retryReason === "relay_refused") return { redraft: true };
 	if (payload?.retryReason === "attachment_refused") return { attachmentsAsText: true };
+	if (payload?.retryReason === "content_refused") return { redraft: true, hostsUnlinked: true };
 	return {};
 }
 
@@ -88,11 +94,15 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 		...accessStepUrls(accessSteps),
 		...(approvalDraftOf(route)?.allowedUrls ?? []),
 	];
+	const existing = route.status === "delivery_failed" ? await AbuseRepository.getProviderRunByCorrelationKey(correlationKey) : undefined;
+	// Once unlinked, a route's report stays so: a plain retry of the resend (a temporary failure, our relay) must not bring the refused links back.
+	const hostsUnlinked = options.hostsUnlinked || asRecord(existing?.providerPayload)?.hostsUnlinked === true;
 	const routeArtifacts = await AbuseRepository.listRouteArtifacts(route.id, ROUTE_MAIL_ATTACHMENT_KINDS);
 	const evidence = [...routeArtifacts, ...evidenceArtifacts]
 		.filter((artifact, index, all) => all.findIndex((candidate) => candidate.id === artifact.id) === index)
 		.slice(0, 15)
-		.map((artifact) => ({ filename: artifact.name, mimeType: artifact.mimeType, content: artifact.blob }));
+		.map((artifact) => ({ filename: artifact.name, mimeType: artifact.mimeType, content: artifact.blob }))
+		.filter((file) => !hostsUnlinked || !isFilteredFile(file));
 	const asText = options.attachmentsAsText || refusesAttachedFiles(route.verifiedEmail);
 	const asSent = (files: typeof evidence) => asText ? attachmentsAsText(files) : files;
 	const attachments = asSent(evidence);
@@ -101,7 +111,6 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 	// A resend after our relay refused the report is drafted anew: the provider never received the
 	// first one, and a report drafted before the case tag and hosting address existed went out without them.
 	if (route.status === "delivery_failed" && !options.redraft) {
-		const existing = await AbuseRepository.getProviderRunByCorrelationKey(correlationKey);
 		const persisted = existing && readVerifiedEmailDraft(existing.providerPayload, {
 			recipient: route.verifiedEmail,
 			description: report.description,
@@ -117,7 +126,7 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 		draft = persisted;
 		providerPayload = existing.providerPayload;
 	} else {
-		draft = await (worker.createDraft ?? createAbuseEmailDraft)({
+		const created = await (worker.createDraft ?? createAbuseEmailDraft)({
 			report,
 			target,
 			route,
@@ -127,11 +136,13 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 			evidence: attachments,
 			...(accessSteps ? { accessSteps } : {}),
 		});
+		draft = hostsUnlinked ? unlinkedDraft(created, { target: target.normalizedTarget, keepUrls: [serviceIdentity.url, report.legalBrandUrl] }) : created;
 		providerPayload = verifiedEmailProviderPayload({
 			target: target.normalizedTarget,
 			observedUrls: target.observedUrls,
 			recipient: route.verifiedEmail,
 			email: draft,
+			hostsUnlinked,
 		});
 	}
 	// Every report with an XARF type carries it as xarf.json beside its files, for desks
@@ -140,7 +151,7 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 	const xarfOnly = getProviderSubmissionProviderForMailbox(route.verifiedEmail)?.definition.emailFallback?.format === "xarf";
 	const sourceIp = hostingAddress(route, target);
 	const message = await xarfMessageOf(evidence);
-	const xarf = buildXarfReport({
+	const xarf = hostsUnlinked ? undefined : buildXarfReport({
 		reportId: crypto.randomUUID(),
 		allegationCategory: report.allegationCategory,
 		observedAt: report.createdAt,

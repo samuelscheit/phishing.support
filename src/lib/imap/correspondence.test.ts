@@ -10,7 +10,7 @@ import { sendAbuseEmailRoute } from "../abuse/mail/send";
 import { abuseCaseTag, authenticatedSender, canonicalSubject, subjectRepeats } from "../abuse/mail/correlation";
 import { deliveryFailure } from "../abuse/mail/delivery_report";
 import { AbuseRepository } from "../abuse/repository";
-import { jobs, abuseMailMessages } from "../abuse/schema";
+import { jobs, abuseMailMessages, abuseProviderRoutes } from "../abuse/schema";
 import { classifyReply, nextContactRoute, routeToNextContact } from "../abuse/worker/mail";
 import { repairIpRoutesWithoutFallback } from "../abuse/worker/ip_fallback_repair";
 import { createAbuseEmailDraft } from "../abuse/mail/draft";
@@ -396,6 +396,23 @@ describe("delivery-status notifications", () => {
 	const relayRefusedReport = (domain: string, recipient: string) => refusedReport(domain, recipient, (outbound) => icloudRelayRefusal(outbound, recipient));
 	let nextUid = 590;
 
+	test("a spam filter refusing the report gets it once more with the reported hosts unlinked; a second refusal is the mailbox's", async () => {
+		const recipient = "abuse@proton-desk.example";
+		const spamRefusal = (outbound: Outbound) => icloudDsn(outbound, recipient, "550", { remote: "mail.protonmail.ch[185.205.70.128]", diagnostic: "550 5.7.0 Rejected by spam filter" });
+		const sent = await refusedReport("spam-refused.example.com", recipient, spamRefusal);
+		expect(await AbuseRepository.getMailMessage(sent.refusal.id)).toMatchObject({ classification: "bounce", disposition: "content_refusal" });
+		expect(await AbuseRepository.getRoute(sent.route.id)).toMatchObject({ status: "delivery_failed" });
+		expect((await AbuseRepository.listRoutes(sent.reportId)).map((route) => route.verifiedEmail)).toEqual([recipient]);
+		const [resend] = await sent.sends();
+		expect(resend).toMatchObject({ status: "queued", payload: { retryReason: "content_refused" } });
+		expect(readSendEmailPayload(resend!.payload)).toEqual({ redraft: true, hostsUnlinked: true });
+
+		await sent.resendAnswered(spamRefusal);
+		expect((await inboundMail(sent.reportId)).map((message) => message.disposition)).toEqual(["content_refusal", "delivery_status_notification"]);
+		expect((await sent.sends()).map((job) => job.id)).toEqual([resend!.id]);
+		expect((await AbuseRepository.listRoutes(sent.reportId)).map((route) => route.verifiedEmail)).toEqual([recipient, "support@other-desk.example"]);
+	});
+
 	test("a server refusing the attached phishing mail gets the report once more with it as text; a second refusal is the mailbox's", async () => {
 		const recipient = "abuse@attachment-desk.example";
 		const attachmentRefusal = (outbound: Outbound) => icloudDsn(outbound, recipient, "550", { remote: "mx.attachment-desk.example", diagnostic: "550 Attached file 'phishing-email.eml' has disallowed extension" });
@@ -517,7 +534,33 @@ describe("delivery-status notifications", () => {
 		expect(await sendJobs(sent.route.id)).toEqual([]);
 	});
 
-	test.each(["exim-permanent.eml", "gmail-failed-permanently.eml", "qmail-permanent.eml", "icloud-postfix-rejected.eml"])("%s: a permanent failure moves the report on to the next contact", async (name) => {
+	test("icloud-postfix-rejected.eml: a spam filter's refusal resends to the same mailbox with the reported hosts unlinked", async () => {
+		const sent = await reportWithNextContact("spam-scored.example.com", "abuse@spam-scored.example");
+		await ingestFetchedMail({ uid: nextUid++, source: deliveryReportFixture("icloud-postfix-rejected.eml", sent.outbound) }, config, { createIntakeSubmission: noIntake });
+		const [bounce] = await inboundMail(sent.reportId);
+		await classifyReply(bounce!.id);
+		expect(await AbuseRepository.getMailMessage(bounce!.id)).toMatchObject({ classification: "bounce", disposition: "content_refusal" });
+		expect(await AbuseRepository.getRoute(sent.route.id)).toMatchObject({ status: "delivery_failed" });
+		expect((await sendJobs(sent.route.id)).map((job) => job.payload)).toEqual([{ retryReason: "content_refused" }]);
+		expect(await contactsOf(sent.reportId)).toEqual(["abuse@spam-scored.example"]);
+	});
+
+	test("a spam filter's refusal of a mail the operator approved is no reason to rewrite it: the report moves on to the next contact", async () => {
+		const sent = await reportWithNextContact("approved-spam.example.com", "abuse@approved-spam.example");
+		const db = await getDb();
+		db.update(abuseProviderRoutes)
+			.set({ resolutionSnapshot: { ...sent.route.resolutionSnapshot, approvalDraft: { subject: "Approved", body: "Approved body", recipientLabel: "Desk", allowedUrls: [] } } })
+			.where(eq(abuseProviderRoutes.id, sent.route.id))
+			.run();
+		await ingestFetchedMail({ uid: nextUid++, source: deliveryReportFixture("icloud-postfix-rejected.eml", sent.outbound) }, config, { createIntakeSubmission: noIntake });
+		const [bounce] = await inboundMail(sent.reportId);
+		await classifyReply(bounce!.id);
+		expect(await AbuseRepository.getMailMessage(bounce!.id)).toMatchObject({ disposition: "delivery_status_notification" });
+		expect(await sendJobs(sent.route.id)).toEqual([]);
+		expect(await contactsOf(sent.reportId)).toEqual(["abuse@approved-spam.example", NEXT_CONTACT]);
+	});
+
+	test.each(["exim-permanent.eml", "gmail-failed-permanently.eml", "qmail-permanent.eml"])("%s: a permanent failure moves the report on to the next contact", async (name) => {
 		const slug = name.replace(/\W/g, "-");
 		const sent = await reportWithNextContact(`${slug}.example.com`, `abuse@${slug}.example`);
 		await ingestFetchedMail({ uid: nextUid++, source: deliveryReportFixture(name, sent.outbound) }, config, { createIntakeSubmission: noIntake });
