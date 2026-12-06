@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import { parse } from "node-html-parser";
 import { z } from "zod";
 
+import { OperatorActionError } from "../abuse/approval/drafted_mail";
 import { AbuseRepository } from "../abuse/repository";
 import { registrableDomain } from "../abuse/security/security";
 import { getDb } from "../db";
@@ -243,7 +244,7 @@ export async function discoverBrandChannel(brand: UnknownBrand, dependencies: Di
 	const earlier = await getDiscovery(brand.domain);
 	if (earlier?.nextAttemptAt && earlier.nextAttemptAt.getTime() > now.getTime()) return undefined;
 	const fetchPage = dependencies.fetchPage ?? fetchPublicPage;
-	const base = { domain: brand.domain, brandName: brand.name.slice(0, 120), checkedAt: now };
+	const base = { domain: brand.domain, brandName: brand.name.slice(0, 120), officialUrl: brand.officialUrl, checkedAt: now };
 	let candidates: DiscoveryCandidate[];
 	let domains: Set<string>;
 	try {
@@ -274,6 +275,18 @@ export async function discoverBrandChannel(brand: UnknownBrand, dependencies: Di
 		rejection: rejections.length ? rejections.join("; ").slice(0, 2000) : null,
 		nextAttemptAt: new Date(now.getTime() + RETRY_AFTER_NONE_MS),
 	});
+}
+
+/**
+ * The operator's "search again": the brand's retry is cleared and its search
+ * queued now, with the name and official site the last search had.
+ */
+export async function searchBrandAgain(domain: string): Promise<void> {
+	const earlier = await getDiscovery(domain);
+	if (!earlier) throw new OperatorActionError(`${domain} was never searched; it is searched when a campaign imitating it is reported.`);
+	const db = await getDb();
+	db.update(brandChannelDiscoveries).set({ nextAttemptAt: null }).where(eq(brandChannelDiscoveries.domain, domain)).run();
+	await queueBrandDiscovery({ domain, name: earlier.brandName, officialUrl: earlier.officialUrl });
 }
 
 /** The one discovery job per brand domain. */

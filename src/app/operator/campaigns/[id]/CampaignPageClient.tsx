@@ -11,17 +11,20 @@ import { formatUtcDateTime } from "@/lib/util/date_time";
 import type { CampaignOverview, ReferralMailView } from "@/lib/referral/overview";
 import { cn } from "@/lib/util/cn";
 import { DraftEditor, ErrorLine, useOperatorAction } from "../../DraftedMail";
+import { BrandOwners } from "./BrandOwners";
 
 const KIND_LABEL: Record<string, string> = {
 	complaint: "Criminal complaint",
 	supplement: "Supplement",
 	preservation_notice: "Preservation notice",
+	brand_report: "Brand report",
+	brand_supplement: "Brand supplement",
 };
 
 const STATUS_LABEL: Record<string, string> = {
 	awaiting_approval: "awaiting your approval",
 	discarded: "discarded",
-	verified: "approved, sending",
+	verified: "queued for sending",
 	running: "sending",
 	awaiting_provider_reply: "sent, no reply yet",
 	acknowledged: "answered",
@@ -177,6 +180,8 @@ export function CampaignPageClient({ overview }: { overview: CampaignOverview })
 				</Button>
 			</div>
 
+			<BrandOwners view={overview.brandOwners} campaignId={overview.campaignId} />
+
 			<section className="space-y-3">
 				<h2 className="text-lg font-semibold">Criminal referral</h2>
 				<div className="grid gap-3 md:grid-cols-3">
@@ -190,12 +195,16 @@ export function CampaignPageClient({ overview }: { overview: CampaignOverview })
 						<ErrorLine error={preservation.error} />
 					</div>
 				)}
-				{overview.mails.length > 0 && (
+			</section>
+
+			{overview.mails.length > 0 && (
+				<section className="space-y-3">
+					<h2 className="text-lg font-semibold">Mails about the campaign</h2>
 					<div className="space-y-3">
 						{overview.mails.map((mail) => <MailCard key={mail.routeId} mail={mail} reportId={overview.reportId} />)}
 					</div>
-				)}
-			</section>
+				</section>
+			)}
 
 			<section className="space-y-3">
 				<h2 className="text-lg font-semibold">What links the sites</h2>

@@ -90,6 +90,8 @@ export type DiscoveryStatus = (typeof discoveryStatuses)[number];
 export const brandChannelDiscoveries = sqliteTable("brand_channel_discoveries", {
 	domain: text("domain").primaryKey(),
 	brandName: text("brand_name").notNull(),
+	/** The brand's official site as the verdicts name it, where a new search starts. */
+	officialUrl: text("official_url").notNull().default(""),
 	status: text("status", { enum: discoveryStatuses }).notNull(),
 	ownerId: text("owner_id").references(() => brandOwners.id, { onDelete: "set null" }),
 	candidate: text("candidate", { mode: "json" }).$type<Record<string, unknown>>(),

@@ -316,6 +316,13 @@
       "when": 1796580390441,
       "tag": "0044_brand_directory",
       "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "6",
+      "when": 1796581702581,
+      "tag": "0045_brand_discovery_official_url",
+      "breakpoints": true
     }
   ]
 }

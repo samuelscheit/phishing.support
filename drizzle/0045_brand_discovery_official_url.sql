@@ -1,0 +1,1 @@
+ALTER TABLE `brand_channel_discoveries` ADD `official_url` text DEFAULT '' NOT NULL;

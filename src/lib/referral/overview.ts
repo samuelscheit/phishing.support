@@ -6,6 +6,8 @@ import { buildDossier, type Dossier } from "./dossier";
 import { describeIndicatorEnglish } from "./archive_text";
 import { authorityIdOf, authorityRegistryKey, isAuthorityRoute, isPreservationRoute, referralMailKind, reportedMemberKeys, reportedMembers } from "./routes";
 import { unreportedSites } from "./service";
+import { brandMailKind, isBrandRoute } from "../brand_report/routes";
+import { campaignBrandsView, type CampaignBrandsView } from "../brand_report/overview";
 
 export type ReferralMailView = {
 	routeId: string;
@@ -37,6 +39,8 @@ export type CampaignOverview = {
 	mails: ReferralMailView[];
 	authorities: Array<{ id: string; name: string; email: string; scope: string; source: string; hasComplaint: boolean; hasDraftAwaitingApproval: boolean; unreportedSiteCount: number; caseReference?: string }>;
 	canPreparePreservation: boolean;
+	/** The brands the campaign imitates, with their mails, and those the directory has no channel for. */
+	brandOwners: CampaignBrandsView;
 };
 
 /** Everything the campaign page shows, as plain JSON-safe values. */
@@ -45,7 +49,7 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 	if (!campaign) return undefined;
 	const dossier = await buildDossier(campaignId);
 	const report = await AbuseRepository.getCampaignReport(campaignId);
-	const routes = report ? (await AbuseRepository.listRoutes(report.id)).filter((route) => isAuthorityRoute(route) || isPreservationRoute(route)) : [];
+	const routes = report ? (await AbuseRepository.listRoutes(report.id)).filter((route) => isAuthorityRoute(route) || isPreservationRoute(route) || isBrandRoute(route)) : [];
 	const messages = report ? await AbuseRepository.listMailForReport(report.id) : [];
 	const events = report ? await AbuseRepository.listEvents(report.id) : [];
 	const mails: ReferralMailView[] = [];
@@ -56,7 +60,7 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 		const attachments = await AbuseRepository.listRouteArtifacts(route.id, ["referral_attachment"]);
 		mails.push({
 			routeId: route.id.toString(),
-			kind: referralMailKind(route) ?? "complaint",
+			kind: brandMailKind(route) ?? referralMailKind(route) ?? "complaint",
 			recipient: route.verifiedEmail ?? "",
 			recipientLabel: route.providerDisplayName,
 			...(authorityIdOf(route) ? { authorityId: authorityIdOf(route) } : {}),
@@ -113,5 +117,6 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 		mails: mails.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
 		authorities,
 		canPreparePreservation: routes.some((route) => isAuthorityRoute(route) && Boolean(route.caseReference) && authorityById(authorityIdOf(route) ?? "")),
+		brandOwners: await campaignBrandsView(dossier),
 	};
 }

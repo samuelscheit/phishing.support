@@ -22,6 +22,7 @@ export default async function OperatorLayout({ children }: { children: React.Rea
 					<Link href="/" className="font-semibold">Phishing Support</Link>
 					<Link href="/operator/approvals" className="text-muted-foreground hover:text-foreground">Approvals</Link>
 					<Link href="/operator/campaigns" className="text-muted-foreground hover:text-foreground">Campaigns</Link>
+					<Link href="/operator/brands" className="text-muted-foreground hover:text-foreground">Brands</Link>
 					<Link href="/operator/retries" className="text-muted-foreground hover:text-foreground">Retried cases</Link>
 				</nav>
 			</header>

@@ -1,6 +1,7 @@
 import { asc, eq } from "drizzle-orm";
 import { z } from "zod";
 
+import { OperatorActionError } from "../abuse/approval/drafted_mail";
 import { registrableDomain } from "../abuse/security/security";
 import { getDb } from "../db";
 import { generateId } from "../db/ids";
@@ -23,7 +24,8 @@ import {
  * entry and records the change.
  */
 
-export class BrandDirectoryError extends Error {
+/** A directory write the entry's state or content refuses; the operator page shows its message as it is. */
+export class BrandDirectoryError extends OperatorActionError {
 	constructor(message: string) {
 		super(message);
 		this.name = "BrandDirectoryError";
