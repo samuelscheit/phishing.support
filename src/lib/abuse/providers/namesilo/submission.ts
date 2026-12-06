@@ -136,6 +136,20 @@ function storedPreflightState(preflight: ProviderSubmissionPreflight, now: () =>
 	return state as NameSiloPreflightState;
 }
 
+/**
+ * The form's `phishingWebsite`: the observed URL with every dot after its host
+ * percent-encoded. NameSilo answers "Incorrect phishing domain" to a URL with
+ * a dot anywhere after the host (`/index.php`, `/a.b/c`, `?x=a.php`), whatever
+ * the domain, and takes the same URL with `%2E` (probed 2026-12-06 after
+ * production case 387677458209443842). `%2E` is the same URL: a
+ * percent-encoded unreserved character is equivalent to the character
+ * (RFC 3986 §2.3), so the link opens the reported page.
+ */
+export function nameSiloPhishingWebsite(observedUrl: string): string {
+	const url = new URL(observedUrl);
+	return url.origin + `${url.pathname}${url.search}${url.hash}`.replaceAll(".", "%2E");
+}
+
 /** Build the exact multipart body only after evidence and ephemeral state validate. */
 export function buildNameSiloHttpPayload(params: {
 	payload: NameSiloSubmissionPayload;
@@ -155,7 +169,7 @@ export function buildNameSiloHttpPayload(params: {
 	const form = new FormData();
 	form.set("email", NAMESILO_PROVIDER.reporter.email);
 	form.set("realWebsite", params.payload.report.realWebsite);
-	form.set("phishingWebsite", params.payload.target.observedUrl);
+	form.set("phishingWebsite", nameSiloPhishingWebsite(params.payload.target.observedUrl));
 	form.set("report", params.payload.report.explanation);
 	form.set("g-recaptcha-response", params.captchaToken);
 	form.set("file", new Blob([bytes], { type: params.payload.evidence.mimeType }), params.payload.evidence.filename);

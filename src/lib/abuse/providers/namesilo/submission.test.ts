@@ -15,7 +15,7 @@ import {
 	NAMESILO_EVIDENCE_CONTRACT,
 	storedNameSiloSubmissionPayload,
 } from "./payload";
-import { buildNameSiloHttpPayload, parseNameSiloSessionResponse, parseNameSiloSubmissionResponse, prepareNameSiloExternalSubmission as rawPrepareNameSiloExternalSubmission, nameSiloDraft, submitNameSiloSubmission } from "./submission";
+import { buildNameSiloHttpPayload, nameSiloPhishingWebsite, parseNameSiloSessionResponse, parseNameSiloSubmissionResponse, prepareNameSiloExternalSubmission as rawPrepareNameSiloExternalSubmission, nameSiloDraft, submitNameSiloSubmission } from "./submission";
 import { sha256Hex } from "../../../util/hash";
 import { evidenceArtifact, verifiedPrepare } from "../kit/testing";
 import { defineProvider } from "../kit/provider";
@@ -51,6 +51,20 @@ function csrfResponse(options: { includeCookies?: boolean; expirationTime?: numb
 		data: { xsrfToken: "csrf-token", expirationTime: options.expirationTime ?? 2_000 },
 	}), { headers });
 }
+
+describe("nameSiloPhishingWebsite", () => {
+	test("percent-encodes every dot after the host, which NameSilo refuses as an incorrect domain", () => {
+		expect(nameSiloPhishingWebsite("https://direktlieferung.click/index.php")).toBe("https://direktlieferung.click/index%2Ephp");
+		expect(nameSiloPhishingWebsite("https://bulliontrustlogistics.com/access.html")).toBe("https://bulliontrustlogistics.com/access%2Ehtml");
+		expect(nameSiloPhishingWebsite("https://www.example.co.uk:8443/a.b/c.d?next=evil.example.com&v=1.2#x.y")).toBe("https://www.example.co.uk:8443/a%2Eb/c%2Ed?next=evil%2Eexample%2Ecom&v=1%2E2#x%2Ey");
+	});
+
+	test("leaves a URL without a dot after the host as it is", () => {
+		expect(nameSiloPhishingWebsite("https://www.tableplumbfiredeer.autos/1k8uv6j33/l?cid=eq%3D%3D&lang=en")).toBe("https://www.tableplumbfiredeer.autos/1k8uv6j33/l?cid=eq%3D%3D&lang=en");
+		expect(nameSiloPhishingWebsite("https://direktlieferung.click/")).toBe("https://direktlieferung.click/");
+		expect(nameSiloPhishingWebsite("http://xn--bcher-kva.example/")).toBe("http://xn--bcher-kva.example/");
+	});
+});
 
 describe("NameSilo phishing report submission", () => {
 	test("pins the reviewed definition and exact form mailboxes", () => {
