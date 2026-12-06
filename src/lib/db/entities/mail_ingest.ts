@@ -13,6 +13,16 @@ export class MailIngestEntity {
         return row;
     }
 
+    /** The UIDs of a mailbox's messages already handled for good: the listener never downloads them again. */
+    static async terminalUids(params: { mailbox: string; uidValidity: number }): Promise<Set<number>> {
+        const db = await getDb();
+        const rows = await db
+            .select({ uid: mailIngest.uid })
+            .from(mailIngest)
+            .where(and(eq(mailIngest.mailbox, params.mailbox), eq(mailIngest.uidValidity, params.uidValidity), eq(mailIngest.terminal, true)));
+        return new Set(rows.map((row) => row.uid));
+    }
+
     static async recordTerminal(params: {
         mailbox: string;
         uidValidity: number;

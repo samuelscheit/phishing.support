@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
 import { imapConfig } from "../mail/config";
-import { addressedTo, sharedFolderSearches } from "./listener";
+import { addressedTo, sharedFolderSearches, uidSets } from "./listener";
 
 const names = ["IMAP_HOST", "IMAP_USER", "IMAP_PASS", "IMAP_MAILBOXES", "IMAP_SHARED_MAILBOXES", "IMAP_LISTEN_ADDRESS", "REPLY_DOMAIN"] as const;
 const original = Object.fromEntries(names.map((name) => [name, process.env[name]]));
@@ -10,6 +10,22 @@ afterEach(() => {
 		if (original[name] === undefined) delete process.env[name];
 		else process.env[name] = original[name];
 	}
+});
+
+describe("UID sets", () => {
+	test("consecutive UIDs collapse into ranges, in order and without duplicates", () => {
+		expect(uidSets([])).toEqual([]);
+		expect(uidSets([7])).toEqual(["7"]);
+		expect(uidSets([5, 3, 4, 9, 4, 1, 10])).toEqual(["1,3:5,9:10"]);
+	});
+
+	test("a long set is split so no command line exceeds 4,000 characters, and no UID is lost", () => {
+		const scattered = Array.from({ length: 2_000 }, (_, index) => 2 * index + 1);
+		const sets = uidSets(scattered);
+		expect(sets.length).toBeGreaterThan(1);
+		for (const set of sets) expect(set.length).toBeLessThanOrEqual(4_000);
+		expect(sets.join(",").split(",").map(Number)).toEqual(scattered);
+	});
 });
 
 describe("shared mailboxes", () => {

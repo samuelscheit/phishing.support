@@ -1,14 +1,29 @@
-import { ImapFlow, type FetchMessageObject } from "imapflow";
+import { ImapFlow, type FetchMessageObject, type ImapFlowOptions } from "imapflow";
 
 import { providerReporterMailboxes } from "../abuse/providers";
+import { MailIngestEntity } from "../db/entities/mail_ingest";
 import { imapConfig, replyDomain, type ImapConfig } from "../mail/config";
 import { reportProductionError } from "../monitoring";
+import { errorText } from "../util/error_text";
+import { sleep as realSleep, type Sleep } from "../util/sleep";
 import { ingestFetchedMail } from "./ingest";
-import { sleep } from "../util/sleep";
+import { isSeen } from "./rfc";
 
-function noConnection(error: unknown): boolean {
-	return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "NoConnection");
-}
+/** The first wait before reconnecting; it doubles with each failed session up to `MAX_RECONNECT_MS`. */
+const RECONNECT_MS = 2_000;
+const MAX_RECONNECT_MS = 5 * 60_000;
+/** Failed sessions in a row after which the outage is reported, once: a single drop is routine. */
+const REPORT_OUTAGE_AFTER = 5;
+/** Longest UID set in one command, well within the 8,192-octet line servers accept (RFC 7162 §4). */
+const MAX_UID_SET_LENGTH = 4_000;
+
+type ImapClient = Pick<ImapFlow, "connect" | "getMailboxLock" | "search" | "fetch" | "messageFlagsAdd" | "idle" | "close" | "on" | "off" | "mailbox" | "usable">;
+
+export type ListenerIo = {
+	imap?: (options: ImapFlowOptions) => ImapClient;
+	sleep?: Sleep;
+	report?: typeof reportProductionError;
+};
 
 /** Who mail read from a folder shared with the owner's own mail must be addressed to. */
 export type SharedFolderRecipients = {
@@ -18,7 +33,7 @@ export type SharedFolderRecipients = {
 	mailboxes: readonly string[];
 };
 
-type MailboxConnection = Omit<ImapConfig, "mailboxes" | "sharedMailboxes"> & {
+export type MailboxConnection = Omit<ImapConfig, "mailboxes" | "sharedMailboxes"> & {
 	mailbox: string;
 	/** For a folder shared with the owner's own mail: the only recipients whose mail is read from it. */
 	onlyAddressedTo?: SharedFolderRecipients;
@@ -43,18 +58,57 @@ export function sharedFolderSearches(recipients: SharedFolderRecipients): { text
 	return [...new Set([recipients.domain, ...recipients.mailboxes])].map((text) => ({ text }));
 }
 
+/** UIDs as IMAP sequence sets ("2:40,42"), split so no command line grows past `MAX_UID_SET_LENGTH`. */
+export function uidSets(uids: Iterable<number>): string[] {
+	const sorted = [...new Set(uids)].sort((a, b) => a - b);
+	const sets: string[] = [];
+	let set = "";
+	for (let start = 0; start < sorted.length; ) {
+		let end = start;
+		while (end + 1 < sorted.length && sorted[end + 1] === sorted[end]! + 1) end++;
+		const run = start === end ? `${sorted[start]}` : `${sorted[start]}:${sorted[end]}`;
+		if (set && set.length + 1 + run.length > MAX_UID_SET_LENGTH) {
+			sets.push(set);
+			set = run;
+		} else set = set ? `${set},${run}` : run;
+		start = end + 1;
+	}
+	if (set) sets.push(set);
+	return sets;
+}
+
+/**
+ * imapflow answers a FETCH on a closed connection with no messages rather
+ * than an error, so a pass checks the connection after reading (mail it did
+ * not see must not look read), and nothing is sent once it is gone.
+ */
+function requireConnection(client: ImapClient): void {
+	if (!client.usable) throw Object.assign(new Error("IMAP connection lost."), { code: "NoConnection" });
+}
+
 /**
  * Watches one folder: IMAP IDLE observes only the selected mailbox. The client
  * only fetches and marks messages. Routing, parsing, persistence, and
  * idempotency live in `ingest.ts` so they run against deterministic RFC 5322
  * fixtures in tests.
+ *
+ * A lost connection ends the session at once: nothing more is sent on it, it
+ * is logged once, and the listener reconnects with a growing backoff. An
+ * outage that outlasts `REPORT_OUTAGE_AFTER` sessions is reported once.
  */
-class MailboxListener {
+export class MailboxListener {
 	private stopped = true;
 	private loopPromise: Promise<void> | undefined;
-	private activeClient: ImapFlow | undefined;
+	private activeClient: ImapClient | undefined;
+	private readonly openImap: (options: ImapFlowOptions) => ImapClient;
+	private readonly sleep: Sleep;
+	private readonly report: typeof reportProductionError;
 
-	constructor(private readonly config: MailboxConnection) {}
+	constructor(private readonly config: MailboxConnection, io: ListenerIo = {}) {
+		this.openImap = io.imap ?? ((options) => new ImapFlow(options));
+		this.sleep = io.sleep ?? realSleep;
+		this.report = io.report ?? reportProductionError;
+	}
 
 	start(): void {
 		if (!this.stopped) return;
@@ -64,18 +118,16 @@ class MailboxListener {
 
 	async stop(): Promise<void> {
 		this.stopped = true;
-		try {
-			await this.activeClient?.close();
-		} catch {
-			// The connection may already be closed during shutdown.
-		}
+		this.activeClient?.close();
 		await this.loopPromise;
 		this.loopPromise = undefined;
 	}
 
 	private async runLoop(): Promise<void> {
+		// Sessions that failed in a row; one that completes its first pass resets it.
+		let failures = 0;
 		while (!this.stopped) {
-			const client = new ImapFlow({
+			const client = this.openImap({
 				host: this.config.host,
 				port: this.config.port,
 				secure: this.config.secure,
@@ -86,126 +138,140 @@ class MailboxListener {
 				logger: false,
 			});
 			this.activeClient = client;
+			let delay: number | undefined;
 			try {
-				await client.connect();
-				const lock = await client.getMailboxLock(this.config.mailbox);
-				try {
-					const uidValidity = Number(typeof client.mailbox === "object" && client.mailbox ? client.mailbox.uidValidity ?? 0 : 0);
-					if (!Number.isSafeInteger(uidValidity) || uidValidity <= 0) throw new Error("IMAP mailbox did not expose a valid UIDVALIDITY.");
-					const processMailbox = async () => {
-						// UID 1:* is deliberate: a provider reply may already be marked
-						// read. The terminal ledger makes the scan idempotent. IMAPFlow
-						// forbids commands inside its fetch iterator, so flags wait.
-						// A shared folder is searched on the server for our domain and
-						// our own mailboxes elsewhere first (`sharedFolderSearches`).
-						// Only the envelopes of those matches are read, and only mail
-						// addressed to them is downloaded: the owner's own mail is never fetched.
-						const recipients = this.config.onlyAddressedTo;
-						let uids: number[] | undefined;
-						if (recipients) {
-							const matches = new Set<number>();
-							for (const query of sharedFolderSearches(recipients)) for (const uid of (await client.search(query, { uid: true })) || []) matches.add(uid);
-							if (matches.size === 0) return;
-							uids = [];
-							for await (const candidate of client.fetch([...matches].join(","), { uid: true, envelope: true }, { uid: true })) {
-								if (candidate.uid && addressedTo(candidate.envelope, recipients)) uids.push(candidate.uid);
-							}
-							if (uids.length === 0) return;
-						}
-						const seen = new Set<number>();
-						for await (const fetched of client.fetch(uids ? uids.join(",") : "1:*", { uid: true, source: true, flags: true, envelope: true, internalDate: true }, uids ? { uid: true } : undefined)) {
-							const message = fetched as FetchMessageObject;
-							if (!message.uid) continue;
-							const result = await ingestFetchedMail(message, { mailbox: this.config.mailbox, uidValidity, intakeAddress: this.config.intakeAddress });
-							if (result.disposition === "terminal") seen.add(message.uid);
-							else if (result.disposition === "retry") {
-								console.error(`IMAP message ${message.uid} will be retried: ${result.reason}`);
-								void reportProductionError({
-									source: "imap",
-									category: "message_retry",
-									error: result.reason,
-									context: { mailbox: this.config.mailbox, uid: message.uid },
-								});
-							}
-						}
-						for (const uid of seen) {
-							try {
-								await client.messageFlagsAdd(uid, ["\\Seen"], { uid: true });
-							} catch (error) {
-								console.error(`Failed to mark IMAP UID ${uid} as seen:`, error);
-								void reportProductionError({
-									source: "imap",
-									category: "mark_seen_failed",
-									error,
-									context: { mailbox: this.config.mailbox, uid },
-								});
-							}
-						}
-					};
-
-					let requested = false;
-					let processing: Promise<void> | undefined;
-					const requestProcessing = () => {
-						requested = true;
-						processing ??= (async () => {
-							while (requested && !this.stopped) {
-								requested = false;
-								await processMailbox();
-							}
-						})().finally(() => {
-							processing = undefined;
-						});
-						return processing;
-					};
-					// IDLE delivers EXISTS as an event without ending idle(). Starting
-					// a FETCH breaks IDLE, so new mail is processed promptly and serially.
-					const onExists = () => {
-						void requestProcessing().catch((error) => {
-							if (!this.stopped) {
-								console.error("IMAP processing failed:", error);
-								void reportProductionError({
-									source: "imap",
-									category: "processing_failed",
-									error,
-									context: { mailbox: this.config.mailbox },
-								});
-							}
-						});
-					};
-					// Subscribe before the initial scan so mail arriving during it is not missed.
-					client.on("exists", onExists);
-					try {
-						await requestProcessing();
-						while (!this.stopped) {
-							if (processing) await processing;
-							await client.idle();
-						}
-					} finally {
-						client.off("exists", onExists);
-						await processing;
-					}
-				} finally {
-					lock.release();
-				}
+				await this.session(client, () => {
+					failures = 0;
+				});
 			} catch (error) {
-				if (!this.stopped && !noConnection(error)) {
-					console.error("IMAP listener session error:", error);
-					void reportProductionError({
-						source: "imap",
-						category: "session_error",
-						error,
-						context: { mailbox: this.config.mailbox },
-					});
+				if (!this.stopped) {
+					failures++;
+					delay = Math.min(RECONNECT_MS * 2 ** (failures - 1), MAX_RECONNECT_MS);
+					const mailbox = this.config.mailbox;
+					if (client.usable) {
+						console.error(`IMAP session for ${mailbox} failed; reconnecting in ${delay / 1000}s:`, error);
+						void this.report({ source: "imap", category: "session_error", error, context: { mailbox } });
+					} else {
+						console.warn(`IMAP connection for ${mailbox} lost (${errorText(error)}); reconnecting in ${delay / 1000}s.`);
+						if (failures === REPORT_OUTAGE_AFTER) void this.report({ source: "imap", category: "connection_lost", error, context: { mailbox, attempts: failures } });
+					}
 				}
-				if (!this.stopped) await sleep(2_000);
 			} finally {
 				this.activeClient = undefined;
-				try {
-					await client.close();
-				} catch {
-					// Ignore close errors while reconnecting.
+				client.close();
+			}
+			if (delay !== undefined) await this.sleep(delay);
+		}
+	}
+
+	/** One connection: select the folder, read it, then wait in IDLE for new mail until the connection or the listener ends. */
+	private async session(client: ImapClient, onHealthy: () => void): Promise<void> {
+		await client.connect();
+		const lock = await client.getMailboxLock(this.config.mailbox);
+		try {
+			const uidValidity = Number(typeof client.mailbox === "object" && client.mailbox ? client.mailbox.uidValidity ?? 0 : 0);
+			if (!Number.isSafeInteger(uidValidity) || uidValidity <= 0) throw new Error("IMAP mailbox did not expose a valid UIDVALIDITY.");
+
+			let requested = false;
+			let processing: Promise<void> | undefined;
+			let failure: unknown;
+			const requestProcessing = () => {
+				requested = true;
+				processing ??= (async () => {
+					while (requested && !this.stopped) {
+						requested = false;
+						await this.pass(client, uidValidity);
+					}
+				})().finally(() => {
+					processing = undefined;
+				});
+				return processing;
+			};
+			// IDLE delivers EXISTS as an event without ending idle(). A pass's
+			// first command breaks IDLE, so new mail is processed promptly and
+			// serially; a failed pass ends the session below.
+			const onExists = () => {
+				void requestProcessing().catch((error) => {
+					failure ??= error;
+				});
+			};
+			// Subscribe before the initial scan so mail arriving during it is not missed.
+			client.on("exists", onExists);
+			try {
+				await requestProcessing();
+				onHealthy();
+				while (!this.stopped) {
+					if (processing) await processing;
+					if (failure) throw failure;
+					requireConnection(client);
+					await client.idle();
+				}
+			} finally {
+				client.off("exists", onExists);
+				await processing?.catch(() => undefined);
+			}
+		} finally {
+			lock.release();
+		}
+	}
+
+	/**
+	 * Read the folder's new mail and mark what is handled seen. UID 1:* is
+	 * deliberate: a provider reply may already be marked read. Only flags are
+	 * read for every message; the source is downloaded only for messages the
+	 * ledger has not handled yet, and \Seen is set, in one command, only on
+	 * handled messages that lack it. IMAPFlow forbids commands inside its fetch
+	 * iterator, so flags wait for the end of the read.
+	 *
+	 * A shared folder is searched on the server for our domain and our own
+	 * mailboxes elsewhere first (`sharedFolderSearches`), and only mail
+	 * addressed to them is read: the owner's own mail is never downloaded.
+	 */
+	private async pass(client: ImapClient, uidValidity: number): Promise<void> {
+		const { mailbox, onlyAddressedTo: recipients, intakeAddress } = this.config;
+		let ranges = ["1:*"];
+		if (recipients) {
+			const matches = new Set<number>();
+			for (const query of sharedFolderSearches(recipients)) for (const uid of (await client.search(query, { uid: true })) || []) matches.add(uid);
+			requireConnection(client);
+			if (matches.size === 0) return;
+			ranges = uidSets(matches);
+		}
+
+		const candidates: number[] = [];
+		const unseen = new Set<number>();
+		for (const range of ranges) {
+			for await (const message of client.fetch(range, { uid: true, flags: true, envelope: Boolean(recipients) }, { uid: true })) {
+				if (!message.uid || (recipients && !addressedTo(message.envelope, recipients))) continue;
+				candidates.push(message.uid);
+				if (!isSeen(message.flags)) unseen.add(message.uid);
+			}
+		}
+		requireConnection(client);
+
+		const handled = await MailIngestEntity.terminalUids({ mailbox, uidValidity });
+		const markSeen = candidates.filter((uid) => handled.has(uid) && unseen.has(uid));
+		for (const range of uidSets(candidates.filter((uid) => !handled.has(uid)))) {
+			for await (const message of client.fetch(range, { uid: true, source: true, flags: true, envelope: true, internalDate: true }, { uid: true })) {
+				if (!message.uid) continue;
+				const result = await ingestFetchedMail(message, { mailbox, uidValidity, intakeAddress });
+				if (result.disposition === "terminal") {
+					if (!isSeen(message.flags)) markSeen.push(message.uid);
+				} else if (result.disposition === "retry") {
+					console.error(`IMAP message ${message.uid} will be retried: ${result.reason}`);
+					void this.report({ source: "imap", category: "message_retry", error: result.reason, context: { mailbox, uid: message.uid } });
 				}
 			}
+		}
+		requireConnection(client);
+
+		try {
+			for (const range of uidSets(markSeen)) await client.messageFlagsAdd(range, ["\\Seen"], { uid: true });
+		} catch (error) {
+			// A lost connection ends the session; the next pass marks these again.
+			if (!client.usable) throw error;
+			console.error(`Failed to mark ${markSeen.length} IMAP messages in ${mailbox} as seen:`, error);
+			void this.report({ source: "imap", category: "mark_seen_failed", error, context: { mailbox, messages: markSeen.length } });
 		}
 	}
 }
