@@ -417,7 +417,12 @@ export const CampaignRepository = {
 				.where(inArray(abuseProviderRoutes.reportId, allReportIds))
 				.all();
 			for (const route of allRoutes) {
-				routesByReport.set(route.reportId, [...(routesByReport.get(route.reportId) ?? []), route]);
+				let list = routesByReport.get(route.reportId);
+				if (!list) {
+					list = [];
+					routesByReport.set(route.reportId, list);
+				}
+				list.push(route);
 			}
 		}
 		const mjpByCampaign = new Map<bigint, Array<typeof mjpSubmissions.$inferSelect>>();
@@ -429,7 +434,12 @@ export const CampaignRepository = {
 				.orderBy(desc(mjpSubmissions.createdAt), desc(mjpSubmissions.id))
 				.all();
 			for (const sub of allMjp) {
-				mjpByCampaign.set(sub.campaignId, [...(mjpByCampaign.get(sub.campaignId) ?? []), sub]);
+				let list = mjpByCampaign.get(sub.campaignId);
+				if (!list) {
+					list = [];
+					mjpByCampaign.set(sub.campaignId, list);
+				}
+				list.push(sub);
 			}
 		}
 

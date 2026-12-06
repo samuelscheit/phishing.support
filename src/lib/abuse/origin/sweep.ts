@@ -1,4 +1,5 @@
 import { X509Certificate } from "node:crypto";
+import net from "node:net";
 import tls from "node:tls";
 
 import ipaddr from "ipaddr.js";
@@ -111,37 +112,62 @@ function certificateNames(certificate: X509Certificate): string[] {
 	return [...names].filter((name) => name.length <= 253).slice(0, 100);
 }
 
+let sharedTlsContext: tls.SecureContext | undefined;
+function getSharedTlsContext(): tls.SecureContext {
+	sharedTlsContext ??= tls.createSecureContext();
+	return sharedTlsContext;
+}
+
 /**
  * Complete a TLS handshake with one address for a domain, the way a browser
  * would, and read what it presented; undefined when it fails, times out, or
  * presents nothing `read` accepts. It never sends an HTTP request.
+ *
+ * Connects plain TCP first so unreachable addresses (99%+ of a large sweep)
+ * never allocate a native TLS context in Bun/BoringSSL.
  */
 function tlsHandshake<T>(ip: string, serverName: string | undefined, timeoutMs: number, options: TlsHandshakeOptions, read: (certificate: X509Certificate, socket: tls.TLSSocket) => T | undefined): Promise<T | undefined> {
 	return new Promise((resolve) => {
 		let settled = false;
+		let tlsSocket: tls.TLSSocket | undefined;
 		const finish = (value: T | undefined) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
 			options.signal?.removeEventListener("abort", abort);
-			socket.destroy();
+			tlsSocket?.destroy();
+			tcpSocket.destroy();
 			resolve(value);
 		};
 		const abort = () => finish(undefined);
 		const timer = setTimeout(() => finish(undefined), timeoutMs);
-		// Without a server name the address answers with its default certificate, as it does for a client that sends no SNI.
-		// The name is never checked here: `authorized` then says only whether a publicly trusted authority issued the chain.
-		const socket = tls.connect({ host: ip, port: options.port ?? 443, ...(serverName ? { servername: serverName } : {}), rejectUnauthorized: false, checkServerIdentity: () => undefined, timeout: timeoutMs }, () => {
-			const raw = socket.getPeerX509Certificate();
-			if (!raw) return finish(undefined);
-			try {
-				finish(read(raw, socket));
-			} catch {
-				finish(undefined);
-			}
+		const tcpSocket = net.connect({ host: ip, port: options.port ?? 443 });
+		tcpSocket.once("error", () => finish(undefined));
+		tcpSocket.once("close", () => finish(undefined));
+		tcpSocket.once("connect", () => {
+			if (settled) return;
+			// Without a server name the address answers with its default certificate, as it does for a client that sends no SNI.
+			// The name is never checked here: `authorized` then says only whether a publicly trusted authority issued the chain.
+			const upgraded = tls.connect({
+				socket: tcpSocket,
+				secureContext: getSharedTlsContext(),
+				...(serverName ? { servername: serverName } : {}),
+				rejectUnauthorized: false,
+				checkServerIdentity: () => undefined,
+				timeout: timeoutMs,
+			}, () => {
+				const raw = upgraded.getPeerX509Certificate();
+				if (!raw) return finish(undefined);
+				try {
+					finish(read(raw, upgraded));
+				} catch {
+					finish(undefined);
+				}
+			});
+			tlsSocket = upgraded;
+			upgraded.once("timeout", () => finish(undefined));
+			upgraded.once("error", () => finish(undefined));
 		});
-		socket.once("timeout", () => finish(undefined));
-		socket.once("error", () => finish(undefined));
 		if (options.signal?.aborted) finish(undefined);
 		else options.signal?.addEventListener("abort", abort, { once: true });
 	});
