@@ -51,6 +51,22 @@ export class WebsiteTargetRefusedError extends Error {
 }
 
 /**
+ * What Chromium answers a capture of a document that a navigation replaced
+ * under it: the document's execution context or frame is gone, the session's
+ * frame is no longer the tab's active page ("Not attached to an active page",
+ * the old document went to the back/forward cache or is being unloaded), or
+ * a frame vanished while it was serialized ("Failed to generate MHTML").
+ * A bot check that passed and reloaded the page (DataDome) or a timed script
+ * redirect commits like that (production case 386781125164404856).
+ */
+const DOCUMENT_REPLACED = /Execution context was destroyed|Cannot find context|Navigating frame was detached|Not attached to an active page|Failed to generate MHTML/i;
+
+/** Whether a capture failed because a navigation replaced the captured document under it: the page it went to can be captured. */
+export function isDocumentReplacedError(error: unknown): boolean {
+	return DOCUMENT_REPLACED.test(errorText(error));
+}
+
+/**
  * Whether a capture failure came from the browser service rather than the
  * site. A verdict about the site and a cancelled capture never are.
  */

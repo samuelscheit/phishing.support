@@ -185,4 +185,64 @@ describe("rendering", () => {
 		expect(fixture.screenshotCount).toBe(2);
 		expect(fixture.captureSnapshotCount).toBe(2);
 	});
+
+	describe("a navigation committing under Page.captureSnapshot", () => {
+		// Production case 386781125164404856 (3norm-ef.win): DataDome's reload after its check passed committed while
+		// the capture ran; Chromium answered the snapshot's session that it no longer held the active page, on every
+		// route, and the escalation job exhausted its retries.
+		const site = "https://3norm-ef.win/ru/registration";
+		const registration = "<h1>Регистрация</h1><form><input name=\"email\"><input type=\"password\"></form>";
+
+		const reloadUnderSnapshot = (error: string, reloads: number) => archiveBrowserFixture({
+			pageUrl: site,
+			onCaptureSnapshot: ({ count, replaceDocument, render }) => {
+				if (count >= reloads) return;
+				render(registration);
+				replaceDocument(responseForNavigation(site, 200, { contentType: "text/html" }));
+				throw new Error(`Protocol error (Page.captureSnapshot): ${error}`);
+			},
+		});
+
+		for (const error of ["Not attached to an active page", "Failed to generate MHTML"]) {
+			test(`is followed and the page it loaded captured ("${error}")`, async () => {
+				const fixture = reloadUnderSnapshot(error, 1);
+
+				const archive = await firstPage({ url: site, egress: "residential" }, { ...fast, getBrowser: fixture.getBrowser });
+
+				expect(archive.text.toString()).toContain("Регистрация");
+				// The challenge's document, which the reload replaced, is not what was captured.
+				expect(archive.text.toString()).not.toContain("Captured page text");
+				expect(fixture.captureSnapshotCount).toBe(2);
+				expect(fixture.leasedEgress).toEqual(["residential"]);
+			});
+		}
+
+		test("twice in a row is followed twice", async () => {
+			const fixture = reloadUnderSnapshot("Not attached to an active page", 2);
+
+			const archive = await firstPage({ url: site, egress: "residential" }, { ...fast, getBrowser: fixture.getBrowser });
+
+			expect(archive.text.toString()).toContain("Регистрация");
+			expect(fixture.captureSnapshotCount).toBe(3);
+		});
+
+		test("under every snapshot fails the capture once the follows are spent, with Chromium's answer", async () => {
+			const fixture = reloadUnderSnapshot("Not attached to an active page", Infinity);
+
+			await expect(firstPage({ url: site, egress: "residential" }, { ...fast, getBrowser: fixture.getBrowser })).rejects.toThrow("Not attached to an active page");
+			expect(fixture.captureSnapshotCount).toBe(3);
+		});
+
+		test("is required: the same answer without a navigation is the browser's failure, never retried", async () => {
+			for (const error of ["Not attached to an active page", "Failed to generate MHTML"]) {
+				const fixture = archiveBrowserFixture({
+					pageUrl: site,
+					onCaptureSnapshot: () => { throw new Error(`Protocol error (Page.captureSnapshot): ${error}`); },
+				});
+
+				await expect(firstPage({ url: site, egress: "residential" }, { ...fast, getBrowser: fixture.getBrowser })).rejects.toThrow(error);
+				expect(fixture.captureSnapshotCount).toBe(1);
+			}
+		});
+	});
 });

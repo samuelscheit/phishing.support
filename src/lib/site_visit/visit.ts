@@ -18,6 +18,7 @@ import { sleep } from "../util/sleep";
 import { abortable } from "../util/abort";
 import { pausableTimeout } from "../util/pausable_timeout";
 import type { VisitControl, VisitControlEvent } from "./control";
+import { isDocumentReplacedError } from "../website/archive/errors";
 
 /**
  * One visit of a reported site, the way its victim goes through it: the
@@ -41,6 +42,8 @@ const POLL_MS = 1_000;
 const STEP_QUIET_MS = 2_000;
 /** How long the final step waits for a tab the walk opened last to have its page. */
 const FINAL_TAB_WAIT_MS = 5_000;
+/** Snapshots in a row whose document a navigation replaced before the walk gives up: a page that never holds still is broken. */
+const MAX_REPLACED_SNAPSHOTS = 3;
 
 /**
  * What a visit tells its viewers while it runs: each recorded page, every
@@ -304,8 +307,30 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 			live({ type: "browser.step", index: steps.length, url: state.url, title: state.title });
 		};
 		const sentSyntheticSince = (since: Date) => network.snapshot().some((request) => Date.parse(request.timestamp) >= since.getTime() && matchedCanaries(request, params.canaries).length > 0);
+		let replacedSnapshots = 0;
+		/** Whether a navigation replaced the document of the last snapshot taken. */
+		let lastSnapshotReplaced = false;
+		/**
+		 * The tab's snapshot, or undefined when a navigation committed under it
+		 * (the agent's click, the page's own redirect or reload): the page it
+		 * went to is recorded once it shows.
+		 */
+		const snapshotOf = async (tab: VisitorTab): Promise<Step | undefined> => {
+			try {
+				const step = await params.snapshot(tab);
+				replacedSnapshots = 0;
+				lastSnapshotReplaced = false;
+				return step;
+			} catch (error) {
+				if (!isDocumentReplacedError(error) || ++replacedSnapshots > MAX_REPLACED_SNAPSHOTS) throw error;
+				lastSnapshotReplaced = true;
+				console.warn(`A navigation replaced the page under its snapshot (${errorText(error)}); recording the page it went to.`);
+				return undefined;
+			}
+		};
 		/** Record the visitor's tab when its page changed (see `StepTrigger`); whether it recorded a step. */
 		const recordChangedStep = async (trigger: StepTrigger): Promise<boolean> => {
+			lastSnapshotReplaced = false;
 			// A walk that ended (a broken snapshot threw) records nothing more.
 			if (walkAbort.signal.aborted) return false;
 			if (held && steps.length < maxSteps() && sentSyntheticSince(held.observedAt)) addStep(held.step, held.observedAt, held.state);
@@ -334,7 +359,10 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 			if (showsSame(state, recorded)) {
 				pending = undefined;
 				// Values typed into the page the agent acts on next, unlike the page held before.
-				if (trigger === "turn" && state.fields !== (held?.state ?? recorded)?.fields) held = { step: await params.snapshot(tab), observedAt: new Date(), state };
+				if (trigger === "turn" && state.fields !== (held?.state ?? recorded)?.fields) {
+					const step = await snapshotOf(tab);
+					if (step) held = { step, observedAt: new Date(), state };
+				}
 				return false;
 			}
 			if (trigger === "poll") {
@@ -345,8 +373,9 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 				if (Date.now() - pending.since < quietMs) return false;
 			}
 			pending = undefined;
-			const step = await params.snapshot(tab);
-			// Only a page whose snapshot was taken counts as recorded: one that failed is tried again.
+			const step = await snapshotOf(tab);
+			// Only a page whose snapshot was taken counts as recorded: one a navigation replaced is tried again.
+			if (!step) return false;
 			addStep(step, new Date(), state);
 			return true;
 		};
@@ -437,7 +466,8 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 		// The page the walk ended on is a step of its own, whatever the quiet period,
 		// also when the walk ended right after opening a tab puppeteer has no page for yet.
 		await visitorTabs.settled(FINAL_TAB_WAIT_MS);
-		await recordStep("force");
+		// A navigation that replaced the page under the final snapshot left the visitor on the page it went to: that is where the walk ended.
+		while (!(await recordStep("force")) && lastSnapshotReplaced);
 		await downloads.settled();
 		announceDownloads();
 		return {

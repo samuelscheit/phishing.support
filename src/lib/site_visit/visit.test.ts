@@ -958,6 +958,81 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 	}, 30_000);
 });
 
+describe.skipIf(!chromiumAvailable)("a walk whose page a navigation replaces under a snapshot, in a real browser", () => {
+	const notAttached = () => new Error("Protocol error (Page.captureSnapshot): Not attached to an active page");
+
+	/**
+	 * Walk the kit's sign-in page with an agent that changes the page and ends after `agentMs`; each snapshot
+	 * answers what `answer` returns for its call (an error is thrown).
+	 */
+	async function walkWith(answer: (call: number) => string | Error, options: { agentMs: number; stepQuietMs: number }) {
+		const { server, url } = serveKit();
+		const browser = await launchTestChromium();
+		const calls: number[] = [];
+		try {
+			const page = await browser.newPage();
+			const recording = await startSiteRecording({ browser, page, userAgentOverride: { userAgent: "test" }, clipboard: new ClipboardRecorder() });
+			await page.goto(url, { waitUntil: "domcontentloaded" });
+			const agent: VisitAgent = async () => {
+				await page.evaluate(() => { document.body.innerText = "the page the agent went to"; });
+				await Bun.sleep(options.agentMs);
+				return { state: "failed", reason: "done" };
+			};
+			const walked = await recording.walk({
+				agentAddress: browser.wsEndpoint(),
+				siteUrl: url,
+				canaries: createExfiltrationCanaries(),
+				agent,
+				pollMs: 50,
+				stepQuietMs: options.stepQuietMs,
+				snapshot: async () => {
+					calls.push(calls.length);
+					const answered = answer(calls.length - 1);
+					if (answered instanceof Error) throw answered;
+					return answered;
+				},
+			}).finally(() => recording.stop());
+			return { steps: walked.steps.map(({ step }) => step), calls: calls.length };
+		} finally {
+			await browser.close();
+			server.stop(true);
+		}
+	}
+
+	test("a step's snapshot is taken again on the page it went to, and the walk goes on", async () => {
+		const { steps, calls } = await walkWith((call) => (call === 0 ? notAttached() : `step ${call}`), { agentMs: 1_500, stepQuietMs: 50 });
+
+		expect(steps[0]).toBe("step 1");
+		expect(calls).toBeGreaterThanOrEqual(2);
+	}, 30_000);
+
+	test("the final snapshot is taken again when a navigation replaced the page under it", async () => {
+		// The page never stays put long enough for the poll: only the walk's final step records it.
+		const { steps, calls } = await walkWith((call) => (call < 2 ? notAttached() : "final"), { agentMs: 100, stepQuietMs: 60_000 });
+
+		expect(steps).toEqual(["final"]);
+		expect(calls).toBe(3);
+	}, 30_000);
+
+	test("a page replaced under every snapshot breaks the walk after three tries more, with Chromium's answer", async () => {
+		let calls = 0;
+		await expect(walkWith(() => {
+			calls++;
+			return notAttached();
+		}, { agentMs: 100, stepQuietMs: 60_000 })).rejects.toThrow("Not attached to an active page");
+		expect(calls).toBe(4);
+	}, 30_000);
+
+	test("any other snapshot failure breaks the walk at once", async () => {
+		let calls = 0;
+		await expect(walkWith(() => {
+			calls++;
+			return new Error("Protocol error (Page.captureSnapshot): Target closed");
+		}, { agentMs: 100, stepQuietMs: 60_000 })).rejects.toThrow("Target closed");
+		expect(calls).toBe(1);
+	}, 30_000);
+});
+
 describe.skipIf(!chromiumAvailable)("the capture's browser around a visit, in a real browser", () => {
 	test("a visit closes its browser whether it walks or not, and when its walk throws", async () => {
 		const { server, url } = serveKit();

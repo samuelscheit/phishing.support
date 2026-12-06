@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { Browser, Frame, Page } from "rebrowser-puppeteer-core";
+import type { Browser, CDPSession, Frame, Page } from "rebrowser-puppeteer-core";
 
 import { ClipboardRecorder, MAX_CLIPBOARD_WRITE_CHARACTERS, MAX_CLIPBOARD_WRITES, type ClipboardWrite } from "./clipboard";
 import { VisitorTabs } from "./visitor_tabs";
@@ -255,4 +255,76 @@ describe.skipIf(!chromiumAvailable)("the clipboard recorder, in a real browser",
 			stop();
 		}
 	}, 60_000);
+});
+
+describe("the clipboard recorder's frames in another process", () => {
+	type Listener = (event: never) => void;
+	/** A tab's session whose frame targets attach as sessions that answer `setAutoAttach` as `frameAnswer` says. */
+	function tabSession(frameAnswer: (frame: { detached: boolean }) => Promise<unknown>) {
+		const listeners = new Map<string, Listener>();
+		const frameCommands: string[] = [];
+		const frame = {
+			detached: false,
+			on: () => undefined,
+			send: async (method: string) => {
+				frameCommands.push(method);
+				return method === "Target.setAutoAttach" ? frameAnswer(frame) : {};
+			},
+		};
+		const tab = {
+			on: (event: string, listener: Listener) => { listeners.set(event, listener); },
+			send: async () => ({}),
+			connection: () => ({ session: () => frame }),
+		};
+		const attachFrame = () => listeners.get("Target.attachedToTarget")!({ sessionId: "frame", waitingForDebugger: true, targetInfo: { type: "iframe", url: "https://ads.example/frame" } } as never);
+		return { tab: tab as unknown as CDPSession, attachFrame, frameCommands };
+	}
+
+	/** The unhandled rejections and warnings while `run` runs. */
+	async function observed(run: () => Promise<void>) {
+		const rejections: unknown[] = [];
+		const warnings: unknown[][] = [];
+		const onRejection = (reason: unknown) => { rejections.push(reason); };
+		const warn = console.warn;
+		process.on("unhandledRejection", onRejection);
+		console.warn = (...args: unknown[]) => { warnings.push(args); };
+		try {
+			await run();
+			await sleep(50);
+		} finally {
+			process.off("unhandledRejection", onRejection);
+			console.warn = warn;
+		}
+		return { rejections, warnings };
+	}
+
+	test("a frame closed before its recording was set up is let go, without an unhandled rejection", async () => {
+		// Production 2026-12-05: an ad frame closed while the recorder asked it to auto-attach its own frames;
+		// "Protocol error (Target.setAutoAttach): Target closed" escaped the event listener.
+		const { tab, attachFrame, frameCommands } = tabSession(async (frame) => {
+			frame.detached = true;
+			throw new Error("Protocol error (Target.setAutoAttach): Target closed");
+		});
+		const { rejections, warnings } = await observed(async () => {
+			await new ClipboardRecorder().attach(tab);
+			attachFrame();
+		});
+
+		expect(rejections).toEqual([]);
+		expect(warnings).toEqual([]);
+		// The held frame is let run whatever became of it.
+		expect(frameCommands).toContain("Runtime.runIfWaitingForDebugger");
+	});
+
+	test("a live frame whose recording fails is let run and named in a warning", async () => {
+		const { tab, attachFrame, frameCommands } = tabSession(async () => { throw new Error("Protocol error (Target.setAutoAttach): Internal error"); });
+		const { rejections, warnings } = await observed(async () => {
+			await new ClipboardRecorder().attach(tab);
+			attachFrame();
+		});
+
+		expect(rejections).toEqual([]);
+		expect(warnings.map((args) => String(args[0]))).toEqual(["The clipboard writes of a frame at https://ads.example/frame cannot be recorded: Protocol error (Target.setAutoAttach): Internal error"]);
+		expect(frameCommands).toContain("Runtime.runIfWaitingForDebugger");
+	});
 });

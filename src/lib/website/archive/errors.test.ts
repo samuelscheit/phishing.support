@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { BrowserUnavailableError } from "../../browser/fabric";
-import { BrowserInfrastructureError, isBrowserInfrastructureFailure, WebsiteCaptureFailedError, WebsiteHostOfflineError, WebsiteTargetRefusedError, WebsiteUnreachableError } from "./errors";
+import { BrowserInfrastructureError, isBrowserInfrastructureFailure, isDocumentReplacedError, WebsiteCaptureFailedError, WebsiteHostOfflineError, WebsiteTargetRefusedError, WebsiteUnreachableError } from "./errors";
 
 describe("WebsiteHostOfflineError", () => {
 	test("is a final, readable verdict about the site", () => {
@@ -11,6 +11,28 @@ describe("WebsiteHostOfflineError", () => {
 		expect(offline.retryable).toBe(false);
 		expect(offline.name).toBe("WebsiteHostOfflineError");
 		expect(offline).toBeInstanceOf(Error);
+	});
+});
+
+describe("isDocumentReplacedError", () => {
+	test("tells what Chromium answers a capture whose document a navigation replaced", () => {
+		for (const message of [
+			"Protocol error (Page.captureSnapshot): Not attached to an active page",
+			"Protocol error (Page.captureSnapshot): Failed to generate MHTML",
+			"Execution context was destroyed, most likely because of a navigation.",
+			"Protocol error (DOM.describeNode): Cannot find context with specified id",
+			"Navigating frame was detached",
+		]) expect(isDocumentReplacedError(new Error(message))).toBeTrue();
+	});
+
+	test("leaves every other failure to its caller", () => {
+		for (const message of [
+			"Protocol error (Page.captureSnapshot): Not attached to a page",
+			"Protocol error (Page.captureSnapshot): Target closed",
+			"Protocol error (Target.setAutoAttach): Session closed. Most likely the page has been closed.",
+			"net::ERR_TUNNEL_CONNECTION_FAILED",
+		]) expect(isDocumentReplacedError(new Error(message))).toBeFalse();
+		expect(isDocumentReplacedError(undefined)).toBeFalse();
 	});
 });
 

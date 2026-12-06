@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import type { Browser, BrowserContext, Page } from "rebrowser-puppeteer-core";
 
-import { chromeBrands, getBrowserPage, IPHONE_SCREEN, IPHONE_USER_AGENT, presentIdentityToNewTab, presentIdentityToPage, windowsDesktopIdentity } from "./page";
+import { chromiumAvailable, launchTestChromium } from "./task/test_helpers";
+import { chromeBrands, dismissDialog, getBrowserPage, IPHONE_SCREEN, IPHONE_USER_AGENT, presentIdentityToNewTab, presentIdentityToPage, windowsDesktopIdentity } from "./page";
 import { reporterBrowserIdentity } from "./reporter_identity";
 
 function fakePage() {
@@ -255,4 +256,53 @@ test("presentIdentityToPage mirrors Emulation overrides onto Puppeteer's primary
 		{ method: "Emulation.setUserAgentOverride", params: desktopIdentity.override },
 		{ method: "Emulation.setDeviceMetricsOverride", params: { width: 1920, height: 963, deviceScaleFactor: 1, mobile: false, screenWidth: 1920, screenHeight: 1080 } },
 	]);
+});
+
+describe.skipIf(!chromiumAvailable)("a page's dialogs, in a real browser", () => {
+	/** A page of a fresh browser, and the unhandled rejections while `run` runs. */
+	async function withPage(run: (page: Page) => Promise<void>): Promise<unknown[]> {
+		const browser = await launchTestChromium();
+		const rejections: unknown[] = [];
+		const onRejection = (reason: unknown) => { rejections.push(reason); };
+		process.on("unhandledRejection", onRejection);
+		try {
+			await run(await browser.newPage());
+		} finally {
+			process.off("unhandledRejection", onRejection);
+			await browser.close();
+		}
+		return rejections;
+	}
+
+	test("a dialog the visiting agent answers during the reading pause is left to it, without an unhandled rejection", async () => {
+		// Production 2026-12-05 (five times in a minute): the visiting agent, on its own connection to the
+		// tab, answered a page's dialogs; dismissing them afterwards threw "Cannot dismiss dialog which is
+		// already handled!" out of the dialog listener.
+		const rejections = await withPage(async (page) => {
+			await getBrowserPage(page);
+			const agent = await page.target().createCDPSession();
+			await agent.send("Page.enable");
+			agent.on("Page.javascriptDialogOpening", () => void agent.send("Page.handleJavaScriptDialog", { accept: true }));
+
+			expect(await page.evaluate(() => confirm("Continue?"))).toBeTrue();
+			expect(await page.evaluate(() => confirm("And again?"))).toBeTrue();
+			// Past the longest reading pause of both dialogs.
+			await Bun.sleep(2_300);
+		});
+
+		expect(rejections).toEqual([]);
+	}, 20_000);
+
+	test("a dialog nobody else answers is dismissed after the reading pause", async () => {
+		const rejections = await withPage(async (page) => {
+			page.on("dialog", (dialog) => void dismissDialog(dialog, 200));
+			const started = Date.now();
+
+			expect(await page.evaluate(() => confirm("Continue?"))).toBeFalse();
+			expect(Date.now() - started).toBeGreaterThanOrEqual(200);
+			expect(await page.evaluate(() => prompt("Your name?", "default"))).toBeNull();
+		});
+
+		expect(rejections).toEqual([]);
+	}, 20_000);
 });

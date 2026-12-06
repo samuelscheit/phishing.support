@@ -137,6 +137,8 @@ export function archiveBrowserFixture(options: {
 	screenshots?: Array<Buffer | Error | "hang">;
 	/** Hook invoked right before each screenshot settles (e.g. to simulate a delayed script redirect firing mid-snapshot). */
 	onScreenshot?: (context: { count: number; replaceDocument: (response: HTTPResponse) => void; render: (body: string) => void }) => void;
+	/** Hook invoked as each `Page.captureSnapshot` runs; it may commit a navigation and throw what Chromium answers then. */
+	onCaptureSnapshot?: (context: { count: number; replaceDocument: (response: HTTPResponse) => void; render: (body: string) => void }) => void;
 	/**
 	 * Hold every document response in the Fetch domain, as Chromium does for the capture's own session,
 	 * answering each address named here with that raw body; one not named has an empty body. A body is
@@ -282,7 +284,8 @@ export function archiveBrowserFixture(options: {
 						if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
 						if (method === "Runtime.evaluate") return { result: { value: { url: currentUrl, origin: new URL(currentUrl).origin } } };
 						if (method !== "Page.captureSnapshot") throw new Error(`Unexpected CDP command ${method}`);
-						captureSnapshotCount++;
+						const count = captureSnapshotCount++;
+						options.onCaptureSnapshot?.({ count, replaceDocument: deliverDocument, render: (html) => { body = html; } });
 						return {
 							data: [
 								"From: <Saved by Blink>",

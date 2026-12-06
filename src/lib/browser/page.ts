@@ -1,4 +1,4 @@
-import type { Browser, BrowserContext, CDPSession, Page, Protocol } from "rebrowser-puppeteer-core";
+import type { Browser, BrowserContext, CDPSession, Dialog, Page, Protocol } from "rebrowser-puppeteer-core";
 
 import { sleep } from "../util/sleep";
 import type { WebsiteDevice } from "../website/types";
@@ -230,6 +230,24 @@ export const IPHONE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6_2 like
 export const IPHONE_SCREEN: TouchScreen = { width: 393, height: 852, deviceScaleFactor: 3, mobile: true };
 const IPHONE_IDENTITY: BrowserIdentity = { override: { userAgent: IPHONE_USER_AGENT, platform: "iPhone" }, screen: IPHONE_SCREEN };
 
+/** How long a visitor reads a dialog before closing it, in ms. */
+function dialogReadingMs(): number {
+	return 1000 * Math.random() + 1000;
+}
+
+/**
+ * Dismiss a dialog the page opened, after the moment a visitor takes to read
+ * it. Meanwhile the dialog may close without us: the visiting agent, which
+ * drives the same tab over its own connection, or a person in the live view
+ * answers it, or the page navigates or closes. Such a dialog is handled
+ * already (puppeteer refuses to dismiss it again, Chromium answers "No
+ * dialog is showing" or that the target closed): nothing is left to dismiss.
+ */
+export async function dismissDialog(dialog: Dialog, readingMs = dialogReadingMs()): Promise<void> {
+	await sleep(readingMs);
+	await dialog.dismiss().catch(() => undefined);
+}
+
 /**
  * Set up a page attached to a Fabric-owned browser lease. A desktop capture
  * presents the reporter's own browser when it is known (`visitor`), since
@@ -245,10 +263,7 @@ export async function getBrowserPage(existingPage?: Page, device: WebsiteDevice 
 		console.log(`[Browser Console] [${message.type()}] ${message.text()}`);
 	});
 
-	page.on("dialog", async (dialog) => {
-		await sleep(1000 * Math.random() + 1000);
-		await dialog.dismiss();
-	});
+	page.on("dialog", (dialog) => void dismissDialog(dialog));
 	/** The User-Agent every request of the page sends. */
 	const identity = device === "iphone"
 		? IPHONE_IDENTITY

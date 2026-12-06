@@ -1,5 +1,6 @@
 import type { CDPSession } from "rebrowser-puppeteer-core";
 
+import { errorText } from "../util/error_text";
 import { sendBeforeRun } from "./cdp";
 
 /**
@@ -167,7 +168,7 @@ function forwardClipboardWrites(bindingName: string, eventType: string, readyTyp
 const randomName = () => `${String.fromCharCode(97 + Math.floor(Math.random() * 26))}${crypto.randomUUID().replaceAll("-", "").slice(0, 15)}`;
 const source = (fn: (...args: never[]) => void, ...args: unknown[]) => `(${fn.toString()})(${args.map((arg) => JSON.stringify(arg)).join(", ")});`;
 
-type FrameTargetAttached = { sessionId: string; waitingForDebugger: boolean; targetInfo: { type: string } };
+type FrameTargetAttached = { sessionId: string; waitingForDebugger: boolean; targetInfo: { type: string; url: string } };
 
 /** The clipboard writes of every tab and frame it is attached to, in the order they were reported. */
 export class ClipboardRecorder {
@@ -211,12 +212,18 @@ export class ClipboardRecorder {
 		if (!held) await Promise.all(applied);
 	}
 
-	/** A frame in another process, held until its hooks are set up. */
+	/**
+	 * A frame in another process, held until its hooks are set up. Ads and
+	 * trackers add and remove frames within milliseconds: a frame closed
+	 * before its recording was set up wrote nothing to record.
+	 */
 	async #attachFrame(parent: CDPSession, event: FrameTargetAttached): Promise<void> {
 		const session = parent.connection()?.session(event.sessionId);
 		if (!session) return;
 		try {
 			if (event.targetInfo.type === "iframe") await this.attach(session, { held: event.waitingForDebugger });
+		} catch (error) {
+			if (!session.detached) console.warn(`The clipboard writes of a frame at ${event.targetInfo.url} cannot be recorded: ${errorText(error)}`);
 		} finally {
 			if (event.waitingForDebugger) void sendBeforeRun(session, "Runtime.runIfWaitingForDebugger");
 		}

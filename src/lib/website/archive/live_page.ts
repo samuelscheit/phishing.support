@@ -17,7 +17,7 @@ import { passProviderWarning } from "../analysis/provider_warning";
 import { actionResultHops, documentNavigationHops, isDocumentAnswer, isNetworkDocument, recordTab, type CapturedChain, type TabRecording } from "../visit/tab_recording";
 import { interceptDocumentAnswers } from "../visit/document_bodies";
 import type { WebsiteProviderWarning } from "../types";
-import { BrowserInfrastructureError, isBrowserInfrastructureFailure, WebsiteTargetRefusedError, WebsiteUnreachableError } from "./errors";
+import { BrowserInfrastructureError, isBrowserInfrastructureFailure, isDocumentReplacedError, WebsiteTargetRefusedError, WebsiteUnreachableError } from "./errors";
 import { getMhtmlArchiveLocation, parseMhtmlSnapshot } from "./mhtml";
 import { capturePaintedScreenshot } from "./screenshot";
 import { WEBSITE_INTERSTITIAL_SETTLE_MS, settleInterstitial, turnedAway } from "./interstitial";
@@ -303,10 +303,11 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 				await followMidSnapshot();
 			} catch (error) {
 				signal?.throwIfAborted();
-				// A timed script redirect firing mid-snapshot destroys the previous page's execution context:
-				// follow the destination document and snapshot once more rather than blaming the browser service.
+				// A navigation committing mid-snapshot (a timed script redirect, a bot check's reload once it passed)
+				// replaces the captured document: follow the destination document and snapshot once more rather
+				// than blaming the browser service.
 				const navigatedMidSnapshot = follow < MAX_MID_SNAPSHOT_FOLLOWS
-					&& /Execution context was destroyed|Cannot find context|Navigating frame was detached/i.test(errorText(error))
+					&& isDocumentReplacedError(error)
 					&& (latestDocumentResponse !== currentDocumentResponse || page.url() !== loadedUrl);
 				if (!navigatedMidSnapshot) throw error;
 				await followMidSnapshot();
@@ -325,12 +326,18 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 				...(siteUrl ? { siteUrl } : {}),
 				touch: identity.screen !== "desktop",
 				...params,
-				snapshot: (tab: VisitorTab) => {
+				snapshot: async (tab: VisitorTab) => {
 					const recorded = openedTabs.get(tab.targetId) ?? visitorTab;
 					const { documents } = recorded.recording;
 					const from = recorded.stepFrom;
-					recorded.stepFrom = documents.length;
-					return snapshot(tab.page!, recorded, (capturedDocumentUrl) => actionResultHops(documents.slice(from), documents.at(-1), capturedDocumentUrl));
+					let to = from;
+					const step = await snapshot(tab.page!, recorded, (capturedDocumentUrl) => {
+						to = documents.length;
+						return actionResultHops(documents.slice(from, to), documents.at(to - 1), capturedDocumentUrl);
+					});
+					// Only a snapshot taken claims its documents: the next step of a failed one holds them too.
+					recorded.stepFrom = to;
+					return step;
 				},
 				...(dependencies.visitBudgetMs ? { budgetMs: dependencies.visitBudgetMs } : {}),
 				...(dependencies.visitPollMs ? { pollMs: dependencies.visitPollMs } : {}),
