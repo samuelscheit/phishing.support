@@ -3,9 +3,9 @@
 **Recipient:** Generalstaatsanwaltschaft Frankfurt am Main – Zentralstelle zur Bekämpfung der Internetkriminalität (ZIT), Zeil 42, 60313 Frankfurt am Main, phone +49 69 1367-01.
 
 - **Mail address:** the ZIT publishes no intake address.
-  - `verwaltung@gsta.justiz.hessen.de` is the office's published general address (staatsanwaltschaften.hessen.de/datenschutz). It is meant for administrative matters, so the subject asks for forwarding to the ZIT.
-  - Copy `presse@gsta.justiz.hessen.de` (named in the ZIT/BKA press releases) as a second way in.
-  - Before sending, it is worth one phone call to +49 69 1367-01 to ask for the ZIT's functional mailbox.
+    - `verwaltung@gsta.justiz.hessen.de` is the office's published general address (staatsanwaltschaften.hessen.de/datenschutz). It is meant for administrative matters, so the subject asks for forwarding to the ZIT.
+    - Copy `presse@gsta.justiz.hessen.de` (named in the ZIT/BKA press releases) as a second way in.
+    - Before sending, it is worth one phone call to +49 69 1367-01 to ask for the ZIT's functional mailbox.
 - **Send from** `support@phishing.support`.
 
 **Why the ZIT:** the Zentralstelle Cybercrime Bayern replied on the first contact. In substance:
@@ -18,26 +18,26 @@ The ZIT handles cases of nationwide importance with the BKA, for example Kratos 
 **Facts behind the numbers** (production database, 06.12.2026):
 
 - **Volume since 01.01.2026:**
-  - 577 websites and 125 phishing mails reported as phishing;
-  - about 930 takedown reports to providers (submitted, partly submitted or awaiting the provider).
+    - 577 websites and 125 phishing mails reported as phishing;
+    - about 930 takedown reports to providers (submitted, partly submitted or awaiting the provider).
 - **Clustering:** 24 campaigns have at least 3 sites. The largest are:
-  - TikTok coin top-up, Vietnamese, 161 sites;
-  - casino registration, 39;
-  - Cloudflare/OKX, 33;
-  - Google sign-in, 32;
-  - Meta page restriction, 29.
+    - TikTok coin top-up, Vietnamese, 161 sites;
+    - casino registration, 39;
+    - Cloudflare/OKX, 33;
+    - Google sign-in, 32;
+    - Meta page restriction, 29.
 - **Where the reported sites run:**
-  - Cloudflare fronts 324. Cloudflare named the real host for 39 of them, among them hosts in Great Britain, Poland, Moldova, Malaysia, St. Kitts and Nevis and Germany.
-  - About 80 run directly on US clouds (Render, Google, Amazon, Vercel and others).
-  - About 25 run in Hong Kong.
-  - 13 run behind Qrator, a protection proxy with a UAE network.
-  - **About 12 run on servers in Germany:**
-    - directly at Contabo, IONOS, Synlinq, Datalix, Kyonix and others (about 10);
-    - via Cloudflare at Informaten (2).
+    - Cloudflare fronts 324. Cloudflare named the real host for 39 of them, among them hosts in Great Britain, Poland, Moldova, Malaysia, St. Kitts and Nevis and Germany.
+    - About 80 run directly on US clouds (Render, Google, Amazon, Vercel and others).
+    - About 25 run in Hong Kong.
+    - 13 run behind Qrator, a protection proxy with a UAE network.
+    - **About 12 run on servers in Germany:**
+        - directly at Contabo, IONOS, Synlinq, Datalix, Kyonix and others (about 10);
+        - via Cloudflare at Informaten (2).
 - **The example campaign** (`https://phishing.support/campaigns/381039186385310339`, "Fake Meta page-access restriction notice"):
-  - 29 sites on `*.onrender.com/help` between 15.11. and 19.11.2026, the same kit files on every site;
-  - lure in the visitor's own language (German, Dutch and Swedish seen);
-  - the visit of 17.11.2026 is recorded with an RFC 3161 timestamp: the site asks for name, page name, e-mail, phone, password and a one-time code, and sends them by POST to its own `/api/send`.
+    - 29 sites on `*.onrender.com/help` between 15.11. and 19.11.2026, the same kit files on every site;
+    - lure in the visitor's own language (German, Dutch and Swedish seen);
+    - the visit of 17.11.2026 is recorded with an RFC 3161 timestamp: the site asks for name, page name, e-mail, phone, password and a one-time code, and sends them by POST to its own `/api/send`.
 
 **Before sending:**
 
@@ -75,7 +75,7 @@ Größere Kampagnen haben wir ebenfalls gebündelt, etwa 161 Seiten einer vietna
 
 Von den gemeldeten Seiten laufen gut die Hälfte hinter Cloudflare. Etwa 80 laufen direkt bei US-Cloudanbietern (Render, Google, Amazon, Vercel), etwa 25 bei Hostern in Hongkong. Den echten Hoster hinter Cloudflare erfahren wir aus Cloudflares Antwort auf unsere Meldung. Darunter sind auffällig häufig kleine Hoster in Großbritannien, Polen, Moldau, Malaysia sowie St. Kitts und Nevis, die sich auf solche Kunden spezialisiert zu haben scheinen. Rund ein Dutzend Seiten lief auf Servern in Deutschland.
 
-Fast alle diese Anbieter haben einen Adressaten in der EU. Kunden-, Zahlungs- und Zugriffsdaten wären damit über eine Europäische Herausgabeanordnung (VO (EU) 2023/1543) erreichbar. Unser Dossier nennt das je Anbieter.
+Fast alle diese Anbieter haben einen Adressaten in der EU. Kunden-, Zahlungs- und Zugriffsdaten wären damit über eine Europäische Herausgabeanordnung (VO (EU) 2023/1543) erreichbar – sowohl um die jeweiligen Serverkunden zu identifizieren als auch um Täter zu ermitteln, die einen fremden Server kompromittiert haben. Unser Dossier nennt das je Anbieter.
 
 **Was wir liefern können**
 
@@ -98,11 +98,11 @@ Jede Seite sichern wir automatisiert mit einem eigenen Browser:
 - Manifest mit den SHA-256-Prüfsummen aller Dateien;
 - RFC-3161-Zeitstempel einer unabhängigen Zeitstempelstelle über dieses Manifest.
 
-Wir rufen dabei nur öffentlich erreichbare Inhalte ab und geben ausschließlich eigens erzeugte Testwerte ein. Fremde, von den Seiten abgegriffene Daten nutzen wir nicht. Die Originale bewahren wir unbefristet auf. Neue Seiten einer Kampagne würden wir als Nachtrag unter Ihrem Aktenzeichen schicken. Ich stehe als Zeuge zur Verfügung.
+Wir rufen dabei nur öffentlich erreichbare Inhalte ab und geben ausschließlich eigens erzeugte Testwerte ein. Die Originale bewahren wir unbefristet auf. Neue Seiten einer Kampagne würden wir als Nachtrag unter Ihrem Aktenzeichen schicken. Ich stehe als Zeuge zur Verfügung.
 
 **Unsere Fragen**
 
-1. Übernimmt die ZIT Kampagnen dieser Art, bei denen kein örtlicher Tatort in Deutschland bekannt ist, die sich aber auch an Nutzer in Deutschland richten? Falls nicht: Welche Stelle wäre aus Ihrer Sicht zuständig, oder empfehlen Sie, die Bestimmung des Gerichtsstands nach § 13a StPO anzuregen?
+1. Übernimmt die ZIT Kampagnen dieser Art, bei denen kein örtlicher Tatort in Deutschland bekannt ist, die sich aber auch an Nutzer in Deutschland richten – insbesondere um Anfragen an die Serverbetreiber, Hoster und Registrare zu stellen, damit die Kunden hinter den Servern bzw. die Täter, die einen Server gekapert haben, ermittelt werden? Falls nicht: Welche Stelle wäre aus Ihrer Sicht zuständig, oder empfehlen Sie, die Bestimmung des Gerichtsstands nach § 13a StPO anzuregen?
 2. Für die Seiten, die auf Servern in Deutschland liefen: Sollen wir diese an die Staatsanwaltschaft am Serverstandort richten, oder bündeln Sie solche Fälle, wenn sie zu einer größeren Kampagne gehören?
 3. Können Sie uns eine Ansprechperson oder ein Funktionspostfach für Anzeigen und Nachträge nennen?
 4. Ab welcher Größe ist eine Kampagne für Sie relevant, etwa nach Zahl der Seiten, Dauer, gemeinsamen Telegram-Bots oder Zahlungsempfängern? Dann schicken wir nur, was Ihren Kriterien entspricht.
