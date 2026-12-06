@@ -1,4 +1,4 @@
-# First contact: ZIT, Generalstaatsanwaltschaft Frankfurt am Main (prepared, not sent)
+# First contact: ZIT, Generalstaatsanwaltschaft Frankfurt am Main (sent 06.12.2026)
 
 **Recipient:** Generalstaatsanwaltschaft Frankfurt am Main – Zentralstelle zur Bekämpfung der Internetkriminalität (ZIT), Zeil 42, 60313 Frankfurt am Main, phone +49 69 1367-01.
 
@@ -110,8 +110,6 @@ Wir rufen dabei nur öffentlich erreichbare Inhalte ab und geben ausschließlich
 6. Ist der Datenfeed für Sie nutzbar, und in welchem Format (MISP, STIX/TAXII, CSV)? Für Anzeigen sind CSV-Anhänge mit allen Seiten und Prüfsummen sowie ein ZIP-Archiv über einen Download-Link vorgesehen.
 7. Sollen wir die Anbieter um vorsorgliche Datensicherung bitten, sobald ein Aktenzeichen vorliegt? Manche löschen Kundendaten schon 30 Tage nach Vertragsende.
 8. Wäre Ihnen ein vorbereiteter Anhang je Staat hilfreich, mit der dort gelegenen Infrastruktur und den Angaben, die eine Herausgabeanordnung, ein Sicherungsersuchen oder ein Ersuchen um Übernahme der Strafverfolgung braucht? Wenn ja, in welcher Form und Sprache?
-
-Gern stellen wir den Dienst auch in einem kurzen Telefonat oder einer Videokonferenz vor.
 
 Mit freundlichen Grüßen
 
