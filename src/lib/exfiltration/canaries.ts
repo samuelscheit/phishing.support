@@ -26,23 +26,50 @@ export function fictionalPhone(lineIndex: number): string {
 /** Text that holds a canary `createExfiltrationCanaries` makes: its marker (in the password too) or its email's domain. */
 export const CANARY_TEXT = /psprobe_[0-9a-f]{16}|probe-canary\.invalid/i;
 
+function randomDigits(random: (size: number) => Buffer, length: number): string {
+	return [...random(length)].map((value) => String(value % 10)).join("");
+}
+
+/**
+ * Shift every digit by +1 (mod 10) until the 6-digit code does not appear
+ * inside any of the longer numeric canaries (`cardNumber`, `phone`). Because
+ * rotating every digit visits 10 completely disjoint digit patterns while a
+ * 16-digit card and 11-digit phone hold at most 17 6-digit windows (with at
+ * most 9 distinct first digits blocked across rotations), a disjoint code is
+ * always found deterministically.
+ */
+function disjointCode(initial: string, forbidden: readonly string[]): string {
+	let code = initial;
+	for (let shift = 0; shift < 10; shift++) {
+		if (!forbidden.some((value) => value.includes(code))) return code;
+		code = [...code].map((digit) => String((Number(digit) + 1) % 10)).join("");
+	}
+	return code;
+}
+
 export function createExfiltrationCanaries(random: (size: number) => Buffer = randomBytes): ExfiltrationCanaries {
 	const suffix = random(8).toString("hex");
 	const marker = `psprobe_${suffix}`;
-	const uniqueDigits = [...random(8)].map((value) => value.toString().padStart(3, "0")).join("").slice(0, 15);
-	const sum = [...uniqueDigits].reduce((total, digit, index) => {
+	const cardPrefix = randomDigits(random, 15);
+	const sum = [...cardPrefix].reduce((total, digit, index) => {
 		let value = Number(digit);
 		if (index % 2 === 0) value = value * 2 > 9 ? value * 2 - 9 : value * 2;
 		return total + value;
 	}, 0);
+	const cardNumber = `${cardPrefix}${(10 - sum % 10) % 10}`;
+	const phone = fictionalPhone(random(2).readUInt16BE(0) % FICTIONAL_LINE_COUNT);
+	// Generated independently of `cardNumber` so a payment SDK's 6-digit card
+	// BIN lookup (`bin_prefix=…`) never falsely matches `oneTimeCode`
+	// (production case 388188036476702722).
+	const oneTimeCode = disjointCode(randomDigits(random, 6), [cardNumber, phone]);
 	return {
 		marker,
 		// `.invalid` is reserved by RFC 6761 for names that never resolve, so the
 		// address cannot deliver to anyone, while its shape passes format checks.
 		email: `probe.${suffix}@probe-canary.invalid`,
 		password: `A9!${marker}!qZ`,
-		phone: fictionalPhone(Number(uniqueDigits.slice(0, 4)) % FICTIONAL_LINE_COUNT),
-		cardNumber: `${uniqueDigits}${(10 - sum % 10) % 10}`,
-		oneTimeCode: uniqueDigits.slice(0, 6),
+		phone,
+		cardNumber,
+		oneTimeCode,
 	};
 }

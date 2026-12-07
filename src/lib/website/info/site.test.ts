@@ -58,6 +58,10 @@ describe("website site identity", () => {
 		expect(isSameWebsite("https://share.google/xnf72t40tx4fzvKM2", "https://share.google/ZAq2FghpGquJH6ShL")).toBe(false);
 		expect(websiteSite("https://storage.googleapis.com/savelinge/clearpath.html#frag")).toBe("storage.googleapis.com/savelinge");
 		expect(websiteSite("https://github.com/Evil/repo/blob/main/x")).toBe("github.com/evil");
+		expect(websiteSite("https://formsubmit.co/abc123token")).toBe("formsubmit.co/abc123token");
+		expect(websiteSite("https://getform.io/f/xyz789")).toBe("getform.io/f/xyz789");
+		expect(websiteSite("https://usebasin.com/f/qwe456")).toBe("usebasin.com/f/qwe456");
+		expect(websiteSite("https://hooks.zapier.com/hooks/catch/12345/abcdef/")).toBe("hooks.zapier.com/hooks/catch/12345/abcdef");
 	});
 
 	test("display names never throw on stored garbage", () => {

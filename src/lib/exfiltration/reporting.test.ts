@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { AbuseInputError } from "../abuse/security/security";
 import { buildExfiltrationBackendRequest } from "./reporting";
 import type { ExfiltrationBackend } from "./types";
 import { sha256Hex } from "../util/hash";
@@ -57,5 +58,19 @@ describe("exfiltration backend reports", () => {
 		const without = buildExfiltrationBackendRequest(base);
 		expect(withPng.idempotencyKey).toBe(without.idempotencyKey);
 		expect(withPng.requestPayloadHash).toBe(without.requestPayloadHash);
+	});
+
+	test("refuses to build a report targeting a shared third-party service (Stripe, PayPal, Customer.io, Sentry)", () => {
+		for (const url of [
+			"https://api.stripe.com/v1/payment_intents/pi_1/confirm",
+			"https://r.stripe.com/b",
+			"https://api-m.paypal.com/v2/checkout/orders",
+			"https://cdp-eu.customer.io/v1/i",
+			"https://o123.ingest.sentry.io/api/1/envelope/",
+		]) {
+			const hostname = new URL(url).hostname;
+			const backend: ExfiltrationBackend = { kind: "domain", key: `domain:${hostname}`, endpointUrl: url, hostname, method: "POST", matchedCanaries: ["email"], request: { timestamp: "now", method: "POST", url } };
+			expect(() => buildExfiltrationBackendRequest({ submissionId: 1n, sourceReportId: 2n, backend, pageUrl: "https://phish.example/", observedAt: new Date() })).toThrow(AbuseInputError);
+		}
 	});
 });

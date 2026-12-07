@@ -615,14 +615,23 @@ describe("a phishing verdict on the brand's own domain", () => {
 		}
 	});
 
-	test("the brand's own page may send sign-ups to its own domain's other hosts and to the data services it uses", async () => {
+	test("the brand's own page may send sign-ups or checkouts to its own domain's other hosts and to third-party services (analytics, payment processors, telemetry, captcha)", async () => {
 		const mirror: WebsiteSiteClassification = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Jetzt im SpinPanda Casino registrieren", impersonatedBrand: SPINPANDA };
 		const { check, calls } = scripted({ [`www.spinpanda17.com ${SPINPANDA.officialUrl}`]: "https://www.spinpanda.io/ names it as its version for de (https://www.spinpanda17.com/de)" });
-		const signUp = [sent("https://spinpanda17.com/api/users"), sent("https://api-front.spinpanda17.com/api/de/player"), sent("https://cdp-eu.customer.io/v1/i"), sent("https://api.segment.io/v1/identify")];
+		const signUp = [
+			sent("https://spinpanda17.com/api/users"),
+			sent("https://api-front.spinpanda17.com/api/de/player"),
+			sent("https://cdp-eu.customer.io/v1/i"),
+			sent("https://api.segment.io/v1/identify"),
+			sent("https://api.stripe.com/v1/payment_intents/pi_1/confirm"),
+			sent("https://r.stripe.com/b"),
+			sent("https://o123.ingest.sentry.io/api/1/envelope/"),
+			sent("https://api.hcaptcha.com/checkcaptcha"),
+		];
 		expect(await brandOwnSiteVerdict(mirror, "https://www.spinpanda17.com/de/register", signUp, check)).toMatchObject({ finding: "benign", brandOwnSite: { signal: "backlink", brand: "SpinPanda Casino" } });
 		// Nothing but the page itself needed asking.
 		expect(calls).toEqual([`www.spinpanda17.com ${SPINPANDA.officialUrl}`]);
-		// A data service is not a stranger; a request bin, a form backend or another site is.
+		// A shared third-party service is not a stranger; a request bin, a form backend or another site is.
 		for (const drop of ["https://webhook.site/2f1c", "https://formspree.io/f/xkgw", "https://collector.kit.example/p.php", "https://api.telegram.org/bot1:x/sendMessage"]) {
 			expect(await brandOwnSiteVerdict(mirror, "https://www.spinpanda17.com/de/register", [...signUp, sent(drop)], scripted({ [`www.spinpanda17.com ${SPINPANDA.officialUrl}`]: "named" }).check)).toBe(mirror);
 		}

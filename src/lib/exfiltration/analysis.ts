@@ -4,6 +4,12 @@ import type { CapturedNetworkRequest, ExfiltrationBackend, ExfiltrationCanaries 
 const TELEGRAM_ENDPOINT = /^\/bot([^/]+)\/(?:sendMessage|sendPhoto|sendDocument|sendMediaGroup|sendVideo|sendAudio|sendVoice|sendAnimation)(?:\/|$)/i;
 const DISCORD_ENDPOINT = /^\/api(?:\/v\d+)?\/webhooks\/(\d{1,20})\/([^/?#]+)/i;
 const BASE64_RUN = /(?:[A-Za-z0-9+/]{12,}={0,2}|[A-Za-z0-9_-]{12,})/g;
+/** Decoded base64 that holds replacement characters or control bytes (outside tab/CR/LF) is binary noise, not serialized text. */
+const BINARY_NOISE = /[\uFFFD\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+
+function escapeRegex(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 function decodedRepresentations(value: string): string[] {
 	const values = new Set([value]);
@@ -23,7 +29,10 @@ function decodedRepresentations(value: string): string[] {
 			const normalized = match.replace(/-/g, "+").replace(/_/g, "/");
 			const padded = normalized + "=".repeat((4 - normalized.length % 4) % 4);
 			const buffer = Buffer.from(padded, "base64");
-			if (buffer.byteLength && buffer.byteLength <= 128 * 1024) values.add(buffer.toString("utf8"));
+			if (buffer.byteLength && buffer.byteLength <= 128 * 1024) {
+				const text = buffer.toString("utf8");
+				if (!BINARY_NOISE.test(text)) values.add(text);
+			}
 		} catch {
 			// A base64-shaped run is only an optional representation.
 		}
@@ -31,12 +40,22 @@ function decodedRepresentations(value: string): string[] {
 	return [...values];
 }
 
+function matchesCanary(key: keyof ExfiltrationCanaries, value: string, candidate: string): boolean {
+	if (!value) return false;
+	if (key === "oneTimeCode" && /^\d+$/.test(value)) {
+		// Require digit boundaries so a short 6-digit code never matches inside a
+		// longer timestamp, card number, phone number, or numeric tracking ID.
+		return new RegExp(`(?<!\\d)${escapeRegex(value)}(?!\\d)`).test(candidate);
+	}
+	return candidate.includes(value);
+}
+
 export function matchedCanaries(request: CapturedNetworkRequest, canaries: ExfiltrationCanaries): Array<keyof ExfiltrationCanaries> {
 	const representations = [request.url, request.postData, request.webSocketPayload]
 		.filter((value): value is string => Boolean(value))
 		.flatMap(decodedRepresentations);
 	return (Object.entries(canaries) as Array<[keyof ExfiltrationCanaries, string]>)
-		.filter(([, value]) => representations.some((candidate) => candidate.includes(value)))
+		.filter(([key, value]) => representations.some((candidate) => matchesCanary(key, value, candidate)))
 		.map(([key]) => key);
 }
 

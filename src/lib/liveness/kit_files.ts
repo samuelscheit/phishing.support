@@ -5,7 +5,7 @@ import { isPopularSite, loadPopularDomains, type PopularDomains } from "../abuse
 import { kitFingerprints, type KitCapture, type KitFingerprint, type KitFingerprintKind } from "../abuse/origin/siblings";
 import { libraryFileName } from "../abuse/origin/third_party_code";
 import { normalizeDomain } from "../abuse/security/security";
-import { DATA_SERVICE_DOMAINS } from "../network/third_party_services";
+import { THIRD_PARTY_SERVICE_DOMAINS } from "../network/third_party_services";
 import { CampaignRepository } from "../campaign/repository";
 import { SubmissionsEntity } from "../db/entities/submissions";
 import { readResponseBody } from "../network/bounded_fetch";
@@ -35,9 +35,7 @@ const WELL_KNOWN_PUBLIC_DOMAINS: PopularDomains = new Set([
 	"google.com",
 	"googlesyndication.com",
 	"googleadservices.com",
-	"recaptcha.net",
 	"cloudflare.com",
-	"cloudflareinsights.com",
 	"jsdelivr.net",
 	"unpkg.com",
 	"bootstrapcdn.com",
@@ -54,16 +52,13 @@ const WELL_KNOWN_PUBLIC_DOMAINS: PopularDomains = new Set([
 	"msecnd.net",
 	"aspnetcdn.com",
 	"akamaihd.net",
-	"hcaptcha.com",
-	"stripe.com",
 	"cookielaw.org",
 	"onetrust.com",
-	"sentry.io",
 	"sentry-cdn.com",
 	"hubspot.com",
 	"intercom.io",
 	"zendesk.com",
-	...DATA_SERVICE_DOMAINS,
+	...THIRD_PARTY_SERVICE_DOMAINS,
 ]);
 
 /** A captured file of the reported host that only its own kit serves, to be fetched from wherever the site is now. */

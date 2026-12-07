@@ -1,5 +1,6 @@
 import type { LinkedBrand } from "../abuse/linked_host_report";
 import { createMalwareProofHoldState, malwareProofPayloadFromEvidence, nextMalwareProofCheckDelayMs, payloadHasMaliciousProof, type MalwareProofPayload } from "../abuse/approval/malware_proof";
+import { isPopularSite, loadPopularDomains, type PopularDomains } from "../abuse/origin/popular_domains";
 import { reportRedirectors, type RedirectorPayloadSummary } from "../abuse/origin/redirector_report";
 import { AbuseRepository } from "../abuse/repository";
 import { errorText } from "../util/error_text";
@@ -24,7 +25,7 @@ import { isPageHop, routePage } from "../website/visit/capture_files";
 import { websiteRoutes } from "../website/routes";
 import { pageScreenshots } from "../website/analysis/evidence";
 import { unlessRetractedSite } from "../abuse/persistence/retraction";
-import { dataServiceOf } from "../network/third_party_services";
+import { thirdPartyServiceOf, thirdPartyServicePhrase } from "../network/third_party_services";
 
 /** Payloads fetched per case: a command's few, plus an exploit loader's stages. */
 const MAX_PAYLOADS = 12;
@@ -39,6 +40,7 @@ export type InvestigationDependencies = {
 	reportPayloadHost: typeof reportPayloadHost;
 	reportDataDrop: typeof reportDataDrop;
 	reportRedirectors: typeof reportRedirectors;
+	loadPopularDomains: () => Promise<PopularDomains>;
 	/** Name the bot, webhook, or host behind a data drop from its own API, where it has one. */
 	enrich(backend: ExfiltrationBackend, signal?: AbortSignal): Promise<ExfiltrationBackend>;
 	reportBackend: typeof reportExfiltrationBackend;
@@ -56,6 +58,7 @@ function defaultDependencies(): InvestigationDependencies {
 		reportPayloadHost,
 		reportDataDrop,
 		reportRedirectors,
+		loadPopularDomains,
 		enrich: (backend, signal) => enrichBackendIdentity(backend, globalThis.fetch, signal),
 		reportBackend: reportExfiltrationBackend,
 		now: () => new Date(),
@@ -329,7 +332,20 @@ export async function runReportInvestigation(
 			reporter,
 		}));
 	}
+	let popularPromise: Promise<PopularDomains> | undefined;
+	const getPopular = () => (popularPromise ??= deps.loadPopularDomains());
 	for (const upload of dataDrops) {
+		let uploadHost: string | undefined;
+		try {
+			uploadHost = new URL(upload.url).hostname;
+		} catch {
+			uploadHost = undefined;
+		}
+		const skipReason = uploadHost ? await unreportedDropHost(uploadHost, getPopular) : undefined;
+		if (skipReason) {
+			await AbuseRepository.appendEvent({ reportId, eventType: "data_drop.skipped", data: { submissionId: submissionId.toString(), host: uploadHost, url: upload.url, reason: skipReason } });
+			continue;
+		}
 		await unlessRetractedSite(deps.reportDataDrop({
 			submissionId,
 			sourceReportId: reportId,
@@ -347,7 +363,7 @@ export async function runReportInvestigation(
 		...(evidence?.sha256 ? { sha256: evidence.sha256 } : {}),
 		...(evidence?.knownVerdict ? { verdict: `${evidence.knownVerdict.provider}: ${evidence.knownVerdict.verdict}` } : {}),
 	}));
-	const reportedDrops = await reportCaseLinks({ reportId, submissionId, payload, reporter, signal, pageScreenshot: lureScreenshot, payloads: payloadSummaries, ...brand }, deps);
+	const reportedDrops = await reportCaseLinks({ reportId, submissionId, payload, reporter, signal, pageScreenshot: lureScreenshot, payloads: payloadSummaries, getPopular, ...brand }, deps);
 
 	const findings = [...payloadFindings(payloads), ...dataDropFindings(reportedDrops)];
 	const evidence = payloads.flatMap(({ evidence: item }) => item ? [{
@@ -383,19 +399,37 @@ export async function runReportInvestigation(
 }
 
 /**
- * Why a collector host the page sent the values to is not the site
- * operator's to report, when it is not: an analytics or customer-data
- * service many customers share, whose registrar and hosting take down no
- * one customer's account (Customer.io's CDP, reported to Google Cloud as a
- * data drop of SpinPanda Casino's own mirror, case 387671090689743857). Any
- * other host is reported, a well-known one too: a kit's drop on a form
- * backend, a request bin or a database is a tenant there. A bot or webhook
- * is its platform's account and is always reported.
+ * Why a collector host the page sent synthetic values to is not the site
+ * operator's to report, when it is not:
+ * 1. A curated shared third-party service (analytics/CDP, payment processor,
+ *    telemetry, or bot-protection provider) whose registrar and hosting never
+ *    take down a single customer's account: Customer.io's CDP (case
+ *    387671090689743857) and Stripe's `api.stripe.com` / `r.stripe.com` (case
+ *    388188036476702722). Checked first, offline.
+ * 2. Any other well-known top-ranked site on the Tranco top list
+ *    (`isPopularSite`), which automatically leaves multi-tenant drop platforms
+ *    reportable: path-tenant hosts (`formspree.io`, `webhook.site`,
+ *    `hooks.zapier.com`, `docs.google.com`, `script.google.com`) and
+ *    subdomain-tenant platforms (`*.firebaseio.com`, `*.m.pipedream.net`,
+ *    `*.workers.dev`) are not popular sites.
+ *
+ * A Telegram bot or Discord webhook (`backend.kind !== "domain"`) is routed as
+ * its own platform service account and is always reported.
  */
-function unreportedDrop(backend: ExfiltrationBackend): string | undefined {
+async function unreportedDropHost(hostname: string, getPopular: () => Promise<PopularDomains>): Promise<string | undefined> {
+	const service = thirdPartyServiceOf(hostname);
+	if (service) {
+		return `${thirdPartyServicePhrase(service)} the site uses: its registrar and hosting do not take down one customer's account`;
+	}
+	if (isPopularSite(hostname, await getPopular())) {
+		return "a well-known site (Tranco top list), not the site operator's own collector";
+	}
+	return undefined;
+}
+
+async function unreportedDrop(backend: ExfiltrationBackend, getPopular: () => Promise<PopularDomains>): Promise<string | undefined> {
 	if (backend.kind !== "domain") return undefined;
-	const service = dataServiceOf(backend.hostname);
-	return service ? `the collector of ${service}, an analytics service the site uses: what it received is in the site's own account there` : undefined;
+	return unreportedDropHost(backend.hostname, getPopular);
 }
 
 /**
@@ -416,11 +450,14 @@ async function reportCaseLinks(
 		signal?: AbortSignal;
 		pageScreenshot: () => ReturnType<typeof lurePageScreenshot>;
 		payloads?: readonly RedirectorPayloadSummary[];
+		getPopular?: () => Promise<PopularDomains>;
 	} & LinkedBrand,
 	deps: InvestigationDependencies,
 ): Promise<ExfiltrationBackend[]> {
 	const { reportId, submissionId, payload, reporter, signal } = params;
 	const brand = params.legalBrandUrl ? { legalBrandUrl: params.legalBrandUrl } : {};
+	let popularPromise: Promise<PopularDomains> | undefined;
+	const getPopular = params.getPopular ?? (() => (popularPromise ??= deps.loadPopularDomains()));
 	const feeders = await deps.reportRedirectors({
 		reportId,
 		submissionId,
@@ -447,7 +484,7 @@ async function reportCaseLinks(
 	}
 	const drops: ExfiltrationBackend[] = [];
 	for (const backend of payload.dataDrops ?? []) {
-		const reason = unreportedDrop(backend);
+		const reason = await unreportedDrop(backend, getPopular);
 		if (!reason) drops.push(backend);
 		else await AbuseRepository.appendEvent({ reportId, eventType: "data_drop.skipped", data: { submissionId: submissionId.toString(), host: backend.hostname, url: backend.endpointUrl, reason } });
 	}

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { discoverExfiltrationBackends, matchedCanaries } from "./analysis";
+import { createExfiltrationCanaries } from "./canaries";
 import type { ExfiltrationCanaries } from "./types";
 
 const canaries: ExfiltrationCanaries = {
@@ -40,5 +41,22 @@ describe("exfiltration traffic analysis", () => {
 			requests: [{ timestamp: "now", method: "POST", url: "https://api.telegram.org/bot123:x/sendMessage", postData: "chat_id=1&text=hello" }],
 		});
 		expect(result).toEqual([]);
+	});
+
+	test("matches oneTimeCode only at digit boundaries and never inside longer numbers, BIN prefixes, or binary base64", () => {
+		expect(matchedCanaries({ timestamp: "now", method: "POST", url: "https://api.example/x", postData: `{"code":"${canaries.oneTimeCode}"}` }, canaries)).toEqual(["oneTimeCode"]);
+		expect(matchedCanaries({ timestamp: "now", method: "POST", url: "https://api.example/x", postData: `otp=${canaries.oneTimeCode}&ok=1` }, canaries)).toEqual(["oneTimeCode"]);
+		expect(matchedCanaries({ timestamp: "now", method: "POST", url: "https://api.example/x", postData: Buffer.from(`code:${canaries.oneTimeCode}`).toString("base64") }, canaries)).toEqual(["oneTimeCode"]);
+
+		// Embedded inside a timestamp, card number, or tracking ID must not trigger oneTimeCode.
+		expect(matchedCanaries({ timestamp: "now", method: "POST", url: "https://api.example/x", postData: `ts=1796${canaries.oneTimeCode}890&id=99${canaries.oneTimeCode}01` }, canaries)).toEqual([]);
+		// Binary base64 noise containing NUL bytes alongside the digits must not match.
+		const binaryNoise = Buffer.concat([Buffer.from([0x00, 0x01, 0xff]), Buffer.from(canaries.oneTimeCode), Buffer.from([0x00, 0xfe])]).toString("base64");
+		expect(matchedCanaries({ timestamp: "now", method: "POST", url: "https://api.example/x", postData: `blob=${binaryNoise}` }, canaries)).toEqual([]);
+
+		// Generated canaries never match Stripe's card BIN prefix lookup as oneTimeCode.
+		const generated = createExfiltrationCanaries();
+		const bin = generated.cardNumber.slice(0, 6);
+		expect(matchedCanaries({ timestamp: "now", method: "GET", url: `https://api.stripe.com/edge-internal/card-metadata?bin_prefix=${bin}&key=pk_live_test` }, generated)).toEqual([]);
 	});
 });

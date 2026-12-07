@@ -675,3 +675,17 @@ test("websiteClassificationFingerprint deduplicates unchanged text-bearing snaps
 	expect(websiteClassificationFingerprint(blank.hop, { ...blank.archive, screenshotPng: Buffer.from("qr-1") }))
 		.not.toBe(websiteClassificationFingerprint(blank.hop, { ...blank.archive, screenshotPng: Buffer.from("qr-2") }));
 });
+
+test("buildWebsiteReportEvidence qualifies requests sent to shared third-party services like Stripe", () => {
+	const text = buildWebsiteReportEvidence(
+		{ finding: "phishing", phishingBasis: "payment_fraud", evidenceQuote: "Pay €1.99", impersonatedBrand: { name: "Google", officialUrl: "https://www.google.com/" } },
+		{
+			dataDrops: [
+				{ url: "https://api.stripe.com/v1/payment_intents/pi_1/confirm", method: "POST", fields: ["email"], sameSite: false },
+				{ url: "https://collector.kit.example/drop", method: "POST", fields: ["cardNumber"], sameSite: false },
+			],
+		},
+	);
+	expect(text).toContain("to https://api.stripe.com/v1/payment_intents/pi_1/confirm (POST), a payment processor (Stripe) the site uses, not the site operator's own server.");
+	expect(text).toContain("to https://collector.kit.example/drop (POST).");
+});

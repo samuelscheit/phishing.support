@@ -1,7 +1,9 @@
 import type { ReporterMetadata } from "../http/reporter_headers";
 import { AbuseRepository, type CreatedAbuseReport } from "../abuse/repository";
 import { normalizeAbuseTarget, normalizeObservedUrl, type NormalizedAbuseTarget, type ValidatedAbuseReportRequest } from "../abuse/contracts";
+import { AbuseInputError } from "../abuse/security/security";
 import { pageScreenshotEvidence, type LinkedBrand, type PageScreenshot } from "../abuse/linked_host_report";
+import { thirdPartyServiceOf, thirdPartyServicePhrase } from "../network/third_party_services";
 import type { ExfiltrationBackend } from "./types";
 import { hashStableJson, sha256Hex, stableJson } from "../util/hash";
 
@@ -18,6 +20,10 @@ function backendTarget(backend: ExfiltrationBackend): NormalizedAbuseTarget {
 		normalizedTarget = `discord-webhook:${backend.discord.webhookId}`;
 		targetType = "service_account";
 	} else {
+		const service = thirdPartyServiceOf(backend.hostname);
+		if (service) {
+			throw new AbuseInputError(`Refusing to report ${backend.hostname} as an exfiltration backend: it belongs to ${thirdPartyServicePhrase(service)}.`);
+		}
 		const normalized = normalizeAbuseTarget(backend.hostname);
 		normalizedTarget = normalized.normalizedTarget;
 		targetType = normalized.targetType;

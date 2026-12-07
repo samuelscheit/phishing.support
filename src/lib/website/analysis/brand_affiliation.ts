@@ -11,7 +11,7 @@ import { platformOfResponse, sharedAddressNetwork } from "../../network/cdn";
 import { resolveHostAddresses } from "../../network/host_addresses";
 import { isMultiTenantHost, isSameOwnedSite, siteOf } from "../../network/registered_domain";
 import { ipNetwork } from "../../network/ripestat";
-import { dataServiceOf } from "../../network/third_party_services";
+import { thirdPartyServiceOf } from "../../network/third_party_services";
 import { browserUserAgent } from "../../network/service_identity";
 import { canonicalHost } from "../../network/url";
 import { DAY_MS } from "../../util/date_time";
@@ -376,11 +376,11 @@ function isTenantEndpoint(host: string): boolean {
 /**
  * Where the brand's own page may send what visitors enter besides the brand's
  * hosts: its own domain's other hosts (spinpanda17.com's API for the page on
- * www.spinpanda17.com), and the data services it uses (Customer.io), which
- * keep it in the brand's own account.
+ * www.spinpanda17.com), and the third-party services it uses (Customer.io,
+ * Stripe, Sentry, hCaptcha), which keep it in the brand's own account.
  */
 function isNoStranger(host: string, pageHost: string): boolean {
-	return isSameOwnedSite(host, pageHost) || dataServiceOf(host) !== undefined;
+	return isSameOwnedSite(host, pageHost) || thirdPartyServiceOf(host) !== undefined;
 }
 
 /** The distinct other hosts requests went to, as canonical names. */
@@ -422,8 +422,8 @@ export async function brandOwnedEndpoints(classification: WebsiteSiteClassificat
 			owned.set(host, { signal: "same_site", evidence: `it is on ${siteOf(pageHost).site}, the domain of ${ownPage.brand}'s own page ${pageHost}`, brand: ownPage.brand, officialUrl: `${new URL(pageUrl).origin}/` });
 		}
 	}
-	// A data service's collector is the vendor's, shared by all its customers: never the brand's own host.
-	const hosts = references.length ? offSiteHosts(sent).filter((host) => !isTenantEndpoint(host) && !dataServiceOf(host) && !onOwnDomain(host)).slice(0, MAX_CHECKED_ENDPOINTS) : [];
+	// A shared third-party service's collector or API is the vendor's, shared by all its customers: never the brand's own host.
+	const hosts = references.length ? offSiteHosts(sent).filter((host) => !isTenantEndpoint(host) && !thirdPartyServiceOf(host) && !onOwnDomain(host)).slice(0, MAX_CHECKED_ENDPOINTS) : [];
 	if (!hosts.length) return owned;
 	const signal = AbortSignal.timeout(options.timeoutMs ?? ENDPOINTS_TIMEOUT_MS);
 	const found = await Promise.all(hosts.map((host) => Promise.race([(async () => {

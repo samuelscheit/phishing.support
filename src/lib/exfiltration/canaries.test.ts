@@ -47,6 +47,20 @@ describe("probe canaries", () => {
 			expect(line).toBeLessThanOrEqual(199);
 		}
 	});
+
+	test("oneTimeCode never collides with cardNumber (including its 6-digit BIN prefix) or phone", () => {
+		// Regression for case 388188036476702722: cardNumber's BIN prefix was identical to oneTimeCode,
+		// so Stripe's card-metadata?bin_prefix=… request falsely matched oneTimeCode.
+		for (let seed = 1; seed <= 50; seed++) {
+			const { cardNumber, phone, oneTimeCode } = createExfiltrationCanaries(seeded(seed));
+			expect(cardNumber).not.toContain(oneTimeCode);
+			expect(phone).not.toContain(oneTimeCode);
+		}
+		// Even a degenerate constant-byte RNG produces a disjoint oneTimeCode.
+		const degenerate = createExfiltrationCanaries((size) => Buffer.alloc(size, 0));
+		expect(degenerate.cardNumber).not.toContain(degenerate.oneTimeCode);
+		expect(degenerate.phone).not.toContain(degenerate.oneTimeCode);
+	});
 });
 
 describe("fictional phone numbers", () => {

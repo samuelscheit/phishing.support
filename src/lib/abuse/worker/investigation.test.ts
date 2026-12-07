@@ -67,6 +67,7 @@ function offline(overrides: Partial<InvestigationDependencies> = {}) {
 			uploads: [{ provider: "virustotal", state: "submitted", analysisId: `analysis-${sample.bytes.byteLength}` }],
 		}),
 		awaitVerdict: async () => ({ provider: "virustotal", state: "known", verdict: "malicious" }),
+		loadPopularDomains: async () => new Set(),
 		enrich: async (backend) => backend,
 		now: () => new Date("2026-11-02T20:00:00.000Z"),
 		...overrides,
@@ -195,8 +196,8 @@ describe("pre-report investigation", () => {
 		expect((await SubmissionsEntity.get(submissionId))?.data).toMatchObject({ website: { investigation: { status: "completed", backendCount: 1 } } });
 	});
 
-	test("an analytics service's collector is no data drop of the operator; another host of the page's domain, a well-known form backend, a collector and a bot are", async () => {
-		// Case 387671090689743857: Customer.io's CDP was reported at Google Cloud as a data drop.
+	test("shared third-party services (Stripe, PayPal, Customer.io, Sentry, hCaptcha) and Tranco top-ranked hosts are never reported as data drops", async () => {
+		// Regression for case 387671090689743857 (Customer.io CDP) and case 388188036476702722 (api.stripe.com, r.stripe.com).
 		const submissionId = 508n;
 		const page = "https://www.kitcasino.com/de/register";
 		await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: page } }, dedupeKey: `investigation:${submissionId}` });
@@ -207,9 +208,14 @@ describe("pre-report investigation", () => {
 		const drops = [
 			backend("https://kitcasino.com/api/users"),
 			backend("https://cdp-eu.customer.io/v1/i"),
-			backend("https://formspree.io/f/xkgw"),
+			backend("https://api.stripe.com/v1/payment_intents/pi_123/confirm"),
+			backend("https://r.stripe.com/b"),
+			backend("https://api-m.paypal.com/v2/checkout/orders"),
+			backend("https://o123.ingest.sentry.io/api/1/envelope/"),
+			backend("https://api.hcaptcha.com/checkcaptcha"),
+			backend("https://graph.facebook.com/v19.0/events"),
+			backend("https://discord.com/api/v9/auth/login"),
 			backend("https://collector.example.net/x"),
-			{ ...backend("https://api.telegram.org/bot8123456789:AAH-kit/sendMessage", "telegram_bot"), key: "telegram-token:8123456789:AAH-kit", telegram: { token: "8123456789:AAH-kit" } },
 		];
 		const report = await reportConfirmedWebsiteAbuse({
 			submissionId,
@@ -222,16 +228,123 @@ describe("pre-report investigation", () => {
 		});
 		const reported: string[] = [];
 		const { deps } = offline({
+			loadPopularDomains: async () => new Set(["facebook.com", "discord.com", "stripe.com"]),
 			reportBackend: async (params) => { reported.push(params.backend.key); return { reportId: 9_999n, created: true } as never; },
 		});
 		await workerWith(deps, "investigation-unreported-drops").processOne({ jobTypes: ["investigate_report"] });
-		// A kit at www.kitcasino.com may keep its drop on another host of its domain at another hoster: that host is reported too.
-		expect(reported).toEqual(["domain:kitcasino.com", "domain:formspree.io", "domain:collector.example.net", "telegram-token:8123456789:AAH-kit"]);
+		// A kit at www.kitcasino.com may keep its drop on another host of its domain at another hoster: that host and the attacker collector are reported.
+		expect(reported).toEqual(["domain:kitcasino.com", "domain:collector.example.net"]);
 		const skipped = (await AbuseRepository.listEvents(report.reportId)).filter((event) => event.eventType === "data_drop.skipped").map((event) => event.data);
 		expect(skipped).toEqual([
-			{ submissionId: "508", host: "cdp-eu.customer.io", url: "https://cdp-eu.customer.io/v1/i", reason: "the collector of Customer.io, an analytics service the site uses: what it received is in the site's own account there" },
+			{ submissionId: "508", host: "cdp-eu.customer.io", url: "https://cdp-eu.customer.io/v1/i", reason: "an analytics service (Customer.io) the site uses: its registrar and hosting do not take down one customer's account" },
+			{ submissionId: "508", host: "api.stripe.com", url: "https://api.stripe.com/v1/payment_intents/pi_123/confirm", reason: "a payment processor (Stripe) the site uses: its registrar and hosting do not take down one customer's account" },
+			{ submissionId: "508", host: "r.stripe.com", url: "https://r.stripe.com/b", reason: "a payment processor (Stripe) the site uses: its registrar and hosting do not take down one customer's account" },
+			{ submissionId: "508", host: "api-m.paypal.com", url: "https://api-m.paypal.com/v2/checkout/orders", reason: "a payment processor (PayPal) the site uses: its registrar and hosting do not take down one customer's account" },
+			{ submissionId: "508", host: "o123.ingest.sentry.io", url: "https://o123.ingest.sentry.io/api/1/envelope/", reason: "a telemetry service (Sentry) the site uses: its registrar and hosting do not take down one customer's account" },
+			{ submissionId: "508", host: "api.hcaptcha.com", url: "https://api.hcaptcha.com/checkcaptcha", reason: "a bot-protection service (hCaptcha) the site uses: its registrar and hosting do not take down one customer's account" },
+			{ submissionId: "508", host: "graph.facebook.com", url: "https://graph.facebook.com/v19.0/events", reason: "a well-known site (Tranco top list), not the site operator's own collector" },
+			{ submissionId: "508", host: "discord.com", url: "https://discord.com/api/v9/auth/login", reason: "a well-known site (Tranco top list), not the site operator's own collector" },
 		]);
-		expect((await SubmissionsEntity.get(submissionId))?.data).toMatchObject({ website: { investigation: { status: "completed", backendCount: 4 } } });
+		const released = await AbuseRepository.getReport(report.reportId);
+		expect(released?.description).not.toContain("api.stripe.com");
+		expect(released?.description).not.toContain("r.stripe.com");
+		expect(released?.description).not.toContain("graph.facebook.com");
+		expect((await SubmissionsEntity.get(submissionId))?.data).toMatchObject({ website: { investigation: { status: "completed", backendCount: 2 } } });
+	});
+
+	test("multi-tenant drop platforms (path-tenant and subdomain-tenant), Telegram bots, and Discord webhooks remain reportable even when their parent domains are in Tranco", async () => {
+		const submissionId = 510n;
+		const page = "https://kit-drops.example.com/login";
+		await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: page } }, dedupeKey: `investigation:${submissionId}` });
+		const backend = (url: string, kind: ExfiltrationBackend["kind"] = "domain"): ExfiltrationBackend => {
+			const { hostname } = new URL(url);
+			return { kind, key: `${kind}:${hostname}`, endpointUrl: url, hostname, method: "POST", matchedCanaries: ["email"], request: { timestamp: "2026-11-15T10:00:01.000Z", method: "POST", url, postData: "email=probe" } };
+		};
+		const drops = [
+			backend("https://formspree.io/f/xkgw"),
+			backend("https://webhook.site/2f1c-token"),
+			backend("https://hooks.zapier.com/hooks/catch/12345/abcdef/"),
+			backend("https://kit-drop-default-rtdb.firebaseio.com/loot.json"),
+			backend("https://eo123.m.pipedream.net/collect"),
+			backend("https://evil-kit.workers.dev/collect"),
+			{ ...backend("https://api.telegram.org/bot8123456789:AAH-kit/sendMessage", "telegram_bot"), key: "telegram-token:8123456789:AAH-kit", telegram: { token: "8123456789:AAH-kit" } },
+			{ ...backend("https://discord.com/api/webhooks/987654/secret-token", "discord_webhook"), key: "discord-webhook:987654", discord: { webhookId: "987654", token: "secret-token" } },
+		];
+		await reportConfirmedWebsiteAbuse({
+			submissionId,
+			urls: [page],
+			analysisText: "The page collects account credentials.",
+			reporter: {},
+			finding: { finding: "phishing", phishingBasis: "credential_theft" },
+			screenshots: [{ filename: "website.png", png: SCREENSHOT }],
+			visitCapture: { canaries: { marker: "m", email: "probe", password: "p", phone: "1", cardNumber: "4", oneTimeCode: "1" }, requests: drops.map((drop) => drop.request), backends: drops },
+		});
+		const reported: string[] = [];
+		const { deps } = offline({
+			loadPopularDomains: async () => new Set(["formspree.io", "webhook.site", "zapier.com", "firebaseio.com", "pipedream.net", "workers.dev", "telegram.org", "discord.com"]),
+			reportBackend: async (params) => { reported.push(params.backend.key); return { reportId: 9_999n, created: true } as never; },
+		});
+		await workerWith(deps, "investigation-tenant-drops").processOne({ jobTypes: ["investigate_report"] });
+		expect(reported).toEqual([
+			"domain:formspree.io",
+			"domain:webhook.site",
+			"domain:hooks.zapier.com",
+			"domain:kit-drop-default-rtdb.firebaseio.com",
+			"domain:eo123.m.pipedream.net",
+			"domain:evil-kit.workers.dev",
+			"telegram-token:8123456789:AAH-kit",
+			"discord-webhook:987654",
+		]);
+		expect((await SubmissionsEntity.get(submissionId))?.data).toMatchObject({ website: { investigation: { status: "completed", backendCount: 8 } } });
+	});
+
+	test("a Tranco load failure fails closed and retries the investigation instead of reporting an unchecked domain drop", async () => {
+		const submissionId = 511n;
+		const page = "https://phish-tranco-down.example.com/";
+		await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: page } }, dedupeKey: `investigation:${submissionId}` });
+		const unknown: ExfiltrationBackend = { kind: "domain", key: "domain:api.example-big-brand.com", endpointUrl: "https://api.example-big-brand.com/collect", hostname: "api.example-big-brand.com", method: "POST", matchedCanaries: ["email"], request: { timestamp: "2026-11-15T10:00:01.000Z", method: "POST", url: "https://api.example-big-brand.com/collect", postData: "email=probe" } };
+		const report = await reportConfirmedWebsiteAbuse({
+			submissionId,
+			urls: [page],
+			analysisText: "The page collects credentials.",
+			reporter: {},
+			finding: { finding: "phishing", phishingBasis: "credential_theft" },
+			screenshots: [{ filename: "website.png", png: SCREENSHOT }],
+			visitCapture: { canaries: { marker: "m", email: "probe", password: "p", phone: "1", cardNumber: "4", oneTimeCode: "1" }, requests: [unknown.request], backends: [unknown] },
+		});
+		const reported: string[] = [];
+		const { deps } = offline({
+			loadPopularDomains: async () => { throw new Error("Tranco unavailable"); },
+			reportBackend: async (params) => { reported.push(params.backend.key); return { reportId: 9_999n, created: true } as never; },
+		});
+		await workerWith(deps, "investigation-tranco-down").processOne({ jobTypes: ["investigate_report"] });
+		expect(reported).toEqual([]);
+		expect((await AbuseRepository.getReport(report.reportId))?.status).toBe("investigating");
+		expect((await SubmissionsEntity.get(submissionId))?.data).toMatchObject({ website: { investigation: { status: "queued", lastError: "Tranco unavailable" } } });
+	});
+
+	test("curated third-party services like Stripe are skipped offline even if Tranco is unavailable", async () => {
+		const submissionId = 512n;
+		const page = "https://phish-stripe-offline.example.com/";
+		await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: page } }, dedupeKey: `investigation:${submissionId}` });
+		const stripe: ExfiltrationBackend = { kind: "domain", key: "domain:api.stripe.com", endpointUrl: "https://api.stripe.com/v1/payment_intents/pi_1/confirm", hostname: "api.stripe.com", method: "POST", matchedCanaries: ["email"], request: { timestamp: "2026-11-15T10:00:01.000Z", method: "POST", url: "https://api.stripe.com/v1/payment_intents/pi_1/confirm", postData: "email=probe" } };
+		const report = await reportConfirmedWebsiteAbuse({
+			submissionId,
+			urls: [page],
+			analysisText: "The page collects payment details.",
+			reporter: {},
+			finding: { finding: "phishing", phishingBasis: "payment_fraud" },
+			screenshots: [{ filename: "website.png", png: SCREENSHOT }],
+			visitCapture: { canaries: { marker: "m", email: "probe", password: "p", phone: "1", cardNumber: "4", oneTimeCode: "1" }, requests: [stripe.request], backends: [stripe] },
+		});
+		let trancoLoads = 0;
+		const { deps } = offline({
+			loadPopularDomains: async () => { trancoLoads++; throw new Error("Tranco unavailable"); },
+		});
+		await workerWith(deps, "investigation-stripe-offline").processOne({ jobTypes: ["investigate_report"] });
+		expect(trancoLoads).toBe(0);
+		expect(await AbuseRepository.listReportsForSubmission(submissionId)).toHaveLength(1);
+		expect((await AbuseRepository.getReport(report.reportId))?.status).toBe("accepted");
 	});
 
 	test("a browser-service failure retries the whole investigation and keeps the report held", async () => {
@@ -347,6 +460,39 @@ describe("drive-by exploit investigation", () => {
 		expect(linked).toHaveLength(2);
 
 		expect((await SubmissionsEntity.get(submissionId))?.data).toMatchObject({ website: { investigation: { status: "completed", backendCount: 0 } } });
+	});
+
+	test("a hidden frame's upload to a third-party service or Tranco top-ranked site is skipped as a data drop", async () => {
+		const submissionId = 522n;
+		await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: PAGE } }, dedupeKey: `investigation:${submissionId.toString()}` });
+		const report = await reportConfirmedWebsiteAbuse({
+			submissionId,
+			urls: [PAGE],
+			analysisText: "The page runs a hidden exploit loader.",
+			reporter: {},
+			finding: { finding: "malware" },
+			screenshots: [{ filename: "website.png", png: SCREENSHOT }],
+			hiddenFrame: {
+				...hiddenFrame(),
+				signals: {
+					...hiddenFrame().signals,
+					stageUrls: [],
+					dataUploads: [
+						{ url: "https://api.stripe.com/v1/tokens", data: ["card"], observed: true },
+						{ url: "https://analytics.tiktok.com/api/v2/pixel", data: ["device"], observed: true },
+						{ url: LOOT, data: ["keychain"], observed: true },
+					],
+				},
+			},
+		});
+		const { deps } = offline({ loadPopularDomains: async () => new Set(["tiktok.com", "stripe.com"]) });
+		expect(await workerWith(deps, "investigation-drive-by-skip-third-party").processOne({ jobTypes: ["investigate_report"] })).toBeTrue();
+
+		const linked = (await AbuseRepository.listReportsForSubmission(submissionId)).filter((item) => item.id !== report.reportId);
+		expect(linked).toHaveLength(1);
+		expect((await AbuseRepository.listTargets(linked[0]!.id)).map((target) => target.normalizedTarget)).toEqual(["92haoyun.icu"]);
+		const skipped = (await AbuseRepository.listEvents(report.reportId)).filter((event) => event.eventType === "data_drop.skipped").map((event) => (event.data as { host?: string }).host);
+		expect(skipped).toEqual(["api.stripe.com", "analytics.tiktok.com"]);
 	});
 
 	test("a cross-site hidden exploit loader frame is fetched and reported as a linked payload host even with no stage URLs", async () => {

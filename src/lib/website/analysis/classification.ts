@@ -34,6 +34,7 @@ import {
 import { squash } from "../../util/text";
 import { sha256Hex } from "../../util/hash";
 import { isSameOwnedSite } from "../../network/registered_domain";
+import { thirdPartyServiceOf, thirdPartyServicePhrase } from "../../network/third_party_services";
 import { reporterNote } from "./reporter_note";
 
 /**
@@ -402,7 +403,20 @@ export function buildWebsiteReportEvidence(
 					? `${hop.url}, where our visit entered a synthetic ${canaryFieldList(hop.visitorStep.submitted)} and submitted`
 					: hop.url)).join(", then ")}.`
 			: undefined,
-		...(capture.dataDrops ?? []).map((drop) => `In our visit with synthetic data, the site sent the entered ${canaryFieldList(drop.fields)} to ${drop.url.slice(0, 300)} (${drop.method})${drop.brandOwned ? `, a host of ${drop.brandOwned.brand} itself, not of the site's operator: ${drop.brandOwned.evidence}` : ""}.`),
+		...(capture.dataDrops ?? []).map((drop) => {
+			let qualifier = "";
+			if (drop.brandOwned) {
+				qualifier = `, a host of ${drop.brandOwned.brand} itself, not of the site's operator: ${drop.brandOwned.evidence}`;
+			} else {
+				try {
+					const service = thirdPartyServiceOf(new URL(drop.url).hostname);
+					if (service) qualifier = `, ${thirdPartyServicePhrase(service)} the site uses, not the site operator's own server`;
+				} catch {
+					// Keep the line unadorned if the recorded URL does not parse.
+				}
+			}
+			return `In our visit with synthetic data, the site sent the entered ${canaryFieldList(drop.fields)} to ${drop.url.slice(0, 300)} (${drop.method})${qualifier}.`;
+		}),
 		...(frame ? hiddenFrameStatements(frame) : []),
 		...(download ? offeredDownloadStatements(download) : []),
 		// A malware page's quote is the command or code itself; a command is quoted with its operators spelled out.
