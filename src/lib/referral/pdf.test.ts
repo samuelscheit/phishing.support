@@ -475,8 +475,8 @@ describe("ERVV-compliant PDF generator", () => {
 			firstSeenAt: "2026-11-26T04:15:00.000Z",
 			lastSeenAt: "2026-12-06T22:10:00.000Z",
 			impersonates: ["Google"],
-			dataRequested: [],
-			requestedFields: [],
+			dataRequested: ["E-Mail-Adresse", "Einmalcode (TAN/OTP)"],
+			requestedFields: ["email", "oneTimeCode"],
 			sites: [
 				{
 					key: "382773377481314520:382774214765056283",

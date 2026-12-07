@@ -416,7 +416,18 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 	const dataRequested = new Set<string>();
 	const requestedFields = [
 		...indicators.flatMap((indicator) => Array.isArray(indicator.evidence.matchedFields) ? indicator.evidence.matchedFields : []),
-		...sites.flatMap((site) => site.dataDestinations.flatMap((destination) => destination.fields)),
+		...sites.flatMap((site) =>
+			site.dataDestinations
+				.filter((destination) => {
+					if (destination.brandOwned) return false;
+					try {
+						return !thirdPartyServiceOf(new URL(destination.url).hostname);
+					} catch {
+						return true;
+					}
+				})
+				.flatMap((destination) => destination.fields),
+		),
 	];
 	const fieldNames = [...new Set(requestedFields.filter((field): field is string => typeof field === "string" && Boolean(FIELD_LABELS[field])))];
 	for (const field of fieldNames) dataRequested.add(FIELD_LABELS[field]!);

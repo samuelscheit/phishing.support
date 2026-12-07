@@ -47,13 +47,19 @@ export function classifyCampaignOffence(dossier: Dossier): CampaignOffenceProfil
 		verdicts.some((v) => v.finding === "malware") ||
 		dossier.indicators.some((i) => i.kind === "delivery_command");
 
+	const hasExplicitCredentialVerdict = verdicts.some((v) => v.basis === "credential_theft");
+	const hasExplicitPaymentVerdict = verdicts.some(
+		(v) => v.basis === "payment_fraud" || v.finding === "fraud" || v.finding === "scam" || v.finding === "deceptive_funnel",
+	);
+
 	const hasCredentialTheft =
-		verdicts.some((v) => v.basis === "credential_theft") ||
-		dossier.requestedFields.some((f) => f === "password" || f === "oneTimeCode") ||
-		allVerdictFields.some((f) => LOGIN_FIELD_PATTERN.test(f));
+		hasExplicitCredentialVerdict ||
+		dossier.requestedFields.includes("password") ||
+		allVerdictFields.some((f) => LOGIN_FIELD_PATTERN.test(f)) ||
+		(!hasExplicitPaymentVerdict && dossier.requestedFields.includes("oneTimeCode"));
 
 	const hasPaymentFraud =
-		verdicts.some((v) => v.basis === "payment_fraud" || v.finding === "fraud" || v.finding === "scam" || v.finding === "deceptive_funnel") ||
+		hasExplicitPaymentVerdict ||
 		dossier.requestedFields.includes("cardNumber") ||
 		dossier.indicators.some((i) => i.kind === "payment_receiver") ||
 		(!hasCredentialTheft && quotes.some((q) => SCAM_QUOTE_PATTERN.test(q)));
