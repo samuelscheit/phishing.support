@@ -3,6 +3,7 @@ import type { Page } from "rebrowser-puppeteer-core";
 
 import type { TaskSteering } from "../browser/task/agent";
 import type { VisitorTab, VisitorTabs } from "../browser/visitor_tabs";
+import { raceTimeout } from "../util/async";
 import { errorText } from "../util/error_text";
 import type { VisitAgentAction } from "./agent";
 import { ALT, CTRL, describeElementAt, describeFocusedElement, dispatchPageInput, keyAllowed, META, releasePointer, SHIFT, type InputTab, type LiveInput, type PointerState } from "./live_input";
@@ -109,9 +110,13 @@ export function viewerLabel(viewer: string): string {
 	return `Viewer ${createHash("sha256").update(viewer).digest("hex").slice(0, 4)}`;
 }
 
+/** How long reading a tab's title may take before leaving it empty (avoids Puppeteer's 180s protocolTimeout on a stalled navigation). */
+const TAB_TITLE_TIMEOUT_MS = 2_000;
+
 /** A tab as viewers see it. */
 async function describeTab(targetId: string, page: Pick<Page, "url" | "title">, active: boolean): Promise<VisitControlEvent["tabs"][number]> {
-	return { targetId, url: page.url(), title: (await page.title().catch(() => "")).slice(0, 200), active };
+	const title = await raceTimeout(page.title(), TAB_TITLE_TIMEOUT_MS, () => new Error("reading tab title timed out")).catch(() => "");
+	return { targetId, url: page.url(), title: title.slice(0, 200), active };
 }
 
 function modifierPrefix(modifiers: number): string {

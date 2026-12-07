@@ -8,7 +8,11 @@ import type { CDPSession, Page } from "rebrowser-puppeteer-core";
  * starts watching and then each new one, at most as often as it asked for.
  */
 
+import { raceTimeout } from "../util/async";
 import type { ScreenQuality } from "./live_protocol";
+
+/** How long a screencast CDP command may take before giving up so a hung tab never stalls `control.follow()`. */
+const SCREENCAST_COMMAND_TIMEOUT_MS = 3_000;
 
 /** One frame: a JPEG and the page's CSS size it shows, which input coordinates are in. */
 export type LiveFrame = { jpeg: Uint8Array; url: string; width: number; height: number };
@@ -46,6 +50,11 @@ export class LiveScreen {
 	readonly #ended = Promise.withResolvers<void>();
 	/** Resolves once the visit ended and no more frames come. */
 	readonly ended = this.#ended.promise;
+	readonly #commandTimeoutMs: number;
+
+	constructor(commandTimeoutMs = SCREENCAST_COMMAND_TIMEOUT_MS) {
+		this.#commandTimeoutMs = commandTimeoutMs;
+	}
 
 	/** Watch the screen until the returned function is called; nothing to watch once it closed. */
 	watch(show: (frame: LiveFrame) => void, quality: ScreenQuality): () => void {
@@ -150,13 +159,17 @@ export class LiveScreen {
 		};
 		session.on("Page.screencastFrame", onFrame);
 		try {
-			await session.send("Page.startScreencast", { format: "jpeg", ...QUALITY[quality].screencast });
+			await raceTimeout(
+				session.send("Page.startScreencast", { format: "jpeg", ...QUALITY[quality].screencast }),
+				this.#commandTimeoutMs,
+				() => new Error("Page.startScreencast timed out"),
+			);
 		} catch (error) {
 			session.off("Page.screencastFrame", onFrame);
 			throw error;
 		}
 		const firstFrame = setTimeout(() => {
-			void stillFrame(tab, quality).then((frame) => {
+			void stillFrame(tab, quality, this.#commandTimeoutMs).then((frame) => {
 				if (frame && !painted && !stopped && this.#tab?.session === session) this.#show(frame);
 			}, () => undefined);
 		}, FIRST_FRAME_MS);
@@ -167,22 +180,34 @@ export class LiveScreen {
 				stopped = true;
 				clearTimeout(firstFrame);
 				session.off("Page.screencastFrame", onFrame);
-				await session.send("Page.stopScreencast").catch(() => undefined);
+				await raceTimeout(
+					session.send("Page.stopScreencast"),
+					this.#commandTimeoutMs,
+					() => new Error("Page.stopScreencast timed out"),
+				).catch(() => undefined);
 			},
 		};
 	}
 }
 
 /** The visible part of a still page, as the screencast would have sent it: the same JPEG quality, scaled into the same bounds. */
-async function stillFrame({ session, page }: ScreenTab, quality: ScreenQuality): Promise<LiveFrame | undefined> {
-	const { cssVisualViewport: view } = await session.send("Page.getLayoutMetrics");
+async function stillFrame({ session, page }: ScreenTab, quality: ScreenQuality, timeoutMs: number): Promise<LiveFrame | undefined> {
+	const { cssVisualViewport: view } = await raceTimeout(
+		session.send("Page.getLayoutMetrics"),
+		timeoutMs,
+		() => new Error("Page.getLayoutMetrics timed out"),
+	);
 	if (!(view.clientWidth > 0) || !(view.clientHeight > 0)) return undefined;
 	const { maxWidth, maxHeight, quality: jpegQuality } = QUALITY[quality].screencast;
 	const scale = Math.min(1, maxWidth / view.clientWidth, maxHeight / view.clientHeight);
-	const { data } = await session.send("Page.captureScreenshot", {
-		format: "jpeg",
-		quality: jpegQuality,
-		clip: { x: view.pageX, y: view.pageY, width: view.clientWidth, height: view.clientHeight, scale },
-	});
+	const { data } = await raceTimeout(
+		session.send("Page.captureScreenshot", {
+			format: "jpeg",
+			quality: jpegQuality,
+			clip: { x: view.pageX, y: view.pageY, width: view.clientWidth, height: view.clientHeight, scale },
+		}),
+		timeoutMs,
+		() => new Error("Page.captureScreenshot timed out"),
+	);
 	return { jpeg: Buffer.from(data, "base64"), url: page.url(), width: Math.round(view.clientWidth), height: Math.round(view.clientHeight) };
 }

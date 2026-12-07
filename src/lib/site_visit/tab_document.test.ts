@@ -78,6 +78,27 @@ describe("the address a captured document stands for", () => {
 		expect(documentAddress({ url: "file:///etc/passwd", origin: "https://phish.example" }, loaded)).toBeUndefined();
 		expect(documentAddress({ url: "https://user:pass@phish.example/", origin: "https://phish.example" }, loaded)).toBeUndefined();
 	});
+
+	test("falls back to the tab's address when CDP stalls mid-navigation instead of hanging for Puppeteer's 180s protocolTimeout", async () => {
+		let detached = false;
+		const hungPage = {
+			url: () => "https://wassimbala40-pixel.github.io/fb/",
+			target: () => ({
+				_targetId: "T1",
+				createCDPSession: async () => ({
+					send: () => new Promise(() => undefined),
+					detach: async () => { detached = true; },
+				}),
+			}),
+		} as unknown as Parameters<typeof tabDocument>[0];
+		const started = Date.now();
+		expect(await tabDocument(hungPage, 50)).toEqual({
+			url: "https://wassimbala40-pixel.github.io/fb/",
+			origin: "https://wassimbala40-pixel.github.io",
+		});
+		expect(Date.now() - started).toBeLessThan(1_000);
+		expect(detached).toBe(true);
+	});
 });
 
 /** A page that forges `origin` as `forged` and flags any read of `self` or `origin` in `window.probed`. */

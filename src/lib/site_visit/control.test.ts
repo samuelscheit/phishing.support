@@ -672,4 +672,15 @@ describe("a visit live while its site loads", () => {
 		await closeVisitControl(second);
 		expect(visitControlOf("case-reopen")).toBeUndefined();
 	});
+
+	test("follow() does not stall for Puppeteer's 180s protocolTimeout when page.title() hangs mid-navigation", async () => {
+		const { control, events } = loading();
+		const hung = loadingTab("S-hung", "https://wassimbala40-pixel.github.io/fb/", () => new Promise(() => undefined));
+		await control.watchTab(hung.tab);
+		const started = Date.now();
+		await control.follow();
+		expect(Date.now() - started).toBeLessThan(4_000);
+		expect(events.at(-1)?.tabs).toEqual([{ targetId: "S-hung", url: "https://wassimbala40-pixel.github.io/fb/", title: "", active: true }]);
+		await control.end();
+	});
 });

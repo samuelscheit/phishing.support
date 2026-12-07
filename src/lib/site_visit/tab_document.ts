@@ -2,6 +2,7 @@ import type { Page } from "rebrowser-puppeteer-core";
 
 import { targetIdOf } from "../browser/visitor_tabs";
 import { isOwnServiceUrl } from "../network/service_identity";
+import { raceTimeout } from "../util/async";
 import { errorText } from "../util/error_text";
 
 /** A tab's document: its address, and the web origin it runs in (`self.origin`; "null" when opaque). */
@@ -9,6 +10,8 @@ export type TabDocument = { url: string; origin: string };
 
 /** The isolated world the visit reads a tab's document from; the page's own scripts never see it. */
 const DOCUMENT_WORLD = "phishing-support-document";
+/** How long reading a tab's isolated world may take before falling back to `page.url()` (a stalled navigation blocks CDP for Puppeteer's 180s protocolTimeout otherwise). */
+const TAB_DOCUMENT_TIMEOUT_MS = 3_000;
 
 /**
  * The document a tab's main frame shows, read from the page itself, since a
@@ -19,15 +22,28 @@ const DOCUMENT_WORLD = "phishing-support-document";
  * getter of theirs run. A page that cannot answer (it is navigating, or
  * closed) is judged by its address alone.
  */
-export async function tabDocument(page: Page): Promise<TabDocument> {
-	const cdp = await page.target().createCDPSession().catch(() => undefined);
-	try {
-		if (!cdp) throw new Error("the tab has no CDP session");
-		const { executionContextId } = await cdp.send("Page.createIsolatedWorld", { frameId: targetIdOf(page.target()), worldName: DOCUMENT_WORLD });
-		const { result, exceptionDetails } = await cdp.send("Runtime.evaluate", { expression: "({ url: location.href, origin: self.origin })", contextId: executionContextId, returnByValue: true });
+export async function tabDocument(page: Page, timeoutMs = TAB_DOCUMENT_TIMEOUT_MS): Promise<TabDocument> {
+	let cdp: Awaited<ReturnType<ReturnType<Page["target"]>["createCDPSession"]>> | undefined;
+	let timedOut = false;
+	const read = (async (): Promise<TabDocument> => {
+		const session = await page.target().createCDPSession().catch(() => undefined);
+		if (!session) throw new Error("the tab has no CDP session");
+		if (timedOut) {
+			await session.detach().catch(() => undefined);
+			throw new Error("reading the tab's document timed out");
+		}
+		cdp = session;
+		const { executionContextId } = await session.send("Page.createIsolatedWorld", { frameId: targetIdOf(page.target()), worldName: DOCUMENT_WORLD });
+		const { result, exceptionDetails } = await session.send("Runtime.evaluate", { expression: "({ url: location.href, origin: self.origin })", contextId: executionContextId, returnByValue: true });
 		const value = result.value as Partial<TabDocument> | undefined;
 		if (exceptionDetails || typeof value?.url !== "string" || typeof value.origin !== "string") throw new Error(exceptionDetails?.text ?? "the page gave no document");
 		return { url: value.url, origin: value.origin };
+	})();
+	try {
+		return await raceTimeout(read, timeoutMs, () => {
+			timedOut = true;
+			return new Error(`reading the tab's document timed out after ${timeoutMs}ms`);
+		});
 	} catch (error) {
 		const url = page.url();
 		console.warn(`Reading the document of the tab at ${url} failed; it is judged by its address: ${errorText(error)}`);

@@ -16,6 +16,7 @@ import { buildSiteVisitTask, syntheticVisitValues, visitAgentReport, VISIT_BUDGE
 import { documentSite, tabDocument, unvisitableDocument, type TabDocument } from "./tab_document";
 import { sleep } from "../util/sleep";
 import { abortable } from "../util/abort";
+import { raceTimeout } from "../util/async";
 import { pausableTimeout } from "../util/pausable_timeout";
 import type { VisitControl, VisitControlEvent } from "./control";
 import { isDocumentReplacedError } from "../website/archive/errors";
@@ -167,6 +168,9 @@ async function stopLoading(page: Page): Promise<void> {
 /** The tab's address and title, what all its frames show (`text`), and what is typed into their fields (`fields`). */
 type PageState = { url: string; title: string; text: string; fields: string };
 
+/** How long reading the tab's top-level address and title may take before treating the page as mid-navigation/unresponsive (avoids Puppeteer's 180s protocolTimeout stalling every poll and checkpoint, case 388229749664649287). */
+const PAGE_STATE_TIMEOUT_MS = 2_000;
+
 /**
  * The tab's page as a fingerprint, to tell one step from the next: its
  * address and the text of every frame, so a site that lives in frames
@@ -174,7 +178,11 @@ type PageState = { url: string; title: string; text: string; fields: string };
  * do not count: a page's clock or countdown is not a new page.
  */
 async function pageState(page: Page): Promise<PageState | undefined> {
-	const top = await page.evaluate(() => ({ url: location.href, title: document.title })).catch(() => undefined);
+	const top = await raceTimeout(
+		page.evaluate(() => ({ url: location.href, title: document.title })),
+		PAGE_STATE_TIMEOUT_MS,
+		() => new Error("reading page state timed out"),
+	).catch(() => undefined);
 	if (!top) return undefined;
 	const frames = await shownFrames(page);
 	return { ...top, text: frames.map((frame) => frame.text).join("\n").replace(/\d/g, "0"), fields: JSON.stringify(frames.map((frame) => frame.fields)) };
@@ -389,7 +397,9 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 		const steering: TaskSteering = {
 			checkpoint: async (signal) => {
 				const resumed = control ? await control.steering.checkpoint(signal) : { notes: [] };
-				await recordStep("turn").catch((error: unknown) => { turnFailure ??= error; });
+				await abortable(recordStep("turn"), signal).catch((error: unknown) => {
+					if (!signal.aborted) turnFailure ??= error;
+				});
 				return resumed;
 			},
 			turn: () => control?.steering.turn() ?? new AbortController().signal,
@@ -443,9 +453,13 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 			// A person who drives when the agent finished goes on until they hand back.
 			while ((!ended || control?.holding) && !stopped.aborted) {
 				await Promise.race([sleep(pollMs, stopped), ...(ended ? [] : [walk])]);
-				await control?.follow();
+				if (stopped.aborted) break;
+				if (control) await abortable(control.follow(), stopped).catch(() => undefined);
 				if (turnFailure) throw turnFailure;
-				await recordStep("poll");
+				if (stopped.aborted) break;
+				await abortable(recordStep("poll"), stopped).catch((error: unknown) => {
+					if (!stopped.aborted) throw error;
+				});
 				announceDownloads();
 			}
 			// An aborted walk winds down on its own signal; wait for it so it no longer acts.

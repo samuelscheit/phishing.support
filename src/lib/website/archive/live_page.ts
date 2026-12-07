@@ -8,6 +8,7 @@ import { presentIdentityToNewTab, presentIdentityToPage } from "../../browser/pa
 import { observedPuppeteerResponse, observeSessionResponses } from "../../browser/tab_traffic";
 import { targetIdOf, type TabSetup, type VisitorTab } from "../../browser/visitor_tabs";
 import { isOwnServiceUrl } from "../../network/service_identity";
+import { raceTimeout } from "../../util/async";
 import { errorText } from "../../util/error_text";
 import { startSiteRecording, type SiteRecording, type SiteVisitRecording } from "../../site_visit/visit";
 import { documentAddress, tabDocument } from "../../site_visit/tab_document";
@@ -26,6 +27,10 @@ import type { SiteVisitDependencies, SiteVisitOptions, SiteWalk, WebsiteArchiveR
 import { passVerificationGate } from "./verification";
 
 const WEBSITE_NAVIGATION_TIMEOUT_MS = 30_000;
+/** How long `Page.captureSnapshot` (MHTML) may take before failing instead of hanging for Puppeteer's 180s protocolTimeout. */
+const MHTML_SNAPSHOT_TIMEOUT_MS = 20_000;
+/** How long reading raw `document.documentElement.outerHTML` may take before skipping it. */
+const DOCUMENT_HTML_TIMEOUT_MS = 5_000;
 
 /** A tab of a live page: what was recorded of it, and where the step before it ended. */
 type RecordedTab = {
@@ -240,9 +245,22 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 			const shownAddress = documentAddress(await tabDocument(shown), documentUrl);
 			const screenshotBytes = await capturePaintedScreenshot(shown, dependencies.screenshotTimeoutMs, dependencies.screenshotPaintWaitMs);
 			const cdp = await shown.target().createCDPSession();
-			const resolvedMhtml = Buffer.from((await cdp.send("Page.captureSnapshot", { format: "mhtml" })).data, "utf-8");
-			await cdp.detach().catch(() => undefined);
-			const documentHtml = await shown.evaluate(() => document.documentElement.outerHTML).catch(() => undefined);
+			let resolvedMhtml: Buffer;
+			try {
+				const captured = await raceTimeout(
+					cdp.send("Page.captureSnapshot", { format: "mhtml" }),
+					MHTML_SNAPSHOT_TIMEOUT_MS,
+					() => new Error(`MHTML snapshot of ${shown.url()} timed out after ${MHTML_SNAPSHOT_TIMEOUT_MS / 1000}s`),
+				);
+				resolvedMhtml = Buffer.from(captured.data, "utf-8");
+			} finally {
+				await cdp.detach().catch(() => undefined);
+			}
+			const documentHtml = await raceTimeout(
+				shown.evaluate(() => document.documentElement.outerHTML),
+				DOCUMENT_HTML_TIMEOUT_MS,
+				() => new Error("reading document outerHTML timed out"),
+			).catch(() => undefined);
 			const capturedDocumentUrl = getMhtmlArchiveLocation(resolvedMhtml) ?? shownAddress ?? shown.url();
 			tab.recording.settleAnswers();
 			const chain = chainTo(capturedDocumentUrl);

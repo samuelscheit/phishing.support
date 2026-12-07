@@ -60,16 +60,23 @@ class ScreenshotTimeoutError extends Error {}
  * 385908436119851012). Skipping `captureBeyondViewport` when the page
  * already fits captures the exact same full page with zero resize events.
  */
+/** How long a lightweight viewport or animation-frame probe may take before falling back (avoids Puppeteer's 180s protocolTimeout). */
+const VIEWPORT_CHECK_TIMEOUT_MS = 2_000;
+
 async function fitsInViewport(page: Page): Promise<boolean> {
-	return page.evaluate(() => {
-		const root = document.documentElement;
-		const body = document.body;
-		if (!root || !(window.innerWidth > 0) || !(window.innerHeight > 0)) return false;
-		if (window.scrollX !== 0 || window.scrollY !== 0) return false;
-		const scrollWidth = Math.max(root.scrollWidth, body?.scrollWidth ?? 0);
-		const scrollHeight = Math.max(root.scrollHeight, body?.scrollHeight ?? 0);
-		return scrollWidth <= window.innerWidth && scrollHeight <= window.innerHeight;
-	}).then((fits) => fits === true, () => false);
+	return raceTimeout(
+		page.evaluate(() => {
+			const root = document.documentElement;
+			const body = document.body;
+			if (!root || !(window.innerWidth > 0) || !(window.innerHeight > 0)) return false;
+			if (window.scrollX !== 0 || window.scrollY !== 0) return false;
+			const scrollWidth = Math.max(root.scrollWidth, body?.scrollWidth ?? 0);
+			const scrollHeight = Math.max(root.scrollHeight, body?.scrollHeight ?? 0);
+			return scrollWidth <= window.innerWidth && scrollHeight <= window.innerHeight;
+		}),
+		VIEWPORT_CHECK_TIMEOUT_MS,
+		() => new Error("viewport size check timed out"),
+	).then((fits) => fits === true, () => false);
 }
 
 export async function capturePaintedScreenshot(page: Page, timeoutMs = SCREENSHOT_TIMEOUT_MS, paintWaitMs = SCREENSHOT_PAINT_WAIT_MS): Promise<Uint8Array | undefined> {
@@ -105,7 +112,11 @@ export async function capturePaintedScreenshot(page: Page, timeoutMs = SCREENSHO
 			console.warn(`Screenshot of ${page.url()} stayed blank; captured without one.`);
 			return undefined;
 		}
-		await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))).catch(() => undefined);
+		await raceTimeout(
+			page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))),
+			Math.min(VIEWPORT_CHECK_TIMEOUT_MS, Math.max(100, deadline - Date.now())),
+			() => new Error("animation frame wait timed out"),
+		).catch(() => undefined);
 		await sleep(Math.min(250 * attempt, MAX_PAINT_RETRY_PAUSE_MS, Math.max(0, deadline - Date.now())));
 		screenshot = await capture();
 	}

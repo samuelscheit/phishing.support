@@ -64,4 +64,23 @@ describe("capturePaintedScreenshot", () => {
 		expect(calls).toEqual([{ fullPage: false, captureBeyondViewport: false }]);
 		expect(captured).toEqual(png);
 	});
+
+	test("does not hang when fitsInViewport's page.evaluate stalls on a navigating tab", async () => {
+		const png = await nonBlankPng();
+		const calls: Array<boolean | undefined> = [];
+		const page = {
+			url: () => "https://wassimbala40-pixel.github.io/fb/",
+			frames: () => [],
+			screenshot: async (options: { fullPage?: boolean }) => {
+				calls.push(options.fullPage);
+				return png;
+			},
+			evaluate: () => new Promise(() => undefined),
+		} as unknown as Page;
+		const started = Date.now();
+		const captured = await capturePaintedScreenshot(page, 1_000, 100);
+		expect(Date.now() - started).toBeLessThan(4_000);
+		expect(calls).toEqual([true]);
+		expect(captured).toEqual(png);
+	});
 });

@@ -233,4 +233,30 @@ describe("the live screen of a visit", () => {
 		await settle();
 		expect(tab.running()).toBe(false);
 	});
+
+	test("a hung Page.startScreencast or Page.stopScreencast does not block show() or close() indefinitely", async () => {
+		const screen = new LiveScreen(50);
+		const tab = fakeTab();
+		(tab.tab.session as unknown as { send: (method: string) => Promise<unknown> }).send = (method) => {
+			if (method === "Page.startScreencast") return new Promise(() => undefined);
+			return Promise.resolve({});
+		};
+		screen.watch(() => undefined, "low");
+		const started = Date.now();
+		await screen.show(tab.tab);
+		await screen.close();
+		expect(Date.now() - started).toBeLessThan(1_000);
+
+		const stopScreen = new LiveScreen(50);
+		const stopTab = fakeTab();
+		(stopTab.tab.session as unknown as { send: (method: string) => Promise<unknown> }).send = (method) => {
+			if (method === "Page.stopScreencast") return new Promise(() => undefined);
+			return Promise.resolve({});
+		};
+		stopScreen.watch(() => undefined, "low");
+		await stopScreen.show(stopTab.tab);
+		const stopStarted = Date.now();
+		await stopScreen.close();
+		expect(Date.now() - stopStarted).toBeLessThan(1_000);
+	});
 });
