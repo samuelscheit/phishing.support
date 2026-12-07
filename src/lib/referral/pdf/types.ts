@@ -168,15 +168,19 @@ export const REPORT_STATUS_META: Readonly<Record<string, { label: string; bucket
 	acknowledged: { label: "Bestätigt", bucket: "confirmed" },
 	resolved: { label: "Gesperrt", bucket: "confirmed" },
 	takedown_confirmed: { label: "Gesperrt", bucket: "confirmed" },
-	submitted: { label: "Eingegangen", bucket: "submitted" },
+	submitted: { label: "Übermittelt", bucket: "submitted" },
 	sent: { label: "Übermittelt", bucket: "submitted" },
-	awaiting_provider_reply: { label: "Ausstehend", bucket: "pending" },
-	pending: { label: "Offen", bucket: "pending" },
-	needs_human: { label: "Manuell", bucket: "pending" },
+	unknown_external_state: { label: "Übermittelt", bucket: "submitted" },
+	awaiting_provider_reply: { label: "Antwort offen", bucket: "pending" },
+	pending: { label: "Ausstehend", bucket: "pending" },
+	queued: { label: "In Bearbeitung", bucket: "pending" },
+	running: { label: "In Bearbeitung", bucket: "pending" },
+	verified: { label: "Ausstehend", bucket: "pending" },
+	needs_human: { label: "Ausstehend", bucket: "pending" },
 	provider_rejected: { label: "Abgelehnt", bucket: "failed" },
 	delivery_failed: { label: "Zustellfehler", bucket: "failed" },
 	failed: { label: "Fehlgeschlagen", bucket: "failed" },
-	no_route: { label: "Kein Meldeweg", bucket: "failed" },
+	no_route: { label: "Kein automatischer Meldeweg", bucket: "failed" },
 };
 
 export function reportStatusLabel(status: string): string {
@@ -194,7 +198,49 @@ export function channelLabel(channel: "email" | "form" | "none"): string {
 		case "form":
 			return "Webformular";
 		default:
-			return "Manuell / Kein Weg";
+			return "Kein automatischer Meldeweg";
+	}
+}
+
+export function evidenceKindLabel(kind: string, fileName?: string): string {
+	const lower = fileName?.toLowerCase() ?? "";
+	if (lower.endsWith("-stamped.png")) return "Bildschirmfoto mit Zeitstempel (PNG)";
+	if (lower.endsWith(".tsr")) return "Digitaler Zeitstempel (RFC 3161)";
+	if (lower.endsWith("-manifest.json")) return "Prüfsummen-Verzeichnis (JSON)";
+	switch (kind) {
+		case "website_png":
+			return "Bildschirmfoto (PNG)";
+		case "website_mhtml":
+			return "Seitenmitschnitt (MHTML)";
+		case "website_hop_body":
+			return "Weiterleitungs-Quelltext (HTML)";
+		case "website_evidence":
+			return "Beweisdatei / Zeitstempel";
+		default:
+			return "Beweisdatei";
+	}
+}
+
+const OPAQUE_TRACKING_PARAM = /(?:^|[?&])(btd|cid|exptoken|pd2q|ltd|lvc|lid|utm_|fbclid|gclid)=/i;
+
+/**
+ * Strips huge opaque tracking query strings (e.g. base64 affiliate tokens)
+ * for human-readable labels while preserving host, path, and indicating omitted parameters.
+ */
+export function formatUrlForReader(rawUrl: string, maxLen = 78): string {
+	try {
+		const u = new URL(rawUrl);
+		const base = `${u.origin}${u.pathname}`;
+		if (!u.search) return truncateText(base, maxLen);
+		if (OPAQUE_TRACKING_PARAM.test(u.search) || u.search.length > 24) {
+			const suffix = " (+ Parameter)";
+			return base.length + suffix.length <= maxLen
+				? `${base}${suffix}`
+				: truncateText(base, maxLen);
+		}
+		return truncateText(rawUrl, maxLen);
+	} catch {
+		return truncateText(rawUrl, maxLen);
 	}
 }
 
@@ -254,13 +300,13 @@ export function visitActionKindLabel(kind: string): string {
 export function roleBadgeLabel(role: string): string {
 	switch (role) {
 		case "hosting":
-			return "Hoster";
+			return "Serverbetreiber (Hoster)";
 		case "cdn":
-			return "CDN / Proxy";
+			return "Schutzdienst (CDN/Proxy)";
 		case "registrar":
-			return "Registrar";
+			return "Domain-Registrar";
 		case "operator_server":
-			return "Betreiber-Server";
+			return "Täter-Server / Empfänger";
 		case "payment":
 			return "Zahlungsempfänger";
 		default:
@@ -271,17 +317,17 @@ export function roleBadgeLabel(role: string): string {
 export function indicatorCategoryLabel(kind: DossierIndicator["kind"]): string {
 	switch (kind) {
 		case "operator_server":
-			return "Betreiber-Server / Exfiltration";
+			return "Datenempfänger der Täter";
 		case "payment_receiver":
-			return "Zahlungsempfänger";
+			return "Zahlungskonto der Täter";
 		case "delivery_command":
-			return "Ausführungsbefehl (Malware)";
+			return "Schadsoftware-Befehl";
 		case "kit_fingerprint":
-			return "Phishing-Kit / Vorlage";
+			return "Identische Seitenvorlage / Code";
 		case "origin_ip":
-			return "Ursprungs-Server (IP)";
+			return "Gemeinsamer Server (IP-Adresse)";
 		default:
-			return "Technischer Indikator";
+			return "Technisches Merkmal";
 	}
 }
 

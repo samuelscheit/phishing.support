@@ -11,8 +11,10 @@ import type { Submission } from "../db/schema";
 import type { WebsiteAccessStep } from "../website/types";
 import { describeDataEntryField, type WebsiteRoute } from "../website/types";
 import { isAuthorityRoute, isPreservationRoute } from "./routes";
-import { indicatorInfrastructure, locateInfrastructure, mergeInfrastructure, routeInfrastructure, type InfrastructureClaim, type InfrastructureNode, type NetworkLookup } from "./infrastructure";
+import { indicatorInfrastructure, isNonRecordHolderProvider, locateInfrastructure, mergeInfrastructure, routeInfrastructure, type InfrastructureClaim, type InfrastructureNode, type NetworkLookup } from "./infrastructure";
+import { thirdPartyServiceOf } from "../network/third_party_services";
 import { hostOf } from "../network/url";
+import { record, text } from "../util/values";
 
 /** One provider a site was reported to, and what became of the report. */
 type DossierProviderReport = {
@@ -66,7 +68,13 @@ type DossierVerdict = {
 
 /** The visit through the site as the case recorded it at the time. */
 /** The walk of a site: how it ended, what was done (by our agent, or a person who took over its browser) and the steps that reach the content. */
-type DossierVisit = { outcome: string; failure?: string; actions: Array<{ kind: string; text: string; actor?: WebsiteAccessStep["actor"] }>; accessSteps: WebsiteAccessStep[] };
+type DossierVisit = {
+	outcome: string;
+	failure?: string;
+	actions: Array<{ kind: string; text: string; actor?: WebsiteAccessStep["actor"] }>;
+	accessSteps: WebsiteAccessStep[];
+	pages?: Array<{ url: string; title?: string; at: string }>;
+};
 
 /** One member of the campaign: a site as one case confirmed it. */
 export type DossierSite = {
@@ -217,6 +225,7 @@ function visitOf(route: WebsiteRoute | undefined): DossierVisit | undefined {
 		actions: visit.actions.map(({ kind, text, actor }) => ({ kind, text, ...(actor ? { actor } : {}) })),
 		// Visits recorded before the steps were kept have none.
 		accessSteps: visit.accessSteps ?? [],
+		...(visit.pages?.length ? { pages: visit.pages } : {}),
 	};
 }
 
@@ -285,7 +294,26 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 			if (report.legalBrandUrl) impersonates.add(hostOf(report.legalBrandUrl));
 			if (report.id === member.reportId && report.description) reportText = report.description;
 			const [routes, targets, runs, mails, artifacts] = await Promise.all([listRoutes(report.id), listTargets(report.id), listRuns(report.id), listMail(report.id), listReportArtifacts(report.id)]);
-			const providerRoutes = new Map(routes.filter((route) => !isAuthorityRoute(route)).map((route) => [route.id, route]));
+			const targetById = new Map(targets.map((target) => [target.id, target]));
+			const isDerivedExfil = Boolean(report.idempotencyKey?.startsWith("exfil:"));
+			const isFalsePositiveThirdPartyTarget = (targetId: bigint | null | undefined): boolean => {
+				if (!isDerivedExfil || targetId === null || targetId === undefined) return false;
+				const normalized = targetById.get(targetId)?.normalizedTarget;
+				return Boolean(normalized && thirdPartyServiceOf(normalized));
+			};
+			const isRelevantRoute = (route: (typeof routes)[number]): boolean => {
+				if (isAuthorityRoute(route) || isPreservationRoute(route)) return false;
+				if (isFalsePositiveThirdPartyTarget(route.targetId)) return false;
+				const source = text(record(route.resolverProvenance).source);
+				if (isNonRecordHolderProvider({
+					providerRegistryKey: route.providerRegistryKey,
+					providerDisplayName: route.providerDisplayName,
+					verifiedEmail: route.verifiedEmail,
+					...(source ? { source } : {}),
+				})) return false;
+				return true;
+			};
+			const providerRoutes = new Map(routes.filter(isRelevantRoute).map((route) => [route.id, route]));
 			for (const mail of mails) {
 				const route = providerRoutes.get(mail.routeId);
 				if (!route) continue;
@@ -302,13 +330,13 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 				});
 			}
 			for (const route of routes) {
-				if (isAuthorityRoute(route) || isPreservationRoute(route)) continue;
+				if (!isRelevantRoute(route)) continue;
 				const claim = routeInfrastructure(route);
 				if (claim) claims.push({ site: member.url, claim });
 				const run = runs.filter((candidate) => candidate.routeId === route.id).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())[0];
 				reports.push({
 					provider: route.providerDisplayName,
-					target: targets.find((target) => target.id === route.targetId)?.normalizedTarget ?? "",
+					target: targetById.get(route.targetId)?.normalizedTarget ?? "",
 					channel: route.routeType === "email" ? "email" : route.routeType === "provider_submission" ? "form" : "none",
 					...(route.verifiedEmail ? { contact: route.verifiedEmail } : {}),
 					status: route.status,
@@ -366,6 +394,9 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 	const indicatorMap = new Map<string, DossierIndicator>();
 	for (const site of sites) {
 		for (const indicator of site.indicators) {
+			if (indicator.kind === "operator_server" && indicator.value.startsWith("host:") && thirdPartyServiceOf(indicator.value.slice("host:".length))) {
+				continue;
+			}
 			const key = `${indicator.kind}:${indicator.value}`;
 			const entry = indicatorMap.get(key) ?? { kind: indicator.kind, value: indicator.value, links: indicator.links, evidence: indicator.evidence, sites: [] };
 			if (!entry.sites.includes(site.url)) entry.sites.push(site.url);

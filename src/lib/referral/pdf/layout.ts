@@ -509,8 +509,8 @@ export class DossierPdfBuilder {
 		const subLines = subtitle ? this.wrapText(subtitle, this.regular, 8.2, CONTENT_WIDTH) : [];
 		const headerH = Math.max(17, titleLines.length * 14.5) + (subLines.length ? subLines.length * 11 + 2 : 0) + 12;
 
-		// Ensure heading stays with at least ~56pt of following content.
-		this.ensureSpace(headerH + 56);
+		// Ensure heading stays glued to its following table, timeline rail, or country banner.
+		this.ensureSpace(headerH + 115);
 		this.y -= 5;
 
 		const startY = this.y;

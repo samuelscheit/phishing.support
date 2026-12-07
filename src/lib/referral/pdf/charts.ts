@@ -1,11 +1,20 @@
 import type { RGB } from "pdf-lib";
 
+import { thirdPartyServiceOf } from "../../network/third_party_services";
 import { countryName, isEuMemberState } from "../countries";
 import type { Dossier } from "../dossier";
 import { nodeHolder } from "../infrastructure";
 import { DossierPdfBuilder } from "./layout";
+import { classifyCampaignOffence } from "./offence";
 import { COLORS, CONTENT_WIDTH, MARGIN_X, type BadgeTone } from "./theme";
-import type { CampaignMilestone, ReportingStats } from "./timeline";
+import {
+	extractOriginDisclosures,
+	filterRelevantIndicators,
+	filterRelevantInfrastructure,
+	type CampaignMilestone,
+	type OriginDisclosureLink,
+	type ReportingStats,
+} from "./timeline";
 import { germanDateTimeShort, toWinAnsiSafe, truncateText } from "./types";
 
 export type KpiCard = {
@@ -125,10 +134,13 @@ export function drawKpiStrip(builder: DossierPdfBuilder, cards: readonly KpiCard
 
 /**
  * 2. Attack & Infrastructure Flow Diagram:
- * Horizontal 5-stage vector diagram:
- * Köder / Opfer -> Phishing-Seiten -> CDN / Proxy -> Hoster / Server -> Datenabfluss
+ * Horizontal 5-stage vector diagram tailored to the actual offence & origin disclosures.
  */
-export function drawAttackFlowDiagram(builder: DossierPdfBuilder, dossier: Dossier): void {
+export function drawAttackFlowDiagram(
+	builder: DossierPdfBuilder,
+	dossier: Dossier,
+	originDisclosures: readonly OriginDisclosureLink[] = extractOriginDisclosures(dossier),
+): void {
 	const boxH = 114;
 	builder.ensureSpace(boxH + 12);
 
@@ -161,7 +173,7 @@ export function drawAttackFlowDiagram(builder: DossierPdfBuilder, dossier: Dossi
 		thickness: 0.5,
 		color: COLORS.border,
 	});
-	page.drawText("ANGRIFFS- UND INFRASTRUKTURKETTE (ÜBERSICHT)", {
+	page.drawText("TATABLAUF UND TECHNISCHE INFRASTRUKTURKETTE (ÜBERSICHT)", {
 		x: MARGIN_X + 9,
 		y: topY - 12.2,
 		size: 7.2,
@@ -169,20 +181,39 @@ export function drawAttackFlowDiagram(builder: DossierPdfBuilder, dossier: Dossi
 		color: COLORS.navyMid,
 	});
 
+	const offence = classifyCampaignOffence(dossier);
+	const infra = filterRelevantInfrastructure(dossier.infrastructure);
+	const indicators = filterRelevantIndicators(dossier.indicators);
+
 	// Derive real stage summaries from dossier
-	const brandSummary = dossier.impersonates.length ? dossier.impersonates.slice(0, 2).join(", ") : "Phishing-Köder";
+	const brandSummary = dossier.impersonates.length
+		? dossier.impersonates.slice(0, 2).join(", ")
+		: offence.kind === "payment_scam"
+			? "Irreführende Werbung"
+			: "Täuschung / Köder";
 	const fieldSummary = dossier.dataRequested.length
 		? truncateText(dossier.dataRequested.slice(0, 3).join(", "), 40)
-		: "Zugangs- / Formulardaten";
+		: offence.kind === "payment_scam"
+			? "Vorgetäuschtes Angebot / Abo"
+			: offence.kind === "malware"
+				? "Schadsoftware-Download"
+				: "Formular- / Kontodaten";
 
 	const sampleHosts = dossier.sites.slice(0, 2).map((s) => truncateText(s.host, 20));
 	const moreSites = dossier.sites.length > 2 ? `+${dossier.sites.length - 2} weitere` : "";
 
-	const cdnNodes = dossier.infrastructure.filter((n) => n.role === "cdn");
-	const cdnLabel = cdnNodes.length ? cdnNodes.map((n) => n.name.split(",")[0]).slice(0, 2).join(", ") : "Direkt (kein CDN)";
-	const cdnCount = cdnNodes.length ? `${cdnNodes.length} Proxy/CDN` : "Direktverbindung";
+	const cdnNodes = infra.filter((n) => n.role === "cdn");
+	const cdnLabel = cdnNodes.length ? cdnNodes.map((n) => n.name.split(",")[0]).slice(0, 2).join(", ") : "Direkt (kein Schutzdienst)";
+	const cdnCount = cdnNodes.length ? `${cdnNodes.length} Schutzdienst` : "Direktverbindung";
+	const cdnDetail2 = originDisclosures.length
+		? originDisclosures[0]!.method === "disclosed"
+			? "Benannte Origin-Hoster"
+			: "Origin nachgewiesen"
+		: cdnNodes.length
+			? "Verschleiert Server-IP"
+			: "Server direkt sichtbar";
 
-	const hostingNodes = dossier.infrastructure.filter((n) => n.role === "hosting");
+	const hostingNodes = infra.filter((n) => n.role === "hosting");
 	const deHostCount = hostingNodes.filter((n) => n.country === "DE" || n.serverCountry === "DE").length;
 	const euHostCount = hostingNodes.filter((n) => n.country && n.country !== "DE" && isEuMemberState(n.country)).length;
 	const otherHostCount = Math.max(0, hostingNodes.length - deHostCount - euHostCount);
@@ -193,19 +224,42 @@ export function drawAttackFlowDiagram(builder: DossierPdfBuilder, dossier: Dossi
 	]
 		.filter(Boolean)
 		.join(" · ");
+	const primaryOrigin = originDisclosures[0];
 	const topHost = hostingNodes.find((n) => n.country === "DE") ?? hostingNodes[0];
+	const hostLines: string[] = [];
+	if (primaryOrigin) {
+		hostLines.push(truncateText(primaryOrigin.originName, 24));
+		hostLines.push(primaryOrigin.method === "disclosed" ? "Laut Cloudflare-Antwort" : "Direkter Servernachweis");
+	} else if (topHost) {
+		hostLines.push(truncateText(nodeHolder(topHost, "de"), 24));
+	} else {
+		hostLines.push("Ermittlung über CDN/DNS");
+	}
 
-	const exfilIndicators = dossier.indicators.filter((i) => i.kind === "operator_server" || i.kind === "payment_receiver");
-	const exfilDests = dossier.sites.flatMap((s) => s.dataDestinations.filter((d) => !d.brandOwned));
+	const exfilIndicators = indicators.filter((i) => i.kind === "operator_server" || i.kind === "payment_receiver");
+	const exfilDests = dossier.sites.flatMap((s) =>
+		s.dataDestinations.filter((d) => {
+			if (d.brandOwned) return false;
+			try {
+				return !thirdPartyServiceOf(new URL(d.url).hostname);
+			} catch {
+				return true;
+			}
+		}),
+	);
 	const exfilKinds: string[] = [];
 	if (exfilIndicators.some((i) => i.value.startsWith("telegram-bot:"))) exfilKinds.push("Telegram-Bot");
 	if (exfilIndicators.some((i) => i.value.startsWith("discord-webhook:"))) exfilKinds.push("Discord-Webhook");
-	if (exfilIndicators.some((i) => i.kind === "payment_receiver")) exfilKinds.push("IBAN / Zahlung");
-	if (exfilIndicators.some((i) => i.kind === "operator_server" && i.value.startsWith("host:"))) exfilKinds.push("Betreiber-Server");
+	if (exfilIndicators.some((i) => i.kind === "payment_receiver")) exfilKinds.push("IBAN / Zahlungskonto");
+	if (exfilIndicators.some((i) => i.kind === "operator_server" && i.value.startsWith("host:"))) exfilKinds.push("Täter-Server");
 	if (!exfilKinds.length && exfilDests.length) {
-		exfilKinds.push(exfilDests.some((d) => !d.sameSite) ? "Externer POST" : "Same-Site POST");
+		exfilKinds.push(exfilDests.some((d) => !d.sameSite) ? "Externer Drittserver" : "Server der Seite");
 	}
-	const exfilLines = exfilKinds.length ? exfilKinds.slice(0, 3) : ["Formular-Erfassung"];
+	const exfilLines = exfilKinds.length
+		? exfilKinds.slice(0, 3)
+		: offence.kind === "payment_scam"
+			? ["Zahlungs- / Abo-Weiterleitung"]
+			: ["Formular-Erfassung"];
 	const exfilCount = exfilIndicators.length || exfilDests.length;
 
 	const stages: Array<{
@@ -218,7 +272,7 @@ export function drawAttackFlowDiagram(builder: DossierPdfBuilder, dossier: Dossi
 	}> = [
 		{
 			step: "1",
-			title: "Köder / Opfer",
+			title: "Täuschung / Opfer",
 			metric: truncateText(brandSummary, 16),
 			lines: [fieldSummary],
 			accent: COLORS.amberBar,
@@ -226,7 +280,7 @@ export function drawAttackFlowDiagram(builder: DossierPdfBuilder, dossier: Dossi
 		},
 		{
 			step: "2",
-			title: "Phishing-Seiten",
+			title: offence.kpiSiteLabel,
 			metric: `${dossier.sites.length} ${dossier.sites.length === 1 ? "Domain" : "Domains"}`,
 			lines: [...sampleHosts, ...(moreSites ? [moreSites] : [])],
 			accent: COLORS.redBar,
@@ -234,24 +288,24 @@ export function drawAttackFlowDiagram(builder: DossierPdfBuilder, dossier: Dossi
 		},
 		{
 			step: "3",
-			title: "CDN / Proxy",
+			title: "Schutzdienst / CDN",
 			metric: cdnCount,
-			lines: [truncateText(cdnLabel, 22), cdnNodes.length ? "Verschleiert Origin-IP" : "IP direkt auflösbar"],
+			lines: [truncateText(cdnLabel, 22), cdnDetail2],
 			accent: COLORS.blueBar,
 			fill: COLORS.blueBg,
 		},
 		{
 			step: "4",
-			title: "Hoster / Server",
+			title: primaryOrigin ? "Origin-Hoster" : "Serverbetreiber",
 			metric: hostJurisdictions || `${hostingNodes.length} Hoster`,
-			lines: [topHost ? truncateText(nodeHolder(topHost, "de"), 24) : "Ermittlung über CDN/DNS"],
+			lines: hostLines,
 			accent: deHostCount > 0 ? COLORS.emeraldBar : COLORS.navyMid,
 			fill: deHostCount > 0 ? COLORS.emeraldBg : COLORS.white,
 		},
 		{
 			step: "5",
-			title: "Datenabfluss",
-			metric: exfilCount > 0 ? `${exfilCount} ${exfilCount === 1 ? "Kanal" : "Kanäle"}` : "Beobachtet",
+			title: "Datenabfluss / Ziel",
+			metric: exfilCount > 0 ? `${exfilCount} ${exfilCount === 1 ? "Kanal" : "Kanäle"}` : "Dokumentiert",
 			lines: exfilLines,
 			accent: COLORS.navy,
 			fill: COLORS.surfaceAlt,
@@ -612,8 +666,9 @@ export function drawJurisdictionAndReportCharts(
 	dossier: Dossier,
 	stats: ReportingStats,
 ): void {
+	const infra = filterRelevantInfrastructure(dossier.infrastructure);
 	const countryCounts = new Map<string, number>();
-	for (const node of dossier.infrastructure) {
+	for (const node of infra) {
 		const code = node.country ?? node.serverCountry ?? node.networkCountry ?? "";
 		countryCounts.set(code, (countryCounts.get(code) ?? 0) + 1);
 	}
@@ -623,7 +678,7 @@ export function drawJurisdictionAndReportCharts(
 	);
 
 	const shortCountryBarLabel = (code: string): string => {
-		if (!code) return "Unbekannt";
+		if (!code) return "Noch nicht ermittelt";
 		if (code === "US") return "USA (US)";
 		if (code === "AE") return "V. A. Emirate (AE)";
 		if (code === "GB") return "Großbritannien (GB)";
@@ -638,8 +693,8 @@ export function drawJurisdictionAndReportCharts(
 
 	const reportBars: BarDatum[] = [
 		{ label: "Bestätigt / Gesperrt", value: stats.confirmed, color: COLORS.emeraldBar },
-		{ label: "Eingegangen", value: stats.submitted, color: COLORS.blueBar },
-		{ label: "Antwort ausstehend", value: stats.pending, color: COLORS.amberBar },
+		{ label: "Übermittelt", value: stats.submitted, color: COLORS.blueBar },
+		{ label: "Antwort offen", value: stats.pending, color: COLORS.amberBar },
 		{ label: "Abgelehnt / Fehler", value: stats.failed, color: COLORS.redBar },
 		{ label: "Antworten erhalten", value: stats.inboundReplies, color: COLORS.navyMid },
 	].filter((b) => b.value > 0 || stats.totalReports === 0);
@@ -657,8 +712,8 @@ export function drawJurisdictionAndReportCharts(
 		topY,
 		width: panelW,
 		height: panelH,
-		title: "INFRASTRUKTUR NACH JURISDIKTION",
-		subtitle: `${dossier.infrastructure.length} Anbieter in ${countryCounts.size} ${countryCounts.size === 1 ? "Staat" : "Staaten"} (DE grün, EU blau)`,
+		title: "DATENHALTENDE ANBIETER NACH STAAT",
+		subtitle: `${infra.length} Anbieter in ${countryCounts.size} ${countryCounts.size === 1 ? "Staat" : "Staaten"} (DE grün, EU blau)`,
 		bars: jurisdictionBars,
 		emptyText: "Noch keine Anbieter-Infrastruktur ermittelt.",
 	});
@@ -668,7 +723,7 @@ export function drawJurisdictionAndReportCharts(
 		topY,
 		width: panelW,
 		height: panelH,
-		title: "STATUS DER ANBIETER-MELDUNGEN",
+		title: "STAND DER ANBIETER-MELDUNGEN",
 		subtitle: `${stats.totalReports} Meldungen · ${stats.inboundReplies} Antworten · ${stats.originDisclosures} Origin-Hinweise`,
 		bars: stats.totalReports > 0 || stats.inboundReplies > 0 ? reportBars : [],
 		emptyText: "Noch keine Anbieter-Meldungen erfasst.",

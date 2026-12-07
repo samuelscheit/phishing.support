@@ -1,6 +1,7 @@
 import { resolveHostAddresses } from "../network/host_addresses";
 import { cdnOfAsn } from "../network/cdn";
 import { locatedCountry, originAsns, registeredCountry } from "../network/ripestat";
+import { thirdPartyServiceOf } from "../network/third_party_services";
 import { registrableDomain } from "../abuse/security/security";
 import type { AbuseProviderRoute } from "../abuse/schema";
 import { countryName, countryRoutes, directComplaint, type Bilingual } from "./countries";
@@ -21,6 +22,16 @@ import { readOriginHostSnapshot } from "../abuse/origin/snapshot";
  */
 export type InfrastructureRole = "hosting" | "cdn" | "registrar" | "operator_server" | "payment" | "provider";
 
+/** How an origin server behind a CDN/proxy (typically Cloudflare) was identified. */
+export type OriginProvenance = {
+	/** The CDN/proxy sitting in front of this origin server (e.g. "Cloudflare"). */
+	proxy: string;
+	/** "disclosed" when the CDN named this origin hoster in its reply; "discovered" when direct server proof confirmed it. */
+	method: "disclosed" | "discovered";
+	/** ISO timestamp when the CDN disclosed or discovery confirmed the origin. */
+	observedAt?: string;
+};
+
 export type InfrastructureNode = {
 	role: InfrastructureRole;
 	name: string;
@@ -30,6 +41,8 @@ export type InfrastructureNode = {
 	serverCountry?: string;
 	/** The CDN in front of the node, which then holds the records about its origin. */
 	via?: string;
+	/** For an origin host behind a CDN/proxy: which proxy fronted it and how the origin was proven. */
+	originProvenance?: OriginProvenance;
 	/** For a host Cloudflare named: the domains Cloudflare named it for. */
 	hosts?: string[];
 	/** For a data collector behind a CDN: the host the CDN named as its origin. */
@@ -47,6 +60,56 @@ const REGISTRAR_SOURCES = new Set(["domain_rdap", "registrar_rdap"]);
 const NETWORK_SOURCES = new Set(["domain_infrastructure_ip", "ip_rdap"]);
 const COUNTRY_CODE = /^[A-Z]{2}$/;
 
+/**
+ * Unambiguous country-code TLDs whose abuse mailbox reliably reflects the
+ * provider's jurisdiction. Deliberately excludes genericized/vanity ccTLDs
+ * (.io, .ai, .co, .me, .tv, .cc, .to, .gg, .sh, .ly, .fm, .ws, .so, .la, .ms, .ag, .vc, .ac, .im, .nu, .bz, etc.).
+ */
+const UNAMBIGUOUS_CCTLDS: Readonly<Record<string, string>> = {
+	ae: "AE", ar: "AR", at: "AT", au: "AU", be: "BE", bg: "BG", br: "BR", ca: "CA",
+	ch: "CH", cl: "CL", cn: "CN", cy: "CY", cz: "CZ", de: "DE", dk: "DK", ee: "EE",
+	es: "ES", fi: "FI", fr: "FR", gb: "GB", gr: "GR", hk: "HK", hr: "HR", hu: "HU",
+	id: "ID", ie: "IE", il: "IL", in: "IN", is: "IS", it: "IT", jp: "JP", kr: "KR",
+	lt: "LT", lu: "LU", lv: "LV", md: "MD", mt: "MT", mx: "MX", my: "MY", nl: "NL",
+	no: "NO", nz: "NZ", ph: "PH", pl: "PL", pt: "PT", ro: "RO", ru: "RU", se: "SE",
+	sg: "SG", si: "SI", sk: "SK", th: "TH", tr: "TR", tw: "TW", ua: "UA", uk: "GB",
+	vn: "VN", za: "ZA",
+};
+
+const BLOCKLIST_AND_WARNING_KEYS = new Set([
+	"manual_unroutable",
+	"netcraft",
+	"netcraft_mail",
+	"spamhaus",
+	"apwg_report_mail",
+	"apwg",
+	"google_safe_browsing",
+	"phishtank",
+	"urlhaus",
+	"openphish",
+	"virustotal",
+	"cert_bund",
+	"cert-bund",
+	"escalation:cert",
+]);
+
+const BLOCKLIST_AND_WARNING_NAME = /\b(netcraft|spamhaus|apwg|google\s*safe\s*browsing|safebrowsing|phishtank|urlhaus|openphish|virustotal|cert-bund|cert-fr|cert-in|cncert|hkcert|singcert|jpcert|csirt)\b/i;
+const BLOCKLIST_AND_WARNING_DOMAINS = new Set([
+	"netcraft.com",
+	"spamhaus.org",
+	"apwg.org",
+	"phishtank.com",
+	"openphish.com",
+	"virustotal.com",
+	"abuse.ch",
+	"cert-bund.de",
+	"hkcert.org",
+	"cert-in.org.in",
+	"cert.org.cn",
+	"csa.gov.sg",
+	"ssi.gouv.fr",
+]);
+
 function country(value: unknown): string | undefined {
 	const code = text(value)?.toUpperCase();
 	return code && COUNTRY_CODE.test(code) ? code : undefined;
@@ -61,40 +124,128 @@ function mailboxDomain(contact: string | undefined): string | undefined {
 	return contact?.split("@")[1]?.toLowerCase();
 }
 
+/** Country code inferred from an unambiguous ccTLD of a provider's abuse mailbox domain. */
+function ccTldCountry(domain: string | undefined): string | undefined {
+	if (!domain) return undefined;
+	const tld = domain.toLowerCase().split(".").at(-1);
+	return tld ? UNAMBIGUOUS_CCTLDS[tld] : undefined;
+}
+
 /** Registry and Cloudflare texts arrive HTML-escaped ("Subnet &amp; Telecom"). */
 const unescaped = (value: string | undefined) => value === undefined ? undefined : unescapeHtml(value);
 
-/** The infrastructure one takedown route was addressed to, or undefined for warning services. */
+const usableLabel = (value: string | undefined): string | undefined => {
+	const cleaned = unescaped(value)?.trim();
+	return !cleaned || /^org_name_not_found$/i.test(cleaned) ? undefined : cleaned;
+};
+
+/**
+ * True when a provider/route is a blocklist, threat-intelligence feed, CERT/CSIRT,
+ * imitated brand notification, or unroutable internal target: none of these hold
+ * perpetrator customer, billing, or server-access records and must be excluded
+ * from criminal complaints.
+ */
+export function isNonRecordHolderProvider(input: {
+	providerRegistryKey?: string;
+	providerDisplayName?: string;
+	verifiedEmail?: string | null;
+	source?: string;
+}): boolean {
+	const key = input.providerRegistryKey?.trim().toLowerCase() ?? "";
+	if (key && (BLOCKLIST_AND_WARNING_KEYS.has(key) || key.startsWith("brand:"))) return true;
+	if (input.source === "provider_supplemental_target_rule" || input.source === "brand_directory") return true;
+	if (key) {
+		const org = organisationOf({
+			providerRegistryKey: input.providerRegistryKey!,
+			providerDisplayName: input.providerDisplayName ?? "",
+			verifiedEmail: input.verifiedEmail ?? null,
+		});
+		if (org.role === "blocklist") return true;
+	}
+	if (input.providerDisplayName && BLOCKLIST_AND_WARNING_NAME.test(input.providerDisplayName)) return true;
+	const domain = mailboxDomain(input.verifiedEmail ?? undefined);
+	if (domain) {
+		const reg = registrableDomain(domain) ?? domain;
+		if (BLOCKLIST_AND_WARNING_DOMAINS.has(domain) || BLOCKLIST_AND_WARNING_DOMAINS.has(reg)) return true;
+	}
+	return false;
+}
+
+/** The infrastructure one takedown route was addressed to, or undefined for blocklists, warning services and non-record-holders. */
 export function routeInfrastructure(route: Pick<AbuseProviderRoute, "providerRegistryKey" | "providerDisplayName" | "verifiedEmail" | "resolverProvenance" | "resolutionSnapshot">): InfrastructureClaim | undefined {
 	const key = route.providerRegistryKey;
-	// A blocklist only warns or blocks, and an unroutable target reached nobody: neither holds records about the operator.
-	if (key === "manual_unroutable" || organisationOf(route).role === "blocklist") return undefined;
+	const source = text(record(route.resolverProvenance).source);
+	// Blocklists, threat-intel feeds, CERTs, brand owners and unroutable targets hold no perpetrator records.
+	if (isNonRecordHolderProvider({
+		providerRegistryKey: key,
+		providerDisplayName: route.providerDisplayName,
+		verifiedEmail: route.verifiedEmail,
+		...(source ? { source } : {}),
+	})) return undefined;
+
 	const contact = route.verifiedEmail ?? undefined;
 	const snapshot = record(route.resolutionSnapshot);
-	const source = text(record(route.resolverProvenance).source);
 
 	if (key === "cloudflare") return { role: "cdn", name: "Cloudflare", resources: [], ...(contact ? { contact } : {}) };
 
 	// The host behind a proxy, as Cloudflare named it or as we found its server, whatever channel reports to it.
 	const origin = readOriginHostSnapshot(route.resolutionSnapshot);
 	if (origin) {
-		const label = unescaped(origin.providerLabel);
-		const networkCountry = holderCountry(label) ?? origin.networks.map((network) => holderCountry(network.holder)).find(Boolean);
+		const label = usableLabel(origin.providerLabel) ?? origin.networks.map((network) => usableLabel(network.holder)).find(Boolean);
+		const networkCountry =
+			holderCountry(label)
+			?? origin.networks.map((network) => holderCountry(network.holder)).find(Boolean)
+			?? ccTldCountry(mailboxDomain(contact));
 		const serverCountry = origin.servers.map((server) => server.host?.countryCode).find(Boolean);
+		const originProvenance: OriginProvenance = {
+			proxy: origin.proxy ?? "Cloudflare",
+			method: origin.sourceMessageId || source === "cloudflare_origin_disclosure" ? "disclosed" : "discovered",
+			...(origin.observedAt ? { observedAt: origin.observedAt } : {}),
+		};
 		return {
 			role: "hosting",
-			name: label ?? unescaped(route.providerDisplayName)!,
+			name: label ?? usableLabel(route.providerDisplayName) ?? mailboxDomain(contact) ?? route.providerDisplayName,
 			resources: [...new Set([...origin.servers.map(({ ip }) => ip), ...origin.networks.map(({ asn }) => `AS${asn}`)])],
 			hosts: [origin.originalDomain.toLowerCase()],
+			originProvenance,
 			...(networkCountry ? { networkCountry } : {}),
 			...(serverCountry ? { serverCountry } : {}),
 			...(contact ? { contact } : {}),
 		};
 	}
 
+	// Legacy or partial Cloudflare origin disclosure snapshots that do not satisfy strict v3 schema.
+	if (source === "cloudflare_origin_disclosure" || key === "origin-host-email") {
+		const label = unescaped(text(snapshot.providerLabel) ?? route.providerDisplayName)!;
+		const originalDomain = text(snapshot.originalDomain)?.toLowerCase();
+		const observedAt = text(snapshot.observedAt);
+		const networkCountry = holderCountry(label) ?? holderCountry(unescaped(text(record(snapshot.network).holder))) ?? ccTldCountry(mailboxDomain(contact));
+		return {
+			role: "hosting",
+			name: label,
+			resources: [],
+			...(originalDomain ? { hosts: [originalDomain] } : {}),
+			originProvenance: {
+				proxy: text(snapshot.proxy) ?? "Cloudflare",
+				method: "disclosed",
+				...(observedAt ? { observedAt } : {}),
+			},
+			...(networkCountry ? { networkCountry } : {}),
+			...(contact ? { contact } : {}),
+		};
+	}
+
 	if (source && REGISTRAR_SOURCES.has(source)) {
 		const identity = record(record(snapshot.registrar).identity);
-		return { role: "registrar", name: text(identity.name) ?? route.providerDisplayName, resources: [], ...(contact ? { contact } : {}) };
+		const name = text(identity.name) ?? route.providerDisplayName;
+		const networkCountry = country(identity.country) ?? holderCountry(name) ?? ccTldCountry(mailboxDomain(contact));
+		return {
+			role: "registrar",
+			name,
+			resources: [],
+			...(networkCountry ? { networkCountry } : {}),
+			...(contact ? { contact } : {}),
+		};
 	}
 
 	if (source === "service_account_registry" || key === "discord_webhook") {
@@ -112,7 +263,7 @@ export function routeInfrastructure(route: Pick<AbuseProviderRoute, "providerReg
 		const holder = unescaped(text(network.holder));
 		const domain = mailboxDomain(contact);
 		const name = holder ?? (domain && networkName ? `${domain} (${networkName})` : domain ?? networkName ?? route.providerDisplayName);
-		const networkCountry = country(ipRdap.country);
+		const networkCountry = country(ipRdap.country) ?? holderCountry(holder) ?? holderCountry(name) ?? ccTldCountry(domain);
 		return {
 			role: "hosting",
 			name,
@@ -122,7 +273,15 @@ export function routeInfrastructure(route: Pick<AbuseProviderRoute, "providerReg
 		};
 	}
 
-	return { role: "provider", name: route.providerDisplayName, resources: [], ...(contact ? { contact } : {}) };
+	const fallbackName = unescaped(route.providerDisplayName) ?? route.providerDisplayName;
+	const fallbackCountry = holderCountry(fallbackName) ?? ccTldCountry(mailboxDomain(contact));
+	return {
+		role: "provider",
+		name: fallbackName,
+		resources: [],
+		...(fallbackCountry ? { networkCountry: fallbackCountry } : {}),
+		...(contact ? { contact } : {}),
+	};
 }
 
 /** The infrastructure an indicator names: the operator's server (or the messaging service behind it) or the bank behind an IBAN. */
@@ -130,7 +289,10 @@ export function indicatorInfrastructure(indicator: { kind: string; value: string
 	if (indicator.kind === "operator_server") {
 		if (indicator.value.startsWith("telegram-bot:")) return { role: "operator_server", name: "Telegram", resources: [] };
 		if (indicator.value.startsWith("discord-webhook:")) return { role: "operator_server", name: "Discord", resources: [] };
-		return { role: "operator_server", name: indicator.value.replace(/^host:/, ""), resources: [] };
+		const host = indicator.value.replace(/^host:/, "");
+		// Never treat shared payment processors / analytics / telemetry / CAPTCHA services (e.g. Stripe) as perpetrator servers.
+		if (thirdPartyServiceOf(host)) return undefined;
+		return { role: "operator_server", name: host, resources: [] };
 	}
 	if (indicator.kind === "payment_receiver" && indicator.evidence.receiverKind === "iban") {
 		const iban = text(indicator.evidence.receiver) ?? indicator.value.replace(/^iban:/, "");
@@ -204,6 +366,13 @@ export function mergeInfrastructure(claims: ReadonlyArray<{ site: string; claim:
 		if (!node.serverCountry && claim.serverCountry) node.serverCountry = claim.serverCountry;
 		for (const resource of claim.resources) if (!node.resources.includes(resource)) node.resources.push(resource);
 		if (claim.hosts?.length) node.hosts = [...new Set([...node.hosts ?? [], ...claim.hosts])];
+		if (claim.originProvenance) {
+			if (!node.originProvenance || (claim.originProvenance.method === "disclosed" && node.originProvenance.method !== "disclosed")) {
+				node.originProvenance = { ...claim.originProvenance };
+			} else if (claim.originProvenance.observedAt && (!node.originProvenance.observedAt || claim.originProvenance.observedAt < node.originProvenance.observedAt)) {
+				node.originProvenance = { ...node.originProvenance, observedAt: claim.originProvenance.observedAt };
+			}
+		}
 		if (claim.contact && !node.contacts.includes(claim.contact)) node.contacts.push(claim.contact);
 		if (!node.sites.includes(site)) node.sites.push(site);
 		const holderCountry = node.lead?.country ?? node.networkCountry;

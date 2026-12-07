@@ -456,4 +456,212 @@ describe("ERVV-compliant PDF generator", () => {
 			expect(loaded.isEncrypted).toBe(false);
 		}
 	});
+
+	test("excludes blocklists, eliminates Manuell/superseded routes, strips Playwright debug dumps, renders ONE detailed walkthrough + compact table, fixes payment-scam wording, and explicitly links Cloudflare origin disclosures", async () => {
+		const step1Png = new Uint8Array(
+			await sharp({ create: { width: 1200, height: 760, channels: 4, background: { r: 245, g: 247, b: 250, alpha: 1 } } })
+				.png()
+				.toBuffer(),
+		);
+		const step2Png = new Uint8Array(
+			await sharp({ create: { width: 1200, height: 760, channels: 4, background: { r: 230, g: 242, b: 255, alpha: 1 } } })
+				.png()
+				.toBuffer(),
+		);
+
+		const scamDossier: Dossier = {
+			campaignId: "382774233064808178",
+			generatedAt: "2026-12-07T08:00:00.000Z",
+			firstSeenAt: "2026-11-26T04:15:00.000Z",
+			lastSeenAt: "2026-12-06T22:10:00.000Z",
+			impersonates: ["Google"],
+			dataRequested: [],
+			requestedFields: [],
+			sites: [
+				{
+					key: "382773377481314520:382774214765056283",
+					submissionId: "382773377481314520",
+					reportId: "382774214765056283",
+					url: "https://www.charm-modern-interior-kitchen.autos/1k80tmlku/l?btd=dHJrLnBvcnQ&cid=caHEIc4LQ8&exptoken=MTc5NTMyNzU0MDI2Nw",
+					pages: [{ route: 0, step: 0 }, { route: 0, step: 1 }],
+					host: "www.charm-modern-interior-kitchen.autos",
+					firstSeenAt: "2026-11-26T04:15:00.000Z",
+					registeredAt: "2026-11-24T12:00:00.000Z",
+					registrar: "NameSilo, LLC",
+					dns: { a: ["104.21.20.135"], aaaa: [], cname: [], ns: ["arya.ns.cloudflare.com"] },
+					dataDestinations: [
+						{ url: "https://api.stripe.com/v1/payment_intents/pi_123/confirm", method: "POST", fields: ["cardNumber"], sameSite: false },
+					],
+					verdict: {
+						finding: "phishing",
+						basis: "payment_fraud",
+						quote: "As part of our loyalty program, you can upgrade to the unlimited cloud storage by paying $1.99 one time only before all the files are deleted.",
+						impersonates: { name: "Google", officialUrl: "https://www.google.com/" },
+						fields: [],
+						pageUrl: "https://www.charm-modern-interior-kitchen.autos/1k80tmlku/l",
+					},
+					visit: {
+						outcome: "completed",
+						// Raw cryptic Playwright debug log that MUST NEVER appear in any PDF!
+						actions: [
+							{ kind: "click", text: "clicked e1", actor: "agent" },
+							{ kind: "scroll", text: "error: the element has no visible box (hidden, zero-size or detached)", actor: "agent" },
+							{ kind: "wait", text: 'error: the text "Payment" did not appear within 10s', actor: "agent" },
+							{ kind: "click", text: 'error: the element is covered by <span#hsecs> "31"; close or scroll past it first (or click with force=true)', actor: "agent" },
+							{ kind: "click", text: "clicked e5; the page navigated", actor: "agent" },
+							{ kind: "done", text: "accepted", actor: "agent" },
+						],
+						accessSteps: [],
+						pages: [
+							{ url: "https://www.charm-modern-interior-kitchen.autos/1k80tmlku/l", title: "Google Cloud Storage", at: "2026-11-26T04:15:10.000Z" },
+							{ url: "https://www.charm-modern-interior-kitchen.autos/1k80tmlku/step2", title: "Claim Your Unlimited Storage", at: "2026-11-26T04:15:35.000Z" },
+						],
+					},
+					impersonates: ["Google"],
+					reports: [
+						{ provider: "Cloudflare Abuse", target: "www.charm-modern-interior-kitchen.autos", channel: "form", contact: "abuse@cloudflare.com", status: "submitted", reportedAt: "2026-11-26T04:20:00.000Z", confirmationId: "cd06f2f428a65b63" },
+						// Blocklists that MUST be excluded completely:
+						{ provider: "Netcraft", target: "www.charm-modern-interior-kitchen.autos", channel: "form", status: "submitted", reportedAt: "2026-11-26T04:20:05.000Z" },
+						{ provider: "Spamhaus", target: "www.charm-modern-interior-kitchen.autos", channel: "form", status: "unknown_external_state", reportedAt: "2026-11-26T04:20:06.000Z" },
+						{ provider: "APWG", target: "www.charm-modern-interior-kitchen.autos", channel: "email", contact: "reportphishing@apwg.org", status: "submitted", reportedAt: "2026-11-26T04:20:07.000Z" },
+						{ provider: "Google Safe Browsing", target: "www.charm-modern-interior-kitchen.autos", channel: "form", status: "submitted", reportedAt: "2026-11-26T04:20:08.000Z" },
+						// Duplicate superseded needs_human alongside submitted for the same provider:
+						{ provider: "DIGITALOCEAN-ASN - DigitalOcean, LLC, US", target: "trk.cause-writer-sister-several.run", channel: "email", contact: "abuse@digitalocean.com", status: "needs_human" },
+						{ provider: "DigitalOcean", target: "trk.cause-writer-sister-several.run", channel: "form", contact: "abuse@digitalocean.com", status: "submitted", reportedAt: "2026-11-26T05:10:00.000Z", confirmationId: "DO-5511" },
+						{ provider: "Google Cloud Abuse Report", target: "www.charm-modern-interior-kitchen.autos", channel: "form", contact: "google-cloud-compliance@google.com", status: "needs_human" },
+						{ provider: "Google Cloud Abuse Report", target: "www.charm-modern-interior-kitchen.autos", channel: "form", contact: "google-cloud-compliance@google.com", status: "submitted", reportedAt: "2026-11-26T05:15:00.000Z" },
+						// Historical Stripe false positive report that MUST be excluded:
+						{ provider: "Safenames Ltd.", target: "api.stripe.com", channel: "email", contact: "abuse@safenames.net", status: "awaiting_provider_reply", reportedAt: "2026-11-26T05:20:00.000Z" },
+					],
+					correspondence: [
+						{ reportId: "382774214765056283", direction: "inbound", occurredAt: "2026-11-26T04:40:00.000Z", provider: "Netcraft", from: "report-updates@netcraft.com", to: ["support@phishing.support"], subject: "We've finished analysing your submission" },
+						{ reportId: "382774214765056283", direction: "inbound", occurredAt: "2026-11-26T04:45:00.000Z", provider: "Cloudflare Abuse", from: "abusereply@cloudflare.com", to: ["support@phishing.support"], subject: "[052369bcd58324f8]: Response to your Phishing report", text: "We forwarded your report to the responsible hosting provider: DigitalOcean, LLC (164.92.11.22)." },
+					],
+					evidence: [
+						{ artifactId: "701", name: "website-stamped.png", kind: "website_evidence", sha256: "1".repeat(64), size: step1Png.byteLength, archivedAt: "2026-11-26T04:15:10.000Z" },
+						{ artifactId: "702", name: "website-step2-stamped.png", kind: "website_evidence", sha256: "2".repeat(64), size: step2Png.byteLength, archivedAt: "2026-11-26T04:15:35.000Z" },
+						{ artifactId: "703", name: "website.mhtml", kind: "website_mhtml", sha256: "3".repeat(64), size: 92400 },
+						{ artifactId: "704", name: "evidence-manifest.tsr", kind: "website_evidence", sha256: "4".repeat(64), size: 4200 },
+					],
+					indicators: [],
+				},
+				{
+					key: "386328709314908179:386329434606541890",
+					submissionId: "386328709314908179",
+					reportId: "386329434606541890",
+					url: "https://www.lightdeerstairs.autos/1k8q67o7k/l",
+					pages: [],
+					host: "www.lightdeerstairs.autos",
+					firstSeenAt: "2026-12-02T01:39:00.000Z",
+					registeredAt: "2026-11-30T10:00:00.000Z",
+					registrar: "NameSilo, LLC",
+					dns: { a: ["104.21.20.135"], aaaa: [], cname: [], ns: ["arya.ns.cloudflare.com"] },
+					dataDestinations: [],
+					verdict: {
+						finding: "phishing",
+						basis: "payment_fraud",
+						quote: "As part of our loyalty program, you can upgrade to the unlimited cloud storage by paying 7,00 zł one time only.",
+						impersonates: { name: "Google", officialUrl: "https://www.google.com/" },
+						fields: [],
+					},
+					visit: {
+						outcome: "completed",
+						actions: [{ kind: "click", text: "clicked e9", actor: "agent" }],
+						accessSteps: [],
+					},
+					impersonates: ["Google"],
+					reports: [
+						{ provider: "NameSilo, LLC", target: "www.lightdeerstairs.autos", channel: "form", contact: "abuse@namesilo.com", status: "submitted", reportedAt: "2026-12-02T02:00:00.000Z" },
+					],
+					correspondence: [],
+					evidence: [
+						{ artifactId: "801", name: "website.mhtml", kind: "website_mhtml", sha256: "5".repeat(64), size: 51200 },
+					],
+					indicators: [],
+				},
+			],
+			indicators: [
+				{ kind: "operator_server", value: "host:api.stripe.com", links: false, evidence: {}, sites: ["https://www.charm-modern-interior-kitchen.autos/1k80tmlku/l?btd=dHJrLnBvcnQ&cid=caHEIc4LQ8&exptoken=MTc5NTMyNzU0MDI2Nw"] },
+				{ kind: "kit_fingerprint", value: "9".repeat(64), links: true, evidence: { fileKind: "page_structure", tags: 48 }, sites: ["https://www.charm-modern-interior-kitchen.autos/1k80tmlku/l?btd=dHJrLnBvcnQ&cid=caHEIc4LQ8&exptoken=MTc5NTMyNzU0MDI2Nw", "https://www.lightdeerstairs.autos/1k8q67o7k/l"] },
+			],
+			infrastructure: [
+				{
+					role: "cdn",
+					name: "Cloudflare, Inc.",
+					country: "US",
+					resources: [],
+					contacts: ["abuse@cloudflare.com"],
+					sites: ["https://www.charm-modern-interior-kitchen.autos/1k80tmlku/l?btd=dHJrLnBvcnQ&cid=caHEIc4LQ8&exptoken=MTc5NTMyNzU0MDI2Nw", "https://www.lightdeerstairs.autos/1k8q67o7k/l"],
+				},
+				{
+					role: "hosting",
+					name: "DigitalOcean, LLC",
+					country: "US",
+					resources: ["164.92.11.22", "AS14061"],
+					hosts: ["trk.cause-writer-sister-several.run"],
+					originProvenance: { proxy: "Cloudflare", method: "disclosed", observedAt: "2026-11-26T04:45:00.000Z" },
+					contacts: ["abuse@digitalocean.com"],
+					sites: ["https://www.charm-modern-interior-kitchen.autos/1k80tmlku/l?btd=dHJrLnBvcnQ&cid=caHEIc4LQ8&exptoken=MTc5NTMyNzU0MDI2Nw"],
+				},
+				{
+					role: "registrar",
+					name: "NameSilo, LLC (Registrar)",
+					country: "US",
+					resources: [],
+					contacts: ["abuse@namesilo.com"],
+					sites: ["https://www.charm-modern-interior-kitchen.autos/1k80tmlku/l?btd=dHJrLnBvcnQ&cid=caHEIc4LQ8&exptoken=MTc5NTMyNzU0MDI2Nw", "https://www.lightdeerstairs.autos/1k8q67o7k/l"],
+				},
+			],
+		};
+
+		const pdfs = await generateCampaignMjpPdfs({
+			dossier: scamDossier,
+			complainant: { name: "Samuel Scheit", addressLines: ["Musterstraße 1", "80331 München"], phone: "+49 89 12345" },
+			authority: authorityById("he-zit")!,
+			caseTag: "PS-scamtest",
+			mode: "complaint",
+			loadArtifact: async (id) => (id === 701n ? step1Png : id === 702n ? step2Png : undefined),
+		});
+
+		const text01 = extractPdfTextTokens(pdfs[0]!.bytes);
+		const text02 = extractPdfTextTokens(pdfs[1]!.bytes);
+		const text03 = extractPdfTextTokens(pdfs[2]!.bytes);
+		const allText = `${text01}\n${text02}\n${text03}`;
+
+		// 1. Blocklists excluded everywhere
+		for (const forbidden of ["Netcraft", "Spamhaus", "APWG", "Google Safe Browsing"]) {
+			expect(allText).not.toContain(forbidden);
+		}
+		// 2. "Manuell" never appears anywhere
+		expect(allText).not.toContain("Manuell");
+		// 3. Payment scam accurately described as Online-Betrug / Abofalle (not fake login credential phishing)
+		expect(text01).toContain("Online-Betrugs- und Abofallen-Kampagne");
+		expect(text01).toContain("263, 263a, 269 StGB");
+		expect(text02).toContain("Zahlungsdienstleister (Stripe)");
+		expect(allText).not.toContain("api.stripe.com (1 Seite)");
+		expect(allText).not.toContain("Safenames");
+		// 4. Zero Playwright debug dumps anywhere
+		for (const rawDebug of ["clicked e1", "clicked e5", "clicked e9", "no visible box", "is covered by", "span#hsecs", "force=true", "did not appear within"]) {
+			expect(allText).not.toContain(rawDebug);
+		}
+		// 5. ONE detailed representative walkthrough (website #1 with 2 embedded step screenshots) + compact table for website #2
+		expect(text02).toContain("Exemplarischer Ablauf: Website #1 (www.charm-modern-interior-kitchen.autos)");
+		expect(text02).toContain("Beweisbild 1");
+		expect(text02).toContain("Beweisbild 2");
+		expect(text02).toContain("Übersicht aller weiteren Websites der Kampagne (1 weitere");
+		expect(text02).toContain("www.lightdeerstairs.autos");
+		expect(text02).not.toContain("Exemplarischer Ablauf: Website #2");
+		// 6. Cloudflare -> Origin Hoster link explicitly stated in BOTH 01 and 03
+		expect(text01).toContain("Cloudflare, Inc.");
+		expect(text01).toContain("DigitalOcean, LLC");
+		expect(text01).toContain("tatsächlichen Serverbetreiber (Origin-Hoster)");
+		expect(text03).toContain("tatsächlichen Serverbetreiber (Origin-Hoster)");
+		expect(text03).toContain("DigitalOcean, LLC");
+		expect(text03).toContain("164.92.11.22");
+		// 7. Zero "Staat nicht ermittelt"
+		expect(allText).not.toContain("Staat nicht ermittelt");
+		// 8. Page 1 answers prosecutor questions
+		expect(text01).toContain("Auf einen Blick für die Staatsanwaltschaft");
+		expect(text01).toContain("Zeuge & Ansprechpartner");
+	});
 });

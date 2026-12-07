@@ -3,6 +3,7 @@ import { serviceIdentity } from "../../network/service_identity";
 import { sha256Hex } from "../../util/hash";
 import { countryName, countryRoutes, directComplaint, isEuMemberState } from "../countries";
 import { nodeHolder, type InfrastructureNode } from "../infrastructure";
+import { providerLead } from "../provider_leads";
 import { germanDate, germanDateTime } from "../render";
 import { drawCampaignTimeline, drawJurisdictionAndReportCharts, drawKpiStrip } from "./charts";
 import { DossierPdfBuilder, type TableCellInput } from "./layout";
@@ -11,7 +12,10 @@ import {
 	buildCampaignMilestones,
 	buildProviderTimeline,
 	computeReportingStats,
+	extractOriginDisclosures,
+	filterRelevantInfrastructure,
 	summarizeByProvider,
+	type OriginDisclosureLink,
 	type ProviderTimelineEntry,
 } from "./timeline";
 import {
@@ -82,23 +86,22 @@ function roleBadgeTone(role: InfrastructureNode["role"]): BadgeTone {
 }
 
 function drawCountryBanner(builder: DossierPdfBuilder, code: string, providerCount: number): void {
-	const headingTitle = code ? `${countryName(code).de} (${code})` : "Staat nicht ermittelt";
+	const headingTitle = code ? `${countryName(code).de} (${code})` : "Sitzstaat noch nicht ermittelt";
 	const routes = code ? countryRoutes(code) : [];
 	const hasBudapest = routes.some((r) => r.de.includes("Vertragsstaat der Budapest-Konvention"));
 	const badgeLabel =
 		code === "DE"
 			? "INLAND · §§ 95, 100j StPO"
 			: code && isEuMemberState(code)
-				? "EU · VO (EU) 2023/1543 (e-Evidence)"
+				? "EU · VO (EU) 2023/1543 (Herausgabe)"
 				: hasBudapest
-					? "DRITTSTAAT · ART. 29 BUDAPEST / RECHTSHILFE"
+					? "DRITTSTAAT · ART. 29 BUDAPEST / BKA 24/7"
 					: code
 						? "DRITTSTAAT · RECHTSHILFE"
 						: "ZUORDNUNG OFFEN";
 	const tone: BadgeTone = code === "DE" ? "emerald" : code && isEuMemberState(code) ? "blue" : "slate";
 
 	const bannerH = 26;
-	// Keep country banner + legal routes callout + at least the first provider card together.
 	builder.ensureSpace(bannerH + 175);
 	const topY = builder.cursorY;
 	const bottomY = topY - bannerH;
@@ -129,7 +132,7 @@ function drawCountryBanner(builder: DossierPdfBuilder, code: string, providerCou
 		color: code === "DE" ? COLORS.emeraldText : COLORS.navy,
 	});
 
-	const countText = `${providerCount} ${providerCount === 1 ? "Anbieter" : "Anbieter"}`;
+	const countText = `${providerCount} Anbieter`;
 	const countW = builder.regular.widthOfTextAtSize(countText, 7.6);
 	const badgeW = builder.measureText(badgeLabel, "bold", 6.6) + 10;
 	const badgeX = MARGIN_X + CONTENT_WIDTH - 8 - badgeW;
@@ -145,12 +148,26 @@ function drawCountryBanner(builder: DossierPdfBuilder, code: string, providerCou
 	builder.setCursorY(bottomY - 6);
 }
 
-function drawProviderNodeCard(builder: DossierPdfBuilder, node: InfrastructureNode, countryCode: string): void {
+function drawProviderNodeCard(
+	builder: DossierPdfBuilder,
+	node: InfrastructureNode,
+	countryCode: string,
+	originDisclosures: readonly OriginDisclosureLink[],
+): void {
 	const holder = nodeHolder(node, "de");
 	const roleBadge = roleBadgeLabel(node.role);
 	const padX = 10;
 	const padY = 8;
 	const innerW = CONTENT_WIDTH - padX * 2;
+
+	// Find any Cloudflare/CDN -> Origin link involving this node (either as the disclosed Origin Hoster or as the disclosing CDN).
+	const matchingAsOrigin = originDisclosures.filter(
+		(link) => link.originName.toLowerCase() === holder.toLowerCase(),
+	);
+	const matchingAsProxy =
+		node.role === "cdn"
+			? originDisclosures.filter((link) => link.proxyName.toLowerCase() === holder.toLowerCase())
+			: [];
 
 	const metaPairs: Array<[string, string]> = [];
 	if (node.resources.length) {
@@ -158,11 +175,11 @@ function drawProviderNodeCard(builder: DossierPdfBuilder, node: InfrastructureNo
 			node.role === "payment"
 				? "Zahlungskennung / IBAN"
 				: node.role === "operator_server"
-					? "Kennung / Endpunkt"
-					: "Ressourcen (IP / ASN)";
+					? "Kennung / Empfänger"
+					: "Server-IP / Netz (ASN)";
 		metaPairs.push([resLabel, node.resources.join(", ")]);
 	}
-	if (node.hosts?.length) metaPairs.push(["Domains am Origin", node.hosts.join(", ")]);
+	if (node.hosts?.length) metaPairs.push(["Domains auf diesem Server", node.hosts.join(", ")]);
 	if (node.serverCountry && node.serverCountry !== node.country) {
 		metaPairs.push(["Serverstandort", `${countryName(node.serverCountry).de} (${node.serverCountry})`]);
 	}
@@ -170,30 +187,58 @@ function drawProviderNodeCard(builder: DossierPdfBuilder, node: InfrastructureNo
 		metaPairs.push(["Netz registriert in", `${countryName(node.networkCountry).de} (${node.networkCountry})`]);
 	}
 	if (node.contacts.length) metaPairs.push(["Abuse- / Sicherungskontakt", node.contacts.join(", ")]);
-	if (node.sites.length) metaPairs.push([`Betroffene URLs (${node.sites.length})`, node.sites.join(", ")]);
+	if (node.sites.length) {
+		const hostList = [...new Set(node.sites.map((u) => {
+			try { return new URL(u).host; } catch { return u; }
+		}))];
+		metaPairs.push([
+			`Betroffene Domains (${hostList.length})`,
+			hostList.slice(0, 8).join(", ") + (hostList.length > 8 ? ` (+${hostList.length - 8} weitere)` : ""),
+		]);
+	}
 
-	const labelW = 116;
+	const labelW = 122;
 	const valW = innerW - labelW - 8;
 	const wrappedMeta = metaPairs.map(([label, value]) => ({
 		label: toWinAnsiSafe(label),
-		lines: builder.wrapText(value, builder.mono, 7.2, valW),
+		lines: builder.wrapText(value, builder.mono, 7.1, valW),
 	}));
 
-	const leadLines = node.lead?.facts.de
-		? builder.wrapText(`Behörden- & Aufbewahrungshinweis: ${node.lead.facts.de}`, builder.regular, 8, innerW)
+	const originLines: string[] = [];
+	for (const link of matchingAsOrigin) {
+		originLines.push(...builder.wrapText(`Origin-Nachweis: ${link.sentenceDe}`, builder.bold, 7.8, innerW));
+	}
+	for (const link of matchingAsProxy) {
+		const datePart = link.observedAt ? ` (Antwort vom ${germanDate(link.observedAt)})` : "";
+		const ccPart = link.originCountry ? `, ${countryName(link.originCountry).de}` : "";
+		const resPart = link.originResources.length ? ` [${link.originResources.slice(0, 2).join(", ")}]` : "";
+		originLines.push(
+			...builder.wrapText(
+				`Benannter Origin-Hoster: ${link.originName}${resPart}${ccPart} für ${link.domains.slice(0, 3).join(", ")}${datePart}.`,
+				builder.bold,
+				7.8,
+				innerW,
+			),
+		);
+	}
+
+	const effectiveLead = node.lead ?? providerLead(node.name, node.contacts[0]);
+	const leadLines = effectiveLead?.facts.de
+		? builder.wrapText(`Behörden- & Aufbewahrungshinweis: ${effectiveLead.facts.de}`, builder.regular, 8, innerW)
 		: [];
 	const deNote =
 		countryCode === "DE" && (node.role === "hosting" || node.role === "operator_server")
-			? "Ermittlungsansatz DE: Unverzügliche Bestands-, Vertrags- und Zahlungsdatenabfrage (§ 100j StPO / § 95 StPO) beim deutschen Anbieter sowie Prüfung, ob das Kundenkonto von den Tätern angelegt oder ein Kundenserver kompromittiert (Intruder) wurde."
+			? "Ermittlungsansatz Inland: Unverzügliche Bestands-, Vertrags- und Zahlungsdatenabfrage (§ 100j StPO / § 95 StPO) beim deutschen Anbieter sowie Prüfung, ob das Kundenkonto von den Tätern angelegt oder ein Kundenserver kompromittiert (Intruder) wurde."
 			: undefined;
 	const deNoteLines = deNote ? builder.wrapText(deNote, builder.bold, 7.7, innerW) : [];
 
-	const titleLines = builder.wrapText(holder, builder.bold, 9.2, innerW - 95);
+	const titleLines = builder.wrapText(holder, builder.bold, 9.2, innerW - 125);
 	const headerH = Math.max(17, titleLines.length * 12) + 8;
 	const metaH = wrappedMeta.reduce((sum, r) => sum + Math.max(1, r.lines.length) * 9.8 + 2.5, 0);
+	const originH = originLines.length ? originLines.length * 10.6 + 6 : 0;
 	const leadH = leadLines.length ? leadLines.length * 10.8 + 5 : 0;
 	const deH = deNoteLines.length ? deNoteLines.length * 10.4 + 6 : 0;
-	const totalH = padY * 2 + headerH + metaH + leadH + deH;
+	const totalH = padY * 2 + headerH + metaH + originH + leadH + deH;
 
 	builder.ensureSpace(totalH + 8);
 	const topY = builder.cursorY;
@@ -206,18 +251,17 @@ function drawProviderNodeCard(builder: DossierPdfBuilder, node: InfrastructureNo
 		width: CONTENT_WIDTH,
 		height: totalH,
 		color: COLORS.white,
-		borderColor: countryCode === "DE" ? COLORS.emeraldBorder : COLORS.border,
-		borderWidth: 0.7,
+		borderColor: countryCode === "DE" || matchingAsOrigin.length ? COLORS.emeraldBorder : COLORS.border,
+		borderWidth: 0.75,
 	});
 
 	let cy = topY - padY;
-	// Role badge on top right
-	const rBadgeW = Math.min(115, builder.measureText(roleBadge, "bold", 6.6) + 10);
+	const rBadgeW = Math.min(130, builder.measureText(roleBadge, "bold", 6.5) + 10);
 	builder.drawBadge(MARGIN_X + CONTENT_WIDTH - padX - rBadgeW, cy + 1, roleBadge, roleBadgeTone(node.role), {
-		size: 6.6,
+		size: 6.5,
 		height: 13,
 		padX: 5,
-		maxWidth: 115,
+		maxWidth: 130,
 	});
 
 	let ty = cy - 8.5;
@@ -247,13 +291,21 @@ function drawProviderNodeCard(builder: DossierPdfBuilder, node: InfrastructureNo
 			page.drawText(line, {
 				x: MARGIN_X + padX + labelW + 8,
 				y: ly,
-				size: 7.2,
+				size: 7.1,
 				font: builder.mono,
 				color: COLORS.text,
 			});
 			ly -= 9.8;
 		}
 		cy -= Math.max(1, row.lines.length) * 9.8 + 2.5;
+	}
+
+	if (originLines.length) {
+		cy -= 4;
+		for (const line of originLines) {
+			page.drawText(line, { x: MARGIN_X + padX, y: cy - 7.3, size: 7.8, font: builder.bold, color: COLORS.emeraldText });
+			cy -= 10.6;
+		}
 	}
 
 	if (leadLines.length) {
@@ -278,15 +330,17 @@ function drawProviderNodeCard(builder: DossierPdfBuilder, node: InfrastructureNo
 export async function generateProvidersPreservationPdf(params: MjpPdfParams): Promise<GeneratedMjpPdf> {
 	const { dossier, complainant, caseTag } = params;
 	const fileName = mjpPdfFilename("providers_preservation", dossier.campaignId);
-	const grouped = sortInfrastructureDeFirst(dossier.infrastructure);
+	const infra = filterRelevantInfrastructure(dossier.infrastructure);
+	const grouped = sortInfrastructureDeFirst(infra);
 	const timeline = await buildProviderTimeline(dossier, params.loadMail);
 	const stats = computeReportingStats(dossier, timeline);
 	const providerSummaries = summarizeByProvider(dossier, timeline);
 	const milestones = buildCampaignMilestones(dossier, timeline);
+	const originDisclosures = extractOriginDisclosures(dossier, timeline);
 
 	const builder = await DossierPdfBuilder.create({
 		title: `Anlage 03: Anbieter, Meldungen und Herausgabe – Kampagne ${dossier.campaignId}`,
-		subject: `Anbieter-Korrespondenz, Meldechronologie, Infrastruktur nach Staaten und EU e-Evidence-Adressaten der Kampagne ${dossier.campaignId}`,
+		subject: `Anbieter-Korrespondenz, Meldechronologie, Origin-Hoster und Herausgabe-Adressaten nach Staaten der Kampagne ${dossier.campaignId}`,
 		author: complainant.name,
 		headerLeft: `Anlage 03: Anbieter & Herausgabe · Kampagne ${dossier.campaignId}`,
 		headerRight: caseTag,
@@ -296,15 +350,16 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 	// --- Annex 03 Header ---
 	builder.drawAnnexHeader({
 		badge: "ANLAGE 03 · ANBIETER, CHRONOLOGIE & HERAUSGABE",
-		title: "Anbieter-Meldungen, Korrespondenzverlauf & Herausgabe-Adressaten",
-		subtitle: `Kampagne ${dossier.campaignId} · ${dossier.infrastructure.length} Anbieter in ${grouped.length} ${grouped.length === 1 ? "Staat" : "Staaten"} · ${stats.totalReports} Meldungen · ${stats.inboundReplies} Antworten · Stand ${germanDateTime(dossier.generatedAt)}`,
+		title: "Datenhaltende Anbieter, Korrespondenzverlauf & Herausgabe-Adressaten",
+		subtitle: `Kampagne ${dossier.campaignId} · ${infra.length} datenhaltende Anbieter in ${grouped.length} ${grouped.length === 1 ? "Staat" : "Staaten"} · ${stats.totalReports} Meldungen · ${stats.inboundReplies} Antworten · Stand ${germanDateTime(dossier.generatedAt)}`,
 	});
 
 	builder.drawCalloutBox(
-		"Systematik dieser Anlage",
+		"Systematik dieser Anlage (ausschließlich datenhaltende Anbieter)",
 		[
-			"Abschnitt 1 und 2 dokumentieren visuell und chronologisch sämtliche Missbrauchsmeldungen an Hoster, Registrare und CDN-Anbieter sowie alle eingegangenen Anbieter-Antworten (einschließlich Origin-Offenlegungen und Sperrbestätigungen). Abschnitt 3 gliedert die datenhaltende Infrastruktur streng nach Jurisdiktion: Deutschland (DE, §§ 95, 100j StPO) vorangestellt, gefolgt von EU-Mitgliedstaaten (Europäische Herausgabeanordnung nach VO (EU) 2023/1543 – EU e-Evidence) und Drittstaaten (Budapest-Konvention Art. 29 / Rechtshilfe).",
-			`Vollständiges Beweisarchiv mit Original-.eml-Nachrichten und länderspezifischen englischen Anhängen: ${publicEvidenceUrl(dossier.campaignId)}`,
+			"Diese Anlage führt ausschließlich Infrastruktur-, Hosting-, Domain- und Plattformanbieter auf, die Kunden-, Vertrags-, Zahlungs- oder Server-Zugriffsdaten zu den Tätern halten können. Reine Warn- und Sperrlisten (Blocklists) sind bewusst ausgeblendet.",
+			"Abschnitt 1 und 2 dokumentieren chronologisch alle ausgehenden Missbrauchsmeldungen sowie alle eingegangenen Anbieter-Antworten (einschließlich Benennungen von Origin-Servern und Sperrbestätigungen). Abschnitt 3 ordnet die Herausgabe-Adressaten nach Sitzstaat: Deutschland (§§ 95, 100j StPO) vorangestellt, danach EU-Mitgliedstaaten (Europäische Herausgabeanordnung nach VO (EU) 2023/1543) und Drittstaaten (Art. 29 Budapest-Konvention / Rechtshilfe).",
+			`Vollständiges Beweisarchiv mit Original-.eml-Nachrichten und vorbereiteten englischen Auslands-Anhängen: ${publicEvidenceUrl(dossier.campaignId)}`,
 		],
 		grouped[0]?.code === "DE" ? "emerald" : "blue",
 	);
@@ -312,8 +367,8 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 	// --- Section 1: Visualizations (Bar Charts + Reporting KPIs) ---
 	builder.drawSectionHeading(
 		"1",
-		"Visualisierung: Jurisdiktionen und Meldeergebnisse",
-		"Verteilung der Infrastruktur nach Sitzstaat der datenhaltenden Gesellschaft sowie aktueller Status aller Anbieter-Meldungen.",
+		"Übersicht: Staatenverteilung und Stand der Anbieter-Meldungen",
+		"Verteilung der datenhaltenden Unternehmen nach Sitzstaat sowie aktueller Bearbeitungsstand aller Meldungen.",
 	);
 
 	drawJurisdictionAndReportCharts(builder, dossier, stats);
@@ -321,16 +376,25 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 	drawKpiStrip(builder, [
 		{ label: "Meldungen", value: String(stats.totalReports), subtext: `an ${stats.uniqueProviders} Anbieter`, tone: "blue" },
 		{ label: "Bestätigt", value: String(stats.confirmed), subtext: "bestätigt / gesperrt", tone: "emerald" },
-		{ label: "Ausstehend", value: String(stats.pending), subtext: "Antwort offen", tone: stats.pending > 0 ? "amber" : "slate" },
+		{ label: "Antwort offen", value: String(stats.pending), subtext: "in Bearbeitung", tone: stats.pending > 0 ? "amber" : "slate" },
 		{ label: "Antworten", value: String(stats.inboundReplies), subtext: `${stats.takedownConfirmations} Sperrbestätig.`, tone: stats.inboundReplies > 0 ? "emerald" : "slate" },
-		{ label: "Origin-Hinweise", value: String(stats.originDisclosures), subtext: "Hoster offengelegt", tone: stats.originDisclosures > 0 ? "emerald" : "slate" },
+		{ label: "Origin-Hoster", value: String(originDisclosures.length), subtext: "hinter CDN ermittelt", tone: originDisclosures.length > 0 ? "emerald" : "slate" },
 	]);
+
+	// --- Explicit Cloudflare -> Origin Hoster Disclosure Callout ---
+	if (originDisclosures.length > 0) {
+		builder.drawCalloutBox(
+			"Zuordnung zwischen vorgeschaltetem Schutzdienst (CDN/Proxy) und tatsächlichem Serverbetreiber (Origin-Hoster)",
+			originDisclosures.map((link) => `• ${link.sentenceDe}`),
+			"emerald",
+		);
+	}
 
 	// --- Section 2: Unified Provider Reporting & Correspondence Timeline ---
 	builder.drawSectionHeading(
 		"2",
 		"Chronologie: Wer wurde wann gemeldet? Wer hat wann geantwortet?",
-		"Lückenlose zeitliche Abfolge aller ausgehenden Missbrauchsmeldungen und eingegangenen Anbieter-Rückmeldungen.",
+		"Zeitliche Abfolge aller ausgehenden Meldungen an datenhaltende Anbieter und aller eingegangenen Rückmeldungen (ohne doppelte oder überholte Versuche).",
 	);
 
 	drawCampaignTimeline(builder, milestones, "MEILENSTEINE DER MELDUNGEN UND RÜCKMELDUNGEN");
@@ -341,11 +405,11 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 			compact: true,
 			columns: [
 				{ header: "Anbieter & Kontakt", width: 150 },
-				{ header: "Kanal", width: 58 },
-				{ header: "Seiten", width: 38, align: "right" },
-				{ header: "Meld. / Antw.", width: 64, align: "right" },
+				{ header: "Meldeweg", width: 62 },
+				{ header: "Seiten", width: 36, align: "right" },
+				{ header: "Meld. / Antw.", width: 62, align: "right" },
 				{ header: "Status", width: 82 },
-				{ header: "Ticket-IDs & Ergebnis", width: 115 },
+				{ header: "Vorgangs-IDs & Ergebnis", width: 115 },
 			],
 			rows: providerSummaries.map((row): TableCellInput[] => [
 				{
@@ -355,7 +419,7 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 					subFont: "mono",
 					subSize: 6.5,
 				},
-				{ text: row.channels.join(", "), size: 7.3 },
+				{ text: row.channels.join(", "), size: 7.2 },
 				{ text: String(row.siteCount), font: "bold" },
 				{ text: `${row.reportCount} / ${row.replyCount}`, font: "bold" },
 				{ badge: { label: row.latestStatus, tone: statusBucketTone(row.latestBucket) } },
@@ -363,7 +427,7 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 					text: row.tickets.length ? row.tickets.slice(0, 3).join(", ") : "–",
 					font: row.tickets.length ? "mono" : "regular",
 					size: 7,
-					subtext: row.hasOriginDisclosure ? "Origin-Hoster offengelegt" : row.replyCount ? `${row.replyCount} E-Mail-Antwort(en)` : undefined,
+					subtext: row.hasOriginDisclosure ? "Origin-Hoster benannt" : row.replyCount ? `${row.replyCount} E-Mail-Antwort(en)` : undefined,
 					subColor: row.hasOriginDisclosure ? COLORS.emeraldText : COLORS.muted,
 				},
 			]),
@@ -382,10 +446,10 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 			columns: [
 				{ header: "Zeitpunkt", width: 56 },
 				{ header: "Richtung", width: 61 },
-				{ header: "Anbieter & Kanal", width: 76 },
-				{ header: "Empfänger / Absender", width: 106 },
+				{ header: "Anbieter & Weg", width: 78 },
+				{ header: "Empfänger / Absender", width: 104 },
 				{ header: "Ticket / Status", width: 66 },
-				{ header: "Betreff & Auszug", width: 142 },
+				{ header: "Betreff & Inhalt (Auszug)", width: 142 },
 			],
 			rows: timeline.map((entry): TableCellInput[] => {
 				const isInbound = entry.direction === "inbound";
@@ -394,7 +458,7 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 				if (tag) summaryParts.push(`[${tag.label}]`);
 				summaryParts.push(truncateText(entry.subject, 88));
 				const subLines = [
-					`Seite: ${entry.siteHost}`,
+					`Domain: ${entry.siteHost}`,
 					entry.excerpt ? truncateText(entry.excerpt, 240) : undefined,
 				].filter(Boolean);
 
@@ -442,8 +506,8 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 	// --- Section 3: Country-Grouped Infrastructure & Legal Preservation / Production ---
 	builder.drawSectionHeading(
 		"3",
-		`Infrastruktur, Rechtsgrundlagen und Herausgabe nach Staaten (${dossier.infrastructure.length} Anbieter)`,
-		"Geordnet nach Sitzstaat der Gesellschaft mit Kundendaten (Deutschland zuerst, danach EU-Mitgliedstaaten, danach Drittstaaten).",
+		`Herausgabe-Adressaten und Rechtsgrundlagen nach Staaten (${infra.length} Anbieter)`,
+		"Geordnet nach Sitzstaat der Gesellschaft, die die Kundendaten hält (Deutschland zuerst, danach EU-Mitgliedstaaten, danach Drittstaaten).",
 	);
 
 	if (!grouped.length) {
@@ -467,7 +531,7 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 				}
 			}
 			for (const node of nodes) {
-				drawProviderNodeCard(builder, node, code);
+				drawProviderNodeCard(builder, node, code, originDisclosures);
 			}
 			builder.spacer(4);
 		}

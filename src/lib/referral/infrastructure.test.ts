@@ -64,20 +64,78 @@ function fakeLookup(registered: Record<string, string>, located: Record<string, 
 }
 
 describe("routeInfrastructure", () => {
-	test("warning services hold no records and are left out", () => {
-		for (const key of ["netcraft", "netcraft_mail", "spamhaus", "apwg_report_mail", "google_safe_browsing", "manual_unroutable"]) {
+	test("warning services, CERTs, and brand owners hold no perpetrator records and are left out", () => {
+		for (const key of ["netcraft", "netcraft_mail", "spamhaus", "apwg_report_mail", "google_safe_browsing", "phishtank", "urlhaus", "openphish", "virustotal", "cert-bund", "escalation:cert", "brand:meta", "manual_unroutable"]) {
 			expect(routeInfrastructure(route({ providerRegistryKey: key }))).toBeUndefined();
 		}
+		expect(routeInfrastructure(route({ providerRegistryKey: "custom_feed", resolverProvenance: { source: "provider_supplemental_target_rule" } }))).toBeUndefined();
 	});
 
 	test("Cloudflare is the CDN, not the host", () => {
 		expect(routeInfrastructure(cloudflare)).toEqual({ role: "cdn", name: "Cloudflare", resources: [] });
 	});
 
-	test("the host Cloudflare disclosed carries its AS and the country in RIPEstat's holder", () => {
-		expect(routeInfrastructure(cryphora)).toEqual({ role: "hosting", name: "CRYPHORA-AS - Cryphora Limited, GB", resources: ["AS214940"], hosts: ["cryphora-kit.example"], networkCountry: "GB", contact: "abuse@cryphora.net" });
+	test("the host Cloudflare disclosed carries its AS, origin provenance, and the country in RIPEstat's holder", () => {
+		expect(routeInfrastructure(cryphora)).toEqual({
+			role: "hosting",
+			name: "CRYPHORA-AS - Cryphora Limited, GB",
+			resources: ["AS214940"],
+			hosts: ["cryphora-kit.example"],
+			originProvenance: { proxy: "Cloudflare", method: "disclosed", observedAt: "2026-10-30T22:00:00.000Z" },
+			networkCountry: "GB",
+			contact: "abuse@cryphora.net",
+		});
 		// ARIN holders name no country; it is looked up later.
-		expect(routeInfrastructure(interserver)).toEqual({ role: "hosting", name: "Interserver, Inc", resources: ["AS19318"], hosts: ["interserver-kit.example"], contact: "abusencc@interserver.net" });
+		expect(routeInfrastructure(interserver)).toEqual({
+			role: "hosting",
+			name: "Interserver, Inc",
+			resources: ["AS19318"],
+			hosts: ["interserver-kit.example"],
+			originProvenance: { proxy: "Cloudflare", method: "disclosed", observedAt: "2026-10-30T22:00:00.000Z" },
+			contact: "abusencc@interserver.net",
+		});
+	});
+
+	test("major audited production registrars, hosters, and affiliate platforms resolve to real countries", () => {
+		const cases: Array<[Partial<Route>, string]> = [
+			[{ providerRegistryKey: "email:safenames.net", providerDisplayName: "Safenames Ltd.", verifiedEmail: "abuse@safenames.net", resolverProvenance: { source: "registrar_rdap" }, resolutionSnapshot: { registrar: { identity: { name: "SafeNames Ltd." } } } }, "GB"],
+			[{ providerRegistryKey: "squarespace", providerDisplayName: "Squarespace", resolverProvenance: { source: "domain_rdap" }, resolutionSnapshot: { registrar: { identity: { name: "Squarespace Domains II LLC" } } } }, "US"],
+			[{ providerRegistryKey: "email:everflow.io", providerDisplayName: "Everflow", verifiedEmail: "support@everflow.io", resolverProvenance: { source: "funnel_platform_vendor" } }, "US"],
+			[{ providerRegistryKey: "email:globaldomaingroup.com", providerDisplayName: "Abuse Contact", verifiedEmail: "abuse@globaldomaingroup.com", resolverProvenance: { source: "domain_rdap" }, resolutionSnapshot: { registrar: { identity: { name: "Global Domain Group LLC" } } } }, "US"],
+			[{ providerRegistryKey: "email:pananames.com", providerDisplayName: "Abuse", verifiedEmail: "abuse@pananames.com", resolverProvenance: { source: "registrar_rdap" }, resolutionSnapshot: { registrar: { identity: { name: "URL Solutions, Inc." } } } }, "PA"],
+			[{ providerRegistryKey: "email:contabo.de", providerDisplayName: "Contabo", verifiedEmail: "abuse@contabo.de", resolverProvenance: { source: "domain_infrastructure_ip" } }, "DE"],
+			[{ providerRegistryKey: "email:ionos.de", providerDisplayName: "IONOS", verifiedEmail: "abuse@ionos.de", resolverProvenance: { source: "domain_infrastructure_ip" } }, "DE"],
+			[{ providerRegistryKey: "email:bunnycdn.com", providerDisplayName: "bunny.net", verifiedEmail: "abuse@bunnycdn.com", resolverProvenance: { source: "migrated_legacy_provider_report" } }, "SI"],
+			[{ providerRegistryKey: "aws_trust_safety", providerDisplayName: "AWS Trust & Safety", verifiedEmail: "trustandsafety@support.aws.com", resolverProvenance: { source: "domain_infrastructure_ip" } }, "US"],
+			[{ providerRegistryKey: "email:regtons.com", providerDisplayName: "Gransy", verifiedEmail: "abuse@regtons.com", resolverProvenance: { source: "domain_rdap" }, resolutionSnapshot: { registrar: { identity: { name: "Gransy, s.r.o." } } } }, "CZ"],
+			[{ providerRegistryKey: "email:rna.id", providerDisplayName: "PT Registrasi Neva Angkasa", verifiedEmail: "admin@rna.id", resolverProvenance: { source: "domain_rdap" } }, "ID"],
+		];
+		for (const [overrides, expectedCountry] of cases) {
+			const c = routeInfrastructure(route(overrides));
+			expect(c).toBeDefined();
+			const [node] = mergeInfrastructure([{ site: "https://test.example/", claim: c! }]);
+			expect(node?.country).toBe(expectedCountry);
+		}
+	});
+
+	test("ORG_NAME_NOT_FOUND in origin disclosure falls back to the network holder", () => {
+		const orgNotFound = route({
+			providerRegistryKey: "origin-host-email",
+			providerDisplayName: "ORG_NAME_NOT_FOUND",
+			verifiedEmail: "abuse@mytgts.com",
+			resolverProvenance: { source: "cloudflare_origin_disclosure" },
+			resolutionSnapshot: testOriginSnapshot({
+				originalDomain: "7neo3h.cn",
+				providerLabel: "ORG_NAME_NOT_FOUND",
+				networks: [{ asn: 401696, holder: "COGNETCLOUD - cognetcloud INC", prefixes: [], discoverySources: [] }],
+			}),
+		});
+		expect(routeInfrastructure(orgNotFound)?.name).toBe("COGNETCLOUD - cognetcloud INC");
+	});
+
+	test("curated third-party payment processors (e.g. Stripe) are excluded from indicatorInfrastructure", () => {
+		expect(indicatorInfrastructure({ kind: "operator_server", value: "host:api.stripe.com", evidence: {} })).toBeUndefined();
+		expect(indicatorInfrastructure({ kind: "operator_server", value: "host:r.stripe.com", evidence: {} })).toBeUndefined();
 	});
 
 	test("a registrar is named by its RDAP identity, a network by mailbox and network name", () => {

@@ -86,8 +86,8 @@ const STATUS_LABEL: Readonly<Record<string, string>> = {
 	provider_rejected: "vom Anbieter abgelehnt",
 	delivery_failed: "Zustellung fehlgeschlagen",
 	failed: "fehlgeschlagen",
-	no_route: "kein Meldeweg",
-	needs_human: "in manueller Prüfung",
+	no_route: "kein automatischer Meldeweg",
+	needs_human: "ausstehend",
 };
 
 function reportLine(report: DossierSite["reports"][number]): string {
