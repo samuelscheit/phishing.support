@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 
 import { OperatorActionError } from "../../abuse/approval/drafted_mail";
 import { abuseCaseTag } from "../../abuse/mail/correlation";
+import { AbuseRepository } from "../../abuse/repository";
 import { ensureCampaignReport } from "../../campaign/mail";
 import { CampaignRepository } from "../../campaign/repository";
+import { ArtifactsEntity } from "../../db/entities/artifacts";
 import type { FetchLike } from "../../http/fetch";
 import { boundedErrorText } from "../../util/error_text";
 import { authorityById, type Authority } from "../authorities";
@@ -39,6 +41,8 @@ export type MjpServiceDependencies = {
 	now?: () => Date;
 	complainant?: () => Complainant;
 	dossier?: DossierDependencies;
+	loadArtifact?: (artifactId: bigint) => Promise<Uint8Array | undefined>;
+	loadMail?: (reportId: bigint, artifactId: bigint) => Promise<Uint8Array | undefined>;
 	resolvePartner?: XJustizCodelistResolver;
 	generateUuid?: () => string;
 };
@@ -351,12 +355,27 @@ async function buildPdfsForSubmission(params: {
 	const newSites = params.kind === "supplement" ? dossier.sites.filter((s) => !reportedKeys.has(s.key)) : dossier.sites;
 	const firstSent = previous.find((sub) => sub.authorityId === params.authority.id && sub.kind === "complaint" && sub.sentAt);
 
+	const loadArtifact =
+		params.deps.loadArtifact ??
+		(async (artifactId: bigint) => {
+			const artifact = await ArtifactsEntity.get(artifactId);
+			return artifact ? new Uint8Array(artifact.blob) : undefined;
+		});
+	const loadMail =
+		params.deps.loadMail ??
+		(async (reportId: bigint, artifactId: bigint) => {
+			const artifact = await AbuseRepository.getArtifact(reportId, artifactId);
+			return artifact ? new Uint8Array(artifact.blob) : undefined;
+		});
+
 	const pdfs = await generateCampaignMjpPdfs({
 		dossier,
 		complainant,
 		authority: params.authority,
 		caseTag,
 		mode: params.kind,
+		loadArtifact,
+		loadMail,
 		...(params.caseReference ? { caseReference: params.caseReference } : {}),
 		...(params.kind === "supplement" ? { newSites: newSites.length ? newSites : dossier.sites } : {}),
 		...(firstSent?.sentAt ? { complaintSentAt: firstSent.sentAt.toISOString() } : {}),

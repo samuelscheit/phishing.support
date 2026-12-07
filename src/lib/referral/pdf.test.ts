@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { inflateSync } from "node:zlib";
 import { PDFDocument } from "pdf-lib";
+import sharp from "sharp";
 
 import {
 	AUTHORITIES,
@@ -326,5 +327,133 @@ describe("ERVV-compliant PDF generator", () => {
 		const text01 = extractPdfTextTokens(pdfs[0]!.bytes);
 		expect(text01).toContain("Nachtrag zur Strafanzeige");
 		expect(text01).toContain("401 UJs 12345/26");
+	});
+
+	test("embeds compressed screenshots via loadArtifact, renders step-by-step interaction logs, and builds unified provider correspondence timeline with .eml excerpts", async () => {
+		const samplePng = new Uint8Array(
+			await sharp({
+				create: { width: 1280, height: 800, channels: 4, background: { r: 220, g: 38, b: 38, alpha: 1 } },
+			})
+				.png()
+				.toBuffer(),
+		);
+		const rawEml = new TextEncoder().encode(
+			[
+				"From: abusereply@cloudflare.com",
+				"To: abuse-reports@phishing.support",
+				"Subject: [Ticket CF-2026-4411] Origin hosting provider disclosed",
+				"Content-Type: text/plain; charset=utf-8",
+				"",
+				"We forwarded your report to the responsible hosting provider: Hetzner Online GmbH (116.202.10.20).",
+				"> quoted previous mail line",
+			].join("\r\n"),
+		);
+
+		const dossier = sampleDossier();
+		const site = dossier.sites[0]!;
+		site.verdict = {
+			finding: "phishing",
+			basis: "credential_theft",
+			quote: "Bitte bestätigen Sie Ihre Paketlieferung innerhalb von 24 Stunden.",
+			impersonates: { name: "DHL", officialUrl: "https://www.dhl.de" },
+			fields: ["E-Mail-Adresse", "Passwort", "SMS-TAN"],
+			pageUrl: site.url,
+		};
+		site.visit = {
+			outcome: "completed",
+			actions: [{ kind: "submit", text: "Formular ausgefüllt", actor: "agent" }],
+			accessSteps: [
+				{ actor: "agent", pageUrl: site.url, action: "open", value: site.url, at: "2026-12-05T10:01:00.000Z" },
+				{ actor: "agent", pageUrl: site.url, action: "type", field: "E-Mail-Adresse", value: "test@example.invalid", synthetic: "email", at: "2026-12-05T10:01:15.000Z" },
+				{ actor: "human", pageUrl: "https://dhl-paket-prüfung.example/tan", action: "type", field: "SMS-TAN", value: "654321", synthetic: "oneTimeCode", at: "2026-12-05T10:01:45.000Z" },
+			],
+		};
+		site.evidence.unshift({
+			artifactId: "500",
+			name: "website.png",
+			kind: "website_png",
+			sha256: "e".repeat(64),
+			size: samplePng.byteLength,
+			archivedAt: "2026-12-05T10:01:10.000Z",
+		});
+		site.correspondence = [
+			{
+				reportId: "101",
+				direction: "inbound",
+				occurredAt: "2026-12-05T11:30:00.000Z",
+				provider: "Cloudflare, Inc.",
+				from: "abusereply@cloudflare.com",
+				to: ["abuse-reports@phishing.support"],
+				subject: "[Ticket CF-2026-4411] Origin hosting provider disclosed",
+				raw: { artifactId: "9001", sha256: "f".repeat(64), size: rawEml.byteLength },
+			},
+			{
+				reportId: "101",
+				direction: "inbound",
+				occurredAt: "2026-12-05T13:15:00.000Z",
+				provider: "Hetzner Online GmbH",
+				from: "abuse@hetzner.com",
+				to: ["abuse-reports@phishing.support"],
+				subject: "[HTZ-2026-999] Account suspended",
+				text: "Der Server 116.202.10.20 wurde gesperrt und ist offline.",
+			},
+		];
+
+		const pdfs = await generateCampaignMjpPdfs({
+			dossier,
+			complainant: { name: "Samuel Scheit", addressLines: ["Musterstraße 1", "80331 München"] },
+			authority: authorityById("by-zcb")!,
+			caseTag: "PS-9999test",
+			mode: "complaint",
+			loadArtifact: async (id) => (id === 500n ? samplePng : new Uint8Array([0, 1, 2])), // second artifact intentionally invalid to verify graceful handling
+			loadMail: async (_reportId, artifactId) => (artifactId === 9001n ? rawEml : undefined),
+		});
+
+		// PDF 02 embeds the JPEG-compressed screenshot XObject and renders the interaction steps & data destinations
+		const raw02 = Buffer.from(pdfs[1]!.bytes).toString("latin1");
+		expect(raw02).toContain("/Subtype /Image");
+		expect(raw02).toContain("/DCTDecode");
+		expect(pdfs[1]!.bytes.byteLength).toBeLessThan(150_000);
+
+		const text02 = extractPdfTextTokens(pdfs[1]!.bytes);
+		expect(text02).toContain("Beweisbild 1");
+		expect(text02).toContain("test@example.invalid");
+		expect(text02).toContain("654321");
+		expect(text02).toContain("Operator");
+		expect(text02).toContain("Externer Empfänger");
+
+		// PDF 03 contains unified chronology, extracted .eml excerpt, origin disclosure & takedown tags
+		const text03 = extractPdfTextTokens(pdfs[2]!.bytes);
+		expect(text03).toContain("Origin-Offenlegung");
+		expect(text03).toContain("Sperrung bestätigt");
+		expect(text03).toContain("CF-2026-4411");
+		expect(text03).toContain("HTZ-2026-999");
+		expect(text03).toContain("116.202.10.20 wurde gesperrt");
+		expect(text03).toContain("abusereply@cloudflare.com");
+	});
+
+	test("handles empty infrastructure, empty reports, and empty correspondence cleanly", async () => {
+		const dossier = sampleDossier();
+		dossier.infrastructure = [];
+		dossier.indicators = [];
+		dossier.sites[0]!.reports = [];
+		dossier.sites[0]!.correspondence = [];
+		dossier.sites[0]!.evidence = [];
+		dossier.sites[0]!.dataDestinations = [];
+
+		const pdfs = await generateCampaignMjpPdfs({
+			dossier,
+			complainant: { name: "Samuel Scheit", addressLines: ["Musterstraße 1", "80331 München"] },
+			authority: authorityById("he-zit")!,
+			caseTag: "PS-empty",
+			mode: "complaint",
+		});
+
+		expect(pdfs).toHaveLength(3);
+		for (const pdf of pdfs) {
+			const loaded = await PDFDocument.load(pdf.bytes);
+			expect(loaded.getPageCount()).toBeGreaterThanOrEqual(1);
+			expect(loaded.isEncrypted).toBe(false);
+		}
 	});
 });

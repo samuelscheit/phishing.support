@@ -1,6 +1,8 @@
 import { abuseCaseTag } from "@/lib/abuse/mail/correlation";
+import { AbuseRepository } from "@/lib/abuse/repository";
 import { ensureCampaignReport } from "@/lib/campaign/mail";
 import { CampaignRepository } from "@/lib/campaign/repository";
+import { ArtifactsEntity } from "@/lib/db/entities/artifacts";
 import { operatorHandler, parseId } from "@/lib/http/operator_handler";
 import { authorityById, suggestGermanAuthorities } from "@/lib/referral/authorities";
 import { configuredComplainant } from "@/lib/referral/complainant";
@@ -57,6 +59,14 @@ export async function GET(
 			authority,
 			caseTag: abuseCaseTag(reportId),
 			mode: modeParam,
+			loadArtifact: async (artifactId) => {
+				const artifact = await ArtifactsEntity.get(artifactId);
+				return artifact ? new Uint8Array(artifact.blob) : undefined;
+			},
+			loadMail: async (reportIdParam, artifactId) => {
+				const artifact = await AbuseRepository.getArtifact(reportIdParam, artifactId);
+				return artifact ? new Uint8Array(artifact.blob) : undefined;
+			},
 			...(existingCaseRef ? { caseReference: existingCaseRef } : {}),
 			...(modeParam === "supplement" ? { newSites: newSites.length ? newSites : dossier.sites } : {}),
 			...(firstSent?.sentAt ? { complaintSentAt: firstSent.sentAt.toISOString() } : {}),
