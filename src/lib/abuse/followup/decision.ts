@@ -71,6 +71,11 @@ export async function followUpProviderDecision(
 	const mail = await AbuseRepository.listMailForReport(route.reportId);
 	if (mail.some((message) => message.direction === "outbound" && message.correlationKey === correlationKey)) return "skipped";
 	if ((await AbuseRepository.listEvents(route.reportId)).some((event) => event.routeId === route.id && event.eventType === "provider_decision.not_answered" && asRecord(event.data)?.state === params.state)) return "skipped";
+	const inboundMessages = mail
+		.filter((message) => message.routeId === route.id && message.direction === "inbound")
+		.map((message) => message.textBody ?? "")
+		.filter(Boolean);
+	if (channel?.kind === "form" && channel.available && !channel.available({ inboundMessages })) return "skipped";
 
 	const emailThread = genericEmailRoute
 		? emailReplyThread(route, mail, {
@@ -197,7 +202,7 @@ export async function followUpProviderDecision(
 	}
 
 	const attachments = outcome.attachments.map((name) => attachable.get(name)).filter((file): file is AttachableFile => file !== undefined);
-	const answer = { route, runId: run.id, confirmationId, reportedUrls: target.observedUrls, subject, body: outcome.text, attachments, correlationKey };
+	const answer = { route, runId: run.id, confirmationId, reportedUrls: target.observedUrls, subject, body: outcome.text, attachments, correlationKey, inboundMessages };
 	const messageId = channel?.kind === "form"
 		? await messageThroughForm({ ...answer, channel })
 		: await messageByMail({

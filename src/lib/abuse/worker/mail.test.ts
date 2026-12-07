@@ -188,4 +188,53 @@ describe("provider notification classification", () => {
 		const { message } = await notification("netcraft", "noreply@netcraft.com", "Thanks for the report! We'll review your submission shortly. Click the link below to check your submission's progress.");
 		expect(message).toMatchObject({ classification: "acknowledged", disposition: "provider_notification" });
 	});
+
+	test("a GNAME supplement-materials notification classified as needs_more_information enqueues decision follow-up once", async () => {
+		const { created, route } = await routeFixture({ mailbox: { supplemental: "gname" }, providerName: "GNAME Abuse Complaint" });
+		const storeAndClassify = async (textBody: string) => {
+			const uid = ++uidCounter;
+			const { id } = await AbuseRepository.persistInboundMailWithArtifacts({
+				reportId: created.reportId,
+				routeId: route.id,
+				kind: "notification",
+				fromAddress: "gname@gname.net",
+				toAddresses: ["chrome_hedger.4f@icloud.com"],
+				subject: "GNAME: Abuse Complaint Processing Notice",
+				textBody,
+				messageId: `<gname-notif-${uid}@alibaba.com>`,
+				mailbox: "INBOX",
+				uidValidity: 1,
+				uid,
+				rawMime: { name: `gname-${uid}.eml`, buffer: Buffer.from(`Subject: GNAME\r\n\r\n${textBody}`) },
+				attachments: [],
+			});
+			await classifyReply(id);
+			return id;
+		};
+
+		// A plain receipt does not trigger follow-up.
+		nextClassification = { classification: "acknowledged", confidence: 0.98, rationale: "Receipt." };
+		await storeAndClassify("Your complaint has been submitted successfully! Case No.: GW2026120620097055.");
+		expect(await decisionFollowUpJobs(route.id)).toHaveLength(0);
+
+		// A supplement request triggers follow_up_provider_decision once.
+		nextClassification = { classification: "needs_more_information", confidence: 0.99, rationale: "GNAME requested supporting screenshots." };
+		const supplementId = await storeAndClassify("Your abuse report case (No.GW2026120620097055) requires supporting evidence: https://www.gname.com/abuse/token/NjE4YTJWY2hPbWxscEI4YXU1ZjNqNmdWWmdyK25odUJNdkJ6SWs4ZUovNDM4Y1ZNVlRJSzJyaDBwZVhiVDUwZ3EwNysyaHR2S1E=");
+		const queued = await decisionFollowUpJobs(route.id);
+		expect(queued).toHaveLength(1);
+		expect(queued[0]).toMatchObject({
+			reportId: created.reportId,
+			routeId: route.id,
+			dedupeKey: `decision-follow-up:${route.id.toString()}:needs_more_information`,
+			payload: {
+				state: "needs_more_information",
+				detail: "GNAME requested supporting screenshots.",
+				messageId: supplementId.toString(),
+			},
+		});
+
+		// A duplicate supplement notice does not enqueue a second job.
+		await storeAndClassify("Reminder: please supplement materials.");
+		expect(await decisionFollowUpJobs(route.id)).toHaveLength(1);
+	});
 });

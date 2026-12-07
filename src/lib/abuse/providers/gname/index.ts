@@ -3,6 +3,7 @@ import { GNAME_PROVIDER, gnameReporter } from "./definition";
 import { makeGnameDescription, storedGnameTarget } from "./payload";
 import { reportAccess } from "../kit/report_payload";
 import { gnameDraft, prepareGnameExternalSubmission, submitGnameSubmission } from "./submission";
+import { gnameSupplementTokenUrlFromMessages, submitGnameSupplement } from "./supplement";
 
 /**
  * GNAME (IANA 1923 and its sibling accreditations) takes abuse complaints
@@ -29,11 +30,23 @@ export const gnameProvider = defineProvider({
 		const target = storedGnameTarget(payload);
 		return target ? [target.domain] : [];
 	},
-	// GNAME mails its case number when it receives and when it settles a
+	// GNAME mails its case number when it receives, asks to supplement, or settles a
 	// complaint, to the reporter alias, from its system senders (gname@gname.net
 	// sends its codes) or gname.com.
 	inbound: {
 		senderDomains: [...new Set(["gname.com", ...GNAME_PROVIDER.codeMail.senderDomains])],
-		confirmationIds: (text) => [...new Set([...text.matchAll(/\bcase\s*(?:no\.?|number)\s*[:：]?\s*([A-Z0-9-]{6,40})\b/gi)].map((match) => match[1]!))],
+		confirmationIds: (text) => [...new Set([...text.matchAll(/(?:\bcase\s*(?:\(\s*)?(?:no\.?|number)|案件回执编号)\s*[:：]?\s*([A-Z0-9-]{6,40})\b/gi)].map((match) => match[1]!))],
+	},
+	noticeChannel: {
+		kind: "form",
+		name: "GNAME's supplement form",
+		requirements: "The supplement form takes evidence files (PNG or JPG up to 2 MB, PDF up to 10 MB, up to 8 files); attach at least one screenshot. Your written explanation is placed in the form's text field if requested, or otherwise attached as a PDF alongside the screenshots.",
+		requiresAttachment: true,
+		available: ({ inboundMessages }) => gnameSupplementTokenUrlFromMessages(inboundMessages) !== undefined,
+		submit: submitGnameSupplement,
+	},
+	decisionFollowUp: {
+		contestedStates: ["needs_more_information"],
+		addressee: "GNAME",
 	},
 });

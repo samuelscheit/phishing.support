@@ -30,7 +30,9 @@ services:
       IMAP_USER: ${IMAP_USER:-}
       IMAP_PASS: ${IMAP_PASS:-}
       IMAP_MAILBOXES: ${IMAP_MAILBOXES:-phishing.report,phishing.support}
+      IMAP_SHARED_MAILBOXES: ${IMAP_SHARED_MAILBOXES:-INBOX}
       IMAP_LISTEN_ADDRESS: ${IMAP_LISTEN_ADDRESS:-report@phishing.support}
+      GNAME_REPORTER_EMAIL: ${GNAME_REPORTER_EMAIL:-}
       # Analysis, report drafting, reply classification and the browser task
       # agent (site visits, provider forms) share one model endpoint. .env is excluded from the image; values are injected at start.
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}

@@ -591,4 +591,75 @@ describe("generic email route decision follow-up", () => {
 		expect(await followUpProviderDecision({ routeId: route.id, state: "rejected", messageId: replyId }, { model: again.model, tools, send })).toBe("skipped");
 		expect(again.inputs).toHaveLength(0);
 	});
+
+	test("answers GNAME's supplement request through GNAME's supplement form with inboundMessages once a token link is present, and skips without one", async () => {
+		const request = await validateAbuseReportRequest({
+			targets: ["jdaram.com"],
+			allegationCategory: "malware",
+			description: "Drive-by exploit loader in hidden 0x0 frame.",
+			observedUrls: [{ target: "jdaram.com", urls: ["https://jdaram.com/gooll/gooll.html"] }],
+		});
+		const report = await AbuseRepository.createReport({ request, reporter: {} });
+		const [target] = await AbuseRepository.listTargets(report.reportId);
+		const route = await AbuseRepository.upsertResolvedRoute(target!.id, {
+			routeKey: "provider_submission:gname",
+			providerRegistryKey: "gname",
+			providerDisplayName: "GNAME Abuse Complaint",
+			routeType: "provider_submission",
+			resolverProvenance: { source: "test" },
+			resolutionSnapshot: { source: "test" },
+			status: "verified",
+		});
+		const run = await AbuseRepository.createProviderRun({ routeId: route.id, providerPayload: {}, correlationKey: `gname:${route.id.toString()}` });
+		await AbuseRepository.settleProviderRun({ runId: run.id, executionStatus: "completed", routeStatus: "submitted", confirmationId: "GW2026120620097055", submittedTargets: ["jdaram.com"] });
+
+		const submitted: DecisionAnswer[] = [];
+		const { gnameProvider } = await import("../providers/gname");
+		const providerFor = () => ({
+			...gnameProvider,
+			noticeChannel: {
+				...gnameProvider.noticeChannel!,
+				submit: async (answer: DecisionAnswer, markSending: () => Promise<void>) => {
+					await markSending();
+					submitted.push(answer);
+				},
+			},
+		}) as ProviderSubmissionProvider;
+
+		// Without a token email, followUpProviderDecision skips before invoking the model.
+		const uncalled = scripted();
+		expect(await followUpProviderDecision({ routeId: route.id, state: "needs_more_information" }, { model: uncalled.model, tools, providerFor })).toBe("skipped");
+		expect(uncalled.inputs).toHaveLength(0);
+
+		const tokenUrl = "https://www.gname.com/abuse/token/NjE4YTJWY2hPbWxscEI4YXU1ZjNqNmdWWmdyK25odUJNdkJ6SWs4ZUovNDM4Y1ZNVlRJSzJyaDBwZVhiVDUwZ3EwNysyaHR2S1E=";
+		const { id: noticeId } = await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: report.reportId,
+			routeId: route.id,
+			kind: "notification",
+			fromAddress: "gname@gname.net",
+			toAddresses: ["chrome_hedger.4f@icloud.com"],
+			subject: "GNAME: Abuse Complaint Processing Notice",
+			textBody: `Your abuse report case (No.GW2026120620097055) needs evidence: ${tokenUrl}`,
+			messageId: "<gname-decision-test@alibaba.com>",
+			mailbox: "INBOX",
+			uidValidity: 1,
+			uid: 9101,
+			rawMime: { name: "gname.eml", buffer: Buffer.from(`Subject: GNAME\r\n\r\n${tokenUrl}`) },
+			attachments: [],
+		});
+
+		const { model } = scripted(
+			[call("recheck_page", { url: "https://jdaram.com/gooll/gooll.html", device: "case" })],
+			[call("answer", { text: "Attached is the fresh screenshot and technical details for GW2026120620097055.", attachments: ["recheck-1.png"], summary: "Supplied fresh screenshot and technical statement." })],
+		);
+		expect(await followUpProviderDecision({ routeId: route.id, state: "needs_more_information", detail: "Requested screenshots.", messageId: noticeId }, { model, tools, providerFor })).toBe("sent");
+		expect(submitted).toHaveLength(1);
+		expect(submitted[0]).toMatchObject({
+			confirmationId: "GW2026120620097055",
+			reportedUrls: ["https://jdaram.com/gooll/gooll.html"],
+			body: "Attached is the fresh screenshot and technical details for GW2026120620097055.",
+			inboundMessages: [`Your abuse report case (No.GW2026120620097055) needs evidence: ${tokenUrl}`],
+		});
+		expect(submitted[0]!.attachments.map((file) => file.filename)).toEqual(["recheck-1.png"]);
+	});
 });

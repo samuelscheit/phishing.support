@@ -78,6 +78,50 @@ describe("an operator's follow-up on a route", () => {
 		expect(filed.map(({ answer }) => answer.attachments.map((file) => file.filename))).toEqual([["recheck.png"]]);
 	});
 
+	test("GNAME's supplement form is unavailable until an inbound email supplies a token link, then forwards inboundMessages", async () => {
+		const { site } = await seed();
+		const [target] = await AbuseRepository.listTargets(site.reportId);
+		const gname = await AbuseRepository.upsertResolvedRoute(target!.id, {
+			routeKey: "provider_submission:gname",
+			providerRegistryKey: "gname",
+			providerDisplayName: "GNAME Abuse Complaint",
+			routeType: "provider_submission",
+			resolverProvenance: { source: "test" },
+			resolutionSnapshot: { source: "test" },
+			status: "verified",
+		});
+		const run = await AbuseRepository.createProviderRun({ routeId: gname.id, providerPayload: {}, correlationKey: `gname:${gname.id.toString()}` });
+		await AbuseRepository.settleProviderRun({ runId: run.id, executionStatus: "completed", routeStatus: "submitted", confirmationId: "GW2026120620097055", submittedTargets: ["trylevo.app"] });
+
+		const { filed, providerFor } = recordingForms();
+		// No inbound token email yet -> no_channel even with a screenshot.
+		expect(await sendRouteNotice(gname, { body: "Evidence.", attachments: [PNG], correlationKey: "test:gname-no-token" }, { providerFor })).toEqual({ status: "no_channel" });
+
+		const tokenUrl = "https://www.gname.com/abuse/token/NjE4YTJWY2hPbWxscEI4YXU1ZjNqNmdWWmdyK25odUJNdkJ6SWs4ZUovNDM4Y1ZNVlRJSzJyaDBwZVhiVDUwZ3EwNysyaHR2S1E=";
+		await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: site.reportId,
+			routeId: gname.id,
+			kind: "notification",
+			fromAddress: "gname@gname.net",
+			toAddresses: ["chrome_hedger.4f@icloud.com"],
+			subject: "GNAME: Abuse Complaint Processing Notice",
+			textBody: `Your abuse report case (No.GW2026120620097055) needs evidence: ${tokenUrl}`,
+			messageId: "<gname-token@alibaba.com>",
+			mailbox: "INBOX",
+			uidValidity: 1,
+			uid: 9001,
+			rawMime: { name: "gname.eml", buffer: Buffer.from(`Subject: GNAME\r\n\r\n${tokenUrl}`) },
+			attachments: [],
+		});
+
+		// Still requires an attachment.
+		expect(await sendRouteNotice(gname, { body: "Evidence.", attachments: [], correlationKey: "test:gname-text-only" }, { providerFor })).toEqual({ status: "no_channel" });
+		// With token email + screenshot -> sent with inboundMessages forwarded.
+		expect(await sendRouteNotice(gname, { body: "Evidence.", attachments: [PNG], correlationKey: "test:gname-ready" }, { providerFor })).toMatchObject({ status: "sent", to: "GNAME's supplement form" });
+		expect(filed).toHaveLength(1);
+		expect(filed[0]!.answer.inboundMessages).toEqual([`Your abuse report case (No.GW2026120620097055) needs evidence: ${tokenUrl}`]);
+	});
+
 	test("a route whose report a spam filter refused takes its follow-up unlinked too", async () => {
 		// abuse@as210558.net (Proton) refused the report of direktlieferung.click as spam; a follow-up naming it as a link would be refused again.
 		const { site } = await seed();

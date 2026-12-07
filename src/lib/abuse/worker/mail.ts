@@ -19,9 +19,29 @@ import { isAuthorityRoute } from "../../referral/routes";
 import { disableBrandAfterBounces } from "../../brand_report/bounces";
 import { draftBgpContactRoute } from "../approval/drafted_mail";
 import { approvalDraftOf } from "../persistence/approvals";
-import type { AbuseMailMessage, AbuseProviderRoute } from "../schema";
+import type { AbuseMailClassification, AbuseMailMessage, AbuseProviderRoute } from "../schema";
 import { providerVerdict } from "../providers/message_decision";
 import { acceptsReport } from "../mail/types";
+
+async function enqueueDecisionFollowUp(route: AbuseProviderRoute, message: AbuseMailMessage, state: AbuseMailClassification, detail?: string): Promise<void> {
+	if (!message.textBody?.trim()) return;
+	await AbuseRepository.enqueueJobOnce({
+		jobType: "follow_up_provider_decision",
+		reportId: route.reportId,
+		routeId: route.id,
+		payload: {
+			state,
+			...(detail ? { detail } : {}),
+			messageId: message.id.toString(),
+		},
+		dedupeKey: `decision-follow-up:${route.id.toString()}:${state}`,
+	});
+}
+
+function providerContestsClassification(route: AbuseProviderRoute, classification: AbuseMailClassification): boolean {
+	if (route.routeType !== "provider_submission") return false;
+	return Boolean(getProviderSubmissionProvider(route.providerRegistryKey)?.decisionFollowUp?.contestedStates.includes(classification));
+}
 
 export async function classifyReply(messageId: bigint): Promise<void> {
 	const message = await AbuseRepository.getMailMessage(messageId);
@@ -36,10 +56,19 @@ export async function classifyReply(messageId: bigint): Promise<void> {
 		// know included; wording they do not know is read like any reply, so a
 		// refusal never passes for a receipt.
 		const verdict = providerVerdict(route, message);
-		if (verdict) await AbuseRepository.setMailClassification(message.id, verdict, "provider_notification");
-		else {
+		let classification: AbuseMailClassification;
+		let detail: string | undefined;
+		if (verdict) {
+			classification = verdict;
+			await AbuseRepository.setMailClassification(message.id, verdict, "provider_notification");
+		} else {
 			const result = await classifyProviderReply({ text: message.textBody ?? "", from: message.fromAddress ?? undefined });
+			classification = result.classification;
+			detail = result.rationale || undefined;
 			await AbuseRepository.setMailClassification(message.id, result.classification, result.rationale);
+		}
+		if (providerContestsClassification(route, classification)) {
+			await enqueueDecisionFollowUp(route, message, classification, detail);
 		}
 		return;
 	}
@@ -94,33 +123,13 @@ export async function classifyReply(messageId: bigint): Promise<void> {
 		});
 	} else if (result.classification === "needs_more_information") {
 		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "acknowledged" });
-		if (route.routeType === "email" && route.verifiedEmail && Boolean(message.textBody?.trim())) {
-			await AbuseRepository.enqueueJobOnce({
-				jobType: "follow_up_provider_decision",
-				reportId: route.reportId,
-				routeId: route.id,
-				payload: {
-					state: result.classification,
-					...(result.rationale ? { detail: result.rationale } : {}),
-					messageId: message.id.toString(),
-				},
-				dedupeKey: `decision-follow-up:${route.id.toString()}:${result.classification}`,
-			});
+		if ((route.routeType === "email" && route.verifiedEmail) || providerContestsClassification(route, result.classification)) {
+			await enqueueDecisionFollowUp(route, message, result.classification, result.rationale);
 		}
 	} else if (result.classification === "rejected") {
 		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "provider_rejected" });
-		if (route.routeType === "email" && route.verifiedEmail && Boolean(message.textBody?.trim())) {
-			await AbuseRepository.enqueueJobOnce({
-				jobType: "follow_up_provider_decision",
-				reportId: route.reportId,
-				routeId: route.id,
-				payload: {
-					state: result.classification,
-					...(result.rationale ? { detail: result.rationale } : {}),
-					messageId: message.id.toString(),
-				},
-				dedupeKey: `decision-follow-up:${route.id.toString()}:${result.classification}`,
-			});
+		if ((route.routeType === "email" && route.verifiedEmail) || providerContestsClassification(route, result.classification)) {
+			await enqueueDecisionFollowUp(route, message, result.classification, result.rationale);
 		}
 	}
 }

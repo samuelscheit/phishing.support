@@ -252,6 +252,8 @@ export type DecisionAnswer = {
 	reportedUrls: readonly string[];
 	body: string;
 	attachments: ReadonlyArray<{ filename: string; mimeType: string; content: Buffer }>;
+	/** Inbound message bodies already received on this route, oldest first (e.g. a one-time supplement link). */
+	inboundMessages?: readonly string[];
 	signal?: AbortSignal;
 };
 
@@ -272,6 +274,12 @@ export type DecisionAnswerChannel =
 		 * (`ProviderNoticeChannelUsedError`).
 		 */
 		readonly onePerSubmission?: boolean;
+		/**
+		 * Whether this form can accept a message for the route given its
+		 * inbound correspondence (e.g. GNAME's supplement form opens only
+		 * through the `/abuse/token/...` link from GNAME's email).
+		 */
+		available?(context: { inboundMessages: readonly string[] }): boolean;
 		/**
 		 * Submit the answer through the provider's form. `markSending` records
 		 * the answer durably and must be awaited right before the one request

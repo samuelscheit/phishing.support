@@ -968,6 +968,24 @@ describe("provider notifications", () => {
 		expect(await gnameNotice(18701, "GN2026120612345")).toMatchObject({ reason: "terminal_ledger_record" });
 	});
 
+	test("GNAME's supplement request naming case (No.GW...) relayed to the reporter alias attaches to its route with the token link", async () => {
+		const caseNo = "GW2026120620097055";
+		const tokenUrl = "https://www.gname.com/abuse/token/NjE4YTJWY2hPbWxscEI4YXU1ZjNqNmdWWmdyK25odUJNdkJ6SWs4ZUovNDM4Y1ZNVlRJSzJyaDBwZVhiVDUwZ3EwNysyaHR2S1E=";
+		const gname = await submittedRoute({ key: "gname", displayName: "GNAME Abuse Complaint" }, "jdaram.com", caseNo);
+		const result = await ingestFetchedMail({
+			uid: 18710,
+			source: gnameRelayedMail({
+				subject: "GNAME: Abuse Complaint Processing Notice",
+				body: `<div>Dear complainant,<br/>Your abuse report case (No.${caseNo}) is being process as follows:<br/>Please provide supporting phishing evidence.<br/><a href="${tokenUrl}">${tokenUrl}</a></div>`,
+				messageId: "gname-supplement-18710@alibaba.com",
+			}),
+		}, { ...config, mailbox: "INBOX" }, { createIntakeSubmission: noIntake });
+		expect(result).toMatchObject({ route: "reply", reason: "stored_provider_reply" });
+		const [notice] = (await AbuseRepository.listMailForReport(gname.reportId)).filter((message) => message.routeId === gname.route.id);
+		expect(notice).toMatchObject({ kind: "notification", fromAddress: "gname@gname.net", toAddresses: ["chrome_hedger.4f@icloud.com"] });
+		expect(notice?.textBody).toContain(tokenUrl);
+	});
+
 	test("a relayed notice whose sender iCloud's relay does not vouch for attaches to nothing", async () => {
 		const gname = await submittedRoute({ key: "gname", displayName: "GNAME Abuse Complaint" }, "lure-hme.cc", "GN2026120654321");
 		// A second X-ICLOUD-HME field (the sender's own), another sender's relay address, or no field: the relay address is the sender, which nobody vouches for.

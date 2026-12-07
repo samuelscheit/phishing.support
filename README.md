@@ -349,7 +349,7 @@ captured requests is in `docs/providers/`.
 | Dynadot (`dynadot`) | abuse@dynadot.com; 472 | form behind Cloudflare + Turnstile, in a Fabric browser |
 | Juming (`juming`) | ymn@juming.com; 3758 | jubao_dyjb.htm in a Fabric browser: its own slider (captcha-sdk, passed by Fabric's `juming-slider` adapter) before a mailed code; the required contact phone is `ABUSE_REPORTER_PHONE` (E.164), without which the route waits for a person |
 | Name.com (`name_com`) | abuse@name.com; 625 | Zendesk form behind Cloudflare + Turnstile and a CSRF handshake, in a Fabric browser |
-| GNAME (`gname`) | complaint@gname.com; 1923 and its sibling accreditations | www.gname.com/abuse: slider passed by Fabric's solver, then a mailed code. GNAME mails codes only to mainstream mail providers, never to `support@phishing.support` or another custom domain, so the form runs only with `GNAME_REPORTER_EMAIL`; without it GNAME's domains get mail to complaint@gname.com. GNAME's code cooldown ("send after N seconds") is waited out; the description fits 1000 as GNAME counts it (HTML-escaped); its "under review, please do not submit it again" answer settles as a duplicate |
+| GNAME (`gname`) | complaint@gname.com; 1923 and its sibling accreditations | www.gname.com/abuse: slider passed by Fabric's solver, then a mailed code. GNAME mails codes only to mainstream mail providers, never to `support@phishing.support` or another custom domain, so the form runs only with `GNAME_REPORTER_EMAIL`; without it GNAME's domains get mail to complaint@gname.com. GNAME's code cooldown ("send after N seconds") is waited out; the description fits 1000 as GNAME counts it (HTML-escaped); its "under review, please do not submit it again" answer settles as a duplicate; supplement-material requests naming an `/abuse/token/...` link are answered through GNAME's supplement form (`lyts_bcxx`) with screenshots and, when the form has no text field, a PDF statement |
 | DigitalOcean (`digitalocean`) | abuse@digitalocean.com | unauthenticated multipart POST `inbound.digitalocean.com/contact_forms/abuse_reports` (201 kept, 422 refused); Source IP only when known; XARF mail when the form does not file it |
 
 - Browser forms share `providers/kit/browser_form.ts`: a Fabric session on the
@@ -452,6 +452,7 @@ SMTP_RETURN_PATH=bounces@mail.phishing.support  # envelope sender: the relay fil
 RELAY_BOUNCE_MAILDIR=/app/data/relay-bounces    # where the relay files them, read by the app
 IMAP_HOST, IMAP_PORT, IMAP_SECURE, IMAP_USER, IMAP_PASS
 IMAP_MAILBOXES=phishing.report,phishing.support  # every folder that receives intake mail or provider replies
+IMAP_SHARED_MAILBOXES=INBOX             # folders shared with personal mail; only mail addressed to REPLY_DOMAIN or a configured provider reporter alias is read
 IMAP_LISTEN_ADDRESS=report@phishing.support
 REPLY_DOMAIN=phishing.support           # must equal the IMAP_LISTEN_ADDRESS domain
 GNAME_REPORTER_EMAIL=<optional>         # an @icloud.com alias of the IMAP account: GNAME mails its form's code only to mainstream providers
