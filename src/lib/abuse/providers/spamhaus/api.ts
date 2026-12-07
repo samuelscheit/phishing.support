@@ -22,7 +22,8 @@ export const SPAMHAUS_API_BASE = "https://submit.spamhaus.org/portal/api/v1/";
 
 type SpamhausSubmissionKind = "domain" | "url" | "email";
 
-const SUBMISSION_ID = /^[a-f0-9]{64}$/;
+/** Spamhaus returns a hyphenated UUID in production; its docs still show 64-hex IDs. */
+const SUBMISSION_ID = /^(?:[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32}|[a-f0-9]{64})$/;
 const LIST_PAGE_ITEMS = 100;
 /** 100 items of at most 150 KB raw email each, with room for the JSON around them. */
 const LIST_MAX_BODY_BYTES = 24 * 1024 * 1024;
@@ -72,6 +73,14 @@ const answerDetail = (body: string) => {
 	return typeof message === "string" && message.trim() ? message.trim() : snippet(body, 500) || "no detail";
 };
 
+/** Describe a missing or unrecognized id without echoing the per-case `reason` text (which truncates `id` and splits error fingerprints). */
+const invalidIdDetail = (json: Record<string, unknown> | undefined, body: string): string => {
+	if (!json) return `non-JSON body (${snippet(body, 200) || "empty"})`;
+	if (json.id === undefined) return `missing id (keys: ${Object.keys(json).sort().join(", ") || "none"})`;
+	if (typeof json.id === "string") return `unexpected id ${JSON.stringify(snippet(json.id, 80))}`;
+	return `unexpected id type ${json.id === null ? "null" : typeof json.id}`;
+};
+
 function parseJson(body: string): unknown {
 	try {
 		return JSON.parse(body);
@@ -85,7 +94,7 @@ function parseJson(body: string): unknown {
  * are mapped to the executor's outcomes; anything else after the request
  * left stays ambiguous (a plain Error), so `findSubmission` settles it.
  *
- * - 200 with a 64-hex `id`: filed.
+ * - 200 with a UUID or hex `id`: filed.
  * - 208 `submission already reported` (also as a 2xx body with `status: 208`):
  *   `duplicate`, the object is reported.
  * - 400 naming the threat type: the pinned code is no longer accepted, a person must re-pin it.
@@ -126,7 +135,7 @@ export async function postSpamhausSubmission(
 	}
 	if (!response.ok) throw new Error(`Spamhaus answered the submission with HTTP ${response.status}: ${snippet(body, 500) || "no detail"}`);
 	const id = typeof json?.id === "string" ? json.id.trim().toLowerCase() : undefined;
-	if (!id || !SUBMISSION_ID.test(id)) throw new Error(`Spamhaus answered the submission without a valid submission id: ${snippet(body, 500) || "no detail"}`);
+	if (!id || !SUBMISSION_ID.test(id)) throw new Error(`Spamhaus answered the submission without a valid submission id: ${invalidIdDetail(json, body)}`);
 	return { id };
 }
 
@@ -139,12 +148,13 @@ function date(value: unknown): Date | undefined {
 function listedSubmission(value: unknown): SpamhausListedSubmission | undefined {
 	const record = asRecord(value);
 	const id = typeof record?.id === "string" ? record.id.trim().toLowerCase() : undefined;
+	const kind = typeof record?.submission_type === "string" ? record.submission_type.trim().toLowerCase() : undefined;
 	const object = asRecord(record?.source)?.object;
-	if (!record || !id || !SUBMISSION_ID.test(id) || typeof record.submission_type !== "string" || typeof object !== "string") return undefined;
+	if (!record || !id || !SUBMISSION_ID.test(id) || !kind || typeof object !== "string") return undefined;
 	const listed = Array.isArray(record.listed) ? record.listed.filter((name): name is string => typeof name === "string" && name.trim() !== "").map((name) => name.trim()) : [];
 	const lastCheck = date(record.last_check);
 	const submittedAt = date(record.submission_ts);
-	return { id, kind: record.submission_type, object, listed, ...(lastCheck ? { lastCheck } : {}), ...(submittedAt ? { submittedAt } : {}) };
+	return { id, kind, object, listed, ...(lastCheck ? { lastCheck } : {}), ...(submittedAt ? { submittedAt } : {}) };
 }
 
 /**

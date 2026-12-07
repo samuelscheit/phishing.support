@@ -18,6 +18,7 @@ import { fetchSpamhausCorrespondence, spamhausDecision } from "./correspondence"
 const KEY = "spamhaus-test-key";
 const ENVIRONMENT = { SPAMHAUS_SUBMISSION_API_KEY: KEY };
 const ID = "ab".repeat(32);
+const UUID = "90139095-5517-46eb-9920-d272244ce5f8";
 
 const entry = (id: string, fields: { listed?: string[] | null; last_check?: string | null } = {}) => ({
 	threat_type: "phish",
@@ -65,6 +66,12 @@ describe("Spamhaus review state", () => {
 		// Older than Spamhaus's 30 days, or a short last page without it: no state, and the worker's window ends the polling.
 		await expect(read([filler(3)])).resolves.toEqual({ messages: [] });
 		await expect(read([])).resolves.toEqual({ messages: [] });
+	});
+
+	test("matches a hyphenated UUID receipt case-insensitively in submissions/list", async () => {
+		const api = listing([[entry(UUID.toUpperCase(), { listed: ["DBL"], last_check: "2026-12-07T12:00:00Z" })]]);
+		await expect(fetchSpamhausCorrespondence({ confirmationId: UUID }, { fetch: api.fetch, environment: ENVIRONMENT }))
+			.resolves.toEqual({ messages: [], status: { state: "listed: DBL" }, final: true });
 	});
 
 	test("an entry it cannot read is skipped, never taken for the receipt", async () => {

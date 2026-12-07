@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 
+import { computeErrorFingerprint } from "../../../monitoring/fingerprint";
 import { SubmissionsEntity } from "../../../db/entities/submissions";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
 import { type FetchLike } from "../../../http/fetch";
@@ -25,6 +26,7 @@ useTemporaryDatabase();
 const KEY = "spamhaus-test-key";
 const ENVIRONMENT = { SPAMHAUS_SUBMISSION_API_KEY: KEY };
 const ID = (digit: string) => digit.repeat(64);
+const UUID = "90139095-5517-46eb-9920-d272244ce5f8";
 const POPULAR = "popular-brand.com";
 
 beforeAll(async () => {
@@ -188,6 +190,63 @@ describe("Spamhaus submissions", () => {
 		await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) })).resolves.toMatchObject({ outcome: "submitted" });
 		expect(await settled(route.id)).toMatchObject({ status: "submitted", confirmationId: ID("d") });
 		expect(api.posts()).toHaveLength(2);
+	});
+
+	test("accepts hyphenated UUID and 32-hex submission IDs in both submission answers and list recovery", async () => {
+		for (const [returnedId, expectedId] of [
+			[UUID, UUID],
+			[UUID.toUpperCase(), UUID],
+			["90139095551746eb9920d272244ce5f8", "90139095551746eb9920d272244ce5f8"],
+		] as const) {
+			const { route } = await webRoute("uuid-kit.com", ["https://uuid-kit.com/login"]);
+			const api = spamhausApi(echo(returnedId));
+			await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) }), returnedId).resolves.toMatchObject({ outcome: "submitted" });
+			expect(await settled(route.id), returnedId).toMatchObject({ status: "submitted", confirmationId: expectedId });
+		}
+
+		// Recovery through `submissions/list` also accepts UUID receipts.
+		const { route } = await webRoute("uuid-lost-kit.com", ["https://uuid-lost-kit.com/login"]);
+		const now = new Date().toISOString();
+		const api = spamhausApi((request) => request.method === "POST"
+			? new Response("bad gateway", { status: 502 })
+			: jsonResponse([{ threat_type: "phish", reason: "r", id: UUID.toUpperCase(), submission_type: "domain", source: { object: "uuid-lost-kit.com" }, listed: null, last_check: null, submission_ts: now }]));
+		const provider = providerWith(api.fetch);
+		await expect(executeProviderSubmission({ routeId: route.id, provider })).rejects.toThrow("HTTP 502");
+		const run = await AbuseRepository.getLatestProviderRunForRoute(route.id);
+		await findProviderReceipt({ runId: run!.id, jobId: 2n, providerFor: () => provider });
+		expect(await settled(route.id)).toMatchObject({ status: "submitted", confirmationId: UUID });
+	});
+
+	test("an invalid or missing submission id reports the id detail without echoing the reason, keeping one error fingerprint", async () => {
+		const errors: string[] = [];
+		for (const [target, badResponse] of [
+			["first-bad-id.com", (request: Request) => jsonResponse({ ...request.body, id: "sub-10001", submission_type: "domain" })],
+			["second-bad-id.org", (request: Request) => jsonResponse({ ...request.body, id: "sub-99999", submission_type: "domain" })],
+		] as const) {
+			const { route } = await webRoute(target, [`https://${target}/login`]);
+			const api = spamhausApi(badResponse);
+			const caught = await executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) }).catch((error: unknown) => error);
+			expect(caught).toBeInstanceOf(Error);
+			const message = (caught as Error).message;
+			expect(message).toContain('unexpected id "sub-');
+			expect(message).not.toContain(target);
+			expect(message).not.toContain("Reported URLs");
+			errors.push(message);
+		}
+		const fp = (message: string) => computeErrorFingerprint({ source: "provider", category: "unknown_external_state", providerKey: "spamhaus", message });
+		expect(fp(errors[0]!)).toBe(fp(errors[1]!));
+
+		// Missing id, non-string id, and non-JSON 200 each produce a concise diagnostic without reason text.
+		for (const [response, expected] of [
+			[jsonResponse({ threat_type: "phish", reason: "x".repeat(800), source: { object: "a.com" } }), "missing id (keys: reason, source, threat_type)"],
+			[jsonResponse({ threat_type: "phish", reason: "x".repeat(800), id: null }), "unexpected id type null"],
+			[jsonResponse({ threat_type: "phish", reason: "x".repeat(800), id: 42 }), "unexpected id type number"],
+			[new Response("<html>ok</html>", { status: 200 }), "non-JSON body (<html>ok</html>)"],
+		] as const) {
+			const { route } = await webRoute("malformed-id-kit.com", ["https://malformed-id-kit.com/"]);
+			const api = spamhausApi(() => response);
+			await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) })).rejects.toThrow(expected);
+		}
 	});
 
 	test("a lost answer is found in the submission list by its object since the run began, and never filed twice", async () => {
