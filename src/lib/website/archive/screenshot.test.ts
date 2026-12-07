@@ -83,4 +83,28 @@ describe("capturePaintedScreenshot", () => {
 		expect(calls).toEqual([true]);
 		expect(captured).toEqual(png);
 	});
+
+	test("falls back to a viewport screenshot when full-page capture times out", async () => {
+		const png = await nonBlankPng();
+		const calls: Array<boolean | undefined> = [];
+		const page = fakePage(async (options) => {
+			calls.push(options.fullPage);
+			if (options.fullPage) return new Promise(() => undefined);
+			return png;
+		});
+		const captured = await capturePaintedScreenshot(page, 60, 100);
+		expect(calls).toEqual([true, false]);
+		expect(captured).toEqual(png);
+	});
+
+	test("returns undefined when both full-page and viewport captures time out", async () => {
+		const calls: Array<boolean | undefined> = [];
+		const page = fakePage(async (options) => {
+			calls.push(options.fullPage);
+			return new Promise(() => undefined);
+		});
+		const captured = await capturePaintedScreenshot(page, 60, 100);
+		expect(calls).toEqual([true, false]);
+		expect(captured).toBeUndefined();
+	});
 });

@@ -70,6 +70,7 @@ export async function classifyCapturedPage(submissionId: bigint, hop: WebsiteNav
 		text: archive.text.toString("utf-8"),
 		html: archive.html.toString("utf-8"),
 		url: hop.url,
+		hasScreenshot: Boolean(archive.screenshotPng?.byteLength),
 		...(archive.hiddenFrames ? { hiddenFrames: archive.hiddenFrames } : {}),
 		...(archive.offeredDownload ? { offeredDownload: archive.offeredDownload } : {}),
 		...(archive.clipboardWrites ? { clipboardWrites: archive.clipboardWrites } : {}),
@@ -365,12 +366,26 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	];
 
 	// Judge the pages in the order they were shown, each site until one of its pages is reportable; a navigation
-	// lure's site goes on being judged, since a later page of it may be the step that collects the data.
+	// lure's site goes on being judged, since a later page of it may be the step that collects the data. A reportable
+	// verdict reached without a screenshot also keeps checking later hops on the same site that do have a screenshot,
+	// so visual branding is seen (and reports get a screenshot).
 	const pageVerdicts = new Map<string, { position: number; capturedHop: WebsiteNavigationHop; classification: WebsiteSiteClassification }>();
+	const hasScreenshotAt = (position: number) => Boolean(archives[position]?.screenshotPng?.byteLength);
 	const judge = (site: string, verdict: { position: number; capturedHop: WebsiteNavigationHop; classification: WebsiteSiteClassification }) => {
 		const known = pageVerdicts.get(site);
-		// A later page of a lure's site that shows nothing reportable leaves the lure's verdict standing.
-		if (!known || !isReportable(known.classification) || isReportable(verdict.classification)) pageVerdicts.set(site, verdict);
+		// Visual inspection of the exact same URL supersedes an earlier screenshotless reportable verdict.
+		const visuallyRefutedSameUrl = Boolean(
+			known
+			&& isReportable(known.classification)
+			&& !hasScreenshotAt(known.position)
+			&& hasScreenshotAt(verdict.position)
+			&& verdict.capturedHop.url === known.capturedHop.url
+			&& (verdict.classification.finding === "benign" || verdict.classification.finding === "prank_or_troll"),
+		);
+		// A later page of a lure's site (or of a screenshotless reportable site) that shows nothing reportable leaves the verdict standing.
+		if (!known || !isReportable(known.classification) || isReportable(verdict.classification) || visuallyRefutedSameUrl) {
+			pageVerdicts.set(site, verdict);
+		}
 	};
 	const seenSnapshots = new Map<string, { classification: WebsiteSiteClassification; mobileHandoff: boolean }>();
 	let asksForPhone = recording.agent.report?.asksForPhone === true;
@@ -381,7 +396,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		if (position > 0 || params.revisit) await ArtifactsEntity.saveWebsiteArtifacts({ submissionId, archive, evidence: await websiteEvidence(submissionId, url, archive, dependencies, params.route) });
 		const site = websiteSite(capturedHop.url);
 		const known = pageVerdicts.get(site);
-		if (known && isReportable(known.classification) && !isNavigationLure(known.classification)) continue;
+		if (known && isReportable(known.classification) && !isNavigationLure(known.classification) && (hasScreenshotAt(known.position) || !archive.screenshotPng?.byteLength)) continue;
 		// Never let a later blank/DOM-wiped snapshot of the same site overwrite a captured page with content.
 		if (known && hasCapturedContent(archives[known.position]!) && !hasCapturedContent(archive)) continue;
 		const snapshotKey = `${site}\n${websiteClassificationFingerprint(capturedHop, archive)}`;

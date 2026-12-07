@@ -55,7 +55,7 @@ function signInPage(url: string, action: string, walk: ScriptedVisit, hops?: Web
 	};
 }
 
-const PHISHING_ANSWER = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to DialogPay", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "DialogPay", brandOfficialUrl: "https://dialogpay.com" };
+const PHISHING_ANSWER = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to DialogPay", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "DialogPay", brandOfficialUrl: "https://dialogpay.com", brandEvidenceSource: "page_text", brandEvidenceQuote: "DialogPay" };
 
 /** The classifier of the production case: every sign-in page is a phishing page (DialogPay's by default, or what `answer` says of the page it reads); the narrative's input is kept. */
 function model(narratives: string[], answer: object | ((input: string) => object) = PHISHING_ANSWER): AnalysisClient {
@@ -274,7 +274,7 @@ describe("a page the classifier took for phishing on the imitated brand's own do
 			now: () => Date.parse("2026-12-05T19:00:00Z"),
 			popularDomains: async () => new Set(),
 		});
-		const answer = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Jetzt im SpinPanda Casino registrieren", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "SpinPanda Casino", brandOfficialUrl: "https://www.spinpanda.io" };
+		const answer = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Jetzt im SpinPanda Casino registrieren", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "SpinPanda Casino", brandOfficialUrl: "https://www.spinpanda.io", brandEvidenceSource: "page_text", brandEvidenceQuote: "SpinPanda Casino" };
 
 		await analyzeWebsite({ submissionId: id, url: mirror }, dependencies(page, narratives, spinPanda, answer));
 

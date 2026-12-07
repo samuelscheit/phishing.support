@@ -195,7 +195,7 @@ test("classification covers lures and malware and lists fields beyond the HTML e
 			hiddenFrameRef: { type: "string" },
 			mobileHandoff: { type: "boolean" },
 		},
-		required: ["finding", "phishingBasis", "evidenceQuote", "collectionFieldRefs", "lureKind", "hiddenFrameRef", "mobileHandoff", "impersonatedBrand", "brandOfficialUrl"],
+		required: ["finding", "phishingBasis", "evidenceQuote", "collectionFieldRefs", "lureKind", "hiddenFrameRef", "mobileHandoff", "impersonatedBrand", "brandOfficialUrl", "brandEvidenceSource", "brandEvidenceQuote"],
 	});
 });
 
@@ -627,7 +627,7 @@ test("a phishing finding names the brand it imitates and that brand's own site, 
 	const page = "Sign in to your Microsoft account\nEnter password";
 	const html = "<html><body><h1>Sign in to your Microsoft account</h1><input type=\"password\"></body></html>";
 	const answer = (brand: string, url: string) => validateWebsiteSiteClassification(
-		{ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Enter password", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: brand, brandOfficialUrl: url },
+		{ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Enter password", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: brand, brandOfficialUrl: url, brandEvidenceSource: "page_text", brandEvidenceQuote: "Microsoft" },
 		{ text: page, html, url: "https://microsoft-login.kit-host.example.com/signin" },
 	);
 	expect(answer("  Microsoft ", "https://www.microsoft.com").impersonatedBrand).toEqual({ name: "Microsoft", officialUrl: "https://www.microsoft.com/" });
@@ -644,7 +644,58 @@ test("a phishing finding names the brand it imitates and that brand's own site, 
 		"The page impersonates Microsoft and asks visitors for a password, sign-in details, a verification code, or identity details, or leads them to a step that does.",
 		"Microsoft's official website is https://www.microsoft.com/; the reported site is not part of it.",
 	]);
-	expect(WEBSITE_CLASSIFICATION_FORMAT.schema).toMatchObject({ required: expect.arrayContaining(["impersonatedBrand", "brandOfficialUrl"]) });
+	expect(WEBSITE_CLASSIFICATION_FORMAT.schema).toMatchObject({ required: expect.arrayContaining(["impersonatedBrand", "brandOfficialUrl", "brandEvidenceSource", "brandEvidenceQuote"]) });
+});
+
+test("a phishing finding naming a brand must ground it in page text or an attached screenshot, never the domain alone (production case 386140935928420577)", () => {
+	const mall = capturedPage(
+		"https://www.shopifyso.cc/index/user/login.html",
+		"Online Mall\nVeuillez saisir le numéro de téléphone\nVeuillez saisir le mot de passe de connexion\nConnexion",
+		'<html><head><title>Online Mall</title></head><body><div class="brand"></div><input name="tel"><input type="password" name="pwd"></body></html>',
+	);
+	const [system, user] = buildWebsiteClassificationInput(mall.hop, mall.archive);
+	expect(system.content).toContain("Online Mall");
+	expect(system.content).toContain("same_site: true");
+	expect(system.content).toContain("Never infer brand impersonation from the domain name or URL alone");
+	// Without a screenshot, the user prompt explicitly warns that image branding is unseen.
+	expect((user.content as Array<{ text?: string }>)[0]?.text).toContain("No screenshot was captured for this page");
+
+	const withShot = buildWebsiteClassificationInput(mall.hop, { ...mall.archive, screenshotPng: Buffer.from("png") });
+	expect((withShot[1].content as Array<{ text?: string }>)[0]?.text).not.toContain("No screenshot was captured for this page");
+
+	const base = {
+		finding: "phishing",
+		phishingBasis: "credential_theft",
+		evidenceQuote: "Veuillez saisir le mot de passe de connexion",
+		collectionFieldRefs: ["f1", "f2"],
+		lureKind: "none",
+		hiddenFrameRef: "",
+		mobileHandoff: false,
+		impersonatedBrand: "Shopify",
+		brandOfficialUrl: "https://www.shopify.com",
+	};
+	const page = { text: mall.archive.text.toString("utf-8"), html: mall.archive.html.toString("utf-8"), url: mall.hop.url, hasScreenshot: false };
+
+	// Domain-only claim with no page text or screenshot evidence is rejected.
+	expect(validateWebsiteSiteClassification({ ...base, brandEvidenceSource: "none", brandEvidenceQuote: "" }, page)).toEqual({
+		finding: "insufficient_evidence",
+		rejectedClaim: "it named an impersonated brand without evidence from the captured page text or screenshot",
+	});
+	// Claiming visual brand impersonation when no screenshot was captured is rejected.
+	expect(validateWebsiteSiteClassification({ ...base, brandEvidenceSource: "screenshot_visual", brandEvidenceQuote: "" }, page)).toEqual({
+		finding: "insufficient_evidence",
+		rejectedClaim: "it claimed visual brand impersonation from a screenshot, but no screenshot was captured for this page",
+	});
+	// Claiming page_text evidence with a quote that does not appear on the page (e.g. "Shopify") is rejected.
+	expect(validateWebsiteSiteClassification({ ...base, brandEvidenceSource: "page_text", brandEvidenceQuote: "Shopify" }, page)).toEqual({
+		finding: "insufficient_evidence",
+		rejectedClaim: "its brand evidence quote could not be verified: its evidence quote does not appear verbatim in the captured page text",
+	});
+	// Visual brand evidence is accepted when a screenshot actually was handed to the classifier.
+	expect(validateWebsiteSiteClassification({ ...base, brandEvidenceSource: "screenshot_visual", brandEvidenceQuote: "" }, { ...page, hasScreenshot: true })).toMatchObject({
+		finding: "phishing",
+		impersonatedBrand: { name: "Shopify", officialUrl: "https://www.shopify.com/" },
+	});
 });
 
 test("classification rules exclude self-branded mirror sites and unrelated or defunct domain name collisions", () => {
@@ -663,6 +714,9 @@ test("websiteClassificationFingerprint deduplicates unchanged text-bearing snaps
 	// Different screenshots of the same text-bearing page (e.g. typing into an input) share one fingerprint.
 	expect(fp({ ...base.archive, screenshotPng: Buffer.from("shot-1") }))
 		.toBe(fp({ ...base.archive, screenshotPng: Buffer.from("shot-2") }));
+	// Gaining a screenshot on a previously screenshotless page produces a new fingerprint so visual branding is classified.
+	expect(fp({ ...base.archive, screenshotPng: Buffer.from("shot-1") }))
+		.not.toBe(fp(base.archive));
 
 	// Any change in text, fields, dataSent, offeredDownload, or hiddenFrames produces a new fingerprint.
 	expect(fp({ ...base.archive, text: Buffer.from("TripScan | ТрипСкан\nНеправильная пара", "utf-8") })).not.toBe(fp(base.archive));

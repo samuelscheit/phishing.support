@@ -191,7 +191,7 @@ PAGES[SIGN_IN] = `<html lang="en"><head><title>Sign in to your account</title></
 
 const GATE_ANSWERS: ClassifierAnswers = {
 	[GATE]: { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false },
-	[SIGN_IN]: { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Enter password", collectionFieldRefs: ["f1"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "Microsoft", brandOfficialUrl: "https://www.microsoft.com" },
+	[SIGN_IN]: { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Enter password", collectionFieldRefs: ["f1"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "Microsoft", brandOfficialUrl: "https://www.microsoft.com", brandEvidenceSource: "page_text", brandEvidenceQuote: "Microsoft" },
 };
 
 
@@ -725,7 +725,7 @@ describe("a page that poses as a brand and only links to signing up elsewhere", 
 	PAGES[NOTICE] = `<html lang="es"><head><title>bet365</title></head><body><img alt="bet365"><h1>Tu cuenta ha sido suspendida</h1>
 <p>Detectamos actividad inusual. Verifica tu identidad en las próximas 24 horas para no perder tu saldo.</p><a href="https://bet365-verificacion.example.net/verificar">Verificar ahora</a></body></html>`;
 
-	const LURE = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Iniciar sesión", collectionFieldRefs: [], lureKind: "navigation", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "bet365", brandOfficialUrl: "https://www.bet365.com/" };
+	const LURE = { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Iniciar sesión", collectionFieldRefs: [], lureKind: "navigation", hiddenFrameRef: "", mobileHandoff: false, impersonatedBrand: "bet365", brandOfficialUrl: "https://www.bet365.com/", brandEvidenceSource: "page_text", brandEvidenceQuote: "Bet365" };
 	const SIGN_IN_FORM = { ...LURE, collectionFieldRefs: ["f1", "f2"], lureKind: "none" };
 	const BLANK = { finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
 	const ANSWERS: ClassifierAnswers = { [DOORWAY]: LURE, [TRACKER]: BLANK, [KIT_SIGN_IN]: SIGN_IN_FORM, [OWN_SIGN_IN]: SIGN_IN_FORM };
@@ -833,5 +833,51 @@ describe("a page that poses as a brand and only links to signing up elsewhere", 
 
 		expect((await SubmissionsEntity.get(id))?.status).toBe("reported");
 		expect((await assessments(id))[0]).toEqual({ hopIndex: 0, finding: "phishing", judgedHopIndex: 0 });
+	});
+
+	test("a screenshotless reportable hop is re-checked when a later hop on the same site has a screenshot, upgrading report evidence", async () => {
+		const idUpgrade = await websiteSubmission(386867257256450288n, OWN_SIGN_IN);
+		const noShot = { ...liveCapture(OWN_SIGN_IN), ...RESIDENTIAL, screenshotPng: undefined };
+		const withShot = { ...liveCapture(OWN_SIGN_IN), ...RESIDENTIAL };
+		const modelCallsUpgrade: Array<{ kind: "classification" | "analysis"; url: string }> = [];
+		await analyzeWebsite({ submissionId: idUpgrade, url: OWN_SIGN_IN }, dependencies({
+			answers: { [OWN_SIGN_IN]: SIGN_IN_FORM },
+			captures: [],
+			modelCalls: modelCallsUpgrade,
+			capture: () => visited(noShot, { steps: [withShot] }).archive,
+		}));
+		// Both hops were classified (the screenshot changed the fingerprint) and the verdict upgraded to hop 1 (with screenshot).
+		expect(modelCallsUpgrade.filter(({ kind }) => kind === "classification")).toHaveLength(2);
+		expect((await SubmissionsEntity.get(idUpgrade))?.status).toBe("reported");
+		expect(await assessments(idUpgrade)).toEqual([
+			{ hopIndex: 0, finding: "phishing", judgedHopIndex: 1 },
+			{ hopIndex: 1, finding: "phishing", judgedHopIndex: 1 },
+		]);
+	});
+
+	test("visual inspection of the same URL refutes an earlier screenshotless phishing guess as benign", async () => {
+		const idRefuted = await websiteSubmission(386867257256450289n, OWN_SIGN_IN);
+		const noShot = { ...liveCapture(OWN_SIGN_IN), ...RESIDENTIAL, screenshotPng: undefined };
+		const withShot = { ...liveCapture(OWN_SIGN_IN), ...RESIDENTIAL };
+		let classifyCall = 0;
+		const refutingClient = {
+			responses: {
+				create: async (options: { text?: unknown }) => {
+					const isClassifying = Boolean(options.text);
+					if (isClassifying) classifyCall++;
+					// First call (no screenshot) returns phishing; second call (with screenshot) returns benign.
+					const text = isClassifying ? JSON.stringify(classifyCall === 1 ? SIGN_IN_FORM : BLANK) : "Benign self-branded page.";
+					return (async function* () {
+						yield { type: "response.completed", response: { id: `r-${classifyCall}`, status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage: { total_tokens: 10 } } };
+					})();
+				},
+			},
+		} as unknown as AnalysisClient;
+		await analyzeWebsite({ submissionId: idRefuted, url: OWN_SIGN_IN }, {
+			...dependencies({ captures: [], modelCalls: [], capture: () => visited(noShot, { steps: [withShot] }).archive }),
+			analysisClient: refutingClient,
+		});
+		expect((await SubmissionsEntity.get(idRefuted))?.status).toBe("invalid");
+		expect(await reportedHosts(idRefuted)).toEqual([]);
 	});
 });

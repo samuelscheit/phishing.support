@@ -91,6 +91,11 @@ export async function capturePaintedScreenshot(page: Page, timeoutMs = SCREENSHO
 			if (error instanceof ScreenshotTimeoutError) {
 				// The hung call may still settle later; nobody is waiting for it.
 				void shot.catch(() => undefined);
+				if (fullPage) {
+					console.warn(`Full-page screenshot of ${page.url()} did not answer within ${timeoutMs / 1000}s; its viewport is pictured instead.`);
+					fullPage = false;
+					return capture();
+				}
 				console.warn(`Screenshot of ${page.url()} did not answer within ${timeoutMs / 1000}s; captured without one.`);
 				return undefined;
 			}

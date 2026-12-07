@@ -60,7 +60,7 @@ function captured(options: SiteVisitOptions, shown: Shown, egress: FabricEgress,
 }
 
 const NOTHING = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
-const SIGN_IN_PHISHING = { ...NOTHING, finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to view the shared document", impersonatedBrand: "Microsoft", brandOfficialUrl: "https://www.microsoft.com" };
+const SIGN_IN_PHISHING = { ...NOTHING, finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to view the shared document", impersonatedBrand: "Microsoft", brandOfficialUrl: "https://www.microsoft.com", brandEvidenceSource: "page_text", brandEvidenceQuote: "Sign in to view the shared document" };
 
 /** Classifies the sign-in as phishing and the challenge as showing nothing. */
 function model(prompts: string[], inputs: Array<Array<{ role: string; content: unknown }>> = []): AnalysisClient {

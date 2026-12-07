@@ -35,6 +35,8 @@ const PHISHING = {
 	phishingBasis: "credential_theft",
 	impersonatedBrand: "Microsoft",
 	brandOfficialUrl: "https://www.microsoft.com",
+	brandEvidenceSource: "page_text",
+	brandEvidenceQuote: "Sign in to Example Bank",
 	evidenceQuote: "Sign in to Example Bank",
 	collectionFieldRefs: [],
 	lureKind: "none",

@@ -157,6 +157,14 @@ const PAGE_ACCESS = new RegExp(`${APP_CALLS.source}|\\bfetch\\b|\\bdocument\\b|\
 /** The verdict on a bundle whose own code has no page access. */
 export const NO_PAGE_ACCESS = "code without page or network access";
 
+/** Standalone public libraries commonly self-hosted (often reformatted so jsDelivr exact-hash lookup misses). */
+const STANDALONE_LIBRARIES: ReadonlyArray<{ library: string; markers: readonly RegExp[] }> = [
+	{ library: "jquery", markers: [/\bjQuery\b/, /\bnoConflict\b/, /\bexpando\b/, /\bisReady\b/, /\bajaxTransport\b/] },
+	{ library: "layui-layer", markers: [/\blayui-layer\b/, /\blayer-anim\b/, /layer\.css\b/] },
+];
+/** Kit additions that disqualify a standalone library file: data drops to bots or obfuscated payloads. */
+const STANDALONE_KIT_MARKERS = /api\.telegram\.org|discord(?:app)?\.com\/api\/webhooks|_0x[0-9a-f]{4,}\b/;
+
 /** Only files of these bundlers have modules or a runtime the content check reads. */
 const BUNDLER_MARK = /webpackChunk|webpackJsonp|__webpack_|TURBOPACK/;
 
@@ -437,17 +445,110 @@ export function bundleComposition(source: string): Omit<Composition, "own"> {
 }
 
 /**
+ * Whether `source` is a single top-level IIFE expression (e.g.
+ * `!function(e,t){...}(window)` or `(function(e,t){...})(window)`) with no
+ * extra top-level statements before or after it. Any payload appended to or
+ * prepended before a standalone library breaks this shape.
+ */
+function isSingleTopLevelIife(source: string, structure: Structure): boolean {
+	const commentAt = (at: number): [number, number] | undefined => {
+		let low = 0;
+		let high = structure.comments.length;
+		while (low < high) {
+			const middle = (low + high) >> 1;
+			const start = structure.comments[middle]![0];
+			if (start < at) low = middle + 1;
+			else if (start > at) high = middle;
+			else return structure.comments[middle];
+		}
+		return undefined;
+	};
+	const skipIgnored = (at: number): number => {
+		let index = at;
+		for (;;) {
+			while (index < source.length && isSpace(source.charCodeAt(index))) index += 1;
+			const comment = commentAt(index);
+			if (comment) {
+				index = comment[1];
+				continue;
+			}
+			return index;
+		}
+	};
+	const skipFunctionExpression = (start: number): number => {
+		if (!source.startsWith("function", start)) return -1;
+		const afterKeyword = start + "function".length;
+		if (afterKeyword < source.length && isWordCode(source.charCodeAt(afterKeyword))) return -1;
+		let index = skipIgnored(afterKeyword);
+		while (index < source.length && isWordCode(source.charCodeAt(index))) index += 1;
+		index = skipIgnored(index);
+		if (source[index] !== "(") return -1;
+		const paramsClose = structure.close[index] ?? -1;
+		if (paramsClose < 0) return -1;
+		index = skipIgnored(paramsClose + 1);
+		if (source[index] !== "{") return -1;
+		const bodyClose = structure.close[index] ?? -1;
+		return bodyClose < 0 ? -1 : skipIgnored(bodyClose + 1);
+	};
+	let index = skipIgnored(0);
+	while (index < source.length && (source[index] === ";" || source[index] === "!" || source[index] === "+" || source[index] === "-" || source[index] === "~")) {
+		index = skipIgnored(index + 1);
+	}
+	if (source[index] === "(") {
+		const outerClose = structure.close[index] ?? -1;
+		if (outerClose < 0) return false;
+		index = skipFunctionExpression(skipIgnored(index + 1));
+		if (index < 0) return false;
+		if (index === outerClose) {
+			index = skipIgnored(outerClose + 1);
+			if (source[index] !== "(") return false;
+			const callClose = structure.close[index] ?? -1;
+			if (callClose < 0) return false;
+			index = skipIgnored(callClose + 1);
+		} else if (source[index] === "(") {
+			const callClose = structure.close[index] ?? -1;
+			if (callClose < 0) return false;
+			index = skipIgnored(callClose + 1);
+			if (index !== outerClose) return false;
+			index = skipIgnored(outerClose + 1);
+		} else {
+			return false;
+		}
+	} else {
+		index = skipFunctionExpression(index);
+		if (index < 0 || source[index] !== "(") return false;
+		const callClose = structure.close[index] ?? -1;
+		if (callClose < 0) return false;
+		index = skipIgnored(callClose + 1);
+	}
+	while (index < source.length && source[index] === ";") index = skipIgnored(index + 1);
+	return index === source.length;
+}
+
+/** Recognizes an unmodified single-IIFE standalone library distribution (e.g. self-hosted jQuery or Layui layer) by its comment-stripped code. */
+function standaloneLibrary(source: string): string | undefined {
+	const candidate = STANDALONE_LIBRARIES.find(({ markers }) => markers.every((marker) => marker.test(source)));
+	if (!candidate) return undefined;
+	const structure = scanStructure(source);
+	if (!isSingleTopLevelIife(source, structure)) return undefined;
+	const code = codeWithoutComments(source, structure.comments, 0, source.length);
+	if (STANDALONE_KIT_MARKERS.test(code)) return undefined;
+	return candidate.markers.every((marker) => marker.test(code)) ? candidate.library : undefined;
+}
+
+/**
  * The content verdict on a script: what third-party code it is when it
  * holds nothing of its own (e.g. "react, react-dom, scheduler" for Next.js's
- * framework chunk, "webpack runtime", or `NO_PAGE_ACCESS`); null when it is
+ * framework chunk, "webpack runtime", `NO_PAGE_ACCESS`, or a standalone
+ * single-IIFE distribution like "jquery" or "layui-layer"); null when it is
  * a bundler's file that holds the app's own code (code of no recognized
  * library beyond a re-export or glue, or beyond a runtime alone, that has
- * page access); undefined when it is no webpack or Turbopack file, which its
- * content cannot judge.
+ * page access); undefined when it is no bundler file or recognized
+ * standalone library, which its content cannot judge.
  */
 export function thirdPartyBundle(body: Buffer | string): string | null | undefined {
 	const source = typeof body === "string" ? body : body.toString("utf8");
-	if (!BUNDLER_MARK.test(source)) return undefined;
+	if (!BUNDLER_MARK.test(source)) return standaloneLibrary(source);
 	const { modules, outside, own } = readBundle(source);
 	if (modules.length) {
 		const libraries = [...new Set(modules.flatMap((module) => module.library ?? []))].sort();
