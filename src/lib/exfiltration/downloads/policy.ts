@@ -6,13 +6,15 @@
  */
 
 export type VerdictProvider = "virustotal" | "malwarebazaar" | "triage";
+/** Providers queried for hash or extension-ID verdicts; includes lookup-only feeds like MalExt Sentry. */
+export type HashLookupProvider = VerdictProvider | "malext";
 
 /** What one provider said about a hash. `unavailable` covers every non-answer. */
 export type LookupResult =
-	| { provider: VerdictProvider; state: "known"; verdict: "malicious" | "suspicious" | "benign" }
-	| { provider: VerdictProvider; state: "not_found" }
-	| { provider: VerdictProvider; state: "unavailable"; reason: string }
-	| { provider: VerdictProvider; state: "not_configured" };
+	| { provider: HashLookupProvider; state: "known"; verdict: "malicious" | "suspicious" | "benign"; analysisId?: string }
+	| { provider: HashLookupProvider; state: "not_found" }
+	| { provider: HashLookupProvider; state: "unavailable"; reason: string }
+	| { provider: HashLookupProvider; state: "not_configured" };
 
 /**
  * The signature state of a file, decided by a local structural check and never by
@@ -44,7 +46,7 @@ export type DownloadPolicyInput = {
 };
 
 export type DownloadAction =
-	| { action: "record_known_verdict"; verdict: "malicious" | "suspicious" | "benign"; provider: VerdictProvider }
+	| { action: "record_known_verdict"; verdict: "malicious" | "suspicious" | "benign"; provider: HashLookupProvider }
 	| { action: "upload"; providers: VerdictProvider[] }
 	| { action: "skip"; reason: "lookup_unavailable" | "no_upload_permitted" | "no_provider_configured" | "signed_binary" | "signature_unverified" };
 
@@ -66,11 +68,13 @@ export function decideDownloadAction(input: DownloadPolicyInput): DownloadAction
 	const fallbackBenign = (): DownloadAction | undefined =>
 		benign && benign.state === "known" ? { action: "record_known_verdict", verdict: benign.verdict, provider: benign.provider } : undefined;
 
-	// Any provider that could not answer means "unknown", and unknown never triggers an upload.
-	if (input.lookups.some((lookup) => lookup.state === "unavailable")) {
+	// Any upload-capable scanner that could not answer means "unknown", and unknown never triggers an upload.
+	// MalExt Sentry is a supplementary extension IOC feed (never an upload target), so a transient feed failure
+	// does not block uploading an unknown sample to VirusTotal, tria.ge, or MalwareBazaar.
+	if (input.lookups.some((lookup) => lookup.provider !== "malext" && lookup.state === "unavailable")) {
 		return fallbackBenign() ?? { action: "skip", reason: "lookup_unavailable" };
 	}
-	const configured = input.lookups.filter((lookup) => lookup.state !== "not_configured");
+	const configured = input.lookups.filter((lookup) => lookup.state !== "not_configured" && !(lookup.provider === "malext" && lookup.state === "unavailable"));
 	if (configured.length === 0) return { action: "skip", reason: "no_provider_configured" };
 	// Every configured provider must have answered either "not_found" or a known "benign" verdict.
 	if (configured.some((lookup) => lookup.state !== "not_found" && lookup.state !== "known")) {

@@ -11,7 +11,7 @@ import { normalizePublicHttpUrl } from "../../abuse/security/security";
 import type { DomainRegistration } from "../info/domain_registration";
 import { accessGateStatements, type WebsiteAccessGate } from "../visit/access_gate";
 import { accessStepsText, hasAccessSteps } from "../visit/access_steps_text";
-import { offeredDownloadEvidence, offeredDownloadSource, offeredDownloadStatements, quotedDownloadFile, OFFERED_DOWNLOAD_INSTRUCTIONS } from "../visit/offered_download";
+import { linkedExtensionsEvidence, linkedExtensionsStatements, offeredDownloadEvidence, offeredDownloadSource, offeredDownloadStatements, quotedDownloadFile, OFFERED_DOWNLOAD_INSTRUCTIONS } from "../visit/offered_download";
 import {
 	canaryFieldList,
 	describeDataEntryField,
@@ -23,6 +23,7 @@ import {
 	type WebsiteDataEntryField,
 	type WebsiteDevice,
 	type WebsiteHiddenFrame,
+	type WebsiteLinkedExtension,
 	type WebsiteLureKind,
 	type WebsiteNavigationHop,
 	type WebsiteOfferedDownload,
@@ -60,6 +61,8 @@ export type WebsiteEvidenceArchive = {
 	providerWarning?: WebsiteProviderWarning;
 	/** The file the visit downloaded while this page was shown. */
 	offeredDownload?: WebsiteOfferedDownload;
+	/** Chrome Web Store / Edge Add-ons extensions referenced by this page, checked against MalExt Sentry. */
+	linkedExtensions?: WebsiteLinkedExtension[];
 	/** The synthetic values this page sent off while it was shown, and where. */
 	dataSent?: VisitDataSent[];
 	/** What this page put on the clipboard while it was shown. */
@@ -237,6 +240,7 @@ export function websiteClassificationFingerprint(hop: WebsiteNavigationHop, arch
 		dataSent: archive.dataSent ?? [],
 		copied: (archive.clipboardWrites ?? []).map((write) => write.text),
 		download: archive.offeredDownload?.sha256 ?? "",
+		linkedExtensions: (archive.linkedExtensions ?? []).map((ext) => `${ext.store}:${ext.extensionId}:${ext.malExt?.verdict ?? ext.malExt?.reason ?? ""}`),
 		frames: (archive.hiddenFrames ?? []).map((frame) => frame.sha256),
 		device: archive.device ?? "",
 		providerWarning: archive.providerWarning?.warning ?? "",
@@ -268,7 +272,7 @@ HTTP response: ${hop.status ?? "unknown"}
 ${archive.screenshotPng ? "" : "No screenshot was captured for this page, and image elements are stripped from html_excerpt; logos or banners rendered as images are not visible here. Do not assume visual brand impersonation or infer a brand from the URL or hostname alone.\n"}${capturedDeviceStatement(archive)}${arrival ? `${arrivalStatement(arrival)}\n` : ""}${registration ? `${toon.encode({ domain_registration: registration })}\n` : ""}
 The following page text, data-entry fields, links, and HTML belong only to ${hop.url}. data_entry_fields lists every control in the captured document through which a visitor can enter data, whether or not it is inside a form. outbound_links lists the page's links in document order, each address once with its text, and whether it stays on the page's own site (a link on the page's own site can still redirect elsewhere).
 ${toon.encode({ ...pageEvidence, data_entry_fields: extractWebsiteDataEntryFields(html), outbound_links: extractWebsiteOutboundLinks(html, hop.url).map(({ url, text, sameSite }) => ({ url, text, same_site: sameSite })), html_excerpt })}
-${pasteCommandEvidence(extractPasteCommands(archive.text.toString("utf-8")))}${clipboardEvidence(copiedTexts(archive.clipboardWrites, archive.text.toString("utf-8")))}${hiddenFrameEvidence(archive.hiddenFrames)}${dataSentEvidence(archive.dataSent)}${offeredDownloadEvidence(archive.offeredDownload)}${reporterNote(analysisInstructions)}`,
+${pasteCommandEvidence(extractPasteCommands(archive.text.toString("utf-8")))}${clipboardEvidence(copiedTexts(archive.clipboardWrites, archive.text.toString("utf-8")))}${hiddenFrameEvidence(archive.hiddenFrames)}${dataSentEvidence(archive.dataSent)}${offeredDownloadEvidence(archive.offeredDownload)}${linkedExtensionsEvidence(archive.linkedExtensions)}${reporterNote(analysisInstructions)}`,
 			}, ...(archive.screenshotPng
 				? [{
 					type: "input_image" as const,
@@ -361,6 +365,7 @@ export function buildWebsiteReportEvidence(
 		reporterUserAgent?: string;
 		providerWarning?: WebsiteProviderWarning;
 		offeredDownload?: WebsiteOfferedDownload;
+		linkedExtensions?: readonly WebsiteLinkedExtension[];
 		/** Requests of the whole visit that sent synthetic values to another site. */
 		dataDrops?: readonly VisitDataSent[];
 		/** How visitors get into the page when it is not shown to everyone who opens it. */
@@ -421,6 +426,7 @@ export function buildWebsiteReportEvidence(
 		}),
 		...(frame ? hiddenFrameStatements(frame) : []),
 		...(download ? offeredDownloadStatements(download) : []),
+		...(finding === "malware" && !frame ? linkedExtensionsStatements(capture.linkedExtensions, download) : []),
 		// A malware page's quote is the command or code itself; a command is quoted with its operators spelled out.
 		evidenceQuote
 			? frame

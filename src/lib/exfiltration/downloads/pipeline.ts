@@ -1,4 +1,5 @@
 import { lookupMalwareBazaar, uploadToMalwareBazaar, type MalwareBazaarDeliveryMethod } from "./malwarebazaar";
+import { lookupMalExt } from "./malext";
 import { lookupTriage, triageApiKey, uploadToTriage } from "./triage";
 import { urlhausAuthKey } from "./urlhaus";
 import { lookupVirusTotal } from "./virustotal";
@@ -8,6 +9,7 @@ import { buildSampleArchive } from "./archive_adapter";
 import { investigateDownload, type InvestigationOutcome, type SubmitFile } from "./investigate";
 import type { LookupResult, VerdictProvider } from "./policy";
 import { sampleRetentionMs } from "./retention";
+import { extensionIdFromCrx } from "../../malware/extension_id";
 import { virusTotalApiKey } from "../../network/virustotal";
 
 /**
@@ -63,6 +65,8 @@ export type SampleInput = {
 	corpusUploadAllowed?: boolean;
 	/** Optional allowlisted extension hint (e.g. `sh` or `ps1`). */
 	extensionHint?: string;
+	/** Optional 32-char Chromium/Edge extension ID when known from a store URL or manifest. */
+	extensionId?: string;
 	deliveryMethod?: MalwareBazaarDeliveryMethod;
 	tags?: readonly string[];
 	comment?: string;
@@ -86,10 +90,15 @@ export async function investigateSample(
 	config: DownloadPipelineConfig,
 	dependencies: SampleDependencies = {},
 ): Promise<InvestigationOutcome> {
+	const derivedExtensionId = sample.extensionId ?? extensionIdFromCrx(sample.bytes);
+	const isExtensionPackage = Boolean(derivedExtensionId)
+		|| (sample.bytes.byteLength >= 4 && sample.bytes[0] === 0x50 && sample.bytes[1] === 0x4b && sample.bytes[2] === 0x03 && sample.bytes[3] === 0x04)
+		|| (sample.bytes.byteLength >= 4 && sample.bytes.toString("latin1", 0, 4) === "Cr24");
 	const lookups = dependencies.lookups ?? (async (sha256: string): Promise<LookupResult[]> => [
 		await lookupMalwareBazaar({ sha256, authKey: config.malwareBazaarAuthKey }),
 		await lookupVirusTotal({ sha256, apiKey: config.virusTotalApiKey }),
 		await lookupTriage({ sha256, apiKey: config.triageApiKey }),
+		...(isExtensionPackage ? [await lookupMalExt({ sha256, ...(derivedExtensionId ? { extensionId: derivedExtensionId } : {}) })] : []),
 	]);
 	const submit = dependencies.submit ?? (async (provider: VerdictProvider, upload: { bytes: Buffer; sha256: string; fileName: string }) => {
 		if (provider === "virustotal") return uploadToVirusTotal({ bytes: upload.bytes, apiKey: config.virusTotalApiKey, fileName: upload.fileName });

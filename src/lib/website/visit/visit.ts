@@ -10,6 +10,7 @@ import { runStreamedAnalysisRun } from "../../analysis/run";
 import { publishEvent } from "../../event/event_transport";
 import { defaultResponseModel } from "../../openai/client";
 import { offeredDownloadOf } from "./offered_download";
+import { inspectLinkedStoreExtensions } from "./store_extensions";
 import { isSameWebsite, websiteSite } from "../info/site";
 import { createExfiltrationCanaries } from "../../exfiltration/canaries";
 import { discoverExfiltrationBackends } from "../../exfiltration/analysis";
@@ -288,6 +289,7 @@ function hasCapturedContent(archive: WebsiteCapture): boolean {
 		|| Boolean(archive.screenshotPng?.byteLength)
 		|| Boolean(archive.hiddenFrames?.length)
 		|| Boolean(archive.offeredDownload)
+		|| Boolean(archive.linkedExtensions?.some((ext) => ext.malExt !== undefined))
 		|| Boolean(archive.clipboardWrites?.length)
 		|| Boolean(archive.dataSent?.length);
 }
@@ -326,7 +328,15 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	let hopsBefore = prefix.length;
 	for (const [position, page] of pages.entries()) {
 		const [file] = page.downloads;
-		const offeredDownload = file ? await offeredDownloadOf(file, page.archive.url, lookups) : undefined;
+		const directDownload = file ? await offeredDownloadOf(file, page.archive.url, lookups) : undefined;
+		const storeCheck = await inspectLinkedStoreExtensions({
+			pageUrl: page.archive.url,
+			html: page.archive.html.toString("utf-8"),
+			hasDirectDownload: Boolean(directDownload),
+			dependencies,
+		});
+		const offeredDownload = directDownload ?? storeCheck.offeredDownload;
+		const linkedExtensions = storeCheck.linkedExtensions;
 		const navigation = visitNavigation(pages.slice(0, position + 1));
 		// The page's own hops follow every hop before it in the chain; their bodies keep their place.
 		const hopBodies = (page.archive.hopBodies ?? []).map(({ hopIndex, body }) => ({ hopIndex: hopIndex + hopsBefore, body }));
@@ -341,6 +351,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 			...(first.providerWarning ? { providerWarning: first.providerWarning } : {}),
 			...(first.device ? { device: first.device } : {}),
 			...(offeredDownload ? { offeredDownload } : {}),
+			...(linkedExtensions?.length ? { linkedExtensions } : {}),
 			...(page.dataSent.length ? { dataSent: page.dataSent } : {}),
 			...(page.clipboardWrites.length ? { clipboardWrites: page.clipboardWrites } : {}),
 		});

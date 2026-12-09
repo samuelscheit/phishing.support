@@ -227,6 +227,9 @@ export async function reportConfirmedWebsiteAbuse(params: ConfirmedWebsiteAbuse)
 				userAgent: params.offeredDownload.userAgent,
 				pageUrl: params.offeredDownload.pageUrl,
 				fileName: params.offeredDownload.fileName,
+				...(params.offeredDownload.inspection.browserExtension?.extensionId
+					? { extensionId: params.offeredDownload.inspection.browserExtension.extensionId }
+					: {}),
 			},
 		} : {}),
 		...(params.visitCapture?.backends.length ? { dataDrops: params.visitCapture.backends } : {}),

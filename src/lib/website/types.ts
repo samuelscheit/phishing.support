@@ -1,6 +1,8 @@
 import { andList } from "../util/text";
 import type { ClipboardWrite } from "../browser/clipboard";
 import type { DeceptiveFunnelVerdict } from "../abuse/funnel/classification";
+import type { MalExtMatch } from "../exfiltration/downloads/malext";
+import type { ExtensionStore } from "../malware/extension_id";
 import type { FunnelExtraction } from "../abuse/funnel/extract";
 
 export type WebsiteNavigationHop = {
@@ -367,6 +369,8 @@ export type DownloadInspection = {
 	browserExtension?: {
 		name: string;
 		version?: string;
+		/** 32-char Chromium/Edge extension ID, derived from CRX header, manifest key, or store URL. */
+		extensionId?: string;
 		permissions: string[];
 		hostPermissions: string[];
 		contentScriptMatches: string[];
@@ -380,6 +384,19 @@ export type DownloadInspection = {
 	excerpts: DownloadCodeExcerpt[];
 	/** What a malware scanner already says about the file's hash. */
 	scannerVerdicts?: Array<{ provider: string; verdict: "malicious" | "suspicious" | "benign" }>;
+	/** Detailed MalExt Sentry IOC match (including informational-only entries such as Policy Violation). */
+	malExt?: MalExtMatch;
+};
+
+/** A Chrome Web Store or Edge Add-ons extension referenced by a page (its own URL or an outbound link). */
+export type WebsiteLinkedExtension = {
+	store: ExtensionStore;
+	extensionId: string;
+	storeUrl: string;
+	/** Whether the live `.crx` package was fetched from the store and inspected as `offeredDownload`. */
+	crxFetched: boolean;
+	/** Match in MalExt Sentry's extension IOC database, when listed. */
+	malExt?: MalExtMatch;
 };
 
 /** The file a page offers, as the capture received it by taking the page's own download step. */
@@ -387,6 +404,8 @@ export type WebsiteOfferedDownload = {
 	/** The page the visit was on when the file downloaded. */
 	pageUrl: string;
 	url: string;
+	/** Store listing URL when the package was fetched from Chrome Web Store or Edge Add-ons. */
+	storeUrl?: string;
 	fileName: string;
 	contentType?: string;
 	sizeBytes: number;

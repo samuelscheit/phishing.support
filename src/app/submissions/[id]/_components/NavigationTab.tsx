@@ -46,8 +46,9 @@ function HopFiles({ route, hop, hops, artifacts }: { route: number; hop: Navigat
  * belong to that page alone, not to the judged page of another route.
  */
 function HopItem({ route, hop, hops, headlineHopIndex, website, artifacts }: { route: number; hop: NavigationHop; hops: readonly NavigationHop[]; headlineHopIndex: number | undefined; website: WebsiteData; artifacts: Artifacts }) {
-	const { verificationGate, providerWarning, offeredDownload } = website;
+	const { verificationGate, providerWarning, offeredDownload, linkedExtensions } = website;
 	const analyzed = hop.index === headlineHopIndex;
+	const flaggedLinkedExtensions = (linkedExtensions ?? []).filter((ext) => ext.malExt && ext.extensionId !== offeredDownload?.inspection.malExt?.extensionId);
 	return (
 		<li className="relative space-y-1 py-1.5 pl-4">
 			<span aria-hidden className={cn("absolute -left-[5px] top-3 h-2.5 w-2.5 rounded-full border bg-background", isPageHop(hop) && "border-foreground/60 bg-foreground/60")} />
@@ -76,11 +77,37 @@ function HopItem({ route, hop, hops, headlineHopIndex, website, artifacts }: { r
 					) : null}
 					{offeredDownload && analyzed ? (
 						<div className="space-y-0.5 text-xs text-muted-foreground">
-							<div>Offers <OfferedFile download={offeredDownload} />, downloaded by the visit and inspected without running it</div>
+							<div>Offers <OfferedFile download={offeredDownload} />, {offeredDownload.storeUrl ? "fetched from the extension store" : "downloaded by the visit"} and inspected without running it</div>
 							<div className="font-mono">SHA-256 {offeredDownload.sha256}</div>
 							{offeredDownload.inspection.browserExtension ? (
-								<div>Browser extension “{offeredDownload.inspection.browserExtension.name}” with permissions {[...offeredDownload.inspection.browserExtension.permissions, ...offeredDownload.inspection.browserExtension.hostPermissions].join(", ")}</div>
+								<div>
+									Browser extension “{offeredDownload.inspection.browserExtension.name}”
+									{offeredDownload.inspection.browserExtension.extensionId ? <> (<span className="font-mono">{offeredDownload.inspection.browserExtension.extensionId}</span>)</> : null}
+									{" "}with permissions {[...offeredDownload.inspection.browserExtension.permissions, ...offeredDownload.inspection.browserExtension.hostPermissions].join(", ") || "(none)"}
+								</div>
 							) : null}
+							{offeredDownload.inspection.malExt ? (
+								<div>
+									MalExt Sentry:{" "}
+									<a href={offeredDownload.inspection.malExt.referenceUrl} target="_blank" rel="noreferrer" className="font-medium text-primary hover:underline">
+										{offeredDownload.inspection.malExt.reason}
+										{offeredDownload.inspection.malExt.verdict ? ` (${offeredDownload.inspection.malExt.verdict})` : ""}
+									</a>
+								</div>
+							) : null}
+						</div>
+					) : null}
+					{flaggedLinkedExtensions.length > 0 && analyzed ? (
+						<div className="space-y-0.5 text-xs text-muted-foreground">
+							{flaggedLinkedExtensions.map((ext) => (
+								<div key={`${ext.store}:${ext.extensionId}`}>
+									Links browser extension <span className="font-mono">{ext.extensionId}</span> — MalExt Sentry:{" "}
+									<a href={ext.malExt!.referenceUrl} target="_blank" rel="noreferrer" className="font-medium text-primary hover:underline">
+										{ext.malExt!.reason}
+										{ext.malExt!.verdict ? ` (${ext.malExt!.verdict})` : ""}
+									</a>
+								</div>
+							))}
 						</div>
 					) : null}
 					<HopFiles route={route} hop={hop} hops={hops} artifacts={artifacts} />

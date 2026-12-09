@@ -457,6 +457,7 @@ function findingCapture(site: WebsiteChainSite) {
 		device: archive.device,
 		providerWarning: archive.providerWarning,
 		offeredDownload: archive.offeredDownload,
+		linkedExtensions: archive.linkedExtensions,
 		dataDrops: site.dataDrops,
 	};
 }

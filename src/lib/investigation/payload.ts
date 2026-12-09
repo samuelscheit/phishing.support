@@ -31,6 +31,8 @@ type InvestigationOfferedDownload = {
 	/** The page the visit downloaded it from. */
 	pageUrl: string;
 	fileName: string;
+	/** 32-char Chromium/Edge extension ID when the download is a browser extension. */
+	extensionId?: string;
 };
 
 /** The durable payload of one `investigate_report` job. */
@@ -66,7 +68,13 @@ function readOfferedDownload(value: unknown): InvestigationOfferedDownload | und
 	if (typeof download.url !== "string" || !/^https?:\/\//i.test(download.url) || typeof download.userAgent !== "string" || typeof download.pageUrl !== "string" || typeof download.fileName !== "string") {
 		throw new Error("Investigation job has a malformed payload.offeredDownload.");
 	}
-	return { url: download.url, userAgent: download.userAgent, pageUrl: download.pageUrl, fileName: download.fileName };
+	return {
+		url: download.url,
+		userAgent: download.userAgent,
+		pageUrl: download.pageUrl,
+		fileName: download.fileName,
+		...(typeof download.extensionId === "string" && download.extensionId ? { extensionId: download.extensionId } : {}),
+	};
 }
 
 const MAX_COMMANDS = 10;

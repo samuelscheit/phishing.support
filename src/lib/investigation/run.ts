@@ -12,6 +12,7 @@ import { enrichBackendIdentity } from "../exfiltration/identity";
 import { reportExfiltrationBackend } from "../exfiltration/reporting";
 import type { ExfiltrationBackend } from "../exfiltration/types";
 import { downloaderUserAgent, fetchPayload, type FetchedPayload } from "../malware/payload_fetch";
+import { extensionIdFromCrx, isOfficialExtensionStoreCrxUrl } from "../malware/extension_id";
 import { payloadEvidence, payloadVerdictSentence, type PayloadEvidence } from "../malware/payload_evidence";
 import { reportDataDrop, reportPayloadHost, type PayloadDelivery } from "../malware/payload_host_report";
 import type { ReporterMetadata } from "../http/reporter_headers";
@@ -123,7 +124,7 @@ function sampleMetadataForDelivery(
 type PayloadResult = { url: string; delivery: PayloadDelivery; evidence?: PayloadEvidence; error?: string };
 
 /** Every payload the page gets onto a visitor's device, with how it does. */
-function payloadSources(payload: InvestigationJobPayload): Array<{ url: string; delivery: PayloadDelivery }> {
+function payloadSources(payload: InvestigationJobPayload): Array<{ url: string; delivery: PayloadDelivery; extensionId?: string }> {
 	return [
 		...payload.pasteCommands.flatMap((command) => command.payloadUrls.map((url) => ({
 			url,
@@ -141,6 +142,7 @@ function payloadSources(payload: InvestigationJobPayload): Array<{ url: string; 
 		...(payload.offeredDownload ? [{
 			url: payload.offeredDownload.url,
 			delivery: { kind: "offered_download" as const, downloadedOn: payload.offeredDownload.pageUrl, userAgent: payload.offeredDownload.userAgent },
+			...(payload.offeredDownload.extensionId ? { extensionId: payload.offeredDownload.extensionId } : {}),
 		}] : []),
 	];
 }
@@ -171,7 +173,7 @@ function deliveryUserAgent(delivery: PayloadDelivery): string {
  * refuses the download is recorded, not retried.
  */
 async function investigatePayloads(
-	sources: ReadonlyArray<{ url: string; delivery: PayloadDelivery }>,
+	sources: ReadonlyArray<{ url: string; delivery: PayloadDelivery; extensionId?: string }>,
 	context: { submissionId: bigint; pageUrl: string },
 	deps: InvestigationDependencies,
 	signal: AbortSignal | undefined,
@@ -179,7 +181,7 @@ async function investigatePayloads(
 	const config = deps.pipelineConfig();
 	const results: PayloadResult[] = [];
 	const seen = new Set<string>();
-	for (const { url, delivery } of sources) {
+	for (const { url, delivery, extensionId: knownExtensionId } of sources) {
 		if (seen.has(url) || seen.size >= MAX_PAYLOADS) continue;
 		seen.add(url);
 		signal?.throwIfAborted();
@@ -192,6 +194,7 @@ async function investigatePayloads(
 			continue;
 		}
 		const fetchedAt = deps.now();
+		const extensionId = knownExtensionId ?? extensionIdFromCrx(fetched.body);
 		const sampleMeta = sampleMetadataForDelivery(delivery, {
 			submissionId: context.submissionId,
 			pageUrl: context.pageUrl,
@@ -203,13 +206,14 @@ async function investigatePayloads(
 				remoteName: fetched.fileName,
 				corpusUploadAllowed: sampleMeta.corpusUploadAllowed,
 				...(sampleMeta.extensionHint ? { extensionHint: sampleMeta.extensionHint } : {}),
+				...(extensionId ? { extensionId } : {}),
 				deliveryMethod: sampleMeta.deliveryMethod,
 				tags: sampleMeta.tags,
 				comment: sampleMeta.comment,
 			},
 			config,
 		);
-		let evidence = payloadEvidence({ ...fetched, fetchedAt, sizeBytes: fetched.body.byteLength, outcome });
+		let evidence = payloadEvidence({ ...fetched, fetchedAt, sizeBytes: fetched.body.byteLength, ...(extensionId ? { extensionId } : {}), outcome });
 		const analysis = evidence.submittedAnalyses.find((submitted) => submitted.provider === "virustotal");
 		if (!payloadHasMaliciousProof(evidence) && analysis) {
 			const verdict = await deps.awaitVerdict({ sha256: evidence.sha256, analysisId: analysis.analysisId, apiKey: config.virusTotalApiKey, ...(signal ? { signal } : {}) });
@@ -221,7 +225,7 @@ async function investigatePayloads(
 				evidence = { ...evidence, knownVerdict: { provider: verdict.provider, verdict: verdict.verdict }, knownVerdicts };
 			}
 		}
-		if (config.urlhausAuthKey && deps.lookupUrlhaus) {
+		if (config.urlhausAuthKey && deps.lookupUrlhaus && !isOfficialExtensionStoreCrxUrl(url) && !isOfficialExtensionStoreCrxUrl(fetched.finalUrl)) {
 			const urlhausLookup = await deps.lookupUrlhaus({ url: fetched.finalUrl, authKey: config.urlhausAuthKey, ...(signal ? { signal } : {}) });
 			if (urlhausLookup.state === "known") {
 				const analysisId = urlhausLookup.referenceUrl ?? urlhausLookup.id;
@@ -313,8 +317,9 @@ export async function runReportInvestigation(
 
 	const payloads = await investigatePayloads(payloadSources(payload), { submissionId, pageUrl: payload.pageUrl }, deps, signal);
 	// A payload or data drop on the page's own site is covered by the page's
-	// report; only another host gets a linked report of its own.
-	const linkedPayloads = payloads.filter(({ evidence }) => evidence && !isSameWebsite(evidence.url, payload.pageUrl));
+	// report; only another host gets a linked report of its own. Official Chrome/Edge
+	// store CRX update CDNs are never reported as rogue payload hosts.
+	const linkedPayloads = payloads.filter(({ evidence }) => evidence && !isSameWebsite(evidence.url, payload.pageUrl) && !isOfficialExtensionStoreCrxUrl(evidence.url));
 	const dataDrops = (payload.exploitLoader?.dataUploads ?? []).filter((upload) => !isSameWebsite(upload.url, payload.pageUrl));
 	let screenshot: ReturnType<typeof lurePageScreenshot> | undefined;
 	const lureScreenshot = () => (screenshot ??= lurePageScreenshot(reportId));

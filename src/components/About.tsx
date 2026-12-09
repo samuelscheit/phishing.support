@@ -130,6 +130,37 @@ export default function About() {
 				</pre>
 			</div>
 
+			<div className="space-y-3">
+				<h2 className="text-3xl font-semibold">Data sources &amp; attribution</h2>
+				<div className="text-muted-foreground space-y-2 text-sm">
+					<p>
+						Extension IOC data from{" "}
+						<a href="https://malext.io" target="_blank" rel="noreferrer" className="underline hover:text-primary">
+							malext.io
+						</a>{" "}
+						(
+						<a
+							href="https://github.com/toborrm9/malicious_extension_sentry"
+							target="_blank"
+							rel="noreferrer"
+							className="underline hover:text-primary"
+						>
+							malicious_extension_sentry
+						</a>
+						), licensed under{" "}
+						<a
+							href="https://creativecommons.org/licenses/by/4.0/"
+							target="_blank"
+							rel="noreferrer"
+							className="underline hover:text-primary"
+						>
+							CC BY 4.0
+						</a>
+						.
+					</p>
+				</div>
+			</div>
+
 			<Donate />
 
 			{/* <p className="text-muted-foreground">

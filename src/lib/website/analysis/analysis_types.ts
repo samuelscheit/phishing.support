@@ -4,15 +4,23 @@ import type { BareVisitDependencies } from "../visit/access_gate";
 import type { AnalysisClient } from "../../analysis/run";
 import type { timestampEvidence } from "../../evidence/timestamp";
 import type { LookupResult } from "../../exfiltration/downloads/policy";
+import type { lookupMalExt, MalExtLookupResult } from "../../exfiltration/downloads/malext";
+import type { DownloadLookupContext } from "../../malware/download_inspection";
+import type { fetchStoreExtensionCrx } from "../../malware/extension_id";
 import type { VisitAgent } from "../../site_visit/agent";
 import type { DomainRegistrationLookup } from "../info/domain_registration";
 import type { getInfo } from "../info/info";
-import type { VisitDataSent, WebsiteOfferedDownload } from "../types";
+import type { VisitDataSent, WebsiteLinkedExtension, WebsiteOfferedDownload } from "../types";
 import type { ClipboardWrite } from "../../browser/clipboard";
 import type { PopularDomains } from "../../abuse/origin/popular_domains";
 import type { BrandAffiliationCheck } from "./brand_affiliation";
 
-export type WebsiteCapture = WebsiteArchiveResult & { offeredDownload?: WebsiteOfferedDownload; dataSent?: VisitDataSent[]; clipboardWrites?: ClipboardWrite[] };
+export type WebsiteCapture = WebsiteArchiveResult & {
+	offeredDownload?: WebsiteOfferedDownload;
+	linkedExtensions?: WebsiteLinkedExtension[];
+	dataSent?: VisitDataSent[];
+	clipboardWrites?: ClipboardWrite[];
+};
 
 /** Network boundaries of one website analysis; tests replace them. */
 export type WebsiteAnalysisDependencies = {
@@ -26,8 +34,12 @@ export type WebsiteAnalysisDependencies = {
 	browserBackoffMs?: readonly number[];
 	/** The RFC 3161 authority call that timestamps the evidence manifest. */
 	timestampEvidence?: typeof timestampEvidence;
-	/** What malware scanners say about an offered file's hash. */
-	downloadLookups?: (sha256: string) => Promise<LookupResult[]>;
+	/** What malware scanners say about an offered file's hash or extension ID. */
+	downloadLookups?: (sha256: string, context?: DownloadLookupContext) => Promise<Array<LookupResult | MalExtLookupResult>>;
+	/** MalExt Sentry lookup for Chrome Web Store / Edge Add-ons extensions linked by a page. */
+	lookupMalExt?: typeof lookupMalExt;
+	/** Fetches the live `.crx` package for a Chrome Web Store or Edge Add-ons extension. */
+	fetchStoreExtension?: typeof fetchStoreExtensionCrx;
 	/** The agent that walks the site; the browser task agent in production. */
 	visitAgent?: VisitAgent;
 	/** How long after its first walk began a flow its destination cloaked may be walked again through another network. */

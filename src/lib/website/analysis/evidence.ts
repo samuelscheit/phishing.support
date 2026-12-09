@@ -20,6 +20,7 @@ export function capturedWebsiteData(archive: WebsiteCapture) {
 		...(archive.kitResources?.length ? { kitResources: archive.kitResources } : {}),
 		...(archive.hiddenFrames?.length ? { hiddenFrames: archive.hiddenFrames } : {}),
 		...(archive.offeredDownload ? { offeredDownload: archive.offeredDownload } : {}),
+		...(archive.linkedExtensions?.length ? { linkedExtensions: archive.linkedExtensions } : {}),
 		...(archive.device ? { device: archive.device } : {}),
 	};
 }

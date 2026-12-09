@@ -3,7 +3,7 @@ import * as toon from "@toon-format/toon";
 import { extractPasteCommands } from "../../malware/paste_commands";
 import { capturedDeviceStatement, clipboardEvidence, copiedTexts, dataSentEvidence, hiddenFrameEvidence, MAX_HTML_EXCERPT_CHARACTERS, pageText, pasteCommandEvidence, WEBSITE_FINDING_CRITERIA, type WebsiteEvidenceArchive } from "./classification";
 import type { WhoISInfo } from "../info/info";
-import { offeredDownloadEvidence } from "../visit/offered_download";
+import { linkedExtensionsEvidence, offeredDownloadEvidence } from "../visit/offered_download";
 import { detectHopBodyEvasionSignals, detectPageEvasionSignals, notableEvasionScriptUrls } from "./evasion";
 import { reporterNote } from "./reporter_note";
 import { revisitWording, type WebsiteKitResource, type WebsiteNavigationHop, type WebsiteVisitRecord, canaryFieldList } from "../types";
@@ -178,7 +178,7 @@ ${pageText(archive)}
 <website_html>
 ${archive.html.toString("utf-8").slice(0, MAX_HTML_EXCERPT_CHARACTERS)}
 </website_html>
-${pasteCommandEvidence(commands)}${clipboardEvidence(copiedTexts(archive.clipboardWrites, text))}${hiddenFrameEvidence(archive.hiddenFrames)}${dataSentEvidence(archive.dataSent)}${offeredDownloadEvidence(archive.offeredDownload)}${reporterNote(context.analysisInstructions)}`,
+${pasteCommandEvidence(commands)}${clipboardEvidence(copiedTexts(archive.clipboardWrites, text))}${hiddenFrameEvidence(archive.hiddenFrames)}${dataSentEvidence(archive.dataSent)}${offeredDownloadEvidence(archive.offeredDownload)}${linkedExtensionsEvidence(archive.linkedExtensions)}${reporterNote(context.analysisInstructions)}`,
 				},
 				...(archive.screenshotPng
 					? [{

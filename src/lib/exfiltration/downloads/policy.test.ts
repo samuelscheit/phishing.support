@@ -330,4 +330,26 @@ describe("download policy: probe downloads may be uploaded", () => {
 	test("a probe download that is a signed installer is not uploaded", () => {
 		expect(decideDownloadAction({ ...probe, signature: "signed_binary" })).toEqual({ action: "skip", reason: "signed_binary" });
 	});
+
+	test("a MalExt Sentry malicious or suspicious verdict short-circuits uploads", () => {
+		expect(decideDownloadAction({
+			lookups: [
+				{ provider: "virustotal", state: "not_found" },
+				{ provider: "malext", state: "known", verdict: "malicious", analysisId: "hipkdjjjghdehndcaogbgfghkilnjcpm" },
+			],
+			uploadPermitted: new Set(["virustotal" as const]),
+			signature: "not_signed",
+		})).toEqual({ action: "record_known_verdict", verdict: "malicious", provider: "malext" });
+	});
+
+	test("a transient MalExt feed outage does not block uploading an unknown sample to configured scanners", () => {
+		expect(decideDownloadAction({
+			lookups: [
+				{ provider: "virustotal", state: "not_found" },
+				{ provider: "malext", state: "unavailable", reason: "HTTP 503" },
+			],
+			uploadPermitted: new Set(["virustotal" as const]),
+			signature: "not_signed",
+		})).toEqual({ action: "upload", providers: ["virustotal"] });
+	});
 });

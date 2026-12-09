@@ -53,18 +53,44 @@ export function isDownloadResponse(paused: Pick<PausedDocument, "responseStatusC
 	return !/^\s*(?:text\/html|application\/xhtml\+xml|text\/plain|image\/[\w.+-]+|application\/pdf)?\s*(?:;|$)/i.test(type);
 }
 
-/** Read a blob: or data: file the page's script built, inside the page. */
-async function readInPage(page: Page, url: string): Promise<{ bytes: Buffer; contentType?: string } | { tooLarge: number }> {
-	const read = await page.evaluate(async (href, limit) => {
-		const blob = await (await fetch(href)).blob();
-		if (blob.size > limit) return { tooLarge: blob.size };
-		const bytes = new Uint8Array(await blob.arrayBuffer());
-		let binary = "";
-		for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
-		return { base64: btoa(binary), type: blob.type };
-	}, url, MAX_DOWNLOAD_BYTES);
+/** Read a blob:, data:, or `<a download>` http(s): file inside the page (preserving cookies, origin, and browser egress). */
+async function readInPage(
+	page: Page,
+	url: string,
+): Promise<{ bytes: Buffer; contentType?: string; contentDisposition?: string } | { tooLarge: number } | { error: string }> {
+	const read = await page.evaluate(async (href, limit, timeoutMs) => {
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), timeoutMs);
+		try {
+			const response = await fetch(href, { credentials: "include", signal: controller.signal });
+			if (!response.ok) return { error: `HTTP ${response.status}` };
+			const headerLength = Number(response.headers.get("content-length"));
+			if (Number.isFinite(headerLength) && headerLength > limit) return { tooLarge: headerLength };
+			const blob = await response.blob();
+			if (blob.size > limit) return { tooLarge: blob.size };
+			const bytes = new Uint8Array(await blob.arrayBuffer());
+			let binary = "";
+			for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+			const contentDisposition = response.headers.get("content-disposition") || undefined;
+			const contentType = blob.type || response.headers.get("content-type") || undefined;
+			return { base64: btoa(binary), ...(contentType ? { contentType } : {}), ...(contentDisposition ? { contentDisposition } : {}) };
+		} finally {
+			clearTimeout(timer);
+		}
+	}, url, MAX_DOWNLOAD_BYTES, DOWNLOAD_TIMEOUT_MS);
 	if ("tooLarge" in read) return { tooLarge: read.tooLarge! };
-	return { bytes: Buffer.from(read.base64!, "base64"), ...(read.type ? { contentType: read.type } : {}) };
+	if ("error" in read) return { error: read.error! };
+	return {
+		bytes: Buffer.from(read.base64!, "base64"),
+		...(read.contentType ? { contentType: read.contentType } : {}),
+		...(read.contentDisposition ? { contentDisposition: read.contentDisposition } : {}),
+	};
+}
+
+/** Whether a `Page.downloadWillBegin` URL is safe and eligible to read in-page (`blob:`, `data:`, or public `http(s):`). */
+export function isInPageDownloadUrl(url: string): boolean {
+	if (/^(?:blob|data):/i.test(url)) return true;
+	return /^https?:\/\//i.test(url) && !isOwnServiceUrl(url);
 }
 
 /**
@@ -105,6 +131,7 @@ export type DownloadInterceptor<Tab extends DownloadTab> = {
 export function interceptDownloads<Tab extends DownloadTab>(userAgent: string, taken: (tab: Tab, showedPage: boolean) => void = () => undefined): DownloadInterceptor<Tab> {
 	const files: DownloadedFile[] = [];
 	const failures: FailedDownload[] = [];
+	const capturedUrls = new Set<string>();
 	const pending = new Set<Promise<unknown>>();
 	const track = (work: Promise<unknown>) => {
 		pending.add(work);
@@ -131,18 +158,35 @@ export function interceptDownloads<Tab extends DownloadTab>(userAgent: string, t
 				else await cdp.send("Fetch.continueRequest", { requestId: paused.requestId }).catch(() => undefined);
 				return;
 			}
+			capturedUrls.add(paused.request.url);
 			await takeResponse(cdp, paused);
 			taken(tab, showedPage);
 		})()));
 		cdp.on("Page.downloadWillBegin", (event: { url: string; suggestedFilename: string }) => {
-			if (!/^(?:blob|data):/i.test(event.url) || full()) return;
+			// Handles blob:/data: downloads and `<a download href="https://...">` downloads
+			// (which Chromium routes straight to the download manager instead of `Fetch` Document responses).
+			if (!isInPageDownloadUrl(event.url) || capturedUrls.has(event.url) || full()) return;
+			capturedUrls.add(event.url);
 			track((async () => {
 				const url = event.url.slice(0, 300);
 				try {
-					if (!tab.page) throw new Error("the tab that built the file has no page to read it from");
+					if (!tab.page) throw new Error("the tab that started the download has no page to read it from");
 					const read = await readInPage(tab.page, event.url);
-					if ("tooLarge" in read) failures.push({ url, reason: `the file is ${read.tooLarge} bytes, more than the ${MAX_DOWNLOAD_BYTES} bytes a visit reads` });
-					else files.push({ url, fileName: downloadFileName(event.url, undefined, event.suggestedFilename), ...read, userAgent, observedAt: new Date() });
+					if ("tooLarge" in read) {
+						failures.push({ url, reason: `the file is ${read.tooLarge} bytes, more than the ${MAX_DOWNLOAD_BYTES} bytes a visit reads` });
+					} else if ("error" in read) {
+						failures.push({ url, reason: read.error });
+					} else {
+						files.push({
+							url,
+							fileName: downloadFileName(event.url, read.contentDisposition, event.suggestedFilename),
+							...(read.contentType ? { contentType: read.contentType } : {}),
+							bytes: read.bytes,
+							userAgent,
+							observedAt: new Date(),
+						});
+						taken(tab, showedPage);
+					}
 				} catch (error) {
 					failures.push({ url, reason: error instanceof Error ? error.message : String(error) });
 				}

@@ -7,7 +7,7 @@ import { sqliteBigint, sqliteInteger, sqliteTimestamp } from "./sqlite_types";
 import type { WebsiteAccessGate } from "../website/visit/access_gate";
 import type { ReporterInstructions } from "../submissions/instructions";
 import type { ReportedAs } from "../submissions/finding";
-import type { WebsiteCloakedDestination, WebsiteCloaking, WebsiteDevice, WebsiteHiddenFrame, WebsiteKitResource, WebsiteOfferedDownload, WebsiteProviderWarning, WebsiteRotation, WebsiteRoute, WebsiteSiteFinding } from "../website/types";
+import type { WebsiteCloakedDestination, WebsiteCloaking, WebsiteDevice, WebsiteHiddenFrame, WebsiteKitResource, WebsiteLinkedExtension, WebsiteOfferedDownload, WebsiteProviderWarning, WebsiteRotation, WebsiteRoute, WebsiteSiteFinding } from "../website/types";
 
 export const submissionKind = ["email", "website"] as const;
 export type SubmissionKind = (typeof submissionKind)[number];
@@ -90,6 +90,8 @@ export type WebsiteSubmissionData = {
 	providerWarning?: WebsiteProviderWarning;
 	/** The file the visit downloaded on the analyzed page, with its static inspection. */
 	offeredDownload?: WebsiteOfferedDownload;
+	/** Chrome Web Store / Edge Add-ons extensions referenced by the analyzed page, with MalExt Sentry matches. */
+	linkedExtensions?: WebsiteLinkedExtension[];
 	/** Set when a failure another visit can change ended the run; the analysis is re-queued automatically. */
 	autoRetry?: { attempts: number; nextAttemptAt: string; reason: string };
 	/** Set when the case was not visited because of its site group's other hosts (website/visit_queue/collect.ts). */
