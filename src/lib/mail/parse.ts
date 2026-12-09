@@ -36,6 +36,8 @@ function getAddressText(obj: AddressObject | undefined): string {
 const TEXT_URL_RE = /https?:\/\/[^\s"'<>]+/gi;
 /** Sentence punctuation that follows a URL written in running text. */
 const TRAILING_PUNCTUATION_RE = /[.,;:!?)\]}]+$/;
+/** Static image, stylesheet, font, and media asset extensions that are never web page destinations. */
+const NON_PAGE_ASSET_EXT_RE = /\.(?:png|jpe?g|gif|webp|avif|svg|ico|bmp|tiff?|css|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|ogg)$/i;
 
 /**
  * The web pages a message links to: every anchor in its HTML part and every
@@ -51,7 +53,7 @@ export function getMailWebsiteUrls(mail: Pick<MailData, "html" | "text">): strin
 	for (const candidate of candidates) {
 		if (!URL.canParse(candidate)) continue;
 		const url = new URL(candidate);
-		if (url.protocol === "http:" || url.protocol === "https:") urls.add(url.toString());
+		if ((url.protocol === "http:" || url.protocol === "https:") && !NON_PAGE_ASSET_EXT_RE.test(url.pathname)) urls.add(url.toString());
 	}
 	return [...urls];
 }

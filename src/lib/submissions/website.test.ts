@@ -307,6 +307,13 @@ describe("createWebsiteSubmission", () => {
 		expect(submission?.source).toBe(pasted);
 	});
 
+	test("leading and trailing whitespace around a submitted URL is trimmed from source too", async () => {
+		const { id } = await createWebsiteSubmission({ url: "  https://multitools.to/roshade  " });
+		const submission = await SubmissionsEntity.get(id);
+		expect(submission?.source).toBe("https://multitools.to/roshade");
+		expect(submission?.data).toEqual({ kind: "website", website: { url: "https://multitools.to/roshade" } });
+	});
+
 	test("a site that already has a case keeps it, unless the reporter re-reports it, which opens and analyzes a fresh case each time", async () => {
 		const started: bigint[] = [];
 		const analyze = async ({ submissionId }: { submissionId: bigint }) => { started.push(submissionId); };

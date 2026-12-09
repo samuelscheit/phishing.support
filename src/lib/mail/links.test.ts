@@ -55,8 +55,8 @@ test("a plain-text mail's URLs are found, without the sentence punctuation after
 
 test("images and stylesheets are not linked pages", () => {
 	expect(getMailWebsiteUrls({
-		text: "",
-		html: '<img src="https://cdn.example.com/logo.png"><link href="https://cdn.example.com/a.css"><a href="javascript:void(0)">x</a><a href=" https://kit.example.com/ ">y</a>',
+		text: "Logo: https://buy-static.norton.com/norton/ps/bb/frhard/360/images/Norton-Horizontal-Dark.png and https://cdn.example.com/style.css?v=1",
+		html: '<img src="https://cdn.example.com/logo.png"><link href="https://cdn.example.com/a.css"><a href="https://cdn.example.com/banner.jpg">img</a><a href="javascript:void(0)">x</a><a href=" https://kit.example.com/ ">y</a>',
 	})).toEqual(["https://kit.example.com/"]);
 });
 

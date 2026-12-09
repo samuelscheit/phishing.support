@@ -102,7 +102,7 @@ export async function createWebsiteSubmission(options: WebsiteSubmissionOptions)
 	const id = generateId();
 	const url = websiteSubmissionUrl(options.url);
 	const { source, visit, rereport, fairKey, mhtmlSnapshot, instructions, reporterIp, reporterCountry, reporterHeaders } = options;
-	const caseSource = source || options.url;
+	const caseSource = source?.trim() || options.url.trim();
 	const siteGroup = caseSiteGroup(url) ?? null;
 
 	const existingId = await SubmissionsEntity.create({

@@ -25,9 +25,9 @@ export const SPAMHAUS_PROVIDER = definePinned({
 	exactMailboxes: [],
 	supplemental: true,
 	supplementalTargets: [
-		{ targetType: "domain" as const, requiresObservedUrl: true as const },
-		{ targetType: "ip" as const, requiresObservedUrl: true as const },
-		{ targetType: "email" as const },
+		{ targetType: "domain" as const, requiresObservedUrl: true as const, allegationCategories: ["phishing", "impersonation", "fraud"] as const },
+		{ targetType: "ip" as const, requiresObservedUrl: true as const, allegationCategories: ["phishing", "impersonation", "fraud"] as const },
+		{ targetType: "email" as const, allegationCategories: ["phishing", "impersonation"] as const },
 	],
 	apiBase: SPAMHAUS_API_BASE,
 	threatTypes: {

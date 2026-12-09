@@ -303,6 +303,10 @@ describe("Spamhaus submissions", () => {
 		expect(listSupplementalProviderSubmissionProvidersForTarget({ targetType: "ip", observedUrls: ["http://45.33.32.156/"] }).map((provider) => provider.definition.key)).toContain("spamhaus");
 		// A web target nobody saw serve a page is no submission.
 		expect(listSupplementalProviderSubmissionProvidersForTarget({ targetType: "domain", observedUrls: [] }).map((provider) => provider.definition.key)).not.toContain("spamhaus");
+		// Malware and other unsupported allegations are skipped at resolution instead of creating dead insufficient_evidence routes.
+		expect(listSupplementalProviderSubmissionProvidersForTarget({ targetType: "domain", observedUrls: ["https://macmole.fit/"], allegationCategory: "malware" }).map((provider) => provider.definition.key)).not.toContain("spamhaus");
+		expect(listSupplementalProviderSubmissionProvidersForTarget({ targetType: "domain", observedUrls: ["https://kit.onrender.com/"], allegationCategory: "phishing" }).map((provider) => provider.definition.key)).toContain("spamhaus");
+		expect(listSupplementalProviderSubmissionProvidersForTarget({ targetType: "email", observedUrls: [], allegationCategory: "fraud" }).map((provider) => provider.definition.key)).not.toContain("spamhaus");
 	});
 });
 

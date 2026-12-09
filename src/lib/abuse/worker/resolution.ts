@@ -47,6 +47,7 @@ export async function resolveReport(reportId: bigint, resolveTarget: AbuseTarget
 			normalizedTarget: target.normalizedTarget,
 			targetType: target.targetType,
 			observedUrls: target.observedUrls,
+			allegationCategory: input.report.allegationCategory,
 		}),
 	})));
 	const lookupFailures = resolutions.flatMap(({ resolved }) => resolved.lookupFailures ?? []);

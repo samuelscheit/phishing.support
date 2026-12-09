@@ -8,7 +8,7 @@ export type ProviderSubmissionRegistry = {
 	getForMailbox(mailbox: string | undefined): ProviderSubmissionProvider | undefined;
 	getForRegistrarId(registrarId: number | undefined): ProviderSubmissionProvider | undefined;
 	listSupplemental(): readonly ProviderSubmissionProvider[];
-	listSupplementalForTarget(target: { targetType: AbuseTargetType; observedUrls: readonly string[] }): readonly ProviderSubmissionProvider[];
+	listSupplementalForTarget(target: { targetType: AbuseTargetType; observedUrls: readonly string[]; allegationCategory?: string }): readonly ProviderSubmissionProvider[];
 };
 
 /**
@@ -88,7 +88,8 @@ export function createProviderSubmissionRegistry(providers: readonly ProviderSub
 			ifAvailable(provider) && provider.definition.supplementalTargets!.some((rule) =>
 				rule.targetType === target.targetType
 				&& (!rule.requiresObservedUrl || target.observedUrls.length > 0)
-				&& (rule.observedUrlPattern === undefined || target.observedUrls.some((url) => new RegExp(rule.observedUrlPattern!).test(url))),
+				&& (rule.observedUrlPattern === undefined || target.observedUrls.some((url) => new RegExp(rule.observedUrlPattern!).test(url)))
+				&& (rule.allegationCategories === undefined || target.allegationCategory === undefined || rule.allegationCategories.includes(target.allegationCategory)),
 			),
 		),
 	};

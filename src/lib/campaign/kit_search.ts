@@ -9,6 +9,7 @@ import { isKitSiblingSeed, retiredKitHashes } from "../abuse/origin/kit_job";
 import { isUrlscanBusy, urlscanRetryAfterMs } from "../abuse/origin/urlscan";
 import { errorSummary } from "../util/error_text";
 import { searchKitHashes, type KitFingerprint, type KitFingerprintKind, type SiblingDiscoveryDependencies } from "../abuse/origin/siblings";
+import { thirdPartyScript } from "../abuse/origin/third_party_code";
 import { websiteSubmissionDedupeKey } from "../submissions/website";
 import { memberKey } from "./members";
 import { CampaignRepository, type CampaignMemberView } from "./repository";
@@ -71,6 +72,7 @@ export async function searchableKitFingerprints(members: readonly CampaignMember
 		for (const indicator of member.indicators) {
 			const evidence = indicator.evidence as { fileKind?: string; url?: string; size?: number; scope?: string };
 			if (indicator.kind !== "kit_fingerprint" || !(indicator.links || evidence.scope) || !SEARCHABLE_KINDS.has(evidence.fileKind as KitFingerprintKind) || !evidence.url) continue;
+			if (evidence.fileKind === "script" && thirdPartyScript(evidence.url)) continue;
 			const key = `${indicator.value}@${evidence.scope ?? ""}`;
 			const fingerprint: KitFingerprint = { sha256: indicator.value, kind: evidence.fileKind as KitFingerprintKind, url: evidence.url, size: evidence.size ?? 0, ...(evidence.scope ? { scope: evidence.scope } : {}) };
 			const entry = holders.get(key) ?? { fingerprint, sites: new Map<string, bigint>() };

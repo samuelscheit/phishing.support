@@ -32,6 +32,8 @@ export type ResolverTarget = {
 	normalizedTarget: string;
 	targetType: AbuseTargetType;
 	observedUrls: string[];
+	/** Report allegation category, so supplemental feeds skip categories they have no threat code for. */
+	allegationCategory?: string;
 };
 
 export type ResolvedAbuseTarget = {

@@ -331,10 +331,15 @@ describe("third-party scripts by name", () => {
 		expect(libraryFileName("https://kit-test.com/vendor/bootstrap/js/bundle.js")).toBe("bootstrap");
 		expect(libraryFileName("https://kit-test.com/wp-includes/js/wp-emoji-release.min.js")).toBe("wp-emoji");
 		expect(libraryFileName("https://kit-test.com/wp-includes/js/dist/hooks.min.js")).toBe("wp-includes");
+		expect(libraryFileName("https://moyotziv.net/wp-content/themes/jnews/assets/js/chosen.jquery.js?ver=11.6.8")).toBe("wp-content/themes");
 		for (const path of ["/js/react-login.js", "/js/jquery-steal.js", "/js/analytics.js", "/vendor/app.js", "/libs/kit.js"]) {
 			expect(libraryFileName(`https://kit-test.com${path}`)).toBeUndefined();
 		}
 		expect(libraryFileName("not a url")).toBeUndefined();
+		// WordPress core, theme, and plugin scripts are third-party CMS assets, not kit fingerprints (production case 388782807029125213).
+		expect(thirdPartyScript("https://moyotziv.net/wp-content/themes/jnews/assets/js/chosen.jquery.js?ver=11.6.8")).toBe("WordPress theme script");
+		expect(thirdPartyScript("https://moyotziv.net/wp-content/plugins/js_composer/assets/js/dist/js_composer_front.min.js?ver=8.1")).toBe("WordPress plugin script");
+		expect(thirdPartyScript("https://moyotziv.net/wp-includes/js/dist/hooks.min.js")).toBe("WordPress core script");
 		// The exploit kit of production case 377486973465530391 served its lure as a library's name.
 		expect(thirdPartyScript("https://92haoyun.icu/src/recaptcha.js")).toBeUndefined();
 		expect(thirdPartyScript("https://kit-test.com/js/jquery.min.js")).toBeUndefined();

@@ -62,14 +62,19 @@ const BUILD_FILES: ReadonlyArray<{ path: RegExp; label: string }> = [
 	{ path: /\/js\/(chunk-vendors)\.[0-9a-f]{8}\.js$/, label: "Vue CLI $1 chunk" },
 	{ path: new RegExp(String.raw`/assets/(?:chunks/)?(framework|vendors?|modulepreload-polyfill|polyfills(?:-legacy)?)[.-]${HASH}\.js$`), label: "Vite $1 chunk" },
 	{ path: /\/(vendors~[\w~.-]+?)\.[0-9a-f]{8,}(?:\.chunk)?\.js$/, label: "webpack $1 chunk" },
+	// WordPress core, theme, and plugin scripts are shared across unrelated legitimate sites
+	// (production case 388782807029125213 / moyotziv.net: JNews theme scripts spawned 55 false-positive sibling visits).
+	{ path: /\/(wp-includes)\/.+\.js$/i, label: "WordPress core script" },
+	{ path: /\/(wp-content\/themes)\/.+\.js$/i, label: "WordPress theme script" },
+	{ path: /\/(wp-content\/plugins)\/.+\.js$/i, label: "WordPress plugin script" },
 ];
 
 /** Public libraries a site may host itself, by their distribution file names. */
 const LIBRARY_NAMES = String.raw`jquery|bootstrap|popper|lodash|underscore|react|react-dom|vue|angular|moment|axios|modernizr|polyfills?|core-js|swiper|slick|owl\.carousel|select2|gsap|font-?awesome|lazysizes|recaptcha|hcaptcha|turnstile|cookieconsent|wp-emoji|wp-embed`;
 /** `jquery.min.js`, `jquery-3.7.1.min.js`, `react-dom.production.min.js`, `bootstrap.bundle.js`; never `react-login.js`. */
 const LIBRARY_FILE = new RegExp(String.raw`/(${LIBRARY_NAMES})(?:[.-](?:min|slim|bundle|full|umd|esm|global|prod|production|dev|development|release|v?\d[\w.]*))*\.js$`, "i");
-/** A library's or a CMS core's directory: `/vendor/jquery/…`, `/wp-includes/…`, `/node_modules/…`. */
-const LIBRARY_DIRECTORY = new RegExp(String.raw`/(${LIBRARY_NAMES}|wp-includes|wp-content/plugins|node_modules|cdn-cgi)/`, "i");
+/** A library's or a CMS core's directory: `/vendor/jquery/…`, `/wp-includes/…`, `/wp-content/themes/…`, `/node_modules/…`. */
+const LIBRARY_DIRECTORY = new RegExp(String.raw`/(${LIBRARY_NAMES}|wp-includes|wp-content/plugins|wp-content/themes|node_modules|cdn-cgi)/`, "i");
 
 function pathnameOf(url: string): string | undefined {
 	try {

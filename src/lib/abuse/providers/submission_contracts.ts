@@ -40,6 +40,8 @@ export type ProviderSubmissionDefinition = {
 		readonly requiresObservedUrl?: boolean;
 		/** Regular-expression source an observed URL must match, e.g. one service's webhook URLs. */
 		readonly observedUrlPattern?: string;
+		/** Report allegation categories this supplemental provider accepts for the target type. */
+		readonly allegationCategories?: readonly string[];
 	}[];
 };
 
@@ -164,6 +166,13 @@ export type ProviderSubmissionPreparation =
 	| { outcome: "ready"; payload: Record<string, unknown> }
 	| { outcome: "insufficient_evidence"; reason: string };
 
+/** One attachment uploaded to or generated for a provider submission or follow-up. */
+export type ProviderSubmittedAttachment = {
+	filename: string;
+	mimeType: string;
+	content: Buffer;
+};
+
 /**
  * A provider-confirmed acceptance. The provider owns interpreting its
  * response, while generic persistence retains the normalized confirmation
@@ -175,6 +184,8 @@ export type ProviderSubmissionSuccess = {
 	finalUrl?: string;
 	/** Every success must name the target(s) the provider confirmed receiving. */
 	submittedTargets: string[];
+	/** Additional/generated files uploaded with the submission (e.g. PDF dossier, evidence cards) to persist as route artifacts. */
+	attachments?: ReadonlyArray<ProviderSubmittedAttachment>;
 };
 
 /** One message the provider sent about a filed report, read from its own API. */
@@ -284,11 +295,13 @@ export type DecisionAnswerChannel =
 		available?(context: { inboundMessages: readonly string[] }): boolean;
 		/**
 		 * Submit the answer through the provider's form. `markSending` records
-		 * the answer durably and must be awaited right before the one request
-		 * that files it: a failure before it is retried, one after it never is.
-		 * A named refusal of that request throws ProviderSubmissionRejectedError.
+		 * the answer durably (optionally with the exact uploaded attachments,
+		 * defaulting to `answer.attachments`) and must be awaited right before
+		 * the one request that files it: a failure before it is retried, one
+		 * after it never is. A named refusal of that request throws
+		 * ProviderSubmissionRejectedError.
 		 */
-		submit(answer: DecisionAnswer, markSending: () => Promise<void>): Promise<void>;
+		submit(answer: DecisionAnswer, markSending: (attachments?: ReadonlyArray<ProviderSubmittedAttachment>) => Promise<void>): Promise<void>;
 	};
 
 /** How a provider files its complaint: one request, or a preflight before the marker and the request after it. */
