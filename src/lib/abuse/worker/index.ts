@@ -11,6 +11,7 @@ import { ensureCorrespondencePolls } from "./correspondence";
 import { ensureReceiptLookups } from "./receipt";
 import { ensureOriginHostDisclosureJobs } from "../origin/disclosure";
 import { ensureOriginDiscoveries } from "../origin/discovery";
+import { cleanupUnproductiveWatchSubmissions } from "../origin/redirector_watch";
 import { boundedErrorText } from "../../util/error_text";
 import { randomOwner, type WorkerServices } from "./shared";
 import type { JobClaimFilter } from "../persistence/jobs";
@@ -208,6 +209,7 @@ export class AbuseWorker {
 		await ensureMalwareProofChecks();
 		// Website cases waiting for a visit get their job: the queue resumes after a restart.
 		await backfillSiteGroups();
+		await cleanupUnproductiveWatchSubmissions();
 		await ensureWebsiteVisitJobs();
 		// Every confirmed site is linked again once whenever the campaign rules change.
 		await enqueueRulesSweep();

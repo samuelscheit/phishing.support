@@ -1,9 +1,12 @@
+import { and, eq, inArray, like, notInArray, sql } from "drizzle-orm";
 import { parse } from "node-html-parser";
 import { z } from "zod";
 
 import { browserRequestHeaders } from "../../network/service_identity";
+import { getDb } from "../../db";
 import { ArtifactsEntity } from "../../db/entities/artifacts";
 import { SubmissionsEntity } from "../../db/entities/submissions";
+import { submissions, type Submission } from "../../db/schema";
 import { errorSummary } from "../../util/error_text";
 import { readResponseBody } from "../../network/bounded_fetch";
 import { classifyBareErrorPage } from "../../network/error_page";
@@ -15,7 +18,7 @@ import type { WebsiteNavigationHop, WebsiteRoute, WebsiteSiteAssessment } from "
 import { reportedSiteRoute, websiteRoutes } from "../../website/routes";
 import { analyzedPage, chainHopBodyFileName, isPageHop, latestArtifactNamed } from "../../website/visit/capture_files";
 import { AbuseRepository } from "../repository";
-import type { Job } from "../schema";
+import { abuseReports, jobs, type Job } from "../schema";
 import { normalizePublicHttpUrl } from "../security/security";
 import { throwIfAborted } from "../worker/shared";
 import { DAY_MS, HOUR_MS } from "../../util/date_time";
@@ -414,8 +417,112 @@ export type RedirectorWatchDependencies = {
 	now?: () => Date;
 };
 
+const WATCH_SOURCE_PREFIX = "redirector-watch:";
+const WATCH_DEDUPE_JOB_PATTERN = /#watch-(\d+)$/;
+
 /** The case this check's browser visit opened: one per check (`visit: watch-<job>`). */
 const redirectorVisitKey = (job: Job, state: RedirectorWatchState) => websiteSubmissionDedupeKey(state.url, `watch-${job.id.toString()}`);
+
+/** Whether a failed website visit still has an automatic retry scheduled (e.g. browser outage). */
+const hasPendingAutoRetry = (submission: Submission | undefined): boolean =>
+	submission?.status === "failed" && submission.data.kind === "website" && Boolean(submission.data.website.autoRetry);
+
+/**
+ * Remove a redirector-watch probe submission that found no new reported
+ * destination and owns no abuse reports of its own. The watch's own
+ * `redirector_watch.checked` event keeps the audit trail while the public
+ * submission list and status counts stay free of failed, empty, or
+ * same-destination watch probes.
+ */
+async function discardUnproductiveWatchSubmission(submissionId: bigint): Promise<boolean> {
+	const db = await getDb();
+	return db.transaction((tx) => {
+		const ownsReport = tx
+			.select({ id: abuseReports.id })
+			.from(abuseReports)
+			.where(eq(abuseReports.submissionId, submissionId))
+			.limit(1)
+			.get();
+		if (ownsReport) return false;
+		const idText = submissionId.toString();
+		tx.delete(jobs)
+			.where(and(
+				eq(jobs.status, "queued"),
+				inArray(jobs.jobType, ["visit_website", "investigate_joined_case", "link_campaign", "probe_collected_host"]),
+				sql`json_extract(${jobs.payload}, '$.submissionId') = ${idText}`,
+			))
+			.run();
+		return tx.delete(submissions).where(eq(submissions.id, submissionId)).returning({ id: submissions.id }).get() !== undefined;
+	}, { behavior: "immediate" });
+}
+
+/**
+ * Remove finished `redirector-watch:*` probe submissions left over from checks
+ * that failed, found nothing, or only re-visited the parent report's already
+ * known site without filing any report of their own. Active visits, checks
+ * whose watch job has not finished reading them, operator-retracted cases, and
+ * confirmed rotations to a new site are left untouched. Idempotent.
+ */
+export async function cleanupUnproductiveWatchSubmissions(): Promise<number> {
+	const db = await getDb();
+	const candidates = db
+		.select()
+		.from(submissions)
+		.where(and(
+			eq(submissions.kind, "website"),
+			like(submissions.source, `${WATCH_SOURCE_PREFIX}%`),
+			notInArray(submissions.status, ["queued", "running", "retracted"]),
+		))
+		.all();
+	if (!candidates.length) return 0;
+
+	const activeWatchJobs = new Set(
+		db
+			.select({ id: jobs.id })
+			.from(jobs)
+			.where(and(eq(jobs.jobType, "watch_redirector"), inArray(jobs.status, ["queued", "running", "unknown_external_state"])))
+			.all()
+			.map((row) => row.id),
+	);
+
+	const reportSitesCache = new Map<bigint, Set<string>>();
+	const knownSitesOf = async (sourceReportId: bigint): Promise<Set<string>> => {
+		let known = reportSitesCache.get(sourceReportId);
+		if (known) return known;
+		known = new Set<string>();
+		for (const target of await AbuseRepository.listTargets(sourceReportId)) {
+			const url = target.observedUrls[0] ?? `https://${target.normalizedTarget}/`;
+			try {
+				known.add(websiteSite(url));
+			} catch {
+				known.add(target.normalizedTarget.toLowerCase());
+			}
+		}
+		reportSitesCache.set(sourceReportId, known);
+		return known;
+	};
+
+	let removed = 0;
+	for (const candidate of candidates) {
+		if (candidate.data.kind !== "website") continue;
+		if (hasPendingAutoRetry(candidate)) continue;
+		const watchJobMatch = WATCH_DEDUPE_JOB_PATTERN.exec(candidate.dedupeKey);
+		if (watchJobMatch && activeWatchJobs.has(BigInt(watchJobMatch[1]!))) continue;
+
+		if (candidate.status === "reported") {
+			const sourceIdText = candidate.source?.slice(WATCH_SOURCE_PREFIX.length);
+			if (!sourceIdText || !/^\d+$/.test(sourceIdText)) continue;
+			const knownSites = await knownSitesOf(BigInt(sourceIdText));
+			const destUrl = chainDestination(candidate.data.website, candidate.data.website.url);
+			const destSite = destUrl ? websiteSite(destUrl) : undefined;
+			// Keep confirmed rotations to a new destination site.
+			if (destSite && (!knownSites.size || !knownSites.has(destSite))) continue;
+		}
+
+		if (await discardUnproductiveWatchSubmission(candidate.id)) removed++;
+	}
+	return removed;
+}
 
 /**
  * What this check's visit found, read back from its case. The visit runs in
@@ -424,7 +531,7 @@ const redirectorVisitKey = (job: Job, state: RedirectorWatchState) => websiteSub
  */
 async function readRedirectorVisit(submissionId: bigint, state: RedirectorWatchState): Promise<RedirectorVisit> {
 	const visited = await SubmissionsEntity.get(submissionId);
-	if (isVisitPending(visited?.status)) throw new WebsiteVisitPendingError(submissionId);
+	if (isVisitPending(visited?.status) || hasPendingAutoRetry(visited)) throw new WebsiteVisitPendingError(submissionId);
 	const website = visited?.data.kind === "website" ? visited.data.website : undefined;
 	const destination = website ? chainDestination(website, state.url) : undefined;
 	const bareError = website && !destination ? await capturedBareError(submissionId, website, state.url) : undefined;
@@ -543,14 +650,20 @@ export async function watchRedirector(
 			...(ended ? { ended } : {}),
 		},
 	});
-	if (ended) return;
-	const nextDelay = scheduleFollowUp ? REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS : REDIRECTOR_WATCH_INTERVAL_MS;
-	await AbuseRepository.enqueueJob({
-		jobType: "watch_redirector",
-		reportId: job.reportId,
-		payload: next,
-		dedupeKey: watchDedupeKey(state.url),
-		nextAttemptAt: new Date(now.getTime() + nextDelay),
-		successorOf: job.id,
-	});
+	if (!ended) {
+		const nextDelay = scheduleFollowUp ? REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS : REDIRECTOR_WATCH_INTERVAL_MS;
+		await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			reportId: job.reportId,
+			payload: next,
+			dedupeKey: watchDedupeKey(state.url),
+			nextAttemptAt: new Date(now.getTime() + nextDelay),
+			successorOf: job.id,
+		});
+	}
+	if (visit) {
+		const visitSite = visit.destination ? websiteSite(visit.destination) : undefined;
+		const keepVisit = visit.status === "reported" && Boolean(visitSite && !state.sites.includes(visitSite));
+		if (!keepVisit) await discardUnproductiveWatchSubmission(visit.submissionId);
+	}
 }

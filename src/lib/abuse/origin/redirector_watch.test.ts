@@ -11,10 +11,11 @@ import type { AnalyzeWebsiteOptions } from "../../website/analysis/ai";
 import type { WebsiteNavigationHop } from "../../website/types";
 import { validateAbuseReportRequest } from "../contracts";
 import { AbuseRepository } from "../repository";
-import { jobs, type Job } from "../schema";
+import { abuseReportCases, jobs, type Job } from "../schema";
 import { sha256Hex } from "../../util/hash";
 import {
 	checkRedirector,
+	cleanupUnproductiveWatchSubmissions,
 	documentRedirect,
 	enqueueFeederWatch,
 	enqueueRedirectorWatch,
@@ -589,16 +590,174 @@ describe("a daily redirector check", () => {
 		expect(followUp!.payload).toMatchObject({ forceBrowser: true });
 		expect((followUp!.payload as RedirectorWatchState).takedownRecheck).toBeUndefined();
 
+		// The woken tick only reached the already-known destination and owned no report -> discarded.
+		expect(await SubmissionsEntity.get(visits[0]!.submissionId)).toBeUndefined();
+
 		// Follow-up tick sees changed HTML (htmlV2) and rotated host -> records new host and returns to 24h cadence.
 		const rotatedBrowser = browser({ reaches: "https://macos-app.org/" });
 		const followUpAt = followUp!.nextAttemptAt;
 		await watch({ job: followUp! }, { checkRedirector: checkFinds({ kind: "stays", urls: [doorwayUrl], page: { url: doorwayUrl, status: 200, html: htmlV2 } }), analyzeWebsite: rotatedBrowser.analyzeWebsite, now: () => followUpAt });
 		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, followUp!.id)).run();
 		expect(rotatedBrowser.visits).toHaveLength(1);
+		// Confirmed rotation to a new site is kept as a public follow-up submission.
+		expect(await SubmissionsEntity.get(rotatedBrowser.visits[0]!.submissionId)).toMatchObject({ status: "reported" });
 		const [daily] = await nextQueued(followUp!.id);
 		expect(daily).toBeDefined();
 		expect(daily!.nextAttemptAt).toEqual(new Date(followUpAt.getTime() + REDIRECTOR_WATCH_INTERVAL_MS));
 		expect(daily!.payload).toMatchObject({ sites: ["x-com.email", "macos-app.org"], lastPageSha256: sha256Hex(htmlV2) });
+	});
+
+	test("discards failed, invalid, and same-destination watch probe submissions while keeping owned reports and rotations", async () => {
+		const report = await confirmedDestination();
+		const unreachable = checkFinds({ kind: "unreachable", reason: "ERR_TUNNEL_CONNECTION_FAILED", urls: [] });
+
+		// Failed probe: deleted after recording the check event.
+		const failedJob = await watchJob(report.reportId);
+		const failedBrowser = browser({ status: "failed" });
+		await watch({ job: failedJob }, { checkRedirector: unreachable, analyzeWebsite: failedBrowser.analyzeWebsite, now: () => CHECKED_AT });
+		expect(await SubmissionsEntity.get(failedBrowser.visits[0]!.submissionId)).toBeUndefined();
+		expect(await lastEvent(report.reportId)).toMatchObject({ visit: { submissionId: failedBrowser.visits[0]!.submissionId.toString(), status: "failed" } });
+
+		// Same-destination probe that joined the existing report without owning a report: deleted with its queued follow-up jobs.
+		const sameJob = await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			reportId: report.reportId,
+			payload: { url: ROTATOR, sites: ["x-com.email"], checks: 6, misses: 0, lastNewAt: "2026-11-11T12:00:00.000Z" },
+		});
+		const sameVisits: AnalyzeWebsiteOptions[] = [];
+		await watch(
+			{ job: sameJob },
+			{
+				checkRedirector: checkFinds({ kind: "destination", url: DESTINATION, urls: [] }),
+				analyzeWebsite: async (options) => {
+					sameVisits.push(options);
+					const navigationHops = [navigationHop(0, options.url, { redirectTo: DESTINATION }), navigationHop(1, DESTINATION, { contentCaptured: true })];
+					await SubmissionsEntity.update(options.submissionId, { status: "reported", data: { kind: "website", website: { url: options.url, archiveUrl: DESTINATION, routes: [{ hops: navigationHops, analyzedHopIndex: 1 }] } } });
+					(await getDb()).insert(abuseReportCases).values({ id: 901n, reportId: report.reportId, submissionId: options.submissionId }).run();
+					await AbuseRepository.enqueueJob({ jobType: "link_campaign", reportId: report.reportId, payload: { submissionId: options.submissionId.toString() } });
+					return options.submissionId;
+				},
+				now: () => CHECKED_AT,
+			},
+		);
+		const sameId = sameVisits[0]!.submissionId;
+		expect(await SubmissionsEntity.get(sameId)).toBeUndefined();
+		expect((await getDb()).select().from(abuseReportCases).where(eq(abuseReportCases.submissionId, sameId)).all()).toEqual([]);
+		expect((await getDb()).select().from(jobs).where(eq(jobs.jobType, "link_campaign")).all()).toEqual([]);
+
+		// Probe that owns an abuse report of its own is NEVER deleted even if it did not rotate to a new destination.
+		const ownedJob = await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			reportId: report.reportId,
+			payload: { url: ROTATOR, sites: ["x-com.email"], checks: 6, misses: 0, lastNewAt: "2026-11-11T12:00:00.000Z" },
+		});
+		const ownedVisits: AnalyzeWebsiteOptions[] = [];
+		await watch(
+			{ job: ownedJob },
+			{
+				checkRedirector: checkFinds({ kind: "stays", urls: [ROTATOR] }),
+				analyzeWebsite: async (options) => {
+					ownedVisits.push(options);
+					await SubmissionsEntity.update(options.submissionId, { status: "reported" });
+					const req = await validateAbuseReportRequest({
+						targets: ["openanonymity.chat"],
+						allegationCategory: "phishing",
+						description: "Redirector own report.",
+						observedUrls: [{ target: "openanonymity.chat", urls: [ROTATOR] }],
+					});
+					await AbuseRepository.createReport({ request: req, reporter: { reporterCountry: "CH" }, submissionId: options.submissionId, subject: websiteReportSubject(ROTATOR) });
+					return options.submissionId;
+				},
+				now: () => CHECKED_AT,
+			},
+		);
+		expect(await SubmissionsEntity.get(ownedVisits[0]!.submissionId)).toMatchObject({ status: "reported" });
+	});
+
+	test("waits when a failed watch visit still has an automatic retry scheduled", async () => {
+		const report = await confirmedDestination();
+		const job = await watchJob(report.reportId);
+		const retrying = browser({ status: "failed" });
+		await expect(
+			watchRedirector({ job }, { checkRedirector: checkFinds({ kind: "unreachable", reason: "down", urls: [] }), now: () => CHECKED_AT }),
+		).rejects.toBeInstanceOf(WebsiteVisitPendingError);
+		await runQueuedVisits(async (options) => {
+			await retrying.analyzeWebsite(options);
+			await SubmissionsEntity.update(options.submissionId, {
+				status: "failed",
+				data: { kind: "website", website: { url: options.url, autoRetry: { attempts: 1, nextAttemptAt: "2026-11-12T12:10:00.000Z", reason: "browser outage" } } },
+			});
+		});
+		// Still waiting on autoRetry: does not fail the watch or delete the submission yet.
+		await expect(
+			watchRedirector({ job }, { checkRedirector: checkFinds({ kind: "unreachable", reason: "down", urls: [] }), now: () => CHECKED_AT }),
+		).rejects.toBeInstanceOf(WebsiteVisitPendingError);
+		expect(await SubmissionsEntity.get(retrying.visits[0]!.submissionId)).toBeDefined();
+	});
+
+	test("cleanupUnproductiveWatchSubmissions removes historical failed, invalid, and same-site watch rows safely", async () => {
+		const report = await confirmedDestination();
+		const source = `redirector-watch:${report.reportId.toString()}`;
+		const activeJob = await watchJob(report.reportId);
+		const completedJob = await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			reportId: report.reportId,
+			payload: { url: ROTATOR, sites: ["x-com.email"], checks: 1, misses: 0, lastNewAt: "2026-11-11T12:00:00.000Z" },
+		});
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, completedJob.id)).run();
+
+		const mkWatch = async (id: bigint, status: "queued" | "running" | "failed" | "invalid" | "reported" | "retracted", opts: { jobId?: bigint; dest?: string; autoRetry?: boolean; sourceOverride?: string } = {}) => {
+			const hops = opts.dest
+				? [navigationHop(0, ROTATOR, { redirectTo: opts.dest }), navigationHop(1, opts.dest, { contentCaptured: true })]
+				: undefined;
+			await SubmissionsEntity.create({
+				id,
+				kind: "website",
+				source: opts.sourceOverride ?? source,
+				dedupeKey: `website-openanonymity.chat#watch-${(opts.jobId ?? completedJob.id).toString()}-${id.toString()}`,
+				status,
+				data: {
+					kind: "website",
+					website: {
+						url: ROTATOR,
+						...(hops ? { archiveUrl: opts.dest, routes: [{ hops, analyzedHopIndex: 1 }] } : {}),
+						...(opts.autoRetry ? { autoRetry: { attempts: 1, nextAttemptAt: "2026-11-12T12:10:00.000Z", reason: "outage" } } : {}),
+					},
+				},
+			});
+			// Use exact `#watch-<jobId>` suffix for the active-job guard check.
+			if (opts.jobId !== undefined) {
+				await SubmissionsEntity.update(id, { dedupeKey: `website-openanonymity.chat#watch-${opts.jobId.toString()}` });
+			}
+		};
+
+		// Should be REMOVED:
+		await mkWatch(501n, "failed");
+		await mkWatch(502n, "invalid");
+		await mkWatch(503n, "reported", { dest: DESTINATION }); // same known destination, joined only (no owned report)
+
+		// Should be KEPT:
+		await mkWatch(601n, "queued");
+		await mkWatch(602n, "running");
+		await mkWatch(603n, "failed", { autoRetry: true });
+		await mkWatch(604n, "failed", { jobId: activeJob.id }); // watch job still active
+		await mkWatch(605n, "retracted");
+		await mkWatch(606n, "reported", { dest: "https://rotated-kit.example/" }); // confirmed rotation to new site
+		await mkWatch(607n, "failed", { sourceOverride: ROTATOR }); // normal non-watch submission
+		await mkWatch(608n, "reported", { dest: DESTINATION }); // owns an abuse_reports row
+		const ownReq = await validateAbuseReportRequest({
+			targets: ["other-owned.com"],
+			allegationCategory: "phishing",
+			description: "Owned report.",
+			observedUrls: [{ target: "other-owned.com", urls: ["https://other-owned.com/"] }],
+		});
+		await AbuseRepository.createReport({ request: ownReq, reporter: { reporterCountry: "CH" }, submissionId: 608n, subject: websiteReportSubject("https://other-owned.com/") });
+
+		expect(await cleanupUnproductiveWatchSubmissions()).toBe(3);
+		expect(await cleanupUnproductiveWatchSubmissions()).toBe(0);
+
+		for (const gone of [501n, 502n, 503n]) expect(await SubmissionsEntity.get(gone)).toBeUndefined();
+		for (const kept of [601n, 602n, 603n, 604n, 605n, 606n, 607n, 608n]) expect(await SubmissionsEntity.get(kept)).toBeDefined();
 	});
 });
 

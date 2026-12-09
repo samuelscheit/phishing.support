@@ -1,3 +1,4 @@
+import { SubmissionsEntity } from "../../db/entities/submissions";
 import { AbuseRepository } from "../repository";
 import type { resolveAbuseTarget } from "../resolver";
 import type { Job, JobType, AbuseReport } from "../schema";
@@ -183,6 +184,7 @@ async function runJoinedCaseJob(job: Job, { signal, investigateJoinedCase }: Job
 	const report = await AbuseRepository.getReport(reportId);
 	if (!report) return;
 	const payload = readInvestigationJobPayload(job.payload);
+	if (!await SubmissionsEntity.get(BigInt(payload.submissionId))) return;
 	try {
 		await investigateJoinedCase({ reportId, payload, reporter: reporterOf(report), ...(signal ? { signal } : {}) });
 	} catch (error) {

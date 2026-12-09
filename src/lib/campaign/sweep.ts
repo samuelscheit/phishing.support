@@ -67,7 +67,8 @@ export async function linkSiteToCampaign(params: CampaignMember, dependencies: L
 	if (site === undefined) return undefined;
 	const member = { ...params, site };
 	const submission = await (dependencies.loadSubmission ?? SubmissionsEntity.get)(params.submissionId);
-	if (submission?.data.kind === "website" && headlineSite(submission.data.website) === site) {
+	if (!submission) return undefined;
+	if (submission.data.kind === "website" && headlineSite(submission.data.website) === site) {
 		const event = (data: Record<string, unknown>) => AbuseRepository.appendEvent({ reportId: params.reportId, eventType: "kit_backfill.checked", data });
 		try {
 			const backfill = await backfillKitResources(params.submissionId, dependencies);
