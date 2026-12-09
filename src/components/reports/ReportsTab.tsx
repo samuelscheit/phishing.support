@@ -11,7 +11,7 @@ import type { SubmissionReport } from "@/lib/submissions/abuse_details";
 import type { WatchFollowUp } from "@/lib/submissions/details";
 import { nextPerTarget, nextStep, plannedStepText, rankedRoutes, routeBuckets, shortUtc, subjectLabel, takedownSummary, type RouteEntry, type TakedownSummary } from "@/lib/submissions/report_view";
 import { cn } from "@/lib/util/cn";
-import { ArtifactChips, reportArtifactHref, toDisplayReportArtifact, type DisplayArtifact } from "./ArtifactList";
+import { ArtifactChips, isInlineImageMime, reportArtifactHref, toDisplayReportArtifact, type DisplayArtifact } from "./ArtifactList";
 import { PlannedChip, PlannedStep } from "./planned";
 import { RouteTimeline } from "./RouteTimeline";
 import { ProviderAvatar } from "./ProviderAvatar";
@@ -131,18 +131,18 @@ const SUMMARY_EVIDENCE_KINDS = new Set([
 
 /** What went with the reports: the payloads checked before reporting, all unique evidence/attachments, and an expandable list of every report artifact. */
 function Evidence({ reports, investigation }: { reports: readonly SubmissionReport[]; investigation?: Investigation }) {
-	const summaryFiles = new Map<string, { reportId: bigint; id: bigint; name: string }>();
+	const summaryFiles = new Map<string, { reportId: bigint; id: bigint; name: string; mimeType: string }>();
 	const allArtifacts: DisplayArtifact[] = [];
 	for (const report of reports) {
 		const routeNames = new Map(report.routes.map((route) => [String(route.id), route.organisation]));
 		const reportTarget = targetName(report);
 		for (const artifact of report.artifacts) {
-			const routeName = artifact.routeId !== null ? routeNames.get(String(artifact.routeId)) : undefined;
+			const routeName = artifact.routeId != null ? routeNames.get(String(artifact.routeId)) : undefined;
 			const context = [reports.length > 1 ? reportTarget : null, routeName].filter(Boolean).join(" · ") || undefined;
 			allArtifacts.push(toDisplayReportArtifact(report.id, artifact, context));
 			if (SUMMARY_EVIDENCE_KINDS.has(artifact.kind)) {
 				const dedupeKey = artifact.sha256 ? `${artifact.sha256}:${artifact.name}` : `${String(report.id)}:${artifact.name}`;
-				if (!summaryFiles.has(dedupeKey)) summaryFiles.set(dedupeKey, { reportId: report.id, id: artifact.id, name: artifact.name });
+				if (!summaryFiles.has(dedupeKey)) summaryFiles.set(dedupeKey, { reportId: report.id, id: artifact.id, name: artifact.name, mimeType: artifact.mimeType });
 			}
 		}
 	}
@@ -159,11 +159,19 @@ function Evidence({ reports, investigation }: { reports: readonly SubmissionRepo
 						{payload.verdict ? <span className="rounded-full border border-red-200 bg-red-50 px-1.5 py-px text-red-700">{payload.verdict.replace(/^virustotal:/i, "VirusTotal:")}</span> : null}
 					</span>
 				))}
-				{[...summaryFiles.values()].map((file) => (
-					<a key={`${String(file.reportId)}:${String(file.id)}`} href={reportArtifactHref(file.reportId, file.id)} className="inline-flex items-center gap-1 text-primary hover:underline">
-						<Download className="h-3 w-3" />{file.name}
-					</a>
-				))}
+				{[...summaryFiles.values()].map((file) => {
+					const inline = isInlineImageMime(file.mimeType);
+					return (
+						<a
+							key={`${String(file.reportId)}:${String(file.id)}`}
+							href={reportArtifactHref(file.reportId, file.id)}
+							{...(inline ? { target: "_blank", rel: "noopener noreferrer" } : { download: file.name })}
+							className="inline-flex items-center gap-1 text-primary hover:underline"
+						>
+							<Download className="h-3 w-3" />{file.name}
+						</a>
+					);
+				})}
 			</div>
 			{allArtifacts.length > 0 ? (
 				<details className="group/artifacts">

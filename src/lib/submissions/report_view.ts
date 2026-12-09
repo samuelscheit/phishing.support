@@ -351,7 +351,7 @@ export function routeTimeline(route: SubmissionReportRoute, siblings: readonly S
 		confirmation: route.confirmationText,
 		recipient: route.recipient,
 		rawArtifactId: report?.rawArtifactId ?? null,
-		attachmentArtifactIds: report ? report.attachmentArtifactIds : (route.submittedArtifactIds ?? []),
+		attachmentArtifactIds: [...new Set([...(report?.attachmentArtifactIds ?? []), ...(route.submittedArtifactIds ?? [])])],
 	}];
 	const answered = route.decisionFollowUps.filter((followUp) => followUp.outcome === "replied");
 	let answers = 0;
@@ -414,7 +414,7 @@ export function routeUnattachedArtifacts(
 			for (const id of entry.attachmentArtifactIds) shown.add(String(id));
 		}
 	}
-	return artifacts.filter((artifact) => artifact.routeId !== null && String(artifact.routeId) === String(route.id) && !shown.has(String(artifact.id)));
+	return artifacts.filter((artifact) => artifact.routeId != null && String(artifact.routeId) === String(route.id) && !shown.has(String(artifact.id)));
 }
 
 /** How the case page names what a report is about. */
