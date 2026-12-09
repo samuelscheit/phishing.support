@@ -8,7 +8,7 @@ import { unlinkedTexts } from "../mail/content_refusal";
 import { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
 import { verifiedDomainsForEmailRoute } from "../providers/email";
-import { ProviderSubmissionRejectedError, type DecisionAnswerChannel } from "../providers/submission_contracts";
+import { ProviderSubmissionRejectedError, type DecisionAnswerChannel, type ProviderSubmittedAttachment } from "../providers/submission_contracts";
 import { AbuseRepository } from "../repository";
 import type { AbuseMailMessage, AbuseProviderRoute } from "../schema";
 import { registrableDomain } from "../security/security";
@@ -86,7 +86,22 @@ export async function messageByMail(
  */
 export async function messageThroughForm(message: RouteMessage & { channel: Extract<DecisionAnswerChannel, { kind: "form" }> }): Promise<string> {
 	let recorded: bigint | undefined;
-	const markSending = async () => {
+	const markSending = async (uploaded?: ReadonlyArray<ProviderSubmittedAttachment>) => {
+		const attachmentsToRecord = uploaded ?? message.attachments;
+		const attachmentArtifactIds = await Promise.all(
+			attachmentsToRecord.map((attachment) =>
+				AbuseRepository.saveArtifact({
+					reportId: message.route.reportId,
+					routeId: message.route.id,
+					runId: message.runId,
+					name: attachment.filename,
+					kind: "outbound_provider_attachment",
+					mimeType: attachment.mimeType,
+					buffer: attachment.content,
+					metadata: { channel: message.channel.name, correlationKey: message.correlationKey },
+				}),
+			),
+		);
 		recorded = await AbuseRepository.createOutboundProviderMessage({
 			reportId: message.route.reportId,
 			routeId: message.route.id,
@@ -95,6 +110,7 @@ export async function messageThroughForm(message: RouteMessage & { channel: Extr
 			subject: message.subject,
 			textBody: message.body,
 			correlationKey: message.correlationKey,
+			attachmentArtifactIds,
 		});
 	};
 	try {

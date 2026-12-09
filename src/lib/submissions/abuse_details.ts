@@ -101,6 +101,8 @@ export type SubmissionReportRoute = {
 	confirmationText: string | null;
 	finalUrl: string | null;
 	error: string | null;
+	/** Evidence/generated artifact IDs submitted with this route's initial provider/portal run. */
+	submittedArtifactIds: string[];
 	messages: SubmissionReportMessage[];
 	/** How each review decision the provider sent was answered, or why it was not. */
 	decisionFollowUps: DecisionFollowUpSummary[];
@@ -110,7 +112,47 @@ export type SubmissionReportRoute = {
 	updatedAt: Date;
 };
 
-export type SubmissionReportArtifact = { id: bigint; name: string; kind: string; mimeType: string; size: number };
+export type SubmissionReportArtifact = {
+	id: bigint;
+	name: string;
+	kind: string;
+	mimeType: string;
+	size: number;
+	sha256: string;
+	routeId: bigint | null;
+	runId: bigint | null;
+	createdAt: Date;
+};
+
+/** Artifact IDs referenced by a provider run's payload (`evidence`, `screenshot`, `source`, or portal `evidence[]`) plus generated submission attachments. */
+function submittedArtifactIdsForRoute(
+	routeId: bigint,
+	providerPayload: unknown,
+	artifacts: readonly SubmissionReportArtifact[],
+): string[] {
+	const knownIds = new Set(artifacts.map((artifact) => String(artifact.id)));
+	const ids: string[] = [];
+	const add = (value: unknown) => {
+		if (typeof value === "string" && knownIds.has(value) && !ids.includes(value)) ids.push(value);
+	};
+	const payload = asRecord(providerPayload);
+	if (payload) {
+		for (const key of ["evidence", "screenshot", "source"] as const) {
+			const entry = payload[key];
+			if (Array.isArray(entry)) {
+				for (const item of entry) add(asRecord(item)?.artifactId);
+			} else {
+				add(asRecord(entry)?.artifactId);
+			}
+		}
+	}
+	for (const artifact of artifacts) {
+		if (artifact.routeId === routeId && artifact.kind === "provider_submission_attachment") {
+			add(String(artifact.id));
+		}
+	}
+	return ids;
+}
 
 /** "Sollutium-NL - SOLLUTIUM EU Sp z.o.o., PL" → "Sollutium-NL"; "NameSilo Phishing Report" → "NameSilo". */
 function shortProviderName(displayName: string): string {
@@ -366,6 +408,7 @@ function hydrateSubmissionReport(report: AbuseReport, now: Date, { targets, rout
 				confirmationText: run?.confirmationText ?? null,
 				finalUrl: run?.finalUrl ?? null,
 				error: safePublicError(route.status, statusReason(eventsByRoute.get(route.id) ?? [], route.status) ?? run?.failureReason ?? target?.disposition, { key: route.providerRegistryKey, name }) ?? null,
+				submittedArtifactIds: submittedArtifactIdsForRoute(route.id, run?.providerPayload, artifacts),
 				messages: routeMessages,
 				decisionFollowUps: followUpsByRoute.get(route.id) ?? [],
 				createdAt: run?.createdAt ?? route.createdAt,

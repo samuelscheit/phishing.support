@@ -460,6 +460,20 @@ async function settleSuccess(
 		});
 	}
 	if (settled || (await AbuseRepository.getRoute(route.id))?.status === "submitted") {
+		if (success.attachments?.length) {
+			for (const attachment of success.attachments) {
+				await AbuseRepository.saveRouteArtifactOnce({
+					reportId: route.reportId,
+					routeId: route.id,
+					runId: run.id,
+					name: attachment.filename,
+					kind: "provider_submission_attachment",
+					mimeType: attachment.mimeType,
+					buffer: attachment.content,
+					metadata: { providerKey },
+				}).catch(() => undefined);
+			}
+		}
 		if (provider.fetchCorrespondence && success.confirmationId) await queueCorrespondencePoll(route, { delayMs: nextCorrespondencePollDelayMs(0) });
 		return { outcome: "submitted", runId: run.id };
 	}

@@ -106,6 +106,7 @@ export async function createOutboundProviderMessage(params: {
 	subject: string;
 	textBody: string;
 	correlationKey: string;
+	attachmentArtifactIds?: bigint[];
 }): Promise<bigint> {
 	const db = await getDb();
 	const id = generateId();
@@ -122,6 +123,7 @@ export async function createOutboundProviderMessage(params: {
 		subject: params.subject,
 		textBody: params.textBody,
 		correlationKey: params.correlationKey,
+		attachmentArtifactIds: (params.attachmentArtifactIds ?? []).map(String),
 		processingAttempts: 0,
 		occurredAt: now(),
 		createdAt: now(),

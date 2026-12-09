@@ -21,6 +21,7 @@ import {
 	type ProviderSubmissionContext,
 	type ProviderSubmissionPreflight,
 	type ProviderSubmissionSuccess,
+	type ProviderSubmittedAttachment,
 } from "../submission_contracts";
 import { GNAME_PROVIDER, gnameReporter, type GnameComplaintKind, type GnameReporter } from "./definition";
 import {
@@ -70,7 +71,7 @@ export type GnameDependencies = RouteDeps & {
 };
 
 /** The complaint is filed under the mailbox the code went to: GNAME checks the code against it. */
-type GnamePreflightState = { session: GnameSession; code: string; pics: string[]; zmwj?: string[]; reporter: GnameReporter };
+type GnamePreflightState = { session: GnameSession; code: string; pics: string[]; zmwj?: string[]; submittedAttachments?: ProviderSubmittedAttachment[]; reporter: GnameReporter };
 
 /** GNAME's initial form (`ymjt` / `pics`) accepts up to 15 images (≤ 2 MB each); `zmwj` accepts PDFs up to 10 MB. */
 const MAX_INITIAL_PICS = 15;
@@ -271,7 +272,9 @@ export async function prepareGnameExternalSubmission(context: ProviderSubmission
 		.filter((reference) => reference.sha256 !== payload.evidence.sha256)
 		.flatMap((reference) => {
 			const artifact = data.evidenceArtifacts.find((candidate) => candidate.id.toString() === reference.artifactId);
-			return artifact ? [{ filename: reference.filename, mimeType: reference.mimeType, base64: Buffer.from(artifact.blob).toString("base64") }] : [];
+			if (!artifact) return [];
+			const content = Buffer.from(artifact.blob);
+			return [{ filename: reference.filename, displayFilename: artifact.name, mimeType: reference.mimeType, content, base64: content.toString("base64") }];
 		});
 	const jsonEvidence = data.evidenceArtifacts
 		.filter((artifact) => artifact.kind === "user_evidence_original" && artifact.mimeType === "application/json")
@@ -301,13 +304,17 @@ export async function prepareGnameExternalSubmission(context: ProviderSubmission
 		const path = asRecord(uploaded.data)?.path;
 		if (!gnameSucceeded(uploaded) || typeof path !== "string" || !path) throw new Error(`GNAME screenshot upload failed: ${gnameFailure(uploaded)}`);
 		const pics = [path];
+		const submittedAttachments: ProviderSubmittedAttachment[] = [];
 
 		// Upload additional captured screenshots (best-effort within GNAME's 15-image cap).
 		for (const extra of extraScreenshots) {
 			if (pics.length >= MAX_INITIAL_PICS) break;
-			const extraUploaded = await session.upload(lx, extra).catch(() => undefined);
+			const extraUploaded = await session.upload(lx, { filename: extra.filename, mimeType: extra.mimeType, base64: extra.base64 }).catch(() => undefined);
 			const extraPath = extraUploaded && gnameSucceeded(extraUploaded) ? asRecord(extraUploaded.data)?.path : undefined;
-			if (typeof extraPath === "string" && extraPath) pics.push(extraPath);
+			if (typeof extraPath === "string" && extraPath) {
+				pics.push(extraPath);
+				submittedAttachments.push({ filename: extra.displayFilename, mimeType: extra.mimeType, content: extra.content });
+			}
 		}
 
 		// For hidden-frame / offered-download malware where the page screenshot may show only a decoy,
@@ -321,13 +328,17 @@ export async function prepareGnameExternalSubmission(context: ProviderSubmission
 			for (let index = 0; index < cards.length && pics.length < MAX_INITIAL_PICS; index++) {
 				const card = cards[index]!;
 				if (!card.byteLength || card.byteLength > GNAME_PROVIDER.evidence.maximumBytes) continue;
+				const filename = `technical-evidence-${index + 1}.png`;
 				const cardUploaded = await session.upload(lx, {
-					filename: `technical-evidence-${index + 1}.png`,
+					filename,
 					mimeType: "image/png",
 					base64: card.toString("base64"),
 				}).catch(() => undefined);
 				const cardPath = cardUploaded && gnameSucceeded(cardUploaded) ? asRecord(cardUploaded.data)?.path : undefined;
-				if (typeof cardPath === "string" && cardPath) pics.push(cardPath);
+				if (typeof cardPath === "string" && cardPath) {
+					pics.push(cardPath);
+					submittedAttachments.push({ filename, mimeType: "image/png", content: card });
+				}
 			}
 		}
 
@@ -342,13 +353,16 @@ export async function prepareGnameExternalSubmission(context: ProviderSubmission
 					base64: pdf.toString("base64"),
 				}, "zmwj").catch(() => undefined);
 				const pdfPath = pdfUploaded && gnameSucceeded(pdfUploaded) ? asRecord(pdfUploaded.data)?.path : undefined;
-				if (typeof pdfPath === "string" && pdfPath) zmwj.push(pdfPath);
+				if (typeof pdfPath === "string" && pdfPath) {
+					zmwj.push(pdfPath);
+					submittedAttachments.push({ filename: "evidence-dossier.pdf", mimeType: "application/pdf", content: pdf });
+				}
 			}
 		}
 
 		const requestedAt = await requestGnameCode(session, reporter.email, context, now, sleep);
 		const code = await (dependencies.readCode ?? mailedCodeReader(GNAME_PROVIDER.codeMail))(requestedAt, context.signal);
-		return { session, code, pics, ...(zmwj.length ? { zmwj } : {}), reporter } satisfies GnamePreflightState;
+		return { session, code, pics, ...(zmwj.length ? { zmwj } : {}), ...(submittedAttachments.length ? { submittedAttachments } : {}), reporter } satisfies GnamePreflightState;
 	}), dependencies.leases ?? databaseLeases);
 }
 
@@ -438,5 +452,6 @@ export async function submitGnameSubmission(context: ProviderSubmissionContext, 
 		confirmationText: `GNAME accepted the complaint${caseNumber ? ` (case ${caseNumber})` : ""}.`,
 		finalUrl: GNAME_PROVIDER.complaintTypes[payload.report.kind].pageUrl,
 		submittedTargets: [payload.target.host],
+		...(state.submittedAttachments?.length ? { attachments: state.submittedAttachments } : {}),
 	};
 }

@@ -609,4 +609,25 @@ describe("provider submission execution boundary", () => {
 		const [run] = await AbuseRepository.listProviderRunsForReport(route.reportId);
 		expect(run).toMatchObject({ executionStatus: "starting" });
 	});
+
+	test("persists generated/uploaded attachments returned in ProviderSubmissionSuccess as route artifacts", async () => {
+		const provider = testProvider({
+			submit: async () => ({
+				confirmationId: "CASE-ATT-1",
+				submittedTargets: ["example.com"],
+				attachments: [
+					{ filename: "technical-evidence-1.png", mimeType: "image/png", content: Buffer.from("png-card") },
+					{ filename: "evidence-dossier.pdf", mimeType: "application/pdf", content: Buffer.from("%PDF-1.4\n%%EOF\n") },
+				],
+			}),
+		});
+		const { route } = await createProviderRoute(provider);
+		await expect(executeProviderSubmission({ routeId: route.id, provider })).resolves.toMatchObject({ outcome: "submitted" });
+
+		const saved = await AbuseRepository.listRouteArtifacts(route.id, ["provider_submission_attachment"]);
+		expect(saved.map((item) => [item.name, item.mimeType, item.blob.toString("utf8")])).toEqual([
+			["technical-evidence-1.png", "image/png", "png-card"],
+			["evidence-dossier.pdf", "application/pdf", "%PDF-1.4\n%%EOF\n"],
+		]);
+	});
 });

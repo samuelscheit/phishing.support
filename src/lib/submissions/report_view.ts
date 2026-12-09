@@ -7,7 +7,7 @@ import { currentMove, hostMoveText, type HostMove } from "@/lib/liveness/moves";
 import { TAKEN_DOWN_STATES, type SiteCheckState } from "@/lib/liveness/schema";
 import type { ReportSubject } from "@/lib/abuse/case_report_subject";
 import { websiteSite } from "@/lib/website/info/site";
-import type { SubmissionReport, SubmissionReportMessage, SubmissionReportRoute } from "./abuse_details";
+import type { SubmissionReport, SubmissionReportArtifact, SubmissionReportMessage, SubmissionReportRoute } from "./abuse_details";
 import type { PlannedEscalationStep } from "./planned_escalation";
 
 /**
@@ -308,10 +308,10 @@ export function nextStep(route: SubmissionReportRoute, standing: RouteStanding, 
 
 /** One entry of a route's timeline, oldest first. */
 export type TimelineEntry =
-	| { kind: "reported"; at: Date; title: string; receipt: string | null; sent: string | null; confirmation: string | null; recipient: string | null }
+	| { kind: "reported"; at: Date; title: string; receipt: string | null; sent: string | null; confirmation: string | null; recipient: string | null; rawArtifactId: bigint | null; attachmentArtifactIds: string[] }
 	| { kind: "not_sent"; at: Date; title: string; draft: string | null }
 	| { kind: "states"; states: Array<{ state: string; detail: string | null; at: Date }> }
-	| { kind: "message"; at: Date; inbound: boolean; title: string; subject: string | null; sentence?: string; highlight: boolean; text: CleanMailText | null; rawArtifactId: bigint | null; failed: boolean; decision: ProviderDecision["outcome"] | null }
+	| { kind: "message"; at: Date; inbound: boolean; title: string; subject: string | null; sentence?: string; highlight: boolean; text: CleanMailText | null; rawArtifactId: bigint | null; attachmentArtifactIds: string[]; failed: boolean; decision: ProviderDecision["outcome"] | null }
 	| { kind: "not_answered"; at: Date; decision: string; explanation: string }
 	| { kind: "answer_failed"; at: Date; decision: string; explanation: string }
 	| { kind: "next_hop"; at: Date; routeId: bigint; organisation: string; role: SubmissionReportRoute["role"] }
@@ -350,6 +350,8 @@ export function routeTimeline(route: SubmissionReportRoute, siblings: readonly S
 		sent: report?.text ? [report.subject, report.text.main].filter(Boolean).join("\n\n") : route.body,
 		confirmation: route.confirmationText,
 		recipient: route.recipient,
+		rawArtifactId: report?.rawArtifactId ?? null,
+		attachmentArtifactIds: report ? report.attachmentArtifactIds : (route.submittedArtifactIds ?? []),
 	}];
 	const answered = route.decisionFollowUps.filter((followUp) => followUp.outcome === "replied");
 	let answers = 0;
@@ -375,6 +377,7 @@ export function routeTimeline(route: SubmissionReportRoute, siblings: readonly S
 			highlight: Boolean(message.decision?.sentence),
 			text: message.text,
 			rawArtifactId: message.rawArtifactId,
+			attachmentArtifactIds: message.attachmentArtifactIds,
 			failed: message.kind === "bounce" || message.classification === "bounce" || message.classification === "relay_refused",
 			decision: message.decision?.outcome ?? null,
 		});
@@ -396,6 +399,22 @@ export function routeTimeline(route: SubmissionReportRoute, siblings: readonly S
 		...entries.slice(1).sort((a, b) => time(a) - time(b)),
 		...(planned ? [{ kind: "planned", at: new Date(planned.at), step: planned, text: plannedStepText(planned, route.organisation, reportedAt) } as const] : []),
 	];
+}
+
+/** Route-owned artifacts (transcripts, browser task records, origin/host-move evidence) not already attached to a timeline entry. */
+export function routeUnattachedArtifacts(
+	route: Pick<SubmissionReportRoute, "id">,
+	artifacts: readonly SubmissionReportArtifact[],
+	entries: readonly TimelineEntry[],
+): SubmissionReportArtifact[] {
+	const shown = new Set<string>();
+	for (const entry of entries) {
+		if (entry.kind === "reported" || entry.kind === "message") {
+			if (entry.rawArtifactId !== null) shown.add(String(entry.rawArtifactId));
+			for (const id of entry.attachmentArtifactIds) shown.add(String(id));
+		}
+	}
+	return artifacts.filter((artifact) => artifact.routeId !== null && String(artifact.routeId) === String(route.id) && !shown.has(String(artifact.id)));
 }
 
 /** How the case page names what a report is about. */

@@ -1,4 +1,4 @@
-import type { DecisionAnswer } from "../submission_contracts";
+import type { DecisionAnswer, ProviderSubmittedAttachment } from "../submission_contracts";
 import { ProviderSubmissionRejectedError } from "../submission_contracts";
 import { ERANET_PROVIDER } from "./definition";
 import { acquireExclusive, databaseLeases } from "../kit/exclusive";
@@ -19,7 +19,7 @@ const MAX_SUPPLEMENT_SCREENSHOTS = 12;
  */
 export async function submitEranetSupplement(
 	answer: DecisionAnswer,
-	markSending: () => Promise<void>,
+	markSending: (attachments?: ReadonlyArray<ProviderSubmittedAttachment>) => Promise<void>,
 	dependencies: Pick<EranetDependencies, "openSession" | "readCode" | "now" | "leases"> = {},
 ): Promise<void> {
 	const screenshots = answer.attachments
@@ -32,7 +32,7 @@ export async function submitEranetSupplement(
 		const session = await (dependencies.openSession ?? openEranetBrowserSession)();
 		try {
 			const { screenshots: files, code } = await uploadAndRequestCode(session, SUPPLEMENT_UPLOAD_TYPE, screenshots, answer.signal, dependencies);
-			await markSending();
+			await markSending(screenshots);
 			const filed = await session.call("Supplement", { json: { OrderNo: answer.confirmationId, Email: ERANET_PROVIDER.reporter.email, Code: code, Contents: answer.body, Files: files.join(",") } });
 			// Eranet names every refusal; a named error filed nothing.
 			if (errorOf(filed)) throw new ProviderSubmissionRejectedError(`Eranet refused the supplement: ${errorOf(filed)}`);

@@ -1,7 +1,7 @@
 import { getBrowser } from "../../../browser";
 import { buildTechnicalEvidenceSections, renderStatementPdf, renderStatementPngPages, type StatementSection } from "../../../evidence/statement_render";
 import { asRecord } from "../../../util/values";
-import { ProviderSubmissionRejectedError, type DecisionAnswer } from "../submission_contracts";
+import { ProviderSubmissionRejectedError, type DecisionAnswer, type ProviderSubmittedAttachment } from "../submission_contracts";
 import { GNAME_PROVIDER } from "./definition";
 import { gnameDescriptionLength } from "./payload";
 import { gnameFailure, gnameSucceeded, postOnGnamePage, uploadOnGnamePage, type GnameResponse, type GnameUpload } from "./submission";
@@ -234,7 +234,7 @@ function acceptSupplementFile(file: DecisionAnswer["attachments"][number], accep
  */
 export async function submitGnameSupplement(
 	answer: DecisionAnswer,
-	markSending: () => Promise<void>,
+	markSending: (attachments?: ReadonlyArray<ProviderSubmittedAttachment>) => Promise<void>,
 	dependencies: GnameSupplementDependencies = {},
 ): Promise<void> {
 	const tokenUrl = gnameSupplementTokenUrlFromMessages(answer.inboundMessages ?? []);
@@ -300,6 +300,7 @@ export async function submitGnameSupplement(
 
 		const uploadedFiles: Record<string, string[]> = {};
 		const uploadedPics: string[] = [];
+		const uploadedAttachments: ProviderSubmittedAttachment[] = [];
 		let statementAttached = false;
 
 		for (const field of form.fileFields) {
@@ -339,6 +340,7 @@ export async function submitGnameSupplement(
 					throw new Error(`GNAME supplement file upload (${file.filename}) failed: ${gnameFailure(uploaded)}`);
 				}
 				paths.push(path);
+				uploadedAttachments.push(file);
 			}
 			if (field.name === "ymjt") uploadedPics.push(...paths);
 			else uploadedFiles[field.name] = paths;
@@ -373,7 +375,10 @@ export async function submitGnameSupplement(
 					base64: statementPdf.content.toString("base64"),
 				}).catch(() => undefined);
 				const path = pdfUpload && gnameSucceeded(pdfUpload) ? asRecord(pdfUpload.data)?.path : undefined;
-				if (typeof path === "string" && path) extraZmwjPath = path;
+				if (typeof path === "string" && path) {
+					extraZmwjPath = path;
+					uploadedAttachments.push(statementPdf);
+				}
 			}
 			if (extraSm || extraZmwjPath) {
 				enrichedBody = {
@@ -384,7 +389,7 @@ export async function submitGnameSupplement(
 			}
 		}
 
-		await markSending();
+		await markSending(uploadedAttachments);
 		let submitted = await session.post("/request/lyts_bcxx", enrichedBody ?? baseBody);
 		if (!gnameSucceeded(submitted) && enrichedBody) {
 			submitted = await session.post("/request/lyts_bcxx", baseBody);

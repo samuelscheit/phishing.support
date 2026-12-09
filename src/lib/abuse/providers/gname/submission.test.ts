@@ -696,9 +696,14 @@ describe("the description fits 1000 as GNAME counts it", () => {
 			renderEvidencePdf: async () => Buffer.from("%PDF-1.4\n%%EOF\n"),
 			environment: ENVIRONMENT,
 		});
-		await submit({ routeId: 5n, payload }, preflight);
+		const success = await submit({ routeId: 5n, payload }, preflight);
 		await preflight.dispose?.();
 
+		expect(success.attachments?.map((item) => [item.filename, item.mimeType])).toEqual([
+			["website-step2.png", "image/png"],
+			["technical-evidence-1.png", "image/png"],
+			["evidence-dossier.pdf", "application/pdf"],
+		]);
 		const uploads = api.calls.filter((call): call is Extract<Call, { kind: "upload" }> => call.kind === "upload");
 		expect(uploads.map((u) => [u.fieldName, u.file.mimeType])).toEqual([
 			["pics", "image/png"],

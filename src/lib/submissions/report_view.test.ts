@@ -6,9 +6,9 @@ import { getDb } from "@/lib/db";
 import { generateId } from "@/lib/db/ids";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
 import { useTemporaryDatabase } from "@/lib/db/test_helpers";
-import type { SubmissionReportMessage, SubmissionReportRoute } from "./abuse_details";
+import type { SubmissionReportArtifact, SubmissionReportMessage, SubmissionReportRoute } from "./abuse_details";
 import { getReportsForSubmission } from "./abuse_details";
-import { decisionOf, nextStep, plannedStepText, rankedRoutes, routeStanding, routeTimeline, shortUtc, subjectLabel, takedownSummary, untilText } from "./report_view";
+import { decisionOf, nextStep, plannedStepText, rankedRoutes, routeStanding, routeTimeline, routeUnattachedArtifacts, shortUtc, subjectLabel, takedownSummary, untilText } from "./report_view";
 import type { PlannedEscalationStep } from "./planned_escalation";
 import { scheduleEscalation } from "@/lib/abuse/escalation/run";
 import { seedTrylevoReports, trylevoAt } from "./trylevo_reports.fixtures";
@@ -223,7 +223,7 @@ function route(fields: Partial<SubmissionReportRoute> & { messages?: SubmissionR
 		id: 1n, provider: "Cloudflare Abuse", organisation: "Cloudflare", icon: null, role: "cdn", channel: "dashboard API", namedBy: null, nextWork: [],
 		outcome: { verdict: "acknowledged", sentAt: trylevoAt("18:51:08"), followUps: 0, unansweredDecisions: 0, overturnedByFollowUp: false, inbound: 0, outbound: 0 },
 		routeType: "provider_submission", target: "hostsync.pro", recipient: null, status: "submitted", executionStatus: "completed", body: null, bodySource: null,
-		observedUrls: [], submittedTargets: [], confirmationId: "8bb11a971b4aee08", confirmationText: null, finalUrl: null, error: null, messages: [], decisionFollowUps: [], escalation: [],
+		observedUrls: [], submittedTargets: [], confirmationId: "8bb11a971b4aee08", confirmationText: null, finalUrl: null, error: null, submittedArtifactIds: [], messages: [], decisionFollowUps: [], escalation: [],
 		createdAt: trylevoAt("18:50:53"), updatedAt: trylevoAt("19:20:56"),
 		...fields,
 	};
@@ -342,6 +342,46 @@ describe("routeStanding and the timeline from a route's own record", () => {
 			decision: "needs_more_information",
 			explanation: "Automatic follow-up failed and requires manual review.",
 		});
+	});
+
+	test("timeline exposes initial and message attachments + raw emails, and routeUnattachedArtifacts returns remaining route files", () => {
+		const emailRoute = route({
+			id: 10n,
+			routeType: "email",
+			recipient: "abuse@host.example",
+			messages: [
+				message({ at: "18:51:00", direction: "outbound", kind: "report", status: "sent", subject: "Abuse report", rawArtifactId: 100n, attachmentArtifactIds: ["101", "102"] }),
+				message({ at: "19:00:00", direction: "inbound", kind: "reply", status: "received", subject: "Re: Abuse report", rawArtifactId: 103n, attachmentArtifactIds: ["104"] }),
+			],
+		});
+		const emailTimeline = routeTimeline(emailRoute, [emailRoute]);
+		expect(emailTimeline[0]).toMatchObject({ kind: "reported", rawArtifactId: 100n, attachmentArtifactIds: ["101", "102"] });
+		expect(emailTimeline[1]).toMatchObject({ kind: "message", rawArtifactId: 103n, attachmentArtifactIds: ["104"] });
+
+		const providerRoute = route({
+			id: 20n,
+			routeType: "provider_submission",
+			submittedArtifactIds: ["201", "202"],
+			messages: [
+				message({ at: "19:10:00", direction: "outbound", kind: "provider_form", status: "sent", decisionReply: true, attachmentArtifactIds: ["203", "204"] }),
+			],
+		});
+		const providerTimeline = routeTimeline(providerRoute, [providerRoute]);
+		expect(providerTimeline[0]).toMatchObject({ kind: "reported", rawArtifactId: null, attachmentArtifactIds: ["201", "202"] });
+		expect(providerTimeline[1]).toMatchObject({ kind: "message", attachmentArtifactIds: ["203", "204"] });
+
+		const artifact = (id: bigint, routeId: bigint | null, kind: string, name: string): SubmissionReportArtifact => ({
+			id, routeId, runId: null, name, kind, mimeType: "application/json", size: 120, sha256: "a".repeat(64), createdAt: trylevoAt("19:10:00"),
+		});
+		const allArtifacts = [
+			artifact(201n, null, "user_evidence_original", "website.png"),
+			artifact(202n, 20n, "provider_submission_attachment", "evidence-dossier.pdf"),
+			artifact(203n, 20n, "outbound_provider_attachment", "supplement-statement-1.png"),
+			artifact(204n, 20n, "outbound_provider_attachment", "supplement-statement.pdf"),
+			artifact(205n, 20n, "decision_follow_up_transcript", "decision-follow-up.json"),
+			artifact(206n, 10n, "origin_host_evidence", "origin-host-evidence.txt"),
+		];
+		expect(routeUnattachedArtifacts(providerRoute, allArtifacts, providerTimeline).map((item) => item.name)).toEqual(["decision-follow-up.json"]);
 	});
 });
 

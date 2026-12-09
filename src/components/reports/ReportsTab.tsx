@@ -11,6 +11,7 @@ import type { SubmissionReport } from "@/lib/submissions/abuse_details";
 import type { WatchFollowUp } from "@/lib/submissions/details";
 import { nextPerTarget, nextStep, plannedStepText, rankedRoutes, routeBuckets, shortUtc, subjectLabel, takedownSummary, type RouteEntry, type TakedownSummary } from "@/lib/submissions/report_view";
 import { cn } from "@/lib/util/cn";
+import { ArtifactChips, reportArtifactHref, toDisplayReportArtifact, type DisplayArtifact } from "./ArtifactList";
 import { PlannedChip, PlannedStep } from "./planned";
 import { RouteTimeline } from "./RouteTimeline";
 import { ProviderAvatar } from "./ProviderAvatar";
@@ -116,29 +117,64 @@ function Headline({ summary, reports }: { summary: TakedownSummary; reports: rea
 	);
 }
 
-/** What went with the reports: the payloads downloaded and checked before any provider was contacted, and the evidence files. */
+const SUMMARY_EVIDENCE_KINDS = new Set([
+	"user_evidence_original",
+	"origin_host_evidence",
+	"host_move_evidence",
+	"exfiltration_network_capture",
+	"referral_attachment",
+	"provider_submission_attachment",
+	"outbound_provider_attachment",
+	"outbound_mail_attachment",
+	"inbound_mail_attachment",
+]);
+
+/** What went with the reports: the payloads checked before reporting, all unique evidence/attachments, and an expandable list of every report artifact. */
 function Evidence({ reports, investigation }: { reports: readonly SubmissionReport[]; investigation?: Investigation }) {
-	const files = new Map<string, { reportId: bigint; id: bigint; name: string }>();
-	for (const report of reports) for (const artifact of report.artifacts) {
-		if (artifact.kind === "user_evidence_original" && !files.has(artifact.name)) files.set(artifact.name, { reportId: report.id, id: artifact.id, name: artifact.name });
+	const summaryFiles = new Map<string, { reportId: bigint; id: bigint; name: string }>();
+	const allArtifacts: DisplayArtifact[] = [];
+	for (const report of reports) {
+		const routeNames = new Map(report.routes.map((route) => [String(route.id), route.organisation]));
+		const reportTarget = targetName(report);
+		for (const artifact of report.artifacts) {
+			const routeName = artifact.routeId !== null ? routeNames.get(String(artifact.routeId)) : undefined;
+			const context = [reports.length > 1 ? reportTarget : null, routeName].filter(Boolean).join(" · ") || undefined;
+			allArtifacts.push(toDisplayReportArtifact(report.id, artifact, context));
+			if (SUMMARY_EVIDENCE_KINDS.has(artifact.kind)) {
+				const dedupeKey = artifact.sha256 ? `${artifact.sha256}:${artifact.name}` : `${String(report.id)}:${artifact.name}`;
+				if (!summaryFiles.has(dedupeKey)) summaryFiles.set(dedupeKey, { reportId: report.id, id: artifact.id, name: artifact.name });
+			}
+		}
 	}
 	const payloads = investigation?.payloads ?? [];
-	if (!files.size && !payloads.length && !investigation) return null;
+	if (!summaryFiles.size && !allArtifacts.length && !payloads.length && !investigation) return null;
 	return (
-		<div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t bg-muted/30 px-4 py-3 text-xs text-muted-foreground sm:px-5">
-			<span className="font-medium text-foreground">Evidence sent</span>
-			{investigation && investigation.status !== "completed" ? <span>Pre-report investigation {investigation.status === "failed" ? "could not finish; the reports went with the evidence already captured" : "running"}</span> : null}
-			{payloads.map((payload) => (
-				<span key={payload.url} className="inline-flex flex-wrap items-center gap-x-2 gap-y-1" title={payload.url}>
-					{payload.sha256 ? <span>Payload <span className="font-mono">{payload.sha256.slice(0, 8)}…{payload.sha256.slice(-5)}</span>{payload.sizeBytes ? ` · ${Math.round(payload.sizeBytes / 1024)} KB` : ""}</span> : <span>Payload not downloaded{payload.error ? `: ${payload.error}` : ""}</span>}
-					{payload.verdict ? <span className="rounded-full border border-red-200 bg-red-50 px-1.5 py-px text-red-700">{payload.verdict.replace(/^virustotal:/i, "VirusTotal:")}</span> : null}
-				</span>
-			))}
-			{[...files.values()].map((file) => (
-				<a key={file.name} href={`/api/reports/${file.reportId}/artifacts/${file.id}`} className="inline-flex items-center gap-1 text-primary hover:underline">
-					<Download className="h-3 w-3" />{file.name}
-				</a>
-			))}
+		<div className="space-y-2 border-t bg-muted/30 px-4 py-3 text-xs text-muted-foreground sm:px-5">
+			<div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+				<span className="font-medium text-foreground">Evidence & attachments</span>
+				{investigation && investigation.status !== "completed" ? <span>Pre-report investigation {investigation.status === "failed" ? "could not finish; the reports went with the evidence already captured" : "running"}</span> : null}
+				{payloads.map((payload) => (
+					<span key={payload.url} className="inline-flex flex-wrap items-center gap-x-2 gap-y-1" title={payload.url}>
+						{payload.sha256 ? <span>Payload <span className="font-mono">{payload.sha256.slice(0, 8)}…{payload.sha256.slice(-5)}</span>{payload.sizeBytes ? ` · ${Math.round(payload.sizeBytes / 1024)} KB` : ""}</span> : <span>Payload not downloaded{payload.error ? `: ${payload.error}` : ""}</span>}
+						{payload.verdict ? <span className="rounded-full border border-red-200 bg-red-50 px-1.5 py-px text-red-700">{payload.verdict.replace(/^virustotal:/i, "VirusTotal:")}</span> : null}
+					</span>
+				))}
+				{[...summaryFiles.values()].map((file) => (
+					<a key={`${String(file.reportId)}:${String(file.id)}`} href={reportArtifactHref(file.reportId, file.id)} className="inline-flex items-center gap-1 text-primary hover:underline">
+						<Download className="h-3 w-3" />{file.name}
+					</a>
+				))}
+			</div>
+			{allArtifacts.length > 0 ? (
+				<details className="group/artifacts">
+					<summary className="cursor-pointer list-none text-xs font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+						<span className="inline-block transition-transform group-open/artifacts:rotate-90" aria-hidden>▸</span> All report artifacts ({allArtifacts.length})
+					</summary>
+					<div className="mt-2">
+						<ArtifactChips artifacts={allArtifacts} showKind />
+					</div>
+				</details>
+			) : null}
 		</div>
 	);
 }

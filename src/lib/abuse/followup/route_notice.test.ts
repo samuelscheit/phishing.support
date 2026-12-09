@@ -120,6 +120,32 @@ describe("an operator's follow-up on a route", () => {
 		expect(await sendRouteNotice(gname, { body: "Evidence.", attachments: [PNG], correlationKey: "test:gname-ready" }, { providerFor })).toMatchObject({ status: "sent", to: "GNAME's supplement form" });
 		expect(filed).toHaveLength(1);
 		expect(filed[0]!.answer.inboundMessages).toEqual([`Your abuse report case (No.GW2026120620097055) needs evidence: ${tokenUrl}`]);
+		// Outbound form attachments are persisted as route artifacts and linked on the outbound message.
+		const mail = (await AbuseRepository.listMailForReport(site.reportId)).find((item) => item.routeId === gname.id && item.direction === "outbound" && item.kind === "provider_form");
+		expect(mail?.attachmentArtifactIds).toHaveLength(1);
+		const storedArtifacts = await AbuseRepository.listRouteArtifacts(gname.id, ["outbound_provider_attachment"]);
+		expect(storedArtifacts.map((item) => ({ id: item.id.toString(), name: item.name, mimeType: item.mimeType }))).toEqual([
+			{ id: mail!.attachmentArtifactIds[0]!, name: "recheck.png", mimeType: "image/png" },
+		]);
+	});
+
+	test("a form channel that passes rendered attachments to markSending persists those exact uploaded files", async () => {
+		const { payloadHost } = await seed();
+		const eranet = await routeOf(payloadHost.reportId, "eranet");
+		const provider = getProviderSubmissionProvider("eranet")!;
+		const channel = provider.noticeChannel as Extract<NonNullable<typeof provider.noticeChannel>, { kind: "form" }>;
+		const pdf = { filename: "supplement-statement.pdf", mimeType: "application/pdf", content: Buffer.from("%PDF-1.4\n%%EOF\n") };
+		const providerFor = ((key: string) => key === "eranet"
+			? { ...provider, noticeChannel: { ...channel, submit: async (_answer, markSending) => { await markSending([PNG, pdf]); } } }
+			: getProviderSubmissionProvider(key)) as typeof getProviderSubmissionProvider;
+		expect(await sendRouteNotice(eranet, { body: "Evidence.", attachments: [PNG], correlationKey: "test:custom-form-files" }, { providerFor })).toMatchObject({ status: "sent" });
+		const mail = (await AbuseRepository.listMailForReport(payloadHost.reportId)).find((item) => item.correlationKey === "test:custom-form-files");
+		expect(mail?.attachmentArtifactIds).toHaveLength(2);
+		const storedArtifacts = await AbuseRepository.listRouteArtifacts(eranet.id, ["outbound_provider_attachment"]);
+		expect(storedArtifacts.map((item) => [item.name, item.mimeType])).toEqual([
+			["recheck.png", "image/png"],
+			["supplement-statement.pdf", "application/pdf"],
+		]);
 	});
 
 	test("a route whose report a spam filter refused takes its follow-up unlinked too", async () => {

@@ -344,4 +344,62 @@ describe("submission report read model", () => {
 		const created = await reportConfirmedEmailPhishing({ submissionId, analysisText: "Phishing.", redactedEml: "Subject: x\r\n\r\nbody", sendingIp: "10.0.0.5", reporter: {} });
 		expect((await AbuseRepository.listTargets(created.reportId)).map((item) => item.targetType)).toEqual(["email"]);
 	});
+
+	test("exposes submitted provider payload evidence and generated route attachments on the route view", async () => {
+		const submissionId = 372818777718394944n;
+		const { report, target } = await createWebsiteReport(submissionId);
+		const screenshotId = await AbuseRepository.saveArtifact({
+			reportId: report.reportId,
+			name: "website.png",
+			kind: "user_evidence_original",
+			mimeType: "image/png",
+			buffer: Buffer.from("png-bytes"),
+		});
+		const route = await AbuseRepository.upsertResolvedRoute(target.id, {
+			routeKey: "provider_submission:gname:attachments-test",
+			providerRegistryKey: "gname",
+			providerDisplayName: "GNAME Abuse Complaint",
+			routeType: "provider_submission",
+			providerDefinitionVersion: "test-v1",
+			providerDefinitionHash: "d".repeat(64),
+			resolverProvenance: { source: "test" },
+			resolutionSnapshot: { source: "test" },
+			status: "verified",
+		});
+		const exec = await AbuseRepository.beginProviderExecution({
+			routeId: route.id,
+			providerPayload: {
+				evidence: { artifactId: screenshotId.toString(), filename: "website.png", mimeType: "image/png" },
+				source: { artifactId: "999999999999999999" },
+			},
+			correlationKey: `gname-att:${submissionId.toString()}`,
+			expectedStatus: "verified",
+		});
+		if (!exec) throw new Error("provider run was not created");
+		const dossierId = await AbuseRepository.saveRouteArtifactOnce({
+			reportId: report.reportId,
+			routeId: route.id,
+			runId: exec.run.id,
+			name: "evidence-dossier.pdf",
+			kind: "provider_submission_attachment",
+			mimeType: "application/pdf",
+			buffer: Buffer.from("%PDF-1.4\n%%EOF\n"),
+		});
+		expect(await AbuseRepository.prepareProviderSubmission(exec.run.id)).toBeTrue();
+		expect(await AbuseRepository.settleProviderRun({
+			runId: exec.run.id,
+			executionStatus: "completed",
+			routeStatus: "submitted",
+			confirmationId: "GW202612090099",
+			submittedTargets: [target.normalizedTarget],
+		})).toBeTrue();
+
+		const details = await getSubmissionDetails(submissionId.toString());
+		const gnameRoute = details?.reports[0]?.routes.find((item) => item.id === route.id);
+		expect(gnameRoute?.submittedArtifactIds).toEqual([screenshotId.toString(), dossierId.toString()]);
+		const dossierMeta = details?.reports[0]?.artifacts.find((item) => item.id === dossierId);
+		expect(dossierMeta).toMatchObject({ name: "evidence-dossier.pdf", kind: "provider_submission_attachment", routeId: route.id, runId: exec.run.id });
+		expect(dossierMeta?.createdAt).toBeInstanceOf(Date);
+		expect(dossierMeta?.sha256).toHaveLength(64);
+	});
 });

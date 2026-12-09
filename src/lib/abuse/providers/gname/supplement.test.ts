@@ -221,6 +221,7 @@ describe("GNAME supplement form submission", () => {
 		};
 		let pdfCalled = false;
 		let receivedSections = 0;
+		let recordedAttachments: string[] = [];
 		await submitGnameSupplement({
 			...baseAnswer,
 			caseUrl: "https://phishing.support/submissions/388671909719447475",
@@ -228,7 +229,9 @@ describe("GNAME supplement form submission", () => {
 				{ filename: "website.png", mimeType: "image/png", content: PNG },
 				{ filename: "hidden-frame-5a7dad2cf378a319.json", mimeType: "application/json", content: Buffer.from(JSON.stringify(hiddenFrame)) },
 			],
-		}, async () => {}, {
+		}, async (attachments) => {
+			recordedAttachments = (attachments ?? []).map((item) => item.filename);
+		}, {
 			openSession: async () => session,
 			renderStatementPdf: async () => { pdfCalled = true; return PDF; },
 			renderStatementPngs: async (_caseNo, _body, sections) => {
@@ -239,6 +242,12 @@ describe("GNAME supplement form submission", () => {
 
 		expect(pdfCalled).toBeTrue();
 		expect(receivedSections).toBeGreaterThanOrEqual(2);
+		expect(recordedAttachments).toEqual([
+			"supplement-statement-1.png",
+			"supplement-statement-2.png",
+			"website.png",
+			"supplement-statement.pdf",
+		]);
 		const uploads = calls.filter((call) => call.kind === "upload");
 		expect(uploads.map((call) => [call.fieldName, call.file.filename])).toEqual([
 			["pics", "supplement-statement-1.png"],

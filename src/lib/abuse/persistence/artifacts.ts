@@ -57,7 +57,18 @@ export async function listRouteArtifacts(routeId: bigint, kinds?: string[]): Pro
 export async function listArtifactMetadata(reportId: bigint | readonly bigint[]) {
 	const db = await getDb();
 	return db
-		.select({ id: abuseArtifacts.id, reportId: abuseArtifacts.reportId, name: abuseArtifacts.name, kind: abuseArtifacts.kind, mimeType: abuseArtifacts.mimeType, size: abuseArtifacts.size, sha256: abuseArtifacts.sha256 })
+		.select({
+			id: abuseArtifacts.id,
+			reportId: abuseArtifacts.reportId,
+			routeId: abuseArtifacts.routeId,
+			runId: abuseArtifacts.runId,
+			name: abuseArtifacts.name,
+			kind: abuseArtifacts.kind,
+			mimeType: abuseArtifacts.mimeType,
+			size: abuseArtifacts.size,
+			sha256: abuseArtifacts.sha256,
+			createdAt: abuseArtifacts.createdAt,
+		})
 		.from(abuseArtifacts)
 		.where(inArray(abuseArtifacts.reportId, idList(reportId)))
 		.orderBy(asc(abuseArtifacts.createdAt), asc(abuseArtifacts.id))

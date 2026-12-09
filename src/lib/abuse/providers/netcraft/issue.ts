@@ -1,6 +1,6 @@
 import { fetchAs, type FetchLike } from "../../../http/fetch";
 import { serviceUserAgent } from "../../../network/service_identity";
-import { ProviderNoticeChannelUsedError, ProviderSubmissionRejectedError, type DecisionAnswer } from "../submission_contracts";
+import { ProviderNoticeChannelUsedError, ProviderSubmissionRejectedError, type DecisionAnswer, type ProviderSubmittedAttachment } from "../submission_contracts";
 import { NETCRAFT_SUBMISSION_URL_PREFIX, netcraftRefusalDetail, netcraftText } from "./api";
 
 /** Netcraft answers an issue report within seconds; a lost answer is an unknown outcome, never repeated. */
@@ -25,13 +25,13 @@ function leadParagraph(body: string): string {
  * report per submission, ever (`ProviderNoticeChannelUsedError` for a
  * second). A 4xx is Netcraft's named refusal: nothing was filed.
  */
-export async function submitNetcraftIssue(answer: DecisionAnswer, markSending: () => Promise<void>, fetchImpl?: FetchLike): Promise<void> {
+export async function submitNetcraftIssue(answer: DecisionAnswer, markSending: (attachments?: ReadonlyArray<ProviderSubmittedAttachment>) => Promise<void>, fetchImpl?: FetchLike): Promise<void> {
 	if (!answer.reportedUrls.length) throw new Error(`Netcraft submission ${answer.confirmationId} names no URL to report an issue about.`);
 	const reason = netcraftText(leadParagraph(answer.body));
 	// The API refuses an empty `hash_misclassifications` ("Properties not allowed").
 	const body = { url_misclassifications: answer.reportedUrls.map((url) => ({ url, reason })), additional_info: netcraftText(answer.body) };
 	const signal = answer.signal ? AbortSignal.any([answer.signal, AbortSignal.timeout(ISSUE_TIMEOUT_MS)]) : AbortSignal.timeout(ISSUE_TIMEOUT_MS);
-	await markSending();
+	await markSending([]);
 	const response = await fetchAs(serviceUserAgent, fetchImpl)(`${NETCRAFT_SUBMISSION_URL_PREFIX}${encodeURIComponent(answer.confirmationId)}/report_issue`, {
 		method: "POST",
 		headers: { accept: "application/json", "content-type": "application/json" },

@@ -114,6 +114,7 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 	const canRetryAnalysis = Boolean(submission && canAnalyzeAgain(submission, reportCount, website ? Boolean(website.url) : Boolean(emailEml?.id)));
 	// Only the email image shown beside the facts is left out of the files; a website's screenshots are files.
 	const artifacts = submissionArtifacts.filter((x) => x !== emailScreenshot);
+	const reportArtifactCount = reports.reduce((count, report) => count + report.artifacts.length, 0);
 	const visitPages = routePages(route, walked, submissionArtifacts);
 
 	if (loading && !submission) return <div className="p-10 text-center">Loading...</div>;
@@ -278,9 +279,8 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 					},
 					{
 						value: "artifacts",
-						label: `Files (${artifacts.length})`,
-						contentClassName: "grid grid-cols-1 gap-4 space-y-0 sm:grid-cols-2 xl:grid-cols-3",
-						content: <ArtifactsTab artifacts={artifacts} />,
+						label: `Files (${artifacts.length + reportArtifactCount})`,
+						content: <ArtifactsTab artifacts={artifacts} reports={reports} />,
 					},
 					{
 						value: "website",

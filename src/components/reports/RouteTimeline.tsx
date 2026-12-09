@@ -2,9 +2,10 @@ import type { ReactNode } from "react";
 import { Download } from "lucide-react";
 
 import type { ProviderRole } from "@/lib/provider_stats/role";
-import type { SubmissionReport, SubmissionReportRoute } from "@/lib/submissions/abuse_details";
-import { routeTimeline, shortUtc, type TimelineEntry } from "@/lib/submissions/report_view";
+import type { SubmissionReport, SubmissionReportArtifact, SubmissionReportRoute } from "@/lib/submissions/abuse_details";
+import { routeTimeline, routeUnattachedArtifacts, shortUtc, type TimelineEntry } from "@/lib/submissions/report_view";
 import { cn } from "@/lib/util/cn";
+import { ArtifactChips, reportArtifactHref, toDisplayReportArtifact, type DisplayArtifact } from "./ArtifactList";
 import { PlannedNode, PlannedStep } from "./planned";
 
 /** A role as the noun a sentence names a company by: "the hosting provider Cloudflare named". */
@@ -54,6 +55,24 @@ function Head({ children, at, reference }: { children: ReactNode; at?: Date; ref
 	);
 }
 
+function resolveAttachedArtifacts(
+	reportId: string,
+	artifactIds: readonly string[],
+	artifacts: readonly SubmissionReportArtifact[],
+): DisplayArtifact[] {
+	const byId = new Map(artifacts.map((artifact) => [String(artifact.id), artifact]));
+	const resolved: DisplayArtifact[] = [];
+	const seen = new Set<string>();
+	for (const id of artifactIds) {
+		if (seen.has(id)) continue;
+		const found = byId.get(id);
+		if (!found) continue;
+		seen.add(id);
+		resolved.push(toDisplayReportArtifact(reportId, found));
+	}
+	return resolved;
+}
+
 function Entry({ entry, route, reportId, artifacts, reference, now }: { entry: TimelineEntry; route: SubmissionReportRoute; reportId: string; artifacts: SubmissionReport["artifacts"]; reference: Date | string; now: Date | string }) {
 	switch (entry.kind) {
 		case "planned":
@@ -65,7 +84,9 @@ function Entry({ entry, route, reportId, artifacts, reference, now }: { entry: T
 					</PlannedStep>
 				</>
 			);
-		case "reported":
+		case "reported": {
+			const raw = entry.rawArtifactId !== null ? artifacts.find((artifact) => String(artifact.id) === String(entry.rawArtifactId)) : undefined;
+			const attached = resolveAttachedArtifacts(reportId, entry.attachmentArtifactIds, artifacts);
 			return (
 				<>
 					<Node tone="ours" />
@@ -76,9 +97,20 @@ function Entry({ entry, route, reportId, artifacts, reference, now }: { entry: T
 					<div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
 						{entry.sent ? <Fold label="What we sent">{entry.sent}</Fold> : null}
 						{entry.confirmation ? <Fold label={`${route.organisation}'s confirmation`}>{entry.confirmation}</Fold> : null}
+						{raw ? (
+							<a href={reportArtifactHref(reportId, raw.id)} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
+								<Download className="h-3 w-3" /> Original (.eml)
+							</a>
+						) : null}
 					</div>
+					{attached.length > 0 ? (
+						<div className="mt-2">
+							<ArtifactChips artifacts={attached} />
+						</div>
+					) : null}
 				</>
 			);
+		}
 		case "not_sent":
 			return (
 				<>
@@ -105,6 +137,7 @@ function Entry({ entry, route, reportId, artifacts, reference, now }: { entry: T
 			);
 		case "message": {
 			const raw = entry.rawArtifactId !== null ? artifacts.find((artifact) => String(artifact.id) === String(entry.rawArtifactId)) : undefined;
+			const attached = resolveAttachedArtifacts(reportId, entry.attachmentArtifactIds, artifacts);
 			return (
 				<>
 					<Node tone={!entry.inbound ? "ours" : entry.failed || entry.decision === "declined" || entry.decision === "no_threat" ? "bad" : entry.decision ? "good" : "plain"} />
@@ -116,11 +149,16 @@ function Entry({ entry, route, reportId, artifacts, reference, now }: { entry: T
 								{entry.highlight ? <mark className="rounded bg-emerald-100 px-0.5 text-emerald-950">{entry.sentence}</mark> : entry.sentence}
 							</p>
 						) : null}
+						{attached.length > 0 ? (
+							<div className="mt-2">
+								<ArtifactChips artifacts={attached} />
+							</div>
+						) : null}
 						<div className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
 							{entry.text ? <Fold label={entry.inbound ? "Full email" : "What we wrote"}>{entry.text.main}</Fold> : null}
 							{entry.text?.quoted ? <Fold label="Our report, quoted">{entry.text.quoted}</Fold> : null}
 							{raw ? (
-								<a href={`/api/reports/${reportId}/artifacts/${raw.id}`} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
+								<a href={reportArtifactHref(reportId, raw.id)} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
 									<Download className="h-3 w-3" /> Original (.eml)
 								</a>
 							) : null}
@@ -168,6 +206,7 @@ export function RouteTimeline({ route, report }: { route: SubmissionReportRoute;
 	const reference = report.createdAt;
 	const entries = routeTimeline(route, report.routes);
 	const planned = entries.at(-1)?.kind === "planned" ? entries.at(-1) : undefined;
+	const extraArtifacts = routeUnattachedArtifacts(route, report.artifacts, entries).map((artifact) => toDisplayReportArtifact(report.id, artifact));
 	const entry = (item: TimelineEntry) => <Entry entry={item} route={route} reportId={String(report.id)} artifacts={report.artifacts} reference={reference} now={report.viewedAt} />;
 	return (
 		<div className="min-w-0">
@@ -175,6 +214,12 @@ export function RouteTimeline({ route, report }: { route: SubmissionReportRoute;
 				{(planned ? entries.slice(0, -1) : entries).map((item, index) => <li key={index} className="relative min-w-0 pl-6">{entry(item)}</li>)}
 			</ol>
 			{planned ? <div className="relative mt-4 min-w-0 pl-6">{entry(planned)}</div> : null}
+			{extraArtifacts.length > 0 ? (
+				<div className="mt-4 space-y-1.5 border-t pt-3">
+					<div className="text-xs font-medium text-muted-foreground">Route artifacts</div>
+					<ArtifactChips artifacts={extraArtifacts} showKind />
+				</div>
+			) : null}
 		</div>
 	);
 }
