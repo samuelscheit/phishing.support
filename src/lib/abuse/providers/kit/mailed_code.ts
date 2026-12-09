@@ -100,7 +100,7 @@ export function mailedCodeFrom(spec: MailedCodeSpec, mail: { from: string; subje
  */
 export type MailedCodeIo = {
 	config?: () => ImapConfig | undefined;
-	imap?: (options: ImapFlowOptions) => Pick<ImapFlow, "connect" | "getMailboxLock" | "search" | "fetch" | "logout"> & Partial<Pick<ImapFlow, "on" | "off" | "close">>;
+	imap?: (options: ImapFlowOptions) => Pick<ImapFlow, "connect" | "getMailboxLock" | "search" | "fetch" | "logout"> & Partial<Pick<ImapFlow, "on" | "off" | "close" | "usable">>;
 	sleep?: Sleep;
 	/** Takes a code mail for one read (`claimCodeMail`). */
 	claim?: (key: string) => Promise<boolean>;
@@ -119,74 +119,118 @@ export type MailedCodeIo = {
  */
 export function mailedCodeReader(spec: MailedCodeSpec, io: MailedCodeIo = {}): MailedCodeReader {
 	const openImap = io.imap ?? ((options) => new ImapFlow(options));
-	const sleep = io.sleep ?? realSleep;
 	const mailbox = io.config ?? imapConfig;
 	const claim = io.claim ?? claimCodeMail;
 	return async (requestedAt, signal) => {
+		const sleep: Sleep = io.sleep ?? ((ms) => realSleep(ms, signal));
 		const config = mailbox();
 		if (!config) throw new Error(`${spec.provider} reporting requires the IMAP mailbox to receive its verification code.`);
 		const deadline = Date.now() + spec.waitMs;
-		const client = openImap({ host: config.host, port: config.port, secure: config.secure, auth: { user: config.user, pass: config.pass }, logger: false, disableAutoIdle: true });
-		let socketError: unknown;
-		const onError = (error: unknown) => {
-			socketError ??= error;
+		const options: ImapFlowOptions = { host: config.host, port: config.port, secure: config.secure, auth: { user: config.user, pass: config.pass }, logger: false, disableAutoIdle: true };
+		type ActiveClient = {
+			client: ReturnType<typeof openImap>;
+			onError: (error: unknown) => void;
+			socketError: () => unknown;
 		};
-		// ImapFlow emits `error` on established connections (e.g. ETIMEDOUT during sleep);
-		// without a listener it escapes as an uncaughtException and kills the server.
-		client.on?.("error", onError);
+		let active: ActiveClient | undefined;
+		const closeActive = async () => {
+			if (!active) return;
+			const current = active;
+			active = undefined;
+			current.client.off?.("error", current.onError);
+			await current.client.logout().catch(() => undefined);
+			current.client.close?.();
+		};
+		const connectActive = async (): Promise<ActiveClient> => {
+			const client = openImap(options);
+			let socketError: unknown;
+			const onError = (error: unknown) => {
+				socketError ??= error;
+				client.close?.();
+			};
+			// ImapFlow emits `error` on established connections (e.g. ETIMEDOUT during sleep);
+			// without a listener it escapes as an uncaughtException and kills the server.
+			client.on?.("error", onError);
+			const next: ActiveClient = { client, onError, socketError: () => socketError };
+			active = next;
+			try {
+				await client.connect();
+				return next;
+			} catch (error) {
+				await closeActive();
+				throw error;
+			}
+		};
+
+		// Per mailbox, the highest UID already read: each poll after the first reads only newer mail.
+		const seen = new Map<string, number>();
+		let lastError: unknown;
 		try {
-			await client.connect();
-			// Per mailbox, the highest UID already read: each poll after the first reads only newer mail.
-			const seen = new Map<string, number>();
 			while (Date.now() < deadline) {
 				signal?.throwIfAborted();
-				if (socketError) throw socketError;
-				// A code mail no server rule filed stays in a shared folder; the search by sender reads nothing else there.
-				for (const mailbox of [...config.mailboxes, ...config.sharedMailboxes]) {
-					const lock = await client.getMailboxLock(mailbox, { readOnly: true });
-					try {
-						const last = seen.get(mailbox);
-						const found = await client.search(last === undefined ? { since: new Date(requestedAt.getTime() - 60_000) } : { uid: `${last + 1}:*` }, { uid: true });
-						// "n:*" always matches the newest message, even one already read.
-						const uids = (found || []).filter((uid) => last === undefined || uid > last);
-						if (uids.length > 0) seen.set(mailbox, Math.max(last ?? 0, ...uids));
-						else if (last === undefined) seen.set(mailbox, 0);
-						// The provider's mails, by UID, with who sent them.
-						const candidates = new Map<number, string>();
-						if (uids.length > 0) for await (const message of client.fetch(uids, { envelope: true, headers: [HIDE_MY_EMAIL_FIELD] }, { uid: true })) {
-							const at = message.envelope?.date ? new Date(message.envelope.date).getTime() : 0;
-							if (at < requestedAt.getTime() - 5_000 || at > requestedAt.getTime() + spec.maxAgeMs) continue;
-							const sender = mailSender(message.envelope?.from?.[0]?.address ?? "", hideMyEmailFieldsIn(message.headers));
-							if (senderMatches(spec, sender)) candidates.set(message.uid, sender);
-						}
-						const codes: { at: number; code: string; key: string }[] = [];
-						if (candidates.size > 0) for await (const message of client.fetch([...candidates.keys()], { envelope: true, source: true }, { uid: true })) {
-							const at = message.envelope?.date ? new Date(message.envelope.date).getTime() : 0;
-							if (!message.source) continue;
-							const parsed = await simpleParser(message.source);
-							const code = mailedCodeFrom(spec, {
-								from: candidates.get(message.uid) ?? "",
-								subject: message.envelope?.subject ?? "",
-								body: typeof parsed.html === "string" && parsed.html ? parsed.html : parsed.text ?? "",
-							});
-							if (code) codes.push({ at, code, key: `${spec.provider}:${message.envelope?.messageId ?? `${mailbox}:${message.uid}`}` });
-						}
-						for (const found of codes.sort((a, b) => b.at - a.at)) {
-							if (await claim(found.key)) return found.code;
-						}
-					} finally {
-						lock.release();
+				try {
+					if (active && (active.socketError() || active.client.usable === false)) {
+						lastError = active.socketError() ?? new Error("IMAP connection lost.");
+						await closeActive();
 					}
+					const current = active ?? await connectActive();
+					// A code mail no server rule filed stays in a shared folder; the search by sender reads nothing else there.
+					for (const mailbox of [...config.mailboxes, ...config.sharedMailboxes]) {
+						const lock = await current.client.getMailboxLock(mailbox, { readOnly: true });
+						try {
+							const last = seen.get(mailbox);
+							const found = await current.client.search(last === undefined ? { since: new Date(requestedAt.getTime() - 60_000) } : { uid: `${last + 1}:*` }, { uid: true });
+							// "n:*" always matches the newest message, even one already read.
+							const uids = (found || []).filter((uid) => last === undefined || uid > last);
+							// The provider's mails, by UID, with who sent them.
+							const candidates = new Map<number, string>();
+							if (uids.length > 0) for await (const message of current.client.fetch(uids, { envelope: true, headers: [HIDE_MY_EMAIL_FIELD] }, { uid: true })) {
+								const at = message.envelope?.date ? new Date(message.envelope.date).getTime() : 0;
+								if (at < requestedAt.getTime() - 5_000 || at > requestedAt.getTime() + spec.maxAgeMs) continue;
+								const sender = mailSender(message.envelope?.from?.[0]?.address ?? "", hideMyEmailFieldsIn(message.headers));
+								if (senderMatches(spec, sender)) candidates.set(message.uid, sender);
+							}
+							const codes: { at: number; code: string; key: string }[] = [];
+							if (candidates.size > 0) for await (const message of current.client.fetch([...candidates.keys()], { envelope: true, source: true }, { uid: true })) {
+								const at = message.envelope?.date ? new Date(message.envelope.date).getTime() : 0;
+								if (!message.source) continue;
+								const parsed = await simpleParser(message.source);
+								const code = mailedCodeFrom(spec, {
+									from: candidates.get(message.uid) ?? "",
+									subject: message.envelope?.subject ?? "",
+									body: typeof parsed.html === "string" && parsed.html ? parsed.html : parsed.text ?? "",
+								});
+								if (code) codes.push({ at, code, key: `${spec.provider}:${message.envelope?.messageId ?? `${mailbox}:${message.uid}`}` });
+							}
+							if (current.socketError() || current.client.usable === false) {
+								throw current.socketError() ?? new Error("IMAP connection lost.");
+							}
+							// Advance `seen` only after the mailbox read succeeded so a mid-fetch drop does not skip unread UIDs.
+							if (uids.length > 0) seen.set(mailbox, Math.max(last ?? 0, ...uids));
+							else if (last === undefined) seen.set(mailbox, 0);
+							for (const found of codes.sort((a, b) => b.at - a.at)) {
+								if (await claim(found.key)) return found.code;
+							}
+						} finally {
+							lock.release();
+						}
+					}
+					if (current.socketError() || current.client.usable === false) {
+						throw current.socketError() ?? new Error("IMAP connection lost.");
+					}
+					lastError = undefined;
+				} catch (error) {
+					signal?.throwIfAborted();
+					lastError = error;
+					await closeActive();
 				}
-				if (socketError) throw socketError;
+				if (Date.now() >= deadline) break;
 				await sleep(POLL_MS);
 			}
-			if (socketError) throw socketError;
+			if (lastError) throw lastError;
 			throw new Error(`${spec.provider}'s verification code did not arrive in time.`);
 		} finally {
-			client.off?.("error", onError);
-			await client.logout().catch(() => undefined);
-			client.close?.();
+			await closeActive();
 		}
 	};
 }

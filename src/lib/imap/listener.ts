@@ -141,6 +141,7 @@ export class MailboxListener {
 			let socketError: unknown;
 			const onError = (error: unknown) => {
 				socketError ??= error;
+				client.close();
 			};
 			// ImapFlow emits `error` on the client when an established socket fails
 			// (e.g. ETIMEDOUT during IDLE); without a listener Node/Bun turns it into

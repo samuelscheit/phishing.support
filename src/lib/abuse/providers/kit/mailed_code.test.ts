@@ -199,12 +199,18 @@ describe("mailedCodeReader against the mailbox", () => {
 		expect(server.loggedOut).toBe(1);
 	}, 15_000);
 
-	test("an aborted signal ends the wait with the abort reason, and the connection is closed", async () => {
-		const controller = new AbortController();
-		controller.abort(new Error("canceled by worker"));
-		await expect(mailedCodeReader(spec, io)(requestedAt, controller.signal)).rejects.toThrow("canceled by worker");
-		expect(server.loggedOut).toBe(1);
+	test("an aborted signal ends the wait with the abort reason, and any open connection is closed", async () => {
+		const preAborted = new AbortController();
+		preAborted.abort(new Error("canceled before connect"));
+		await expect(mailedCodeReader(spec, io)(requestedAt, preAborted.signal)).rejects.toThrow("canceled before connect");
+		expect(server.connected).toBe(0);
 		expect(server.searches).toHaveLength(0);
+
+		const midWait = new AbortController();
+		server.onSleep = () => { midWait.abort(new Error("canceled by worker")); };
+		await expect(mailedCodeReader({ ...spec, waitMs: 5_000 }, io)(requestedAt, midWait.signal)).rejects.toThrow("canceled by worker");
+		expect(server.connected).toBe(1);
+		expect(server.loggedOut).toBe(1);
 	});
 
 	test("without an IMAP mailbox configured it fails before connecting", async () => {
@@ -325,24 +331,103 @@ describe("a code is the answer to one request", () => {
 		expect(asked).toEqual(["Alibaba Cloud:<b@mail>", "Alibaba Cloud:<a@mail>"]);
 	});
 
-	test("an error emitted on the IMAP client during polling rejects the read instead of throwing uncaught", async () => {
-		const emitter = new EventEmitter();
-		const fake = Object.assign(emitter, {
-			connect: async () => {},
-			logout: async () => {},
-			close: () => {},
-			getMailboxLock: async () => ({ release: () => {} }),
-			search: async () => [],
-			async *fetch() {},
-		});
+	test("an error emitted on the IMAP client during polling reconnects and still reads the verification code", async () => {
+		const clients: Array<EventEmitter & { closed: number }> = [];
+		const makeClient = (options: unknown) => {
+			const base = new FakeImapFlow(options);
+			const emitter = Object.assign(new EventEmitter(), {
+				closed: 0,
+				connect: () => base.connect(),
+				logout: () => base.logout(),
+				close: () => { emitter.closed += 1; },
+				getMailboxLock: (folder: string, lockOptions?: { readOnly?: boolean }) => base.getMailboxLock(folder, lockOptions),
+				search: (query: Record<string, unknown>) => base.search(query),
+				fetch: (uids: number[], query: { source?: boolean; headers?: string[] }) => base.fetch(uids, query),
+			});
+			clients.push(emitter);
+			return emitter;
+		};
+		let sleepCount = 0;
 		const reader = mailedCodeReader({ ...spec, waitMs: 5_000 }, {
 			...io,
-			imap: () => fake as never,
+			imap: (options) => makeClient(options) as never,
 			sleep: async () => {
-				fake.emit("error", Object.assign(new Error("ETIMEDOUT: connection timed out, read"), { code: "ETIMEDOUT" }));
+				sleepCount += 1;
+				if (sleepCount === 1) {
+					// First connection drops during sleep; the code arrives before the reconnected poll.
+					clients[0]!.emit("error", Object.assign(new Error("ETIMEDOUT: connection timed out, read"), { code: "ETIMEDOUT" }));
+					server.folders.INBOX = [code(10, "424242", 3_000, "<reconnected@mail>")];
+				}
+				await new Promise((resolve) => setTimeout(resolve, 1));
 			},
 		});
-		await expect(reader(requestedAt)).rejects.toThrow("ETIMEDOUT: connection timed out, read");
+		await expect(reader(requestedAt)).resolves.toBe("424242");
+		expect(clients).toHaveLength(2);
+		expect(clients[0]!.closed).toBeGreaterThanOrEqual(1);
+		expect(clients[1]!.closed).toBeGreaterThanOrEqual(1);
+	});
+
+	test("a mid-fetch IMAP disconnect does not advance seen past unread UIDs and picks up the code after reconnecting", async () => {
+		server.folders.INBOX = [code(25, "919191", 2_000, "<midfetch@mail>")];
+		let connects = 0;
+		const reader = mailedCodeReader({ ...spec, waitMs: 5_000 }, {
+			...io,
+			imap: (options) => {
+				const attempt = ++connects;
+				const base = new FakeImapFlow(options);
+				return {
+					connect: () => base.connect(),
+					logout: () => base.logout(),
+					close: () => {},
+					getMailboxLock: (folder: string, lockOptions?: { readOnly?: boolean }) => base.getMailboxLock(folder, lockOptions),
+					search: (query: Record<string, unknown>) => base.search(query),
+					async *fetch(uids: number[], query: { source?: boolean; headers?: string[] }) {
+						if (attempt === 1) throw Object.assign(new Error("Connection closed"), { code: "EConnectionClosed" });
+						yield* base.fetch(uids, query);
+					},
+				} as never;
+			},
+			sleep: async () => { await new Promise((resolve) => setTimeout(resolve, 1)); },
+		});
+		await expect(reader(requestedAt)).resolves.toBe("919191");
+		expect(connects).toBe(2);
+	});
+
+	test("a persistent IMAP socket error that never recovers before the deadline rejects with that error", async () => {
+		const reader = mailedCodeReader({ ...spec, waitMs: 40 }, {
+			...io,
+			imap: () => {
+				const emitter = new EventEmitter();
+				return Object.assign(emitter, {
+					connect: async () => {},
+					logout: async () => {},
+					close: () => {},
+					getMailboxLock: async () => ({ release: () => {} }),
+					search: async () => [],
+					async *fetch() {},
+				}) as never;
+			},
+			sleep: async () => {
+				await new Promise((resolve) => setTimeout(resolve, 15));
+			},
+		});
+		// Fail on every connect attempt so the loop retries until deadline and surfaces the last error.
+		let attempts = 0;
+		const failing = mailedCodeReader({ ...spec, waitMs: 40 }, {
+			...io,
+			imap: () => ({
+				connect: async () => { attempts += 1; throw Object.assign(new Error("ETIMEDOUT: connection timed out, read"), { code: "ETIMEDOUT" }); },
+				logout: async () => {},
+				close: () => {},
+				getMailboxLock: async () => ({ release: () => {} }),
+				search: async () => [],
+				async *fetch() {},
+			}) as never,
+			sleep: async () => { await new Promise((resolve) => setTimeout(resolve, 15)); },
+		});
+		await expect(reader(requestedAt)).rejects.toThrow("did not arrive in time");
+		await expect(failing(requestedAt)).rejects.toThrow("ETIMEDOUT: connection timed out, read");
+		expect(attempts).toBeGreaterThanOrEqual(2);
 	});
 });
 
