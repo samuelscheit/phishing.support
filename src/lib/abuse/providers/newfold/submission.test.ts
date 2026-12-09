@@ -5,11 +5,11 @@ import { contactRoute } from "../../resolver/routes";
 import type { AbuseArtifact } from "../../schema";
 import { BrowserFormError, type BrowserFormField, type BrowserFormResponse } from "../kit/browser_form";
 import { DESCRIPTION as description, pngArtifact as png, PNG, readyDraft, TARGET, verifiedPrepare } from "../kit/testing";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionNotSentError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { NEWFOLD_PROVIDER as PROVIDER } from "./definition";
 import { newfoldProvider } from "./index";
 import { storedNewfoldSubmissionPayload } from "./payload";
-import { leadFields, prepareNewfoldExternalSubmission as rawPrepareNewfoldExternalSubmission, newfoldDraft, submitNewfoldSubmission, type NewfoldDependencies, type NewfoldPreflightState } from "./submission";
+import { leadFields, newfoldFormOpener, prepareNewfoldExternalSubmission as rawPrepareNewfoldExternalSubmission, newfoldDraft, submitNewfoldSubmission, type NewfoldDependencies, type NewfoldPreflightState } from "./submission";
 
 const prepareNewfoldExternalSubmission = verifiedPrepare(newfoldDraft, rawPrepareNewfoldExternalSubmission);
 
@@ -23,7 +23,7 @@ type Call =
 	| { kind: "fields"; pattern: string }
 	| { kind: "captcha"; captcha: string }
 	| { kind: "evaluate"; argument: unknown }
-	| { kind: "post"; url: string; fields: BrowserFormField[]; timeoutMs: number | undefined };
+	| { kind: "post"; url: string; fields: BrowserFormField[]; timeoutMs: number | undefined; headers: Readonly<Record<string, string>> | undefined };
 
 /** A form session whose solver hands out `captcha()` as the reCAPTCHA token (or fails with it). */
 function fakeSession(options: { post?: () => BrowserFormResponse | Error; rendered?: BrowserFormField[]; captcha?: () => Promise<string> } = {}) {
@@ -34,8 +34,8 @@ function fakeSession(options: { post?: () => BrowserFormResponse | Error; render
 		waitForCaptchaToken: async (captcha: string) => { calls.push({ kind: "captcha", captcha }); return (options.captcha ?? (async () => "03AFcWeA-TOKEN"))(); },
 		readFormFields: async (pattern: string) => { calls.push({ kind: "fields", pattern }); return options.rendered ?? HIDDEN; },
 		evaluate: async (_fn: unknown, argument: unknown) => { calls.push({ kind: "evaluate", argument }); return true; },
-		postForm: async (url: string, fields: readonly BrowserFormField[], timeoutMs?: number) => {
-			calls.push({ kind: "post", url, fields: [...fields], timeoutMs });
+		postForm: async (url: string, fields: readonly BrowserFormField[], timeoutMs?: number, headers?: Readonly<Record<string, string>>) => {
+			calls.push({ kind: "post", url, fields: [...fields], timeoutMs, headers });
 			const answer = options.post?.() ?? THANK_YOU;
 			if (answer instanceof Error) throw answer;
 			return answer;
@@ -44,8 +44,8 @@ function fakeSession(options: { post?: () => BrowserFormResponse | Error; render
 	};
 	return { session: session as never, calls, closed: () => closed };
 }
-const THANK_YOU: BrowserFormResponse = { status: 200, text: "<html>Thank you for submitting an 'Abuse' form</html>", json: undefined, url: "https://www.newfold.com/thank-you" };
-const page = (status: number, text: string, url: string = PROVIDER.leadUrl): BrowserFormResponse => ({ status, text, json: undefined, url });
+const THANK_YOU: BrowserFormResponse = { status: 200, text: "<html>Thank you for submitting an 'Abuse' form</html>", json: undefined, url: "https://www.newfold.com/thank-you", headers: {} };
+const page = (status: number, text: string, url: string = PROVIDER.leadUrl, headers: Record<string, string> = {}): BrowserFormResponse => ({ status, text, json: undefined, url, headers });
 
 function fakeRoute(overrides: Partial<{ evidenceArtifacts: AbuseArtifact[]; version: string; verifiedEmail: string; resolverProvenance: unknown }> = {}) {
 	return async () => ({
@@ -169,6 +169,13 @@ describe("prepareNewfoldExternalSubmission", () => {
 		expect(untouched.calls).toEqual([]);
 	});
 
+	test("opens on the residential egress so Cloudflare does not challenge POST /bin/newfold/lead from the datacenter IP", async () => {
+		const leased: unknown[] = [];
+		const opening = newfoldFormOpener({ acquire: async (options) => { leased.push(options); throw new Error("no browser in tests"); } })(undefined);
+		await expect(opening).rejects.toThrow("no browser in tests");
+		expect(leased).toEqual([{ provider: "Newfold Digital", operation: "newfold-report", url: PROVIDER.formUrl, formSelector: PROVIDER.formSelector, egress: "residential" }]);
+	});
+
 	test("a browser that cannot open or pass Cloudflare is an error before the marker", async () => {
 		const { payload, route } = await draftWith([]);
 		await expect(prepareNewfoldExternalSubmission({ routeId: 5n, payload }, {
@@ -199,6 +206,7 @@ describe("submitNewfoldSubmission", () => {
 		const post = fake.calls[0] as Extract<Call, { kind: "post" }>;
 		expect(post.url).toBe("https://www.newfold.com/bin/newfold/lead");
 		expect(post.timeoutMs).toBe(PROVIDER.timeoutMs);
+		expect(post.headers).toEqual({ accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" });
 		expect(post.fields).toEqual([
 			["firstName", "Phishing"],
 			["lastName", "Support"],
@@ -227,12 +235,17 @@ describe("submitNewfoldSubmission", () => {
 		expect((await submitNewfoldSubmission(context, preflight)).finalUrl).toBe("https://www.newfold.com/thank-you/?x=1");
 	});
 
-	test("a Cloudflare block never reached the form: a person looks", async () => {
-		for (const text of ["<html><title>Just a moment...</title></html>", "Attention Required! | Cloudflare"]) {
-			const { context, preflight } = await prepared(() => page(403, text));
+	test("a Cloudflare block never reached the form: releases the marker for retry without HTML noise", async () => {
+		for (const response of [
+			page(403, "<html><title>Just a moment...</title></html>"),
+			page(403, "Attention Required! | Cloudflare"),
+			page(403, "<html>blocked</html>", PROVIDER.leadUrl, { "cf-mitigated": "challenge" }),
+		]) {
+			const { context, preflight } = await prepared(() => response);
 			const error = await submitNewfoldSubmission(context, preflight).catch((caught) => caught);
-			expect(error).toBeInstanceOf(ProviderSubmissionNeedsHumanError);
+			expect(error).toBeInstanceOf(ProviderSubmissionNotSentError);
 			expect(error.message).toContain("Cloudflare");
+			expect(error.message).not.toContain("<html");
 		}
 	});
 
@@ -252,7 +265,7 @@ describe("submitNewfoldSubmission", () => {
 			["lookalike thank-you page", page(200, "x", "https://www.newfold.com.evil.example/thank-you")],
 			["thank-you on another path", page(200, "x", "https://www.newfold.com/en/thank-you")],
 			["thank-you on another host", page(200, "x", "https://evil.example/thank-you")],
-			["no final url", { status: 200, text: "ok", json: undefined }],
+			["no final url", { status: 200, text: "ok", json: undefined, headers: {} }],
 			["garbage final url", page(200, "ok", "not a url")],
 			["request failed", new BrowserFormError("request", "Newfold Digital: the request to /bin/newfold/lead failed (Failed to fetch)")],
 		];
@@ -262,6 +275,7 @@ describe("submitNewfoldSubmission", () => {
 			expect(error, name).toBeInstanceOf(Error);
 			expect(error, name).not.toBeInstanceOf(ProviderSubmissionRejectedError);
 			expect(error, name).not.toBeInstanceOf(ProviderSubmissionNeedsHumanError);
+			expect(error, name).not.toBeInstanceOf(ProviderSubmissionNotSentError);
 		}
 		const { context, preflight } = await prepared(() => page(500, "boom"));
 		await expect(submitNewfoldSubmission(context, preflight)).rejects.toThrow(`HTTP 500 at ${PROVIDER.leadUrl}: boom`);

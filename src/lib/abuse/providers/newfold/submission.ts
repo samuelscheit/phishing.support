@@ -1,10 +1,10 @@
-import type { BrowserFormField, BrowserFormFile, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
+import type { BrowserFormDependencies, BrowserFormField, BrowserFormFile, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
 import { snippet } from "../../../util/text";
 import {
-	ProviderSubmissionNeedsHumanError,
+	ProviderSubmissionNotSentError,
 	ProviderSubmissionRejectedError,
 	type ProviderSubmissionContext,
 	type ProviderSubmissionPreflight,
@@ -61,17 +61,26 @@ function dismissCookieBanner(banner: { accept: string; container: string }): boo
 }
 
 /**
+ * Newfold's form in a Fabric Chrome on the residential egress. From the server
+ * IP (`reporting`), Cloudflare intermittently answers `POST /bin/newfold/lead`
+ * with a `403 Just a moment...` managed challenge (3 of 6 production runs,
+ * including issue #45) and reCAPTCHA v2 always serves image grids.
+ */
+export function newfoldFormOpener(dependencies: BrowserFormDependencies = {}) {
+	return formOpener(PROVIDER, "newfold-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.formSelector, egress: "residential" }, dependencies);
+}
+
+/**
  * Before the marker: open the form past Cloudflare's check, check the page
  * still renders the pinned hidden fields, and wait for the browser's solver
- * to pass the reCAPTCHA (datacenter egress gets the image grid) and read its
- * token. None of it files a report, so every failure is a safe retry (the
- * browser is closed first).
+ * to pass the reCAPTCHA and read its token. None of it files a report, so
+ * every failure is a safe retry (the browser is closed first).
  */
 export async function prepareNewfoldExternalSubmission(context: ProviderSubmissionContext, { payload, data }: VerifiedOf<typeof newfoldDraft>, dependencies: NewfoldDependencies = {}): Promise<ProviderSubmissionPreflight> {
 	const file = payload.evidence
 		? (await evidenceFileOf(NEWFOLD_EVIDENCE_CONTRACT, "Newfold", payload.evidence, data, dependencies)).file
 		: undefined;
-	return withPreflight(() => (dependencies.openForm ?? formOpener(PROVIDER, "newfold-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.formSelector }))(context.signal), async (session): Promise<NewfoldPreflightState> => {
+	return withPreflight(() => (dependencies.openForm ?? newfoldFormOpener())(context.signal), async (session): Promise<NewfoldPreflightState> => {
 		const rendered = await session.readFormFields(PROVIDER.hiddenFieldPattern);
 		for (const [name, value] of PROVIDER.hiddenFields) {
 			if (rendered.find(([field]) => field === name)?.[1] !== value) throw new Error(`Newfold's form no longer renders ${name}=${value}.`);
@@ -130,7 +139,12 @@ export async function submitNewfoldSubmission(context: ProviderSubmissionContext
 		(prepared) => !!prepared.session && typeof prepared.token === "string" && !!prepared.token,
 		"Newfold submission requires its prepared browser session and reCAPTCHA token.",
 	);
-	const answer = await state.session.postForm(PROVIDER.leadUrl, leadFields(payload, state), PROVIDER.timeoutMs);
+	const answer = await state.session.postForm(
+		PROVIDER.leadUrl,
+		leadFields(payload, state),
+		PROVIDER.timeoutMs,
+		{ accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+	);
 	if (answer.status >= 200 && answer.status < 300 && endedOnThankYou(answer.url)) {
 		return {
 			confirmationId: payload.report.trackingId,
@@ -139,8 +153,8 @@ export async function submitNewfoldSubmission(context: ProviderSubmissionContext
 			submittedTargets: [payload.target.host],
 		};
 	}
-	if (answer.status === 403 && /just a moment|attention required|cloudflare/i.test(answer.text)) {
-		throw new ProviderSubmissionNeedsHumanError(`Newfold's Cloudflare protection blocked the report before it reached the form: ${snippet(answer.text)}`);
+	if (answer.status === 403 && (answer.headers?.["cf-mitigated"] === "challenge" || /just a moment|attention required|cloudflare/i.test(answer.text))) {
+		throw new ProviderSubmissionNotSentError("Newfold's Cloudflare protection blocked the report before it reached the form (HTTP 403 challenge); nothing was filed.");
 	}
 	if (answer.status === 413) throw new ProviderSubmissionRejectedError("Newfold refused the report as too large (HTTP 413).");
 	throw new Error(`Newfold answered the report with HTTP ${answer.status} at ${answer.url ?? "an unknown URL"}: ${snippet(answer.text)}`);
