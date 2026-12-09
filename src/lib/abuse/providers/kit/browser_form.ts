@@ -41,7 +41,7 @@ export type BrowserFormFile = { filename: string; mimeType: string; base64: stri
 /** One multipart part: text, or a file. A name may repeat (`upload[]`). */
 export type BrowserFormField = readonly [name: string, value: string | BrowserFormFile];
 /** `url` is the final URL of the page's fetch after the redirects it followed (always set by the real session). */
-export type BrowserFormResponse = { status: number; text: string; json: unknown; url?: string };
+export type BrowserFormResponse = { status: number; text: string; json: unknown; url?: string; headers?: Record<string, string> };
 
 export type BrowserFormOptions = {
 	/** The provider's name, for errors. */
@@ -151,7 +151,7 @@ function selectProbe(argument: { selector: string; value: string }): boolean {
 	return select.value === argument.value;
 }
 
-async function postProbe(argument: { url: string; fields: BrowserFormField[]; timeoutMs: number; headers?: Record<string, string> }): Promise<{ status: number; text: string; url?: string }> {
+async function postProbe(argument: { url: string; fields: BrowserFormField[]; timeoutMs: number; headers?: Record<string, string> }): Promise<{ status: number; text: string; headers: Record<string, string>; url?: string }> {
 	const body = new FormData();
 	for (const [name, value] of argument.fields) {
 		if (typeof value === "string") {
@@ -162,7 +162,9 @@ async function postProbe(argument: { url: string; fields: BrowserFormField[]; ti
 		body.append(name, new Blob([bytes], { type: value.mimeType }), value.filename);
 	}
 	const response = await fetch(argument.url, { method: "POST", credentials: "include", headers: { accept: "application/json, */*;q=0.1", ...argument.headers }, body, signal: AbortSignal.timeout(argument.timeoutMs) });
-	return { status: response.status, text: await response.text(), ...(response.url ? { url: response.url } : {}) };
+	const headers: Record<string, string> = {};
+	response.headers.forEach((value, name) => { headers[name.toLowerCase()] = value; });
+	return { status: response.status, text: await response.text(), headers, ...(response.url ? { url: response.url } : {}) };
 }
 
 async function acquireSession(options: BrowserFormOptions): Promise<Pick<FabricPatchrightSession, "context" | "release" | "cancel">> {

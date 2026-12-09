@@ -9,8 +9,8 @@ import {
 } from "../submission_contracts";
 import { fileGoDaddyTickets, goDaddyApiCredentials, goDaddyApiEnabled, type GoDaddyApiCredentials } from "./api";
 import { GODADDY_PROVIDER as PROVIDER } from "./definition";
-import { buildGoDaddySubmissionPayload, storedGoDaddySubmissionPayload } from "./payload";
-import { interpretPortalAnswer, portalFields, portalRenderedType } from "./portal";
+import { buildGoDaddySubmissionPayload, storedGoDaddySubmissionPayload, type GoDaddyReportType } from "./payload";
+import { interpretPortalAnswer, portalFields, portalFormUrl, portalRenderedType } from "./portal";
 import { recaptchaTokenProbe } from "../kit/captcha";
 import { type AnswerFetch } from "../../../http/fetch";
 
@@ -18,7 +18,7 @@ export type GoDaddyFormSession = BrowserFormSession & BrowserFormRequestSession 
 
 export type GoDaddyDependencies = RouteDeps & {
 	/** The browser on the Legal Portal form; tests inject a fake. */
-	openForm?: (signal: AbortSignal | undefined) => Promise<GoDaddyFormSession>;
+	openForm?: (signal: AbortSignal | undefined, type?: GoDaddyReportType) => Promise<GoDaddyFormSession>;
 	environment?: Readonly<Record<string, string | undefined>>;
 	fetch?: AnswerFetch;
 };
@@ -30,8 +30,8 @@ export type GoDaddyDependencies = RouteDeps & {
  * ("Captcha verification failed"), with or without real input, while tokens
  * from the residential exit pass (docs/providers/godaddy.md, "Score").
  */
-export function goDaddyPortalOpener(dependencies: BrowserFormDependencies = {}) {
-	return formOpener(PROVIDER, "godaddy-report", { url: PROVIDER.portal.formUrl, formSelector: PROVIDER.portal.formSelector, egress: "residential" }, dependencies);
+export function goDaddyPortalOpener(dependencies: BrowserFormDependencies = {}, type: GoDaddyReportType = "PHISHING") {
+	return formOpener(PROVIDER, "godaddy-report", { url: portalFormUrl(type), formSelector: PROVIDER.portal.formSelector, egress: "residential" }, dependencies);
 }
 
 /** The channel the preflight chose, with what its one filing request needs. Never persisted. */
@@ -63,11 +63,10 @@ export async function prepareGoDaddyExternalSubmission(context: ProviderSubmissi
 	if (credentials && await goDaddyApiEnabled(credentials, { ...fetchDependency, ...(context.signal ? { signal: context.signal } : {}) })) {
 		return { state: { channel: "api", credentials, ...fetchDependency } satisfies GoDaddyPreflightState };
 	}
-	// The form's phishing category is the only one the portal route knows.
-	if (payload.report.type !== "PHISHING") {
-		throw new ProviderSubmissionNeedsHumanError(`GoDaddy's Abuse API is not enabled for this reporter and its Legal Portal route files phishing only, not ${payload.report.type}.`);
-	}
-	return withPreflight(() => (dependencies.openForm ?? goDaddyPortalOpener())(context.signal), async (session): Promise<GoDaddyPreflightState> => {
+	const openForm = dependencies.openForm
+		? (signal: AbortSignal | undefined) => dependencies.openForm!(signal, payload.report.type)
+		: goDaddyPortalOpener({}, payload.report.type);
+	return withPreflight(() => openForm(context.signal), async (session): Promise<GoDaddyPreflightState> => {
 		await session.clickAll(PROVIDER.portal.cookieBannerAccept);
 		const rendered = await session.readFormFields(PROVIDER.portal.renderedFieldPattern);
 		const renderedType = portalRenderedType(rendered);
@@ -116,7 +115,7 @@ export async function submitGoDaddySubmission(context: ProviderSubmissionContext
 	return {
 		confirmationId: accepted.caseId ?? reference,
 		confirmationText: `${accepted.text}; reference ${reference}`,
-		finalUrl: PROVIDER.portal.formUrl,
+		finalUrl: portalFormUrl(payload.report.type),
 		submittedTargets: [payload.target.host],
 	};
 }

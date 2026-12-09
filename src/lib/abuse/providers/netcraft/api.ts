@@ -142,22 +142,38 @@ function booleanFlag(value: unknown): boolean | undefined {
 }
 
 function integerFlag(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
+	if (typeof value === "number" && Number.isSafeInteger(value)) return value;
+	if (typeof value === "string" && /^\d+$/.test(value)) {
+		const parsed = Number(value);
+		if (Number.isSafeInteger(parsed)) return parsed;
+	}
+	return undefined;
 }
 
 function parseSubmissionStatus(value: unknown, uuid: string): NetcraftSubmissionState | undefined {
 	const record = asRecord(value);
-	if (!record || typeof record.state !== "string" || !record.state.trim() || record.state.trim().length > NETCRAFT_STATUS_MAX_STATE_LENGTH) return undefined;
+	if (!record) return undefined;
 	if (record.uuid !== undefined && normalizeSubmissionId(record.uuid) !== uuid) return undefined;
-	if (record.warnings !== undefined && (!Array.isArray(record.warnings) || record.warnings.length > 0)) return undefined;
-	const pending = booleanFlag(record.pending);
-	const hasUrls = booleanFlag(record.has_urls);
-	if (pending === undefined || hasUrls === undefined) return undefined;
-	const lastUpdate = record.last_update === null ? undefined : integerFlag(record.last_update);
+	// Netcraft attaches advisory warnings (strings or `{ warning, link }` entries) to valid submissions.
+	if (record.warnings !== undefined && record.warnings !== null && !Array.isArray(record.warnings)) return undefined;
+	const pending = record.pending === undefined || record.pending === null ? false : booleanFlag(record.pending);
+	if (pending === undefined) return undefined;
+	const rawState = record.state === undefined || record.state === null
+		? undefined
+		: typeof record.state === "string"
+			? record.state.trim()
+			: null;
+	if (rawState === null || (rawState !== undefined && (rawState.length === 0 || rawState.length > NETCRAFT_STATUS_MAX_STATE_LENGTH))) return undefined;
+	// While a submission is still queued, Netcraft answers `{ pending: true, date, submitter? }` without `state` or `has_urls`.
+	const state = rawState ?? (pending ? "pending" : undefined);
+	if (!state) return undefined;
+	const hasUrls = record.has_urls === undefined || record.has_urls === null ? false : booleanFlag(record.has_urls);
+	if (hasUrls === undefined) return undefined;
+	const lastUpdate = record.last_update === undefined || record.last_update === null ? undefined : integerFlag(record.last_update);
 	if (record.last_update !== undefined && record.last_update !== null && lastUpdate === undefined) return undefined;
 	return {
 		uuid,
-		state: record.state.trim(),
+		state,
 		pending,
 		hasUrls,
 		...(lastUpdate === undefined ? {} : { lastUpdate }),
@@ -201,11 +217,9 @@ export async function fetchNetcraftSubmissionState(params: {
 }): Promise<NetcraftSubmissionState> {
 	const uuid = normalizeSubmissionId(params.uuid);
 	if (!uuid) throw new Error("Netcraft returned an invalid submission UUID.");
-	const status = parseSubmissionStatus(
-		await fetchNetcraftJson(params.fetch, netcraftSubmissionUrl(uuid), "submission-status"),
-		uuid,
-	);
-	if (!status) throw new Error("Netcraft submission-status response did not match the reviewed schema.");
+	const raw = await fetchNetcraftJson(params.fetch, netcraftSubmissionUrl(uuid), "submission-status");
+	const status = parseSubmissionStatus(raw, uuid);
+	if (!status) throw new Error(`Netcraft submission-status response did not match the reviewed schema: ${responseDetail(JSON.stringify(raw) ?? String(raw))}`);
 	return status;
 }
 

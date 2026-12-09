@@ -3,9 +3,11 @@ import { browserUserAgent } from "../../../network/service_identity";
 import { asRecord, parseJsonRecord } from "../../../util/values";
 import type { ProviderFormFacts } from "../../portal/form_facts";
 import { deriveProviderFormFacts } from "../../portal/form_facts";
+import type { BrowserFormDependencies, BrowserFormField, BrowserFormRequestSession, BrowserFormSession } from "../kit/browser_form";
 import { captchaTokenFromPage } from "../kit/captcha";
 import { createDraft, reportAccessOf, type RouteDeps, type VerifiedOf } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
+import { formOpener, withPreflight } from "../kit/session";
 import { snippet } from "../../../util/text";
 import { providerEvidenceImageBytesMatch } from "../kit/evidence";
 import {
@@ -26,19 +28,26 @@ import { fetchAs, type FetchLike } from "../../../http/fetch";
 
 type NameSiloSession = {
 	csrfToken: string;
-	cookieHeader: string;
+	cookieHeader?: string;
 	/** When NameSilo stops honouring the CSRF token, in Unix seconds. */
 	expiresAt: number;
 };
+
+export type NameSiloBrowserSession = BrowserFormSession & BrowserFormRequestSession;
 
 /** A session that would expire this soon is not used: the filing request still has the marker and its own round trip ahead. */
 const SESSION_MARGIN_MS = 30_000;
 
 /** What the one filing request needs, kept in memory from before the marker: the verified draft with its screenshot's bytes, the session and the solved captcha. */
-type NameSiloPreflightState = NameSiloSession & {
+type NameSiloPreflightState = {
+	csrfToken: string;
+	expiresAt: number;
 	captchaToken: string;
 	payload: NameSiloSubmissionPayload;
 	evidenceBytes: Buffer;
+	/** Browser session carrying Cloudflare clearance and CSRF cookies; when absent, `cookieHeader` is sent over direct HTTP. */
+	browser?: NameSiloBrowserSession;
+	cookieHeader?: string;
 };
 
 type NameSiloResult = {
@@ -58,11 +67,20 @@ type NameSiloPreparationDependencies = RouteDeps & {
 };
 
 export type NameSiloPreflightDependencies = {
+	/** Open NameSilo's form page in a browser; keeps Cloudflare clearance and CSRF cookies through the POST. */
+	openForm?: (signal?: AbortSignal) => Promise<NameSiloBrowserSession>;
 	fetch?: FetchLike;
-	/** The form's reCAPTCHA token; defaults to the form's own page in a Fabric browser. */
+	/** The form's reCAPTCHA token; used when tests drive the HTTP path without a browser session. */
 	captchaSolver?: (signal?: AbortSignal) => Promise<string>;
 	now?: () => number;
 };
+
+function nameSiloFormOpener(dependencies: BrowserFormDependencies = {}) {
+	return formOpener(NAMESILO_PROVIDER, "namesilo-report", {
+		url: NAMESILO_PROVIDER.reportPageUrl,
+		formSelector: NAMESILO_PROVIDER.captcha.formSelector,
+	}, dependencies);
+}
 
 export type NameSiloSubmissionDependencies = RouteDeps & {
 	fetch?: FetchLike;
@@ -87,13 +105,9 @@ function cookieHeader(headers: Headers): string | undefined {
 	return [...cookies.values()].join("; ");
 }
 
-/** Validate the token response together with the cookies bound to that token. */
-export async function parseNameSiloSessionResponse(
-	response: Pick<Response, "headers" | "ok" | "status" | "text">,
-	now: () => number = Date.now,
-): Promise<NameSiloSession> {
-	const body = await response.text();
-	if (!response.ok) throw new Error(`NameSilo CSRF session failed with HTTP ${response.status}: ${snippet(body, 500)}`);
+/** Validate the CSRF token payload returned by `/public/api/token`. */
+function parseNameSiloTokenBody(status: number, body: string, now: () => number): { csrfToken: string; expiresAt: number } {
+	if (status < 200 || status >= 300) throw new Error(`NameSilo CSRF session failed with HTTP ${status}: ${snippet(body, 500)}`);
 	const json = parseJsonRecord(body);
 	const data = json && asRecord(json.data);
 	const csrfToken = data?.xsrfToken;
@@ -103,9 +117,19 @@ export async function parseNameSiloSessionResponse(
 		|| typeof expirationTime !== "number" || !Number.isSafeInteger(expirationTime) || expirationTime <= Math.floor(now() / 1_000)) {
 		throw new Error("NameSilo CSRF session returned malformed or expired token data.");
 	}
+	return { csrfToken, expiresAt: expirationTime };
+}
+
+/** Validate the token response together with the cookies bound to that token. */
+export async function parseNameSiloSessionResponse(
+	response: Pick<Response, "headers" | "ok" | "status" | "text">,
+	now: () => number = Date.now,
+): Promise<NameSiloSession & { cookieHeader: string }> {
+	const body = await response.text();
+	const token = parseNameSiloTokenBody(response.ok ? response.status : (response.status >= 200 && response.status < 300 ? 500 : response.status), body, now);
 	const cookies = cookieHeader(response.headers);
 	if (!cookies) throw new Error("NameSilo CSRF session did not return the required cookies.");
-	return { csrfToken, cookieHeader: cookies, expiresAt: expirationTime };
+	return { ...token, cookieHeader: cookies };
 }
 
 async function fetchNameSiloSession(
@@ -125,15 +149,66 @@ async function fetchNameSiloSession(
 /** The preflight's state, when it is whole and its CSRF session still has `SESSION_MARGIN_MS` to live. */
 function storedPreflightState(preflight: ProviderSubmissionPreflight, now: () => number): NameSiloPreflightState | undefined {
 	const state = preflight && asRecord(preflight.state);
+	const hasBrowser = Boolean(state?.browser && typeof (state.browser as NameSiloBrowserSession).postForm === "function");
+	const hasCookies = typeof state?.cookieHeader === "string" && state.cookieHeader.length > 0 && state.cookieHeader.length <= 8_192 && !/[\r\n\0]/.test(state.cookieHeader);
 	if (!state
 		|| typeof state.expiresAt !== "number" || state.expiresAt * 1_000 - now() < SESSION_MARGIN_MS
 		|| typeof state.csrfToken !== "string" || state.csrfToken.length === 0 || state.csrfToken.length > 2_048 || /[\r\n\0]/.test(state.csrfToken)
-		|| typeof state.cookieHeader !== "string" || state.cookieHeader.length === 0 || state.cookieHeader.length > 8_192 || /[\r\n\0]/.test(state.cookieHeader)
+		|| (!hasBrowser && !hasCookies)
 		|| typeof state.captchaToken !== "string" || state.captchaToken.length === 0 || state.captchaToken.length > 32_768 || /[\r\n\0]/.test(state.captchaToken)
 		|| !asRecord(state.payload) || !Buffer.isBuffer(state.evidenceBytes)) {
 		return undefined;
 	}
 	return state as NameSiloPreflightState;
+}
+
+/**
+ * Rewrite HTML/XSS angle brackets and shell command-chaining operators in the
+ * free-text report so Cloudflare's Managed WAF in front of NameSilo does not
+ * mistake quoted malware commands or markup for an attack payload (production
+ * case 375628583143477248 and issue #40). Ordinary prose and URLs stay intact.
+ */
+export function nameSiloReportText(text: string): string {
+	return text
+		.replace(/&lt;|</gi, "＜")
+		.replace(/&gt;|>/gi, "＞")
+		.replace(/\s*\|\|\s*/g, " [or] ")
+		.replace(/\s*&&\s*/g, " [and] ")
+		.replace(/\s*\|\s*/g, " [pipe] ")
+		.replace(/`/g, "'")
+		.replace(/\$\(/g, "$[(]")
+		.replace(/\s*;\s*(?=(?:curl|wget|bash|sh|zsh|python\d*|perl|php|nc|powershell|pwsh|cmd|echo|base64|chmod|rm|osascript|eval|exec)\b)/gi, " [then] ");
+}
+
+/** Validate the screenshot and reCAPTCHA token shared by both multipart builders. */
+function assertNameSiloSubmissionInputs(params: {
+	payload: NameSiloSubmissionPayload;
+	evidenceBytes: Buffer;
+	captchaToken: string;
+}): void {
+	if (!providerEvidenceImageBytesMatch(params.payload.evidence, params.evidenceBytes, NAMESILO_EVIDENCE_CONTRACT)) {
+		throw new Error("NameSilo phishing reporting requires an intact supported evidence image.");
+	}
+	if (!params.captchaToken.trim() || params.captchaToken.length > 32_768 || /[\r\n\0]/.test(params.captchaToken)) {
+		throw new Error("NameSilo phishing reporting requires a valid reCAPTCHA token.");
+	}
+}
+
+/** Build the exact multipart fields for posting from inside NameSilo's browser page. */
+function buildNameSiloFormFields(params: {
+	payload: NameSiloSubmissionPayload;
+	evidenceBytes: Buffer;
+	captchaToken: string;
+}): BrowserFormField[] {
+	assertNameSiloSubmissionInputs(params);
+	return [
+		["email", NAMESILO_PROVIDER.reporter.email],
+		["realWebsite", params.payload.report.realWebsite],
+		["phishingWebsite", nameSiloPhishingWebsite(params.payload.target.observedUrl)],
+		["report", nameSiloReportText(params.payload.report.explanation)],
+		["g-recaptcha-response", params.captchaToken],
+		["file", { filename: params.payload.evidence.filename, mimeType: params.payload.evidence.mimeType, base64: params.evidenceBytes.toString("base64") }],
+	];
 }
 
 /**
@@ -156,12 +231,7 @@ export function buildNameSiloHttpPayload(params: {
 	evidenceBytes: Buffer;
 	captchaToken: string;
 }): FormData {
-	if (!providerEvidenceImageBytesMatch(params.payload.evidence, params.evidenceBytes, NAMESILO_EVIDENCE_CONTRACT)) {
-		throw new Error("NameSilo phishing reporting requires an intact supported evidence image.");
-	}
-	if (!params.captchaToken.trim() || params.captchaToken.length > 32_768 || /[\r\n\0]/.test(params.captchaToken)) {
-		throw new Error("NameSilo phishing reporting requires a valid reCAPTCHA token.");
-	}
+	assertNameSiloSubmissionInputs(params);
 	const bytes = params.evidenceBytes.buffer.slice(
 		params.evidenceBytes.byteOffset,
 		params.evidenceBytes.byteOffset + params.evidenceBytes.byteLength,
@@ -170,7 +240,7 @@ export function buildNameSiloHttpPayload(params: {
 	form.set("email", NAMESILO_PROVIDER.reporter.email);
 	form.set("realWebsite", params.payload.report.realWebsite);
 	form.set("phishingWebsite", nameSiloPhishingWebsite(params.payload.target.observedUrl));
-	form.set("report", params.payload.report.explanation);
+	form.set("report", nameSiloReportText(params.payload.report.explanation));
 	form.set("g-recaptcha-response", params.captchaToken);
 	form.set("file", new Blob([bytes], { type: params.payload.evidence.mimeType }), params.payload.evidence.filename);
 	return form;
@@ -264,11 +334,11 @@ export const nameSiloDraft = createDraft({
 });
 
 /**
- * Before the marker: the verified draft and its screenshot, the reCAPTCHA
- * token (the solver may take minutes on it), and then, last, the CSRF
- * session, so that neither has aged by the time the filing request follows
- * the marker: the token lives about two minutes, and a session that would
- * expire within `SESSION_MARGIN_MS` is refused here, where a retry is safe.
+ * Before the marker: open NameSilo's form page in a Fabric browser so its
+ * Cloudflare clearance and session cookies carry all the way through the
+ * CSRF token read and the multipart POST (plain HTTP POSTs without browser
+ * clearance can draw `403 cf-mitigated: challenge`, issue #40). The CSRF
+ * session is taken after the captcha so neither has aged past `SESSION_MARGIN_MS`.
  */
 export async function prepareNameSiloExternalSubmission(
 	context: ProviderSubmissionContext,
@@ -277,11 +347,22 @@ export async function prepareNameSiloExternalSubmission(
 ): Promise<ProviderSubmissionPreflight> {
 	const { bytes } = await evidenceFileOf(NAMESILO_EVIDENCE_CONTRACT, "NameSilo", payload.evidence, data, dependencies);
 	const now = dependencies.now ?? Date.now;
-	const captchaToken = await (dependencies.captchaSolver ?? solveNameSiloCaptcha)(context.signal);
-	const session = await fetchNameSiloSession(dependencies.fetch, context.signal, now);
-	const state: NameSiloPreflightState = { ...session, captchaToken, payload, evidenceBytes: bytes };
-	if (!storedPreflightState({ state }, now)) throw new Error("NameSilo preflight returned invalid ephemeral state or a CSRF session about to expire.");
-	return { state };
+	if (!dependencies.openForm && (dependencies.fetch || dependencies.captchaSolver)) {
+		const captchaToken = await (dependencies.captchaSolver ?? solveNameSiloCaptcha)(context.signal);
+		const session = await fetchNameSiloSession(dependencies.fetch, context.signal, now);
+		const state: NameSiloPreflightState = { ...session, captchaToken, payload, evidenceBytes: bytes };
+		if (!storedPreflightState({ state }, now)) throw new Error("NameSilo preflight returned invalid ephemeral state or a CSRF session about to expire.");
+		return { state };
+	}
+	const openForm = dependencies.openForm ?? nameSiloFormOpener();
+	return withPreflight(() => openForm(context.signal), async (browser): Promise<NameSiloPreflightState> => {
+		const captchaToken = await browser.waitForCaptchaToken(NAMESILO_PROVIDER.captcha.kind);
+		const answer = await browser.request({ method: "GET", url: NAMESILO_PROVIDER.tokenUrl, headers: { accept: "application/json" } });
+		const token = parseNameSiloTokenBody(answer.status, answer.text, now);
+		const state: NameSiloPreflightState = { ...token, browser, captchaToken, payload, evidenceBytes: bytes };
+		if (!storedPreflightState({ state }, now)) throw new Error("NameSilo preflight returned invalid ephemeral state or a CSRF session about to expire.");
+		return state;
+	});
 }
 
 /** The reCAPTCHA v2 token of NameSilo's public form, passed by the solver of a Fabric browser on that page. */
@@ -303,21 +384,35 @@ export async function submitNameSiloSubmission(
 	// Nothing has been sent: a person (or the next run) can take it from here.
 	if (!ephemeral) throw new ProviderSubmissionNeedsHumanError("NameSilo submission requires prepared CSRF and CAPTCHA state with a CSRF session that has not expired; nothing was sent.");
 	const { payload } = ephemeral;
-	const form = buildNameSiloHttpPayload({ payload, evidenceBytes: ephemeral.evidenceBytes, captchaToken: ephemeral.captchaToken });
-	const response = await fetchAs(browserUserAgent, dependencies.fetch)(NAMESILO_PROVIDER.submissionUrl, {
-		method: "POST",
-		redirect: "error",
-		headers: {
+	if (ephemeral.browser) {
+		const fields = buildNameSiloFormFields({ payload, evidenceBytes: ephemeral.evidenceBytes, captchaToken: ephemeral.captchaToken });
+		const answer = await ephemeral.browser.postForm(NAMESILO_PROVIDER.submissionUrl, fields, 60_000, {
 			accept: "application/json",
-			cookie: ephemeral.cookieHeader,
-			origin: new URL(NAMESILO_PROVIDER.reportPageUrl).origin,
-			referer: NAMESILO_PROVIDER.reportPageUrl,
 			"x-csrf-token": ephemeral.csrfToken,
-		},
-		body: form,
-		...(context.signal ? { signal: context.signal } : {}),
-	});
-	await parseNameSiloSubmissionResponse(response);
+		});
+		await parseNameSiloSubmissionResponse({
+			ok: answer.status >= 200 && answer.status < 300,
+			status: answer.status,
+			text: async () => answer.text,
+			headers: { get: (name) => answer.headers?.[name.toLowerCase()] ?? null },
+		});
+	} else {
+		const form = buildNameSiloHttpPayload({ payload, evidenceBytes: ephemeral.evidenceBytes, captchaToken: ephemeral.captchaToken });
+		const response = await fetchAs(browserUserAgent, dependencies.fetch)(NAMESILO_PROVIDER.submissionUrl, {
+			method: "POST",
+			redirect: "error",
+			headers: {
+				accept: "application/json",
+				cookie: ephemeral.cookieHeader!,
+				origin: new URL(NAMESILO_PROVIDER.reportPageUrl).origin,
+				referer: NAMESILO_PROVIDER.reportPageUrl,
+				"x-csrf-token": ephemeral.csrfToken,
+			},
+			body: form,
+			...(context.signal ? { signal: context.signal } : {}),
+		});
+		await parseNameSiloSubmissionResponse(response);
+	}
 	return {
 		confirmationText: "NameSilo accepted the phishing report.",
 		finalUrl: NAMESILO_PROVIDER.reportPageUrl,

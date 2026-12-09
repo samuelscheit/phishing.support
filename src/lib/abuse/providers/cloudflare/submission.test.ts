@@ -69,6 +69,17 @@ describe("Cloudflare dashboard API", () => {
 		try { parseCloudflareApiResponse(503, '{"result":"error","msg":"upstream"}', context); } catch (error) {
 			expect(error).not.toBeInstanceOf(ProviderSubmissionRejectedError);
 		}
+		// Issue #43: RFC 9457 Problem Details JSON (e.g. HTTP 504) extracts title/detail without per-request ray_id noise.
+		const problem504 = JSON.stringify({
+			type: "https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-504/",
+			title: "Error 504: Gateway time-out",
+			status: 504,
+			detail: "The origin web server did not respond to Cloudflare within the allowed time.",
+			instance: "a66d0333eed89f33",
+			ray_id: "a66d0333eed89f33",
+		});
+		expect(() => parseCloudflareApiResponse(504, problem504, context))
+			.toThrow("Cloudflare abuse report submission failed with HTTP 504: Error 504: Gateway time-out: The origin web server did not respond to Cloudflare within the allowed time.");
 	});
 
 	test("reads exactly Cloudflare's duplicate answer as already reported, every other 4xx as a rejection", () => {
@@ -185,6 +196,23 @@ describe("Cloudflare dashboard API", () => {
 		// The old report from 2020 is never read; a stored report with other text is not ours.
 		expect(requests.some((request) => request.includes("0000000000000001"))).toBeFalse();
 		await expect(submitCloudflareAbuseReport({ config, session, report, target: context.target, fetch: lookup("someone else's report") })).rejects.toThrow("HTTP 504");
+
+		// A subdomain report indexed under its registrable domain in Cloudflare's listing still matches by exact URL and justification.
+		const subReport: CloudflareReportPayload = { ...report, urls: "https://login.phishing.example/collect" };
+		const subFound = await submitCloudflareAbuseReport({
+			config,
+			session,
+			report: subReport,
+			target: "login.phishing.example",
+			fetch: async (url, init) => {
+				if (init?.method === "POST") return new Response('{"title":"Error 504: Gateway time-out"}', { status: 504 });
+				if (String(url).includes("/submitted?")) {
+					return Response.json({ success: true, result: { reports: [{ id: "397af589383e9ad3", cdate: new Date().toISOString(), domain: "phishing.example" }] } });
+				}
+				return Response.json({ success: true, result: { id: "397af589383e9ad3", urls: [subReport.urls], justification: subReport.justification } });
+			},
+		});
+		expect(subFound).toMatchObject({ confirmationId: "397af589383e9ad3", submittedTargets: ["login.phishing.example"] });
 	});
 
 	test("relogs in exactly once only after an explicit expired-session rejection", async () => {

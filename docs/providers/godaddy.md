@@ -5,7 +5,7 @@ Researched 2026-11-20. Nothing was submitted: the one real submit request the br
 ## Channel
 
 - `abuse@godaddy.com` is not a channel (auto-reply says unmonitored; the help page lists no such address).
-- Help page https://www.godaddy.com/help/reporting-abuse-27154: phishing -> web form `https://legalportal.godaddy.com/abuse/phishing` ("site must be live and contain a login area", full URL path). `https://abuseform.com/` just redirects (HTTP 200 after redirect) to `https://legalportal.godaddy.com/abuse`. Categories there: Phishing, Malware, CSAM, IP infringement, UK/EU complaints, Public safety. Mail to `phishing@/malware@/netabuse@/spam@godaddy.com` is "deprioritized".
+- Help page https://www.godaddy.com/help/reporting-abuse-27154: phishing -> web form `https://legalportal.godaddy.com/abuse/phishing` ("site must be live and contain a login area", full URL path); malware -> web form `https://legalportal.godaddy.com/abuse/malware` (same `POST /api/v1/submit/abuse` endpoint, `type=MALWARE`, `contact_email` required, `target` omitted). `https://abuseform.com/` just redirects (HTTP 200 after redirect) to `https://legalportal.godaddy.com/abuse`. Categories there: Phishing, Malware, CSAM, IP infringement, UK/EU complaints, Public safety. Mail to `phishing@/malware@/netabuse@/spam@godaddy.com` is "deprioritized".
 - Two ways in:
   1. **Public web form (Legal Portal)**: anonymous, reCAPTCHA v3. Backend `POST https://legalportal.godaddy.com/api/v1/submit/abuse`.
   2. **Abuse API** (https://developer.godaddy.com/en/docs/references/rest/abuse; LLM-readable at `https://developer.godaddy.com/llms.mdx/references/rest/abuse`): needs onboarding, see below.

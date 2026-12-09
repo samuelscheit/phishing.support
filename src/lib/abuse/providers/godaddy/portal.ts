@@ -4,7 +4,7 @@ import { providerResponseId } from "../kit/report_reference";
 import type { BrowserFormField } from "../kit/browser_form";
 import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { GODADDY_PROVIDER as PROVIDER } from "./definition";
-import type { GoDaddySubmissionPayload } from "./payload";
+import type { GoDaddyReportType, GoDaddySubmissionPayload } from "./payload";
 import { deadline } from "../../../util/async";
 import { fetchAs, type AnswerFetch } from "../../../http/fetch";
 import { browserUserAgent } from "../../../network/service_identity";
@@ -25,13 +25,19 @@ export function portalRenderedType(rendered: readonly BrowserFormField[]): strin
 	return typeof value === "string" && value ? value : undefined;
 }
 
+/** The Legal Portal page for a report type (`/abuse/phishing` or `/abuse/malware`). */
+export function portalFormUrl(type: GoDaddyReportType): string {
+	return type === "MALWARE" ? new URL("malware", PORTAL.formUrl).toString() : PORTAL.formUrl;
+}
+
 /** The submit request's parts, as the page's own script builds its FormData. */
 export function portalFields(payload: GoDaddySubmissionPayload, state: { rendered: readonly BrowserFormField[]; token: string }): BrowserFormField[] {
 	return [
 		["type", payload.report.type],
 		["contact_email", PROVIDER.reporter.email],
 		["source", JSON.stringify(payload.report.urls)],
-		["target", payload.report.brand],
+		// GoDaddy's phishing form carries `target` (impersonated brand); its malware form omits it.
+		...(payload.report.type === "PHISHING" ? [["target", payload.report.brand] as const] : []),
 		["useragent", ""],
 		["proxy", PORTAL.defaultCountry],
 		["info", payload.report.info],

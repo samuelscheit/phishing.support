@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
 
 import type { AbuseArtifact } from "../../schema";
-import { ProviderSubmissionNotSentError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionNotSentError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { selectProviderEvidenceImageArtifact } from "../kit/evidence";
 import { mailedCodeFrom } from "../kit/mailed_code";
 import { ERANET_PROVIDER } from "./definition";
@@ -129,6 +129,17 @@ describe("Eranet abuse form", () => {
 		expect(silent.calls.map((call) => call.path)).toEqual(["UploadFile", "GetEmailCode"]);
 		// A failed preflight never leaks its browser.
 		expect(silent.closed()).toBe(1);
+
+		// Issue #39: InvaildAbuseDomain.VerifyCodeError from GetEmailCode means Eranet is enforcing
+		// a slider CAPTCHA; settle immediately for a person instead of exhausting retries.
+		const captchaBlocked = eranetApi({ UploadFile: () => ({ Data: { filename: "uploads/abc.png" } }), GetEmailCode: () => ({ error: "InvaildAbuseDomain.VerifyCodeError" }) });
+		await expect(prepareEranetExternalSubmission({ routeId: 5n, payload }, {
+			openSession: captchaBlocked.openSession,
+			loadRouteContext: routeContext(),
+			getArtifact: async () => artifact,
+			readCode: async () => { throw new Error("must not poll inbox when GetEmailCode failed"); },
+		})).rejects.toBeInstanceOf(ProviderSubmissionNeedsHumanError);
+		expect(captchaBlocked.closed()).toBe(1);
 	});
 
 	test("phishing reports file as phishing sites, and a stored draft from another definition is refused", () => {

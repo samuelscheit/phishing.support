@@ -74,28 +74,36 @@ async function disposePreflight(preflight: ProviderSubmissionPreflight | undefin
 	}
 }
 
-async function markUnknownExternal(params: { routeId: bigint; runId?: bigint; providerKey?: string; error: string; reason: string }): Promise<never> {
+async function markUnknownExternal(params: { routeId: bigint; runId?: bigint; providerKey?: string; error: string; reason: string; report?: boolean; reportError?: typeof reportProductionError }): Promise<never> {
 	await AbuseRepository.markUnknownExternalState(params);
-	void reportProductionError({
-		source: "provider",
-		category: "unknown_external_state",
-		...(params.providerKey ? { providerKey: params.providerKey } : {}),
-		fingerprintKey: params.reason,
-		error: params.error,
-		context: { routeId: params.routeId, runId: params.runId, reason: params.reason },
-	});
+	if (params.report !== false) {
+		void (params.reportError ?? reportProductionError)({
+			source: "provider",
+			category: "unknown_external_state",
+			...(params.providerKey ? { providerKey: params.providerKey } : {}),
+			fingerprintKey: params.reason,
+			error: params.error,
+			context: { routeId: params.routeId, runId: params.runId, reason: params.reason },
+		});
+	}
 	throw new ProviderSubmissionUnknownExternalStateError(params.error);
 }
 
 /**
  * An ambiguous run may have filed anyway: the provider's own records settle
  * it, read on the lookup schedule from the run's start (`findSubmission`).
+ * Returns whether a receipt lookup was queued.
  */
-async function lookForReceipt(provider: ProviderSubmissionProvider, route: { id: bigint; reportId: bigint }, run: { id: bigint; createdAt: Date }): Promise<void> {
+async function lookForReceipt(provider: ProviderSubmissionProvider, route: { id: bigint; reportId: bigint }, run: { id: bigint; createdAt: Date }): Promise<boolean> {
 	const delayMs = nextReceiptLookupDelayMs(Date.now() - run.createdAt.getTime());
-	if (!provider.findSubmission || delayMs === undefined) return;
-	await queueReceiptLookup(route, run.id, { delayMs })
-		.catch((queueError: unknown) => console.warn(`Queueing the receipt lookup for route ${route.id.toString()} failed:`, queueError));
+	if (!provider.findSubmission || delayMs === undefined) return false;
+	try {
+		await queueReceiptLookup(route, run.id, { delayMs });
+		return true;
+	} catch (queueError) {
+		console.warn(`Queueing the receipt lookup for route ${route.id.toString()} failed:`, queueError);
+		return false;
+	}
 }
 
 type KnownFailureStatus = "provider_rejected" | "needs_human" | "insufficient_evidence";
@@ -218,6 +226,8 @@ export async function executeProviderSubmission(params: {
 	provider: ProviderSubmissionProvider;
 	/** Ephemeral job deadline; never persisted. */
 	signal?: AbortSignal;
+	/** Injectable production-error sink for tests. */
+	reportError?: typeof reportProductionError;
 }): Promise<ProviderSubmissionExecutionResult> {
 	const result = await executeOnce(params);
 	await fallBackToEmail(params.provider, params.routeId, result.outcome);
@@ -290,17 +300,16 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 		});
 	}
 	if (run.executionStatus === "submission_started") {
-		try {
-			return await markUnknownExternal({
-				routeId: route.id,
-				runId: run.id,
-				providerKey,
-				error: "Provider submission was interrupted after its durable pre-call marker; it will not be replayed automatically.",
-				reason: "provider_submission_interrupted",
-			});
-		} finally {
-			await lookForReceipt(params.provider, route, run);
-		}
+		const lookupQueued = await lookForReceipt(params.provider, route, run);
+		return markUnknownExternal({
+			routeId: route.id,
+			runId: run.id,
+			providerKey,
+			error: "Provider submission was interrupted after its durable pre-call marker; it will not be replayed automatically.",
+			reason: "provider_submission_interrupted",
+			report: !lookupQueued,
+			...(params.reportError ? { reportError: params.reportError } : {}),
+		});
 	}
 	if (run.executionStatus !== "starting") {
 		return markUnknownExternal({
@@ -396,14 +405,16 @@ async function executeOnce(params: Parameters<typeof executeProviderSubmission>[
 		if (status) return settleKnownFailure({ routeId: route.id, runId: run.id, providerKey, status, reason: boundedErrorText(error) });
 		const errorText = boundedErrorText(error);
 		await AbuseRepository.markUnknownExternalState({ routeId: route.id, runId: run.id, error: errorText, reason: "provider_submission_ambiguous" });
-		void reportProductionError({
-			source: "provider",
-			category: "unknown_external_state",
-			providerKey,
-			error,
-			context: { routeId: route.id, runId: run.id, reason: "provider_submission_ambiguous" },
-		});
-		await lookForReceipt(params.provider, route, run);
+		const lookupQueued = await lookForReceipt(params.provider, route, run);
+		if (!lookupQueued) {
+			void (params.reportError ?? reportProductionError)({
+				source: "provider",
+				category: "unknown_external_state",
+				providerKey,
+				error,
+				context: { routeId: route.id, runId: run.id, reason: "provider_submission_ambiguous" },
+			});
+		}
 		throw new ProviderSubmissionUnknownExternalStateError(errorText);
 	}
 	await disposePreflight(preflight);

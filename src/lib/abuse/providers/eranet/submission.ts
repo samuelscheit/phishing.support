@@ -6,7 +6,7 @@ import { snippet } from "../../../util/text";
 import { preparedState, withPreflight } from "../kit/session";
 import { databaseLeases, withExclusive, type Leases } from "../kit/exclusive";
 import { codeMailbox, codeRefusal, mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
-import { ProviderSubmissionRejectedError, type ProviderSubmissionContext, type ProviderSubmissionPreflight, type ProviderSubmissionSuccess } from "../submission_contracts";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, type ProviderSubmissionContext, type ProviderSubmissionPreflight, type ProviderSubmissionSuccess } from "../submission_contracts";
 import { ERANET_PROVIDER } from "./definition";
 import {
 	buildEranetSubmissionPayload,
@@ -146,9 +146,15 @@ export async function uploadAndRequestCode(
 		screenshots.push(filename);
 	}
 	const requestedAt = (dependencies.now ?? (() => new Date()))();
-	// The form's Aliyun slider token is optional server-side; the mailed code is the gate.
 	const sent = await session.call("GetEmailCode", { json: { Email: ERANET_PROVIDER.reporter.email, AliyunCaptchaVerifyParam: "" } });
-	if (errorOf(sent)) throw new Error(`Eranet did not send its verification code: ${errorOf(sent)}`);
+	const sendError = errorOf(sent);
+	// Issue #39: Eranet started enforcing a slider CAPTCHA on GetEmailCode (CaptchaVerifyCode /
+	// AliyunCaptchaVerifyParam), rejecting empty tokens with InvaildAbuseDomain.VerifyCodeError.
+	// Settle immediately for a person before the marker instead of exhausting 8 retries.
+	if (sendError === "InvaildAbuseDomain.VerifyCodeError") {
+		throw new ProviderSubmissionNeedsHumanError(`Eranet requires solving a slider CAPTCHA before sending its verification code (${sendError}); manual submission is required.`);
+	}
+	if (sendError) throw new Error(`Eranet did not send its verification code: ${sendError}`);
 	const code = await (dependencies.readCode ?? mailedCodeReader(ERANET_PROVIDER.codeMail))(requestedAt, signal);
 	return { screenshots, code };
 }

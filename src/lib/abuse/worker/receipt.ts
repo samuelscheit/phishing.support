@@ -2,6 +2,7 @@ import {
 	getProviderSubmissionProvider,
 	listProviderSubmissionProviders,
 } from "../providers";
+import { reportProductionError } from "../../monitoring";
 import { nextReceiptLookupDelayMs, queueCorrespondencePoll, queueReceiptLookup } from "./schedule";
 import { AbuseRepository } from "../repository";
 
@@ -16,6 +17,7 @@ export async function findProviderReceipt(params: {
 	jobId: bigint;
 	signal?: AbortSignal;
 	providerFor?: typeof getProviderSubmissionProvider;
+	reportError?: typeof reportProductionError;
 }): Promise<void> {
 	const run = await AbuseRepository.getProviderRun(params.runId);
 	const route = run ? await AbuseRepository.getRoute(run.routeId) : undefined;
@@ -46,7 +48,17 @@ export async function findProviderReceipt(params: {
 		return;
 	}
 	const delayMs = nextReceiptLookupDelayMs(Date.now() - run.createdAt.getTime());
-	if (delayMs !== undefined) await queueReceiptLookup(route, run.id, { delayMs, successorOf: params.jobId });
+	if (delayMs !== undefined) {
+		await queueReceiptLookup(route, run.id, { delayMs, successorOf: params.jobId });
+		return;
+	}
+	void (params.reportError ?? reportProductionError)({
+		source: "provider",
+		category: "unknown_external_state",
+		providerKey: provider.definition.key,
+		error: run.failureReason ?? "Provider submission remained unresolved after all receipt lookups.",
+		context: { routeId: route.id, runId: run.id, reason: "provider_receipt_not_found" },
+	});
 }
 
 /** At startup, look once more for every ambiguous run still within the lookup schedule. */

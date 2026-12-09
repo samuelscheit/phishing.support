@@ -69,11 +69,27 @@ describe("Netcraft submission receipt parsing", () => {
 		expect(requests.map(({ init }) => new Headers(init?.headers).get("user-agent"))).toEqual([serviceUserAgent]);
 	});
 
+	test("accepts pending-only, warning-bearing, and archived submission-status responses", async () => {
+		const opaque = "lFQ9vJzdwxWau2LTPeu665VWSCpxiFGV";
+		const read = (body: unknown) => fetchNetcraftSubmissionState({ uuid: opaque, fetch: async () => new Response(JSON.stringify(body)) });
+		// Issue #41: Netcraft returns `{ pending: true, date }` without `state`/`has_urls` while queued.
+		await expect(read({ pending: true, date: 1_788_177_992 })).resolves.toEqual({ uuid: opaque, state: "pending", pending: true, hasUrls: false });
+		// Advisory warnings are valid on both processing and classified submissions.
+		await expect(read({ state: "no threats", pending: 0, has_urls: 1, warnings: [{ warning: "URL could not be reached", link: "https://report.netcraft.com/" }] }))
+			.resolves.toEqual({ uuid: opaque, state: "no threats", pending: false, hasUrls: true });
+		await expect(read({ state: "malicious", pending: false, is_archived: true, warnings: ["archived notice"] }))
+			.resolves.toEqual({ uuid: opaque, state: "malicious", pending: false, hasUrls: false });
+		// `pending` omitted on a classified submission is treated as not pending.
+		await expect(read({ state: "malicious", has_urls: 1, last_update: "1788177992" }))
+			.resolves.toEqual({ uuid: opaque, state: "malicious", pending: false, hasUrls: true, lastUpdate: 1_788_177_992 });
+	});
+
 	test("fails closed when a state response is malformed", async () => {
 		const opaque = "lFQ9vJzdwxWau2LTPeu665VWSCpxiFGV";
 		const read = (body: Response) => fetchNetcraftSubmissionState({ uuid: opaque, fetch: async () => body });
 		await expect(read(new Response("not json"))).rejects.toThrow("submission-status request returned malformed JSON");
 		await expect(read(new Response(JSON.stringify({ state: "processing", pending: 0, has_urls: 1, uuid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" })))).rejects.toThrow("submission-status response did not match");
-		await expect(read(new Response(JSON.stringify({ state: "processing", pending: 0, has_urls: 1, warnings: ["provider warning"] })))).rejects.toThrow("submission-status response did not match");
+		await expect(read(new Response(JSON.stringify({ pending: false })))).rejects.toThrow("submission-status response did not match");
+		await expect(read(new Response(JSON.stringify({ state: "processing", pending: 0, has_urls: 1, warnings: "not-an-array" })))).rejects.toThrow("submission-status response did not match");
 	});
 });

@@ -5,6 +5,7 @@ import { ProviderSubmissionDuplicateError, ProviderSubmissionNeedsHumanError, Pr
 import { CLOUDFLARE_PROVIDER } from "./definition";
 import type { CloudflareReportPayload } from "./report";
 import { getCloudflareSession, type CloudflareLoginConfig, type CloudflareSession } from "./session";
+import { registrableDomain } from "../../security/security";
 import { asRecord, parseJsonRecord, text } from "../../../util/values";
 import { snippet } from "../../../util/text";
 import { unescapeHtml } from "../../../util/html";
@@ -102,7 +103,8 @@ export function parseCloudflareApiResponse(
 	if (status === 403 && (String(json?.err_code) === "9300" || errors.some((error) => String(error?.code) === "9300"))) {
 		throw new CloudflareSessionExpiredError();
 	}
-	const detail = text(json?.msg) ?? (errors.map((error) => text(error?.message)).filter(Boolean).join("; ") || snippet(body, 500));
+	const problemDetail = [text(json?.title), text(json?.detail)].filter(Boolean).join(": ");
+	const detail = text(json?.msg) ?? (errors.map((error) => text(error?.message)).filter(Boolean).join("; ") || problemDetail || snippet(body, 500));
 	if (status >= 400 && status < 500) {
 		const duplicate = duplicateUrl(status, detail);
 		if (duplicate) throw cloudflareDuplicate(context.accountId, context.target, duplicate);
@@ -233,8 +235,9 @@ async function matchingSubmittedReports(params: CloudflareRequestContext & {
 	since?: Date;
 	limit: number;
 }): Promise<string[]> {
+	const targetDomains = new Set([params.target.toLowerCase(), registrableDomain(params.target)?.toLowerCase()].filter((domain): domain is string => Boolean(domain)));
 	const candidates = (await listSubmittedReports(params))
-		.filter((report) => report.domain === params.target && (!params.since || report.created >= params.since.getTime() - RECEIPT_LOOKUP_SKEW_MS))
+		.filter((report) => targetDomains.has(report.domain.toLowerCase()) && (!params.since || report.created >= params.since.getTime() - RECEIPT_LOOKUP_SKEW_MS))
 		.sort((a, b) => b.created - a.created);
 	const matches: string[] = [];
 	for (const { id } of candidates) {

@@ -172,15 +172,41 @@ describe("prepareGoDaddyExternalSubmission: the channel is chosen before the mar
 		await expect(prepareGoDaddyExternalSubmission({ routeId: 5n, payload }, { loadRouteContext, environment: {}, openForm: async () => { throw new BrowserFormError("challenge", "GoDaddy: the Cloudflare challenge was not passed within 60 s"); } })).rejects.toThrow("challenge was not passed");
 	});
 
-	test("a malware report cannot use the phishing form: a person, before anything opens", async () => {
+	test("a malware report uses the Legal Portal malware form when the API is not enabled, and the API when it is", async () => {
 		const { payload, loadRouteContext } = await draft("malware");
-		let opened = 0;
-		const error = await prepareGoDaddyExternalSubmission({ routeId: 5n, payload }, { loadRouteContext, environment: {}, openForm: async () => { opened++; return fakeSession().session; } }).catch((caught) => caught);
-		expect(error).toBeInstanceOf(ProviderSubmissionNeedsHumanError);
-		expect(opened).toBe(0);
-		// The enabled API takes MALWARE.
-		const preflight = await prepareGoDaddyExternalSubmission({ routeId: 5n, payload }, { loadRouteContext, environment: ENV, fetch: apiFetch({ status: 200, body: [] }).fetch });
-		expect(preflight.state).toMatchObject({ channel: "api" });
+		const openedTypes: Array<string | undefined> = [];
+		const fake = fakeSession({
+			rendered: [["type", "MALWARE"], ["form_plid", "1"]],
+			post: formAnswer({ success: [{ caseId: "DCU87654321" }], fail: [] }),
+		});
+		const portalPreflight = await prepareGoDaddyExternalSubmission({ routeId: 5n, payload }, {
+			loadRouteContext,
+			environment: {},
+			openForm: async (_signal, type) => { openedTypes.push(type); return fake.session; },
+		});
+		expect(openedTypes).toEqual(["MALWARE"]);
+		expect(portalPreflight.state).toMatchObject({ channel: "portal", token: TOKEN });
+		const submitted = await submitGoDaddySubmission({ routeId: 5n, payload: payload as never }, portalPreflight);
+		expect(submitted).toEqual({
+			confirmationId: "DCU87654321",
+			confirmationText: `GoDaddy's Legal Portal accepted the report; reference ${payload.report.trackingId}`,
+			finalUrl: "https://legalportal.godaddy.com/abuse/malware",
+			submittedTargets: [TARGET],
+		});
+		const post = fake.calls.find((call): call is Extract<Call, { kind: "post" }> => call.kind === "post")!;
+		expect(post.fields.find(([name]) => name === "type")).toEqual(["type", "MALWARE"]);
+		expect(post.fields.find(([name]) => name === "contact_email")).toEqual(["contact_email", "support@phishing.support"]);
+		expect(post.fields.find(([name]) => name === "target")).toBeUndefined();
+		await portalPreflight.dispose?.();
+		expect(fake.closed()).toBe(1);
+
+		const leased: unknown[] = [];
+		await expect(goDaddyPortalOpener({ acquire: async (options) => { leased.push(options); throw new Error("no browser in tests"); } }, "MALWARE")(undefined)).rejects.toThrow("no browser in tests");
+		expect(leased).toEqual([{ provider: "GoDaddy", operation: "godaddy-report", url: "https://legalportal.godaddy.com/abuse/malware", formSelector: "form:has(#source-field)", egress: "residential" }]);
+
+		// The enabled API takes MALWARE too.
+		const apiPreflight = await prepareGoDaddyExternalSubmission({ routeId: 5n, payload }, { loadRouteContext, environment: ENV, fetch: apiFetch({ status: 200, body: [] }).fetch });
+		expect(apiPreflight.state).toMatchObject({ channel: "api" });
 	});
 });
 

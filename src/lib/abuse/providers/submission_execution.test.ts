@@ -453,23 +453,32 @@ describe("provider submission execution boundary", () => {
 	});
 
 	test("receipt lookups end with their schedule, and a provider without a lookup gets none", async () => {
+		const reported: Array<{ category: string; providerKey?: string; context?: Record<string, unknown> }> = [];
+		const reportError = async (input: { category: string; providerKey?: string; context?: Record<string, unknown> }) => { reported.push(input); };
 		const provider = testProvider({ submit: async () => { throw new Error("socket hang up"); }, findSubmission: async () => undefined });
 		const { route } = await createProviderRoute(provider);
-		await expect(executeProviderSubmission({ routeId: route.id, provider })).rejects.toBeInstanceOf(ProviderSubmissionUnknownExternalStateError);
+		await expect(executeProviderSubmission({ routeId: route.id, provider, reportError })).rejects.toBeInstanceOf(ProviderSubmissionUnknownExternalStateError);
+		// Issue #43: a provider with queued receipt reconciliation defers production error reporting until lookups exhaust.
+		expect(reported).toEqual([]);
 		const [run] = await AbuseRepository.listProviderRunsForReport(route.reportId);
 		const lookupJobs = () => getDb().then((db) => db.select().from(jobs).where(and(eq(jobs.routeId, route.id), eq(jobs.jobType, "find_provider_receipt"))).all());
 		const [job] = await lookupJobs();
 		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, job!.id)).run();
-		// Two days after the submission the last lookup is past: the route stays for a person.
+		// Two days after the submission the last lookup is past: the route stays for a person and now reports the error.
 		(await getDb()).update(abuseProviderRuns).set({ createdAt: new Date(Date.now() - 2 * 24 * 60 * 60_000) }).where(eq(abuseProviderRuns.id, run!.id)).run();
-		await findProviderReceipt({ runId: run!.id, jobId: job!.id, providerFor: () => provider });
+		await findProviderReceipt({ runId: run!.id, jobId: job!.id, providerFor: () => provider, reportError });
 		expect((await lookupJobs()).filter((queued) => queued.status === "queued")).toHaveLength(0);
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "unknown_external_state" });
+		expect(reported).toHaveLength(1);
+		expect(reported[0]).toMatchObject({ category: "unknown_external_state", context: { reason: "provider_receipt_not_found" } });
 
+		const blindReported: unknown[] = [];
 		const blind = testProvider({ submit: async () => { throw new Error("socket hang up"); } });
 		const { route: blindRoute } = await createProviderRoute(blind);
-		await expect(executeProviderSubmission({ routeId: blindRoute.id, provider: blind })).rejects.toBeInstanceOf(ProviderSubmissionUnknownExternalStateError);
+		await expect(executeProviderSubmission({ routeId: blindRoute.id, provider: blind, reportError: async (input) => { blindReported.push(input); } })).rejects.toBeInstanceOf(ProviderSubmissionUnknownExternalStateError);
 		expect((await getDb()).select().from(jobs).where(and(eq(jobs.routeId, blindRoute.id), eq(jobs.jobType, "find_provider_receipt"))).all()).toHaveLength(0);
+		// Without receipt lookup, the production error is reported immediately.
+		expect(blindReported).toHaveLength(1);
 	});
 
 	test("fails closed when provider acceptance cannot be durably settled after the marker", async () => {
