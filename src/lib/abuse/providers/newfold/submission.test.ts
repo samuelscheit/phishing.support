@@ -23,7 +23,7 @@ type Call =
 	| { kind: "fields"; pattern: string }
 	| { kind: "captcha"; captcha: string }
 	| { kind: "evaluate"; argument: unknown }
-	| { kind: "post"; url: string; fields: BrowserFormField[]; timeoutMs: number | undefined; headers: Readonly<Record<string, string>> | undefined };
+	| { kind: "submit"; url: string; fields: BrowserFormField[]; timeoutMs: number | undefined };
 
 /** A form session whose solver hands out `captcha()` as the reCAPTCHA token (or fails with it). */
 function fakeSession(options: { post?: () => BrowserFormResponse | Error; rendered?: BrowserFormField[]; captcha?: () => Promise<string> } = {}) {
@@ -34,8 +34,9 @@ function fakeSession(options: { post?: () => BrowserFormResponse | Error; render
 		waitForCaptchaToken: async (captcha: string) => { calls.push({ kind: "captcha", captcha }); return (options.captcha ?? (async () => "03AFcWeA-TOKEN"))(); },
 		readFormFields: async (pattern: string) => { calls.push({ kind: "fields", pattern }); return options.rendered ?? HIDDEN; },
 		evaluate: async (_fn: unknown, argument: unknown) => { calls.push({ kind: "evaluate", argument }); return true; },
-		postForm: async (url: string, fields: readonly BrowserFormField[], timeoutMs?: number, headers?: Readonly<Record<string, string>>) => {
-			calls.push({ kind: "post", url, fields: [...fields], timeoutMs, headers });
+		postForm: async () => { throw new Error("Newfold must use submitForm, not fetch postForm"); },
+		submitForm: async (url: string, fields: readonly BrowserFormField[], timeoutMs?: number) => {
+			calls.push({ kind: "submit", url, fields: [...fields], timeoutMs });
 			const answer = options.post?.() ?? THANK_YOU;
 			if (answer instanceof Error) throw answer;
 			return answer;
@@ -160,7 +161,7 @@ describe("prepareNewfoldExternalSubmission", () => {
 		for (const [name, fake, message] of cases) {
 			await expect(run(fake), name).rejects.toThrow(message);
 			expect(fake.closed(), name).toBe(1);
-			expect(fake.calls.some((call) => call.kind === "post"), name).toBeFalse();
+			expect(fake.calls.some((call) => call.kind === "submit"), name).toBeFalse();
 		}
 		// A changed screenshot is caught before a browser opens.
 		const untouched = fakeSession();
@@ -203,11 +204,10 @@ describe("submitNewfoldSubmission", () => {
 			submittedTargets: [TARGET],
 		});
 		expect(fake.calls).toHaveLength(1);
-		const post = fake.calls[0] as Extract<Call, { kind: "post" }>;
-		expect(post.url).toBe("https://www.newfold.com/bin/newfold/lead");
-		expect(post.timeoutMs).toBe(PROVIDER.timeoutMs);
-		expect(post.headers).toEqual({ accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" });
-		expect(post.fields).toEqual([
+		const submit = fake.calls[0] as Extract<Call, { kind: "submit" }>;
+		expect(submit.url).toBe("https://www.newfold.com/bin/newfold/lead");
+		expect(submit.timeoutMs).toBe(PROVIDER.timeoutMs);
+		expect(submit.fields).toEqual([
 			["firstName", "Phishing"],
 			["lastName", "Support"],
 			["email", "support@phishing.support"],
@@ -235,13 +235,14 @@ describe("submitNewfoldSubmission", () => {
 		expect((await submitNewfoldSubmission(context, preflight)).finalUrl).toBe("https://www.newfold.com/thank-you/?x=1");
 	});
 
-	test("a Cloudflare block never reached the form: releases the marker for retry without HTML noise", async () => {
-		for (const response of [
+	test("a Cloudflare block or unpassed challenge never reached the form: releases the marker for retry without HTML noise", async () => {
+		for (const outcome of [
 			page(403, "<html><title>Just a moment...</title></html>"),
 			page(403, "Attention Required! | Cloudflare"),
 			page(403, "<html>blocked</html>", PROVIDER.leadUrl, { "cf-mitigated": "challenge" }),
+			new BrowserFormError("challenge", "Newfold Digital: the Cloudflare challenge on /bin/newfold/lead was not passed within 60 s"),
 		]) {
-			const { context, preflight } = await prepared(() => response);
+			const { context, preflight } = await prepared(() => outcome);
 			const error = await submitNewfoldSubmission(context, preflight).catch((caught) => caught);
 			expect(error).toBeInstanceOf(ProviderSubmissionNotSentError);
 			expect(error.message).toContain("Cloudflare");

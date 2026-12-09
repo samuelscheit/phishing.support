@@ -26,6 +26,16 @@ export class BrowserFormError extends Error {
 	}
 }
 
+/** A main-frame response observed on a Patchright page during native `<form>` navigation. */
+export interface BrowserFormPageResponse {
+	status(): number;
+	url(): string;
+	headers(): Record<string, string>;
+	text(): Promise<string>;
+	frame(): unknown;
+	request(): { method(): string };
+}
+
 /**
  * What the helper needs of a browser page; patchright's `Page` satisfies it.
  * Patchright runs `evaluate` in an isolated world unless `isolatedContext` is
@@ -35,6 +45,12 @@ export interface BrowserFormPage {
 	goto(url: string, options: { waitUntil: "domcontentloaded"; timeout: number }): Promise<unknown>;
 	evaluate<Result, Argument>(pageFunction: (argument: Argument) => Result | Promise<Result>, argument: Argument, options?: undefined, isolatedContext?: boolean): Promise<Result>;
 	close(): Promise<void>;
+	url?(): string;
+	mainFrame?(): unknown;
+	content?(): Promise<string>;
+	waitForLoadState?(state: "domcontentloaded", options?: { timeout?: number }): Promise<void>;
+	on?(event: "response", listener: (response: BrowserFormPageResponse) => void): void;
+	off?(event: "response", listener: (response: BrowserFormPageResponse) => void): void;
 }
 
 export type BrowserFormFile = { filename: string; mimeType: string; base64: string };
@@ -82,6 +98,23 @@ export type BrowserFormChoiceSession = BrowserFormSession & {
 	/** Choose `value` in the `<select>` matching `selector`, firing the events a framework's model listens to; false when the select or the option is absent. */
 	selectOption(selector: string, value: string): Promise<boolean>;
 };
+
+/**
+ * Native browser `<form>` navigation submit, for HTML forms whose POST may
+ * draw a Cloudflare 403 challenge: because the browser itself navigates to the
+ * challenge page, Browser Fabric proceeds through it (`cf_clearance`) and the
+ * helper re-submits once after the challenge clears.
+ */
+export type BrowserFormNavigationSession = {
+	submitForm(url: string, fields: readonly BrowserFormField[], timeoutMs?: number): Promise<BrowserFormResponse>;
+};
+
+/** Whether an HTTP answer is a Cloudflare edge challenge that blocked the request before it reached the origin. */
+export function isCloudflareChallengeResponse(answer: Pick<BrowserFormResponse, "status" | "text" | "headers">): boolean {
+	if (answer.status !== 403) return false;
+	if (answer.headers?.["cf-mitigated"]?.toLowerCase() === "challenge") return true;
+	return /just a moment|attention required|cloudflare|cf-chl/i.test(answer.text);
+}
 
 export type BrowserFormDependencies = {
 	acquire?: (options: BrowserFormOptions) => Promise<Pick<FabricPatchrightSession, "context" | "release" | "cancel">>;
@@ -168,6 +201,45 @@ async function postProbe(argument: { url: string; fields: BrowserFormField[]; ti
 	return { status: response.status, text: await response.text(), headers, ...(response.url ? { url: response.url } : {}) };
 }
 
+/**
+ * Submit a multipart `<form>` as a real browser navigation so Cloudflare sees
+ * a document POST (`Sec-Fetch-Mode: navigate`) and, if it answers 403 with a
+ * managed challenge, the Fabric browser renders and proceeds through it.
+ */
+function submitFormProbe(argument: { url: string; fields: BrowserFormField[] }): void {
+	const form = document.createElement("form");
+	form.method = "POST";
+	form.action = argument.url;
+	form.enctype = "multipart/form-data";
+	form.style.display = "none";
+	for (const [name, value] of argument.fields) {
+		if (typeof value === "string") {
+			const field = value.includes("\n") || value.includes("\r") ? document.createElement("textarea") : document.createElement("input");
+			if (field instanceof HTMLInputElement) field.type = "hidden";
+			field.name = name;
+			field.value = value;
+			form.appendChild(field);
+			continue;
+		}
+		const input = document.createElement("input");
+		input.type = "file";
+		input.name = name;
+		const bytes = Uint8Array.from(atob(value.base64), (character) => character.charCodeAt(0));
+		const transfer = new DataTransfer();
+		transfer.items.add(new File([bytes], value.filename, { type: value.mimeType }));
+		input.files = transfer.files;
+		form.appendChild(input);
+	}
+	(document.body ?? document.documentElement).appendChild(form);
+	HTMLFormElement.prototype.submit.call(form);
+}
+
+function lowerCaseHeaders(raw: Record<string, string>): Record<string, string> {
+	const headers: Record<string, string> = {};
+	for (const [name, value] of Object.entries(raw)) headers[name.toLowerCase()] = value;
+	return headers;
+}
+
 async function acquireSession(options: BrowserFormOptions): Promise<Pick<FabricPatchrightSession, "context" | "release" | "cancel">> {
 	const launch = acquireFabricPatchrightSession({ operation: options.operation }, { egress: options.egress ?? "reporting", leaseMode: "clone" });
 	return raceAbort(launch, options.signal, () => {
@@ -184,7 +256,7 @@ async function acquireSession(options: BrowserFormOptions): Promise<Pick<FabricP
  * Cloudflare's challenge is passed and the form has rendered. Throws a
  * `BrowserFormError` naming the stage; the browser is released on any failure.
  */
-export async function openBrowserForm(options: BrowserFormOptions, dependencies: BrowserFormDependencies = {}): Promise<BrowserFormChoiceSession & BrowserFormRequestSession & BrowserFormScripting> {
+export async function openBrowserForm(options: BrowserFormOptions, dependencies: BrowserFormDependencies = {}): Promise<BrowserFormChoiceSession & BrowserFormRequestSession & BrowserFormScripting & BrowserFormNavigationSession> {
 	const now = dependencies.now ?? Date.now;
 	const wait = dependencies.sleep ?? ((ms: number) => sleep(ms, options.signal));
 	const { provider, signal } = options;
@@ -239,6 +311,71 @@ export async function openBrowserForm(options: BrowserFormOptions, dependencies:
 		throw error;
 	}
 	const form = page;
+	const challengeTimeoutMs = options.challengeTimeoutMs ?? BROWSER_FORM_DEFAULTS.challengeTimeoutMs;
+	const loadTimeoutMs = options.loadTimeoutMs ?? BROWSER_FORM_DEFAULTS.loadTimeoutMs;
+
+	/** Wait for the Fabric browser to clear an active Cloudflare challenge page on `form`. */
+	async function waitForChallengeClear(pathname: string): Promise<void> {
+		const cleared = await until(async () => {
+			const probe = await form.evaluate(challengeProbe, { form: options.formSelector });
+			return !probe.challenge ? true : undefined;
+		}, challengeTimeoutMs);
+		if (cleared.timedOut) {
+			throw new BrowserFormError("challenge", `${provider}: the Cloudflare challenge on ${pathname} was not passed within ${Math.round(challengeTimeoutMs / 1000)} s`);
+		}
+	}
+
+	/**
+	 * Submit `fields` via a real `<form>` navigation and capture the POST and
+	 * final main-frame responses. Returns whether the POST itself (before any
+	 * origin redirect) drew a Cloudflare 403 challenge.
+	 */
+	async function navigateSubmit(targetUrl: string, fields: readonly BrowserFormField[], timeoutMs: number): Promise<{ answer: BrowserFormResponse; postChallenged: boolean }> {
+		if (!form.on || !form.off || !form.mainFrame) {
+			const fallback = await run("request", `the request to ${new URL(targetUrl).pathname} failed`, form.evaluate(postProbe, { url: targetUrl, fields: [...fields], timeoutMs, headers: { accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" } }));
+			const answer: BrowserFormResponse = { ...fallback, json: parseJson(fallback.text) };
+			return { answer, postChallenged: false };
+		}
+		const mainFrame = form.mainFrame();
+		const targetPath = new URL(targetUrl).pathname;
+		let postResponse: BrowserFormPageResponse | undefined;
+		let finalResponse: BrowserFormPageResponse | undefined;
+		let resolveFinal!: (response: BrowserFormPageResponse) => void;
+		const finalReady = new Promise<BrowserFormPageResponse>((resolve) => { resolveFinal = resolve; });
+		const onResponse = (response: BrowserFormPageResponse) => {
+			if (response.frame() !== mainFrame) return;
+			const status = response.status();
+			if (!postResponse && response.request().method().toUpperCase() === "POST") postResponse = response;
+			if (status >= 300 && status < 400) return;
+			if (!finalResponse) {
+				finalResponse = response;
+				resolveFinal(response);
+			}
+		};
+		form.on("response", onResponse);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await run("request", `the form submission to ${targetPath} could not be started`, form.evaluate(submitFormProbe, { url: targetUrl, fields: [...fields] }));
+			const deadline = new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new BrowserFormError("request", `${provider}: the submission to ${targetPath} timed out after ${Math.round(timeoutMs / 1000)} s`)), timeoutMs);
+			});
+			const received = await step(Promise.race([finalReady, deadline]));
+			clearTimeout(timer);
+			timer = undefined;
+			await form.waitForLoadState?.("domcontentloaded", { timeout: Math.min(timeoutMs, 10_000) }).catch(() => undefined);
+			const headers = lowerCaseHeaders(received.headers());
+			const status = received.status();
+			const finalUrl = received.url() || form.url?.();
+			const text = (await received.text().catch(() => "")) || (await form.content?.().catch(() => "")) || "";
+			const answer: BrowserFormResponse = { status, text, json: parseJson(text), headers, ...(finalUrl ? { url: finalUrl } : {}) };
+			const postChallenged = postResponse === received && isCloudflareChallengeResponse(answer);
+			return { answer, postChallenged };
+		} finally {
+			clearTimeout(timer);
+			form.off("response", onResponse);
+		}
+	}
+
 	return {
 		readFormFields: (namePattern, formSelector) => run("page", "the form fields could not be read", form.evaluate(formFieldsProbe, { form: formSelector ?? options.formSelector, pattern: namePattern })),
 		readGlobal: (path) => run("page", `the page value ${path} could not be read`, form.evaluate(globalProbe, path, undefined, PAGE_WORLD)),
@@ -257,6 +394,29 @@ export async function openBrowserForm(options: BrowserFormOptions, dependencies:
 		postForm: async (url, fields, timeoutMs = BROWSER_FORM_DEFAULTS.requestTimeoutMs, headers) => {
 			const answer = await run("request", `the request to ${new URL(url).pathname} failed`, form.evaluate(postProbe, { url, fields: [...fields], timeoutMs, ...(headers ? { headers: { ...headers } } : {}) }));
 			return { ...answer, json: parseJson(answer.text) };
+		},
+		submitForm: async (url, fields, timeoutMs = BROWSER_FORM_DEFAULTS.requestTimeoutMs) => {
+			const targetUrl = new URL(url, form.url?.() || options.url).toString();
+			const targetPath = new URL(targetUrl).pathname;
+			const first = await navigateSubmit(targetUrl, fields, timeoutMs);
+			if (!first.postChallenged) {
+				// If the POST already succeeded (e.g. 302) and only the destination page hit a challenge,
+				// wait for Fabric to clear it without ever re-POSTing.
+				if (isCloudflareChallengeResponse(first.answer)) {
+					await waitForChallengeClear(targetPath);
+					const finalUrl = form.url?.() ?? first.answer.url;
+					const text = (await form.content?.().catch(() => "")) ?? "";
+					return { status: 200, text, json: parseJson(text), headers: {}, ...(finalUrl ? { url: finalUrl } : {}) };
+				}
+				return first.answer;
+			}
+			// Cloudflare blocked the POST at its edge (403 challenge), so nothing reached the origin.
+			// Wait for the Fabric browser to proceed through the challenge (`cf_clearance`), reload the
+			// form page to restore its origin/referer, and re-submit once.
+			await waitForChallengeClear(targetPath);
+			await run("load", "the form page did not reload after the Cloudflare challenge", form.goto(options.url, { waitUntil: "domcontentloaded", timeout: loadTimeoutMs }));
+			await waitForChallengeClear(new URL(options.url).pathname);
+			return (await navigateSubmit(targetUrl, fields, timeoutMs)).answer;
 		},
 		evaluate: (pageFunction, argument) => run("page", "the page script failed", form.evaluate(pageFunction, argument, undefined, PAGE_WORLD)),
 		clickAll: (selector) => run("page", `${selector} could not be clicked`, form.evaluate(clickAllProbe, selector)),

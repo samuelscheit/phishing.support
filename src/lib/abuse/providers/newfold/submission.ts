@@ -1,4 +1,4 @@
-import type { BrowserFormDependencies, BrowserFormField, BrowserFormFile, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
+import { BrowserFormError, isCloudflareChallengeResponse, type BrowserFormDependencies, type BrowserFormField, type BrowserFormFile, type BrowserFormNavigationSession, type BrowserFormResponse, type BrowserFormScripting, type BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
@@ -19,7 +19,7 @@ import {
 	type NewfoldSubmissionPayload,
 } from "./payload";
 
-type FormSession = BrowserFormSession & BrowserFormScripting;
+type FormSession = BrowserFormSession & BrowserFormScripting & BrowserFormNavigationSession;
 
 export type NewfoldDependencies = RouteDeps & {
 	/** The browser on the form with Cloudflare's check passed; tests inject a fake. */
@@ -123,13 +123,13 @@ function endedOnThankYou(finalUrl: string | undefined): boolean {
 }
 
 /**
- * The one irreversible request: the multipart POST the form's native submit
- * makes, from inside the page. The servlet answers 302 to the form's `thankyou`
- * page, which names no case. fetch follows the redirect, so a success is
- * decided on the final URL: only the redirect to the thank-you page comes
- * after the lead was created; the servlet's own URL, an error status or any
- * other page leaves it open whether the case exists. Cloudflare's block page
- * and a 413 never reach the servlet, so nothing was filed.
+ * The one irreversible request: the multipart POST as a native browser `<form>`
+ * navigation inside the Fabric browser (`submitForm`). If Cloudflare answers
+ * the POST with a 403 managed challenge, the Fabric browser renders and
+ * proceeds through it (`cf_clearance`) and re-submits once. The servlet answers
+ * 302 to the form's `thankyou` page, which names no case; success is decided on
+ * the final URL. Only a Cloudflare 403 challenge (or challenge timeout) and a
+ * 413 prove nothing reached the servlet.
  */
 export async function submitNewfoldSubmission(context: ProviderSubmissionContext, preflight: ProviderSubmissionPreflight): Promise<ProviderSubmissionSuccess> {
 	const payload = storedNewfoldSubmissionPayload(context.payload);
@@ -139,12 +139,15 @@ export async function submitNewfoldSubmission(context: ProviderSubmissionContext
 		(prepared) => !!prepared.session && typeof prepared.token === "string" && !!prepared.token,
 		"Newfold submission requires its prepared browser session and reCAPTCHA token.",
 	);
-	const answer = await state.session.postForm(
-		PROVIDER.leadUrl,
-		leadFields(payload, state),
-		PROVIDER.timeoutMs,
-		{ accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
-	);
+	let answer: BrowserFormResponse;
+	try {
+		answer = await state.session.submitForm(PROVIDER.leadUrl, leadFields(payload, state), PROVIDER.timeoutMs);
+	} catch (error) {
+		if (error instanceof BrowserFormError && error.stage === "challenge") {
+			throw new ProviderSubmissionNotSentError(`Newfold's Cloudflare challenge was not passed before the report reached the form: ${error.message}`);
+		}
+		throw error;
+	}
 	if (answer.status >= 200 && answer.status < 300 && endedOnThankYou(answer.url)) {
 		return {
 			confirmationId: payload.report.trackingId,
@@ -153,7 +156,7 @@ export async function submitNewfoldSubmission(context: ProviderSubmissionContext
 			submittedTargets: [payload.target.host],
 		};
 	}
-	if (answer.status === 403 && (answer.headers?.["cf-mitigated"] === "challenge" || /just a moment|attention required|cloudflare/i.test(answer.text))) {
+	if (isCloudflareChallengeResponse(answer)) {
 		throw new ProviderSubmissionNotSentError("Newfold's Cloudflare protection blocked the report before it reached the form (HTTP 403 challenge); nothing was filed.");
 	}
 	if (answer.status === 413) throw new ProviderSubmissionRejectedError("Newfold refused the report as too large (HTTP 413).");

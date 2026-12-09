@@ -590,4 +590,168 @@ Document.prototype.querySelector = function () { return null; };
 		}
 		expect(fixture.released()).toBe(1);
 	});
+
+	test("submitForm sends a real multipart navigation POST, proceeds through a Cloudflare 403 challenge to obtain cf_clearance, and re-submits once to reach /thank-you", async () => {
+		const { launchTestPatchright } = await import("../../../browser/task/test_helpers");
+		const browser = await launchTestPatchright();
+		const context = await browser.newContext();
+		const posts: Array<{ url: string; secFetchMode: string | undefined; hasClearance: boolean; body: string }> = [];
+		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+		let cleared = false;
+		const server = Bun.serve({
+			port: 0,
+			async fetch(request) {
+				const url = new URL(request.url);
+				const cookie = request.headers.get("cookie") ?? "";
+				const hasClearance = cookie.includes("cf_clearance=ok");
+				if (url.pathname === "/abuse" && request.method === "GET") {
+					return new Response('<!doctype html><html><head><title>Report Abuse</title></head><body><form action="/bin/lead"></form></body></html>', {
+						headers: { "content-type": "text/html" },
+					});
+				}
+				if (url.pathname === "/bin/lead" && request.method === "POST") {
+					const body = await request.text();
+					posts.push({ url: url.pathname, secFetchMode: request.headers.get("sec-fetch-mode") ?? undefined, hasClearance, body });
+					if (!hasClearance) {
+						return new Response(
+							'<!doctype html><html><head><title>Just a moment...</title></head><body><div id="challenge-running">Checking...</div><script>setTimeout(() => { document.cookie = "cf_clearance=ok; path=/"; location.replace("/bin/lead?cleared=1"); }, 150);</script></body></html>',
+							{ status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge" } },
+						);
+					}
+					return new Response(null, { status: 302, headers: { location: "/thank-you" } });
+				}
+				if (url.pathname === "/bin/lead" && request.method === "GET") {
+					cleared = hasClearance;
+					return new Response("<!doctype html><html><head><title>Cleared</title></head><body>ok</body></html>", { headers: { "content-type": "text/html" } });
+				}
+				if (url.pathname === "/thank-you") {
+					return new Response("<!doctype html><html><head><title>Thank you</title></head><body>Thank you for submitting</body></html>", { headers: { "content-type": "text/html" } });
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const origin = `http://127.0.0.1:${server.port}`;
+		try {
+			const session = await openBrowserForm(
+				{ provider: "Newfold", operation: "newfold-test", url: `${origin}/abuse`, formSelector: 'form[action="/bin/lead"]', challengeTimeoutMs: 10_000 },
+				{ acquire: async () => ({ context: context as never, release: async () => undefined, cancel: async () => undefined }) },
+			);
+			try {
+				const answer = await session.submitForm(`${origin}/bin/lead`, [
+					["comments", "Line 1\nLine 2"],
+					["attachment", { filename: "shot.png", mimeType: "image/png", base64: png.toString("base64") }],
+					["brand", "800-bluehost"],
+				], 15_000);
+				expect(answer.status).toBe(200);
+				expect(answer.url).toBe(`${origin}/thank-you`);
+				expect(answer.text).toContain("Thank you for submitting");
+			} finally {
+				await session.close();
+			}
+			expect(cleared).toBe(true);
+			expect(posts).toHaveLength(2);
+			expect(posts[0]!.hasClearance).toBe(false);
+			expect(posts[0]!.secFetchMode).toBe("navigate");
+			expect(posts[1]!.hasClearance).toBe(true);
+			expect(posts[1]!.secFetchMode).toBe("navigate");
+			expect(posts[1]!.body).toContain('name="comments"');
+			expect(posts[1]!.body).toContain("Line 1\r\nLine 2");
+			expect(posts[1]!.body).toContain('name="attachment"; filename="shot.png"');
+			expect(posts[1]!.body).toContain('name="brand"');
+			expect(posts[1]!.body).toContain("800-bluehost");
+		} finally {
+			server.stop(true);
+			await browser.close();
+		}
+	});
+
+	test("submitForm never re-POSTs when POST already redirected (302) and only the destination page hits a Cloudflare challenge", async () => {
+		const { launchTestPatchright } = await import("../../../browser/task/test_helpers");
+		const browser = await launchTestPatchright();
+		const context = await browser.newContext();
+		let postCount = 0;
+		const server = Bun.serve({
+			port: 0,
+			fetch(request) {
+				const url = new URL(request.url);
+				const hasClearance = (request.headers.get("cookie") ?? "").includes("cf_clearance=ok");
+				if (url.pathname === "/abuse") {
+					return new Response('<!doctype html><html><head><title>Report</title></head><body><form action="/bin/lead"></form></body></html>', { headers: { "content-type": "text/html" } });
+				}
+				if (url.pathname === "/bin/lead" && request.method === "POST") {
+					postCount++;
+					return new Response(null, { status: 302, headers: { location: "/thank-you" } });
+				}
+				if (url.pathname === "/thank-you") {
+					if (!hasClearance) {
+						return new Response(
+							'<!doctype html><html><head><title>Just a moment...</title></head><body><div id="challenge-running"></div><script>setTimeout(() => { document.cookie = "cf_clearance=ok; path=/"; location.reload(); }, 150);</script></body></html>',
+							{ status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge" } },
+						);
+					}
+					return new Response("<!doctype html><html><head><title>Thanks</title></head><body>Thank you</body></html>", { headers: { "content-type": "text/html" } });
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const origin = `http://127.0.0.1:${server.port}`;
+		try {
+			const session = await openBrowserForm(
+				{ provider: "Newfold", operation: "newfold-test", url: `${origin}/abuse`, formSelector: 'form[action="/bin/lead"]', challengeTimeoutMs: 10_000 },
+				{ acquire: async () => ({ context: context as never, release: async () => undefined, cancel: async () => undefined }) },
+			);
+			try {
+				const answer = await session.submitForm(`${origin}/bin/lead`, [["brand", "100-other"]], 15_000);
+				expect(answer.status).toBe(200);
+				expect(answer.url).toBe(`${origin}/thank-you`);
+				expect(answer.text).toContain("Thank you");
+			} finally {
+				await session.close();
+			}
+			expect(postCount).toBe(1);
+		} finally {
+			server.stop(true);
+			await browser.close();
+		}
+	});
+
+	test("submitForm throws BrowserFormError(challenge) without re-POSTing when a Cloudflare 403 challenge never clears", async () => {
+		const { launchTestPatchright } = await import("../../../browser/task/test_helpers");
+		const browser = await launchTestPatchright();
+		const context = await browser.newContext();
+		let postCount = 0;
+		const server = Bun.serve({
+			port: 0,
+			fetch(request) {
+				const url = new URL(request.url);
+				if (url.pathname === "/abuse") {
+					return new Response('<!doctype html><html><head><title>Report</title></head><body><form action="/bin/lead"></form></body></html>', { headers: { "content-type": "text/html" } });
+				}
+				if (url.pathname === "/bin/lead" && request.method === "POST") {
+					postCount++;
+					return new Response('<!doctype html><html><head><title>Just a moment...</title></head><body><div id="challenge-running"></div></body></html>', {
+						status: 403,
+						headers: { "content-type": "text/html", "cf-mitigated": "challenge" },
+					});
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const origin = `http://127.0.0.1:${server.port}`;
+		try {
+			const session = await openBrowserForm(
+				{ provider: "Newfold", operation: "newfold-test", url: `${origin}/abuse`, formSelector: 'form[action="/bin/lead"]', challengeTimeoutMs: 1_200 },
+				{ acquire: async () => ({ context: context as never, release: async () => undefined, cancel: async () => undefined }) },
+			);
+			try {
+				await expect(session.submitForm(`${origin}/bin/lead`, [["brand", "100-other"]], 5_000)).rejects.toMatchObject({ stage: "challenge" });
+			} finally {
+				await session.close();
+			}
+			expect(postCount).toBe(1);
+		} finally {
+			server.stop(true);
+			await browser.close();
+		}
+	});
 });
