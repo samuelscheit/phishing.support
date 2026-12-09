@@ -24,6 +24,10 @@ function form(answers: Record<string, Record<string, unknown>> = {}) {
 			if (path === "UploadFile") return { Data: { filename: `uploaded-${++uploads}.png` } };
 			return { RequestId: "r" };
 		},
+		requestCode: async (email) => {
+			calls.push({ path: "GetEmailCode", body: { Email: email } });
+			return answers.GetEmailCode ?? { RequestId: "r" };
+		},
 		close: async () => { closed = true; },
 	};
 	return { calls, session, isClosed: () => closed };
@@ -51,7 +55,7 @@ describe("Eranet supplement", () => {
 		expect(calls.map(({ path, body }) => `${path} ${JSON.stringify(body)}`)).toEqual([
 			`UploadFile {"type":"ownershipProof","filename":"recheck.png"}`,
 			`UploadFile {"type":"ownershipProof","filename":"website.png"}`,
-			`GetEmailCode {"Email":"support@phishing.support","AliyunCaptchaVerifyParam":""}`,
+			`GetEmailCode {"Email":"support@phishing.support"}`,
 			`Supplement {"OrderNo":"19ef5c75-d0c5-43f4-a7cc-4e711b80fa47","Email":"support@phishing.support","Code":"123456","Contents":${JSON.stringify(answer.body)},"Files":"uploaded-1.png,uploaded-2.png"}`,
 		]);
 		// Recorded after the code and before the one request that files the answer.

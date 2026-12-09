@@ -2,12 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
 
 import type { AbuseArtifact } from "../../schema";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionNotSentError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { CaptchaError } from "../../../browser/captcha_state";
+import { ProviderSubmissionNotSentError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { selectProviderEvidenceImageArtifact } from "../kit/evidence";
 import { mailedCodeFrom } from "../kit/mailed_code";
 import { ERANET_PROVIDER } from "./definition";
 import { buildEranetSubmissionPayload, ERANET_EVIDENCE_CONTRACT, eranetSubTypes, storedEranetSubmissionPayload } from "./payload";
-import { prepareEranetExternalSubmission as rawPrepareEranetExternalSubmission, eranetDraft, submitEranetSubmission, type EranetDependencies, type EranetSession } from "./submission";
+import { prepareEranetExternalSubmission as rawPrepareEranetExternalSubmission, eranetDraft, requestEranetCodeOnPage, submitEranetSubmission, type EranetDependencies, type EranetSession } from "./submission";
 import { sha256Hex } from "../../../util/hash";
 import { verifiedPrepare } from "../kit/testing";
 
@@ -41,6 +42,12 @@ function eranetApi(responses: Record<string, () => Record<string, unknown>>) {
 			calls.push({ path, ..."json" in body ? { json: body.json } : { upload: body.upload } });
 			const respond = responses[path];
 			if (!respond) throw new Error(`unexpected Eranet call ${path}`);
+			return { RequestId: "r", ...respond() };
+		},
+		requestCode: async (email) => {
+			calls.push({ path: "GetEmailCode", json: { Email: email } });
+			const respond = responses.GetEmailCode;
+			if (!respond) throw new Error("unexpected Eranet code request");
 			return { RequestId: "r", ...respond() };
 		},
 		close: async () => { closed++; },
@@ -83,7 +90,8 @@ describe("Eranet abuse form", () => {
 		const preflight = await prepareEranetExternalSubmission({ routeId: 5n, payload }, deps);
 		expect(api.calls.map((call) => call.path)).toEqual(["UploadFile", "GetEmailCode"]);
 		expect(api.calls[0]!.upload).toMatchObject({ type: "reportPageScreenshot", mimeType: "image/png", base64: PNG.toString("base64") });
-		expect(api.calls[1]!.json).toEqual({ Email: "support@phishing.support", AliyunCaptchaVerifyParam: "" });
+		// The form's own button asks, so the slider's token comes from the page, not from us.
+		expect(api.calls[1]!.json).toEqual({ Email: "support@phishing.support" });
 		expect(codeRequests).toEqual([new Date("2026-11-03T00:00:00Z")]);
 
 		// The code is valid only inside the session that requested it, so submit reuses it.
@@ -130,16 +138,18 @@ describe("Eranet abuse form", () => {
 		// A failed preflight never leaks its browser.
 		expect(silent.closed()).toBe(1);
 
-		// Issue #39: InvaildAbuseDomain.VerifyCodeError from GetEmailCode means Eranet is enforcing
-		// a slider CAPTCHA; settle immediately for a person instead of exhausting retries.
-		const captchaBlocked = eranetApi({ UploadFile: () => ({ Data: { filename: "uploads/abc.png" } }), GetEmailCode: () => ({ error: "InvaildAbuseDomain.VerifyCodeError" }) });
-		await expect(prepareEranetExternalSubmission({ routeId: 5n, payload }, {
-			openSession: captchaBlocked.openSession,
+		// Issue #39: a slider token Eranet refuses sent no code and filed nothing, so it is a
+		// plain retry before the marker; the inbox is never polled for a code that was not sent.
+		const refusedSlider = eranetApi({ UploadFile: () => ({ Data: { filename: "uploads/abc.png" } }), GetEmailCode: () => ({ error: "InvaildAbuseDomain.VerifyCodeError" }) });
+		const refused = await prepareEranetExternalSubmission({ routeId: 5n, payload }, {
+			openSession: refusedSlider.openSession,
 			loadRouteContext: routeContext(),
 			getArtifact: async () => artifact,
 			readCode: async () => { throw new Error("must not poll inbox when GetEmailCode failed"); },
-		})).rejects.toBeInstanceOf(ProviderSubmissionNeedsHumanError);
-		expect(captchaBlocked.closed()).toBe(1);
+		}).catch((caught: unknown) => caught);
+		expect(refused).toEqual(new Error("Eranet did not send its verification code: InvaildAbuseDomain.VerifyCodeError"));
+		expect(refused).not.toBeInstanceOf(ProviderSubmissionNotSentError);
+		expect(refusedSlider.closed()).toBe(1);
 	});
 
 	test("phishing reports file as phishing sites, and a stored draft from another definition is refused", () => {
@@ -148,5 +158,167 @@ describe("Eranet abuse form", () => {
 		const payload = buildEranetSubmissionPayload({ target: "keychainagent.pro", observedUrl: "https://keychainagent.pro/x", description: "x".repeat(40), website: "https://brand.example/", evidence: selectProviderEvidenceImageArtifact([artifact], ERANET_EVIDENCE_CONTRACT) ?? null })!;
 		expect(storedEranetSubmissionPayload({ ...payload, definition: { version: "old", contentHash: "x" } })).toBeUndefined();
 		expect(storedEranetSubmissionPayload({ ...payload, report: { ...payload.report, subTypes: ["porn"] } })).toBeUndefined();
+	});
+});
+
+/**
+ * Eranet's form page as the code request sees it: the React email field, the
+ * "Send Code" button, the `data-captcha-state` Fabric's solver writes on the
+ * document, and the page's traffic as the browser reports it. Each look of
+ * the captcha wait plays the next step: the solver's state changes, and the
+ * requests the page makes (answered, or failed in the network).
+ */
+type PageStep = { captcha?: "solving" | "solved" | "failed"; detail?: string; requests?: { path: string; status?: number; body?: string; fails?: string }[] };
+function eranetFormPage(steps: PageStep[], page: { field?: boolean; button?: boolean } = {}) {
+	const waits: string[] = [];
+	const clicks: string[] = [];
+	const emails: string[] = [];
+	const attributes = new Map<string, string>();
+	const observers: ((records: unknown[]) => void)[] = [];
+	const listeners = { response: new Set<(response: unknown) => void>(), requestfailed: new Set<(request: unknown) => void>() };
+	// React's input: the value setter lives on the prototype, as on HTMLInputElement.
+	const fieldPrototype = { set value(value: string) { emails.push(value); }, get value() { return emails.at(-1) ?? ""; } };
+	const field = Object.assign(Object.create(fieldPrototype) as object, { dispatchEvent: (event: Event) => { clicks.push(`input ${event.type}`); return true; } });
+	const button = { click: () => { clicks.push(".send-code-btn click"); } };
+	const pageWindow = { addEventListener: () => undefined };
+	const pageDocument = {
+		documentElement: { getAttribute: (name: string) => attributes.get(name) ?? null },
+		querySelector: (selector: string) => selector === "#phishingReport_email" ? (page.field === false ? null : field) : selector === ".send-code-btn" ? (page.button === false ? null : button) : null,
+	};
+	class PageMutationObserver {
+		constructor(callback: (records: unknown[]) => void) { observers.push(callback); }
+		observe() {}
+	}
+	let played = 0;
+	const play = () => {
+		const step = steps[played++];
+		if (!step) return;
+		if (step.captcha) {
+			attributes.set("data-captcha-state", step.captcha);
+			attributes.set("data-captcha-detail", step.detail ?? "");
+			for (const observer of observers) observer([{}]);
+		}
+		for (const request of step.requests ?? []) {
+			const url = `https://www.eranet.com${request.path}`;
+			if (request.fails) for (const listener of listeners.requestfailed) listener({ url: () => url, failure: () => ({ errorText: request.fails }) });
+			else for (const listener of listeners.response) listener({ url: () => url, status: () => request.status ?? 200, text: async () => request.body ?? "{}" });
+		}
+	};
+	const globals = globalThis as Record<string, unknown>;
+	return {
+		clicks,
+		emails,
+		waits,
+		listening: () => listeners.response.size + listeners.requestfailed.size,
+		page: {
+			// A form element that never renders fails the wait, as puppeteer's does at its timeout.
+			waitForSelector: async (selector: string, options: { timeout: number }) => {
+				waits.push(`${selector} ${options.timeout}`);
+				if ((selector === "#phishingReport_email" && page.field === false) || (selector === ".send-code-btn" && page.button === false)) throw new Error(`Waiting for selector \`${selector}\` failed`);
+				return {};
+			},
+			on: (event: keyof typeof listeners, handler: (value: unknown) => void) => { listeners[event].add(handler); },
+			off: (event: keyof typeof listeners, handler: (value: unknown) => void) => { listeners[event].delete(handler); },
+			evaluate: async (fn: (...args: unknown[]) => unknown, ...args: unknown[]) => {
+				// The captcha probe's one argument names its token and widget selectors.
+				if (args.length === 1 && typeof args[0] === "object" && args[0] !== null && "widget" in args[0]) play();
+				const saved = { window: globals.window, document: globals.document, MutationObserver: globals.MutationObserver };
+				Object.assign(globals, { window: pageWindow, document: pageDocument, MutationObserver: PageMutationObserver });
+				try {
+					return fn(...args);
+				} finally {
+					Object.assign(globals, saved);
+				}
+			},
+		} as never,
+	};
+}
+
+describe("Eranet's code request on its form page (issue #39)", () => {
+	// Each look takes a second; the bound is the production one.
+	const clock = () => {
+		let ms = 0;
+		return { now: () => ms, sleep: async (wait: number) => { ms += wait; }, pollMs: 1_000 };
+	};
+	const CODE = "/api/domain/abuse/GetEmailCode";
+	const SLIDE = "/api/user/SlideCaptcha";
+	const SENT = JSON.stringify({ RequestId: "949502c0-6f2f-4cc0-bf18-a231edef8a98" });
+
+	test("production 2026-12-09: one click; the solver drags the slider, the page scores it and asks for the code itself, and that answer is the result", async () => {
+		const form = eranetFormPage([
+			{ captcha: "solving", detail: "generic-drag-verify" },
+			{ captcha: "solving", detail: "generic-drag-verify", requests: [{ path: "/api/user/SlideCaptchaConfig", body: JSON.stringify({ Data: { time: 1796802469, once: "selHvOxr" } }) }] },
+			{ captcha: "solving", detail: "generic-drag-verify", requests: [{ path: SLIDE, body: JSON.stringify({ Data: { verifyCode: "633a2cb5d6f80e8635810719daa8ec8e" } }) }, { path: CODE, body: SENT }] },
+			// The solver reads the modal's close as the challenge's end, after the answer.
+			{ captcha: "solved", detail: "challenge gone" },
+		]);
+		expect(await requestEranetCodeOnPage(form.page, "support@phishing.support", clock())).toEqual({ RequestId: "949502c0-6f2f-4cc0-bf18-a231edef8a98" });
+		expect(form.emails).toEqual(["support@phishing.support"]);
+		// The value is set before React hears of it, and the button is clicked once, after it.
+		expect(form.clicks).toEqual(["input input", ".send-code-btn click"]);
+		expect(form.listening()).toBe(0);
+		// Production 2026-12-09: the form rendered after `networkidle2`, so the request waits for it first.
+		expect(form.waits).toEqual(["#phishingReport_email 30000", ".send-code-btn 30000"]);
+	});
+
+	test("the answer counts even when the solver already calls the challenge gone, and only the code request's", async () => {
+		const form = eranetFormPage([
+			{ captcha: "solved", detail: "challenge gone", requests: [{ path: "/api/domain/abuse/CreateComplaint", body: JSON.stringify({ error: "x" }) }, { path: "/api/domain/abuse/GetEmailCodeHistory", body: "{}" }] },
+			{ requests: [{ path: CODE, body: SENT }] },
+			{},
+		]);
+		expect(await requestEranetCodeOnPage(form.page, "support@phishing.support", clock())).toEqual({ RequestId: "949502c0-6f2f-4cc0-bf18-a231edef8a98" });
+	});
+
+	test("Eranet's refusal of the token is its answer, and a later answer does not replace it", async () => {
+		const form = eranetFormPage([
+			{ captcha: "solved", detail: "generic-drag-verify", requests: [{ path: CODE, body: JSON.stringify({ error: "InvaildAbuseDomain.VerifyCodeError" }) }, { path: CODE, body: SENT }] },
+			{},
+		]);
+		expect(await requestEranetCodeOnPage(form.page, "support@phishing.support", clock())).toEqual({ error: "InvaildAbuseDomain.VerifyCodeError" });
+		expect(form.clicks).toEqual(["input input", ".send-code-btn click"]);
+	});
+
+	test("the solver giving up throws at once, naming its reason, and stops watching the page", async () => {
+		const form = eranetFormPage([{ captcha: "solving", detail: "generic-drag-verify" }, { captcha: "failed", detail: "generic-drag-verify: track rejected" }, { requests: [{ path: CODE, body: SENT }] }]);
+		await expect(requestEranetCodeOnPage(form.page, "support@phishing.support", clock()))
+			.rejects.toThrow(new CaptchaError("Eranet's code request: the captcha solver failed (generic-drag-verify: track rejected)", "failed", "generic-drag-verify: track rejected"));
+		expect(form.clicks).toEqual(["input input", ".send-code-btn click"]);
+		expect(form.listening()).toBe(0);
+	});
+
+	test("a slider never passed ends after 90 s, naming the slide Eranet refused", async () => {
+		const form = eranetFormPage([
+			{ captcha: "solving", detail: "generic-drag-verify", requests: [{ path: SLIDE, body: JSON.stringify({ RequestId: "r", Error: "SlideCaptcha.Verify.Fail" }) }] },
+			...Array.from({ length: 200 }, () => ({ captcha: "solving" as const, detail: "generic-drag-verify" })),
+		]);
+		await expect(requestEranetCodeOnPage(form.page, "support@phishing.support", clock()))
+			.rejects.toThrow("Eranet's code request: not done within 90 s (solving: generic-drag-verify); Eranet refused the slide: SlideCaptcha.Verify.Fail");
+		expect(form.clicks).toEqual(["input input", ".send-code-btn click"]);
+		const quiet = eranetFormPage([]);
+		await expect(requestEranetCodeOnPage(quiet.page, "support@phishing.support", clock())).rejects.toThrow("Eranet's code request: not done within 90 s (no captcha state)");
+		expect(quiet.listening()).toBe(0);
+	});
+
+	test("an HTTP error, a failed request, or a page without its field or button is no answer Eranet gave", async () => {
+		const broken = eranetFormPage([{ requests: [{ path: CODE, status: 502, body: "<html>Bad Gateway</html>" }] }]);
+		await expect(requestEranetCodeOnPage(broken.page, "support@phishing.support", clock())).rejects.toThrow("Eranet /domain/abuse/GetEmailCode failed with HTTP 502");
+		const offline = eranetFormPage([{ requests: [{ path: CODE, fails: "net::ERR_CONNECTION_RESET" }] }]);
+		await expect(requestEranetCodeOnPage(offline.page, "support@phishing.support", clock())).rejects.toThrow("Eranet's form could not request a code: the code request failed: net::ERR_CONNECTION_RESET");
+		for (const [shape, missing] of [[{ field: false }, "email field"], [{ button: false }, "code button"]] as const) {
+			const form = eranetFormPage([], shape);
+			await expect(requestEranetCodeOnPage(form.page, "support@phishing.support", clock())).rejects.toThrow(`Eranet's form could not request a code: the page has no ${missing}`);
+			expect(form.clicks).toEqual([]);
+			expect(form.emails).toEqual([]);
+			expect(form.listening()).toBe(0);
+			expect(form.waits.at(-1)).toStartWith(missing === "email field" ? "#phishingReport_email" : ".send-code-btn");
+		}
+	});
+
+	test("asking twice on one page starts each request without the earlier answer", async () => {
+		const form = eranetFormPage([{ requests: [{ path: CODE, body: SENT }] }, {}, { requests: [{ path: CODE, body: JSON.stringify({ error: "VerifyCode.Frequently" }) }] }, {}]);
+		expect(await requestEranetCodeOnPage(form.page, "support@phishing.support", clock())).toEqual({ RequestId: "949502c0-6f2f-4cc0-bf18-a231edef8a98" });
+		expect(await requestEranetCodeOnPage(form.page, "support@phishing.support", clock())).toEqual({ error: "VerifyCode.Frequently" });
+		expect(form.clicks).toEqual(["input input", ".send-code-btn click", "input input", ".send-code-btn click"]);
 	});
 });
