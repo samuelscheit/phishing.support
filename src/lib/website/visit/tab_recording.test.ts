@@ -159,4 +159,26 @@ describe("recording a tab's answers", () => {
 		expect(recording.documents).toHaveLength(MAX_UNCLAIMED_ANSWERS * 3);
 		expect(recording.documents.some(({ hops, body }) => body || hops.some(({ receivedAt }) => receivedAt))).toBe(false);
 	});
+
+	test("ignores browser-internal and non-http(s) scripts and stylesheets in kitResources", async () => {
+		// Production case 389010354589405196: Chrome's initial New Tab Page script leaked into kitResources.
+		const recording = recordTab();
+		const script = (url: string, body: string): ObservedResponse => ({
+			url,
+			status: 200,
+			headers: { "content-type": "application/javascript" },
+			method: "GET",
+			resourceType: "script",
+			mainFrameNavigation: false,
+			redirects: [],
+			body: async () => Buffer.from(body),
+		});
+		recording.observe(script("chrome-untrusted://new-tab-page/one_google_bar_api.js", "window.ogb = 1;"));
+		recording.observe(script("chrome://resources/js/util.js", "window.util = 1;"));
+		recording.observe(script("data:text/javascript,alert(1)", "alert(1)"));
+		recording.observe(script("https://macmole.fit/app.js", "console.log('site');"));
+
+		const resources = await recording.kitResources();
+		expect(resources.map((resource) => resource.url)).toEqual(["https://macmole.fit/app.js"]);
+	});
 });

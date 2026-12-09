@@ -2,6 +2,7 @@ import { FABRIC_EGRESS_LABEL, type FabricEgress } from "../../browser/fabric";
 import type { SiteVisitOptions } from "../archive/types";
 import { visitSite } from "../archive/visit_site";
 import { errorText } from "../../util/error_text";
+import { unescapeHtml } from "../../util/html";
 import type { WebsiteCloakedDestination, WebsiteDevice, WebsiteRevisit, VisitDataSent, WebsiteKitResource, WebsiteNavigationHop, WebsiteSiteAssessment, WebsiteSiteClassification, WebsiteVisitRecord } from "../types";
 import { cloakedDestination, WEBSITE_CAPTURE_EGRESS } from "../archive/cloaking";
 import { VISIT_BUDGET_MS } from "../../site_visit/visit_task";
@@ -319,7 +320,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	const pages = visitPages<WebsiteCapture>(first, recording, canaries);
 	const record = visitRecord(recording, pages);
 	// A visit that walked the live site is evidence of how the values were entered and where they went.
-	if (walk.recording) await saveVisitEvidence({ submissionId, route: params.route, url, device: first.device, egress: walk.egress ?? first.egress, ...(first.egressCountry ? { egressCountry: first.egressCountry } : {}), recording, pages, canaries, dependencies });
+	if (walk.recording) await saveVisitEvidence({ submissionId, route: params.route, url, device: first.device, ...(first.userAgent ? { userAgent: first.userAgent } : {}), egress: walk.egress ?? first.egress, ...(first.egressCountry ? { egressCountry: first.egressCountry } : {}), recording, pages, canaries, dependencies });
 
 	// Each page with the navigation that led to it, what it sent, and the file it delivered.
 	const lookups = dependencies.downloadLookups;
@@ -560,6 +561,7 @@ const notWalked: SiteVisitRecording<WebsiteCapture> = {
 };
 
 /** The document's own title, as a visitor reads it in the tab. */
-function pageTitle(html: Buffer): string | undefined {
-	return html.toString("utf-8").match(/<title[^>]*>([^<]{1,200})<\/title>/i)?.[1]?.replace(/\s+/g, " ").trim() || undefined;
+export function pageTitle(html: Buffer): string | undefined {
+	const raw = html.toString("utf-8").match(/<title[^>]*>([^<]{1,200})<\/title>/i)?.[1];
+	return raw ? unescapeHtml(raw).replace(/\s+/g, " ").trim() || undefined : undefined;
 }

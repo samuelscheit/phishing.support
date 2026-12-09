@@ -74,8 +74,9 @@ function recordKitResources(): { observe: (response: ObservedResponse) => void; 
 	const pending: Array<Promise<WebsiteKitResource | undefined>> = [];
 	return {
 		observe: (response) => {
-			// A browser runs no script or stylesheet it was answered with an error, and a partial (206) answer is not the file.
-			if (pending.length >= MAX_KIT_RESOURCES || !KIT_RESOURCE_TYPES.has(response.resourceType) || response.status !== 200) return;
+			// A browser runs no script or stylesheet it was answered with an error, a partial (206) answer is not the file,
+			// and internal browser schemes (chrome-untrusted://new-tab-page/...) never belong to the visited site.
+			if (pending.length >= MAX_KIT_RESOURCES || !KIT_RESOURCE_TYPES.has(response.resourceType) || response.status !== 200 || !isNetworkDocument(response.url)) return;
 			pending.push((async () => {
 				const body = await response.body();
 				if (body.byteLength === 0 || body.byteLength > MAX_KIT_RESOURCE_BYTES) return undefined;

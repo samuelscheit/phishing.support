@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { buildVisitEvidence, type VisitEvidenceFacts } from "./visit";
+import { visitBrowserLabel } from "../website/analysis/evidence";
 import { sha256Hex } from "../util/hash";
 
 const values = { marker: "ps-7f3a", email: "ps-7f3a@mail.example", password: "Pw-7f3a-x", phone: "+15550107", cardNumber: "4111111111111111", oneTimeCode: "730215" };
@@ -100,5 +101,22 @@ describe("the visit as evidence", () => {
 		const none = { timestamp: async () => undefined };
 		const [first, second] = await Promise.all([buildVisitEvidence(facts, none), buildVisitEvidence(facts, none)]);
 		expect(sha256Hex(first.files[0]!.bytes)).toBe(sha256Hex(second.files[0]!.bytes));
+	});
+
+	test("records the actual browser OS and User-Agent when the visit presented the reporter's browser", async () => {
+		const macUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+		expect(visitBrowserLabel(undefined, macUa)).toBe("Google Chrome on macOS");
+		expect(visitBrowserLabel("iphone", macUa)).toBe("Safari on an iPhone (iOS 18.6.2)");
+		expect(visitBrowserLabel(undefined, undefined)).toBe("Google Chrome on Windows");
+		expect(visitBrowserLabel(undefined, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0")).toBe("Microsoft Edge on Windows");
+		expect(visitBrowserLabel(undefined, "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36")).toBe("Google Chrome on Android");
+
+		const evidence = await buildVisitEvidence({
+			...facts,
+			environment: { ...facts.environment, device: visitBrowserLabel(undefined, macUa), userAgent: macUa },
+		}, { timestamp: async () => undefined });
+		const parsed = JSON.parse(evidence.files[0]!.bytes.toString());
+		expect(parsed.environment).toMatchObject({ device: "Google Chrome on macOS", userAgent: macUa });
+		expect(evidence.files[1]!.bytes.toString()).toContain(`Browser: Google Chrome on macOS (User-Agent ${JSON.stringify(macUa)}); network exit: Browser Fabric egress policy egress_tor@1`);
 	});
 });

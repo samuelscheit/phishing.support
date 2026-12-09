@@ -9,6 +9,7 @@ import { validateAbuseReportRequest } from "../contracts";
 import { AbuseRepository } from "../repository";
 import { jobs, type Job } from "../schema";
 import { AbuseWorker } from "./";
+import { isExternalJob } from "./jobs";
 
 useTemporaryDatabase();
 
@@ -75,6 +76,52 @@ describe("the worker's lanes", () => {
 			await Promise.race([checkedSite, new Promise((_, reject) => setTimeout(() => reject(new Error("the site check waited behind other work")), 2_000))]);
 		} finally {
 			release();
+			await worker.stop();
+		}
+	});
+
+	test("a confirmed site's investigation and provider submission run while provider follow-ups and escalations hold the followup slot", async () => {
+		// Production case 389010354589405196 (macmole.fit): investigate_report sat queued for 25+ minutes behind two 60-minute follow_up_provider_decision jobs and an escalate_target job.
+		const request = await validateAbuseReportRequest({ targets: ["macmole.fit"], allegationCategory: "malware", description: "Confirmed malware distribution.", observedUrls: [{ target: "macmole.fit", urls: ["https://macmole.fit/"] }] });
+		await SubmissionsEntity.create({ id: 2n, kind: "website", data: { kind: "website", website: { url: "https://macmole.fit/" } }, dedupeKey: "lanes-malware" });
+		const { reportId } = await AbuseRepository.createReport({ request, reporter: {}, submissionId: 2n });
+		const past = new Date(Date.now() - 60_000);
+		const followUp = await AbuseRepository.enqueueJob({ jobType: "follow_up_provider_decision", reportId, payload: {}, dedupeKey: "followup-1", nextAttemptAt: past });
+		const escalate = await AbuseRepository.enqueueJob({ jobType: "escalate_target", reportId, payload: {}, dedupeKey: "escalate-1", nextAttemptAt: past });
+		await AbuseRepository.enqueueJob({ jobType: "investigate_report", reportId, payload: {}, dedupeKey: "investigate:2" });
+		await AbuseRepository.enqueueJob({ jobType: "submit_provider", reportId, payload: {}, dedupeKey: "submit:2" });
+		// Follow-up jobs still cross an external boundary so timeout/shutdown fencing keeps applying to them.
+		expect(isExternalJob(followUp)).toBe(true);
+		expect(isExternalJob(escalate)).toBe(true);
+
+		const started: string[] = [];
+		const finishedExternal = new Set<string>();
+		let releaseFollowup!: () => void;
+		const blockedFollowup = new Promise<void>((resolve) => { releaseFollowup = resolve; });
+		let externalDone!: () => void;
+		const bothExternalDone = new Promise<void>((resolve) => { externalDone = resolve; });
+		const worker = new AbuseWorker({
+			pollMs: 5,
+			externalConcurrency: 2,
+			processJob: async (job: Job) => {
+				started.push(job.jobType);
+				if (job.jobType === "follow_up_provider_decision" || job.jobType === "escalate_target") {
+					await blockedFollowup;
+					return;
+				}
+				if (job.jobType === "investigate_report" || job.jobType === "submit_provider") {
+					finishedExternal.add(job.jobType);
+					if (finishedExternal.size === 2) externalDone();
+				}
+			},
+		});
+		await worker.start();
+		try {
+			await Promise.race([bothExternalDone, new Promise((_, reject) => setTimeout(() => reject(new Error("initial reporting waited behind follow-up/escalation jobs")), 2_000))]);
+			// Follow-ups run one at a time in their own slot without blocking initial reporting.
+			expect(started.filter((type) => type === "follow_up_provider_decision" || type === "escalate_target")).toEqual(["follow_up_provider_decision"]);
+		} finally {
+			releaseFollowup();
 			await worker.stop();
 		}
 	});

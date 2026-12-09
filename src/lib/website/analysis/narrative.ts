@@ -117,7 +117,8 @@ export function visitNarrativeEvidence(context: WebsiteNarrativeContext): string
 	}
 	const hosts = [...new Set((kitResources ?? []).map((resource) => {
 		try {
-			return new URL(resource.url).host;
+			const parsed = new URL(resource.url);
+			return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.host : undefined;
 		} catch {
 			return undefined;
 		}

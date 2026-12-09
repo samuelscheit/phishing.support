@@ -221,7 +221,7 @@ export class AbuseWorker {
 		// Provider/browser work gets its own lane. A stuck CAPTCHA or browser can
 		// therefore never consume the capacity reserved for resolution,
 		// reconciliation, and inbound correspondence jobs.
-		const slots: Record<JobLane, number> = { control: this.controlConcurrency, external: this.externalConcurrency, sweep: 1, link: 1, discovery: 1, liveness: 1, visit: this.visitConcurrency };
+		const slots: Record<JobLane, number> = { control: this.controlConcurrency, external: this.externalConcurrency, followup: 1, sweep: 1, link: 1, discovery: 1, liveness: 1, visit: this.visitConcurrency };
 		this.loopPromises = JOB_LANES.flatMap((lane) => Array.from({ length: slots[lane] }, () => this.runLoop(lane, laneFilter(lane, slots[lane]))));
 		this.stopSamplePurge = startSamplePurgeSchedule();
 	}

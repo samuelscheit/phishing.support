@@ -47,6 +47,31 @@ export async function websiteEvidence(
 	}, dependencies.timestampEvidence ? { timestamp: dependencies.timestampEvidence } : {});
 }
 
+/** Human-readable browser and platform label for a visit's evidence record. */
+export function visitBrowserLabel(device: WebsiteDevice | undefined, userAgent: string | undefined): string {
+	if (device && device !== "desktop") return WEBSITE_DEVICE_LABEL[device];
+	if (userAgent) {
+		const os = /\b(?:iPhone|iPod)\b/.test(userAgent) ? "an iPhone"
+			: /\biPad\b/.test(userAgent) ? "an iPad"
+			: /\bAndroid\b/.test(userAgent) ? "Android"
+			: /\bMacintosh\b/.test(userAgent) ? "macOS"
+			: /\bWindows NT\b/.test(userAgent) ? "Windows"
+			: /\bCrOS\b/.test(userAgent) ? "Chrome OS"
+			: /\bLinux\b/.test(userAgent) ? "Linux"
+			: undefined;
+		if (os) {
+			const browser = /\bEdg(?:A|iOS)?\//.test(userAgent) ? "Microsoft Edge"
+				: /\bOPR\//.test(userAgent) ? "Opera"
+				: /\b(?:Firefox|FxiOS)\//.test(userAgent) ? "Firefox"
+				: /\b(?:Chrome|CriOS)\//.test(userAgent) ? "Google Chrome"
+				: /\bSafari\//.test(userAgent) ? "Safari"
+				: "Browser";
+			return `${browser} on ${os}`;
+		}
+	}
+	return WEBSITE_DEVICE_LABEL[device ?? "desktop"];
+}
+
 /**
  * Keep the visit as timestamped evidence next to the case's captures: the
  * synthetic values, what the agent typed where, the pages shown, and every
@@ -58,6 +83,7 @@ export async function saveVisitEvidence(params: {
 	route: number;
 	url: string;
 	device?: WebsiteDevice;
+	userAgent?: string;
 	egress?: FabricEgress;
 	egressCountry?: string;
 	recording: SiteVisitRecording<WebsiteCapture>;
@@ -79,7 +105,8 @@ export async function saveVisitEvidence(params: {
 		startedAt: recording.startedAt,
 		endedAt,
 		environment: {
-			device: WEBSITE_DEVICE_LABEL[params.device ?? "desktop"],
+			device: visitBrowserLabel(params.device, params.userAgent),
+			...(params.userAgent ? { userAgent: params.userAgent } : {}),
 			...(egressPolicy ? { egress: `Browser Fabric egress policy ${egressPolicy}${countrySuffix}` } : {}),
 			agent: "Browser Fabric task agent",
 			agentOutcome: recording.agent.outcome,

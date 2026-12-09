@@ -87,4 +87,31 @@ describe("CDP exfiltration recorder", () => {
 		expect(duplicate.detached).toBeTrue();
 		await recorder.stop();
 	});
+
+	test("ignores browser-internal requests and subresources initiated by Chrome's New Tab Page", async () => {
+		// Production case 389010354589405196: NTP script and gstatic logo loaded from chrome-untrusted://new-tab-page/.
+		const { connection, root, browser, recorder } = setup();
+		await recorder.start(browser);
+		const session = connection.attach(root, "page-1", "page");
+		session.emit("Network.requestWillBeSent", {
+			requestId: "ntp-1",
+			type: "Script",
+			documentURL: "chrome-untrusted://new-tab-page/one-google-bar?paramsencoded=",
+			request: { url: "chrome-untrusted://new-tab-page/one_google_bar_api.js", method: "GET" },
+		});
+		session.emit("Network.requestWillBeSent", {
+			requestId: "ntp-2",
+			type: "Image",
+			documentURL: "chrome-untrusted://new-tab-page/one-google-bar?paramsencoded=",
+			request: { url: "https://www.gstatic.com/images/branding/googlelogo/svg/googlelogo_surface_dark_74x24px.svg", method: "GET" },
+		});
+		session.emit("Network.requestWillBeSent", {
+			requestId: "site-1",
+			type: "Fetch",
+			documentURL: "https://macmole.fit/",
+			request: { url: "https://macmole.fit/api/event.php", method: "POST", postData: "e=click" },
+		});
+		const captured = await recorder.stop();
+		expect(captured.map((request) => request.url)).toEqual(["https://macmole.fit/api/event.php"]);
+	});
 });

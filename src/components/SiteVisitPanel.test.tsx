@@ -5,6 +5,9 @@ import { recordedVisitLog, SiteVisitBrowser, SiteVisitTimeline } from "./SiteVis
 import type { LiveControl } from "./live_visit/live_state";
 import type { LiveFrame, LiveVisit } from "./live_visit/useLiveVisit";
 import type { WebsiteVisitRecord } from "@/lib/website/types";
+import { pageTitle } from "@/lib/website/visit/visit";
+import { SubmissionTakedownCard } from "@/app/submissions/[id]/_components/StatusPanels";
+import type { SubmissionReport } from "@/lib/submissions/details";
 
 const FRAME: LiveFrame = { src: "blob:frame", url: "https://kit.example/login", width: 1280, height: 800 };
 
@@ -91,5 +94,50 @@ describe("the case's browser while the site loads", () => {
 		expect(timeline(liveVisit({ mode: "agent", agentRunning: true }))).toContain("The agent is starting…");
 		const stepped = { ...liveVisit({ status: "Loading page via Tor exit…" }), entries: [{ kind: "step" as const, url: "https://kit.example/", title: "Sign in" }] };
 		expect(timeline(stepped)).not.toContain("Loading page via Tor exit…");
+	});
+
+	test("decodes HTML entities in captured page titles and avoids double-escaping stored titles in the visit log", () => {
+		expect(pageTitle(Buffer.from("<html><head><title>Mole · Native macOS app · Apple Silicon &amp; Intel</title></head></html>"))).toBe("Mole · Native macOS app · Apple Silicon & Intel");
+		const visit = {
+			outcome: "completed",
+			actions: [],
+			pages: [{ url: "https://macmole.fit/", title: "Mole · Native macOS app · Apple Silicon &amp; Intel", at: "2026-12-09T11:09:05.619Z" }],
+			accessSteps: [], dataSent: [], downloadFailures: [],
+		} satisfies WebsiteVisitRecord;
+		const html = renderToStaticMarkup(<SiteVisitTimeline running={false} visit={visit} live={liveVisit(undefined)} pageCount={2} />);
+		expect(html).toContain("Apple Silicon &amp; Intel");
+		expect(html).not.toContain("&amp;amp;");
+	});
+
+	test("takedown card explains investigating and resolving states instead of reporting 0 providers", () => {
+		const report = (status: string): SubmissionReport => ({
+			id: 1n,
+			submissionId: 2n,
+			primary: true,
+			subject: "site",
+			target: "macmole.fit",
+			joinedCases: [],
+			description: "Malware",
+			allegationCategory: "malware",
+			status,
+			createdAt: new Date("2026-12-09T11:10:58.077Z"),
+			updatedAt: new Date("2026-12-09T11:10:58.077Z"),
+			routes: [],
+			artifacts: [],
+			hostMoves: [],
+			latestCheck: null,
+			siteEscalation: [],
+			viewedAt: new Date("2026-12-09T11:23:52.305Z"),
+		});
+		const investigatingHtml = renderToStaticMarkup(
+			<SubmissionTakedownCard reports={[report("investigating")]} reportCount={1} joinedCases={[]} onShowReports={() => undefined} />,
+		);
+		expect(investigatingHtml).toContain("Collecting evidence before reporting to providers.");
+		expect(investigatingHtml).not.toContain("Reported to 0 providers.");
+
+		const resolvingHtml = renderToStaticMarkup(
+			<SubmissionTakedownCard reports={[report("resolving")]} reportCount={1} joinedCases={[]} onShowReports={() => undefined} />,
+		);
+		expect(resolvingHtml).toContain("Resolving responsible providers.");
 	});
 });

@@ -26,6 +26,12 @@ const DOCUMENT_TARGET_TYPES = new Set(["page", "iframe"]);
 const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true } as const;
 type AttachedEvent = { sessionId: string; targetInfo: { targetId: string; type: string } };
 const KEPT_REQUEST_HEADERS = new Set(["content-type", "origin", "referer", "user-agent", "x-requested-with"]);
+/** Browser-internal documents and resources (e.g. Chrome's initial New Tab Page) never belong to the visited site. */
+const BROWSER_INTERNAL_SCHEME = /^(?:chrome|chrome-untrusted|chrome-extension|devtools):/i;
+
+function isBrowserInternalRequest(url: string, documentUrl?: string): boolean {
+	return BROWSER_INTERNAL_SCHEME.test(url) || Boolean(documentUrl && BROWSER_INTERNAL_SCHEME.test(documentUrl));
+}
 
 /** Records outbound payloads from every page/worker target while the visiting agent drives the browser. */
 export class ExfiltrationNetworkRecorder {
@@ -112,7 +118,9 @@ export class ExfiltrationNetworkRecorder {
 		};
 		session.on("Network.responseReceived", (event: { requestId: string; response: CdpResponse }) => answer(event.requestId, event.response));
 		const webSockets = new Map<string, string>();
-		session.on("Network.webSocketCreated", (event: { requestId: string; url: string }) => webSockets.set(event.requestId, event.url));
+		session.on("Network.webSocketCreated", (event: { requestId: string; url: string }) => {
+			if (!isBrowserInternalRequest(event.url)) webSockets.set(event.requestId, event.url);
+		});
 		session.on("Network.webSocketFrameSent", (event: { requestId: string; response: { payloadData?: string } }) => {
 			const url = webSockets.get(event.requestId);
 			if (!url) return;
@@ -127,6 +135,7 @@ export class ExfiltrationNetworkRecorder {
 		}) => {
 			// A redirect reuses the request id: the earlier request got this answer.
 			if (event.redirectResponse) answer(event.requestId, event.redirectResponse);
+			if (isBrowserInternalRequest(event.request.url, event.documentURL)) return;
 			const sentAt = new Date().toISOString();
 			const headers = Object.fromEntries(Object.entries(event.request.headers ?? {})
 				.filter(([name]) => KEPT_REQUEST_HEADERS.has(name.toLowerCase()))

@@ -38,9 +38,15 @@ import { checkMalwareProof } from "../approval/malware_proof";
  * - `control`: resolution and inbound correspondence keep capacity even when
  *   a provider browser or API call stalls. Read-only provider API calls sit
  *   here too, apart from browser and SMTP work.
- * - `external`: work that may cross an external provider side-effect
- *   boundary. Route verification and browser tasks can block for minutes, so
- *   they stay here rather than sharing the resolver slots.
+ * - `external`: active initial reporting (pre-report investigations, outbound
+ *   emails, provider API/portal submissions, host moves). Route verification
+ *   and browser portals can take minutes, so they stay off `control` without
+ *   being starved by longer background work.
+ * - `followup`: post-report follow-ups, escalations, redirector watches, and
+ *   campaign-level reporting (`follow_up_provider_decision` can run up to an
+ *   hour and `escalate_target` up to 30 minutes). Keeping them in their own
+ *   slot stops slow follow-ups and escalation backlogs from stalling newly
+ *   confirmed sites in `external`.
  * - `sweep`: origin-host TLS sweeps run slice after slice for hours; one
  *   dedicated slot keeps them from occupying provider capacity and keeps the
  *   scan rate of the egress address bounded to one sweep at a time.
@@ -54,7 +60,7 @@ import { checkMalwareProof } from "../approval/malware_proof";
  *   shared fairly between reporters (`laneFilter`). A visit that finds no
  *   browser pauses the whole lane (`OutageBackoff`); no other lane waits.
  */
-export const JOB_LANES = ["control", "external", "sweep", "link", "discovery", "liveness", "visit"] as const;
+export const JOB_LANES = ["control", "external", "followup", "sweep", "link", "discovery", "liveness", "visit"] as const;
 export type JobLane = (typeof JOB_LANES)[number];
 
 export type JobPolicy = {
@@ -89,16 +95,16 @@ export const JOB_POLICY: Readonly<Record<JobType, JobPolicy>> = {
 	// The redirector and data drops of a case whose site joined another case's report.
 	investigate_joined_case: { lane: "external", supplementary: true },
 	// The agent may recheck and walk the site several times; one walk alone may take 20 minutes.
-	follow_up_provider_decision: { lane: "external", supplementary: false, minTimeoutMs: 60 * MINUTE },
-	watch_redirector: { lane: "external", supplementary: true },
+	follow_up_provider_decision: { lane: "followup", supplementary: false, minTimeoutMs: 60 * MINUTE },
+	watch_redirector: { lane: "followup", supplementary: true },
 	// Resolves the new host's contact and mails or files with providers.
 	report_host_move: { lane: "external", supplementary: true },
 	// Verifies the site (up to a browser capture and a classification), then mails providers or drafts mails.
-	escalate_target: { lane: "external", supplementary: true, minTimeoutMs: 30 * MINUTE },
+	escalate_target: { lane: "followup", supplementary: true, minTimeoutMs: 30 * MINUTE },
 	// Writes a campaign's public title and summary with the model.
-	describe_campaign: { lane: "external", supplementary: true, passive: true },
+	describe_campaign: { lane: "followup", supplementary: true, passive: true },
 	// Builds a campaign's dossier and queues its brand mails; the mails themselves go out as send_email jobs.
-	send_brand_reports: { lane: "external", supplementary: true, passive: true },
+	send_brand_reports: { lane: "followup", supplementary: true, passive: true },
 	// A model with web search and a few fetches of the brand's own pages.
 	discover_brand_channel: { lane: "discovery", supplementary: true, passive: true },
 	report_origin_host: { lane: "sweep", supplementary: true },
@@ -130,7 +136,7 @@ export function laneFilter(lane: JobLane, slots = 1): JobClaimFilter {
 }
 
 /** Jobs that may cross an external provider side-effect boundary. */
-export const isExternalJob = (job: Job): boolean => JOB_POLICY[job.jobType].lane === "external";
+export const isExternalJob = (job: Job): boolean => JOB_POLICY[job.jobType].lane === "external" || JOB_POLICY[job.jobType].lane === "followup";
 
 /** Jobs that only read what providers say (`JobPolicy.passive`): they keep running for a canceled report. */
 export const PASSIVE_JOB_TYPES = (Object.keys(JOB_POLICY) as JobType[]).filter((type) => JOB_POLICY[type].passive);

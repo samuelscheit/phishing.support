@@ -110,4 +110,16 @@ describe("the website case analysis", () => {
 		expect(evidence).toContain("loads anti-DevTools script");
 		expect(evidence).toContain("uses a no-referrer meta-refresh redirector hop");
 	});
+
+	test("omits browser-internal kit resource URLs such as chrome-untrusted://new-tab-page from narrative hosts", () => {
+		const evidence = visitNarrativeEvidence({
+			finding: "Malware.",
+			kitResources: [
+				{ url: "chrome-untrusted://new-tab-page/one_google_bar_api.js", mimeType: "application/javascript", size: 1165, sha256: "a".repeat(64) },
+				{ url: "https://static.ads-twitter.com/uwt.js", mimeType: "application/javascript", size: 70075, sha256: "b".repeat(64) },
+			],
+		});
+		expect(evidence).toContain("Hosts the site's scripts and stylesheets were loaded from: static.ads-twitter.com.");
+		expect(evidence).not.toContain("new-tab-page");
+	});
 });

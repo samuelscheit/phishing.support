@@ -218,7 +218,15 @@ export function SubmissionTakedownCard({
 					? `Action taken on ${summary.counts.action_taken} of ${summary.total} route${summary.total === 1 ? "" : "s"}.`
 					: joinedCases.length
 						? `Covered by the open report${reportCount === 1 ? "" : "s"} of case ${joinedCases.join(", ")}.`
-						: `Reported to ${summary.providers} provider${summary.providers === 1 ? "" : "s"}.`;
+						: summary.providers === 0 && summary.total === 0
+							? reports.some((report) => report.status === "investigating")
+								? "Collecting evidence before reporting to providers."
+								: reports.some((report) => report.status === "awaiting_malware_proof")
+									? "Waiting for independent malware verification before reporting."
+									: reports.some((report) => report.status === "accepted" || report.status === "resolving" || report.status === "verifying" || report.status === "queued")
+										? "Resolving responsible providers."
+										: "Reported to 0 providers."
+							: `Reported to ${summary.providers} provider${summary.providers === 1 ? "" : "s"}.`;
 	const followUpLinks = watchFollowUps?.length ? (
 		<p className="mt-2 text-xs text-muted-foreground">
 			Rotated to{" "}

@@ -1,6 +1,7 @@
 import { ArrowLeft, ArrowRight, Brain, Camera, CheckSquare, Download, Flag, Globe, Hand, Keyboard, ListChecks, MessageSquare, Move, MousePointerClick, MoveVertical, PanelTop, RotateCw, Undo2, Upload, UserRound } from "lucide-react";
 
 import { cn } from "@/lib/util/cn";
+import { unescapeHtml } from "@/lib/util/html";
 import { hostOf } from "@/lib/network/url";
 import type { LiveEntry } from "./live_state";
 
@@ -63,7 +64,7 @@ export function LiveEntryRow({ entry }: { entry: LiveEntry }) {
 	if (entry.kind === "step") {
 		return (
 			<TimelineRow icon={<Camera className="h-3 w-3" />}>
-				Captured the page on <span className="font-mono">{hostOf(entry.url)}</span>{entry.title ? <span className="text-muted-foreground"> · {entry.title}</span> : null}
+				Captured the page on <span className="font-mono">{hostOf(entry.url)}</span>{entry.title ? <span className="text-muted-foreground"> · {unescapeHtml(entry.title)}</span> : null}
 			</TimelineRow>
 		);
 	}
