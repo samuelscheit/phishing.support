@@ -121,6 +121,20 @@ function messagingFields(input: XarfReportInput, message: XarfMessage): Record<s
 	};
 }
 
+/** Extract every address from mailparser's Return-Path header (single AddressObject, array of AddressObjects when repeated, or bare string). */
+function returnPathAddresses(header: unknown): string[] {
+	if (!header) return [];
+	if (Array.isArray(header)) return header.flatMap(returnPathAddresses);
+	if (typeof header === "string") {
+		const cleaned = header.replace(/^<|>$/g, "").trim();
+		return cleaned ? [cleaned] : [];
+	}
+	if (typeof header === "object" && "value" in header && Array.isArray((header as AddressObject).value)) {
+		return (header as AddressObject).value.map((entry) => entry?.address?.trim()).filter((address): address is string => Boolean(address));
+	}
+	return [];
+}
+
 /**
  * The headers of the first attached mail (.eml, message/rfc822): the
  * envelope sender as its Return-Path records it, else the From address.
@@ -130,11 +144,10 @@ export async function xarfMessageOf(attachments: readonly AbuseMailAttachment[])
 	const file = attachments.find((attachment) => attachment.mimeType.toLowerCase() === "message/rfc822" || attachment.filename.toLowerCase().endsWith(".eml"));
 	if (!file) return undefined;
 	const mail = await simpleParser(file.content, { skipHtmlToText: true, skipTextToHtml: true, skipImageLinks: true });
-	// mailparser reads Return-Path as an address list; a bare string when it cannot.
-	const returnPath = mail.headers.get("return-path") as AddressObject | string | undefined;
-	const envelope = typeof returnPath === "string" ? returnPath.replace(/^<|>$/g, "").trim() : returnPath?.value[0]?.address;
-	const from = mail.from?.value[0];
-	const smtpFrom = [envelope, from?.address].find((address): address is string => Boolean(address && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)));
+	// mailparser omits `return-path` from its single-value header list, so repeated Return-Path headers arrive as an array.
+	const envelopes = returnPathAddresses(mail.headers.get("return-path"));
+	const from = mail.from?.value?.[0];
+	const smtpFrom = [...envelopes, from?.address].find((address): address is string => Boolean(address && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)));
 	if (!smtpFrom) return undefined;
 	return {
 		smtpFrom,

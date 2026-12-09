@@ -38,6 +38,19 @@ describe("XARF messaging report", () => {
 		expect(await xarfMessageOf(mail("Return-Path: <>\r\nFrom: undisclosed"))).toBeUndefined();
 		expect(await xarfMessageOf([{ filename: "website.png", mimeType: "image/png", content: Buffer.from("png") }])).toBeUndefined();
 	});
+
+	test("handles repeated Return-Path headers without crashing and falls back past empty bounce paths", async () => {
+		// Issue #38: mailparser returns an array of AddressObjects for repeated Return-Path headers.
+		expect(await xarfMessageOf(mail(
+			"Return-Path: <first@mailer.example.net>\r\nReturn-Path: <second@mailer.example.net>\r\nFrom: Wallet <notice@express.example.com>",
+		))).toEqual({ smtpFrom: "first@mailer.example.net", senderName: "Wallet" });
+		expect(await xarfMessageOf(mail(
+			"Return-Path: <>\r\nReturn-Path: <relay@mailer.example.net>\r\nFrom: Wallet <notice@express.example.com>",
+		))).toEqual({ smtpFrom: "relay@mailer.example.net", senderName: "Wallet" });
+		expect(await xarfMessageOf(mail(
+			"Return-Path: <>\r\nReturn-Path: <>\r\nFrom: Wallet <notice@express.example.com>",
+		))).toEqual({ smtpFrom: "notice@express.example.com", senderName: "Wallet" });
+	});
 });
 
 describe("xarfAttachment", () => {
