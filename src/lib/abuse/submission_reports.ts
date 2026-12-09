@@ -11,6 +11,7 @@ import { queueCaseSiteLinks } from "../campaign/queue";
 import { websiteSite } from "../website/info/site";
 import type { ReportableWebsiteFinding, WebsiteHiddenFrame, WebsiteOfferedDownload } from "../website/types";
 import type { PasteCommand } from "../malware/paste_commands";
+import { isProvenExtensionStealer } from "../malware/download_inspection";
 import type { InvestigationJobPayload } from "../investigation/payload";
 import type { CapturedNetworkRequest, ExfiltrationBackend, ExfiltrationCanaries } from "../exfiltration/types";
 import { hashStableJson, sha256Hex, stableJson } from "../util/hash";
@@ -222,15 +223,23 @@ export async function reportConfirmedWebsiteAbuse(params: ConfirmedWebsiteAbuse)
 		} : {}),
 		// A file the page's script built (blob:) has no host to fetch it from or report.
 		...(params.offeredDownload && /^https?:\/\//i.test(params.offeredDownload.url) ? {
-			offeredDownload: {
-				url: params.offeredDownload.url,
-				userAgent: params.offeredDownload.userAgent,
-				pageUrl: params.offeredDownload.pageUrl,
-				fileName: params.offeredDownload.fileName,
-				...(params.offeredDownload.inspection.browserExtension?.extensionId
-					? { extensionId: params.offeredDownload.inspection.browserExtension.extensionId }
-					: {}),
-			},
+			offeredDownload: (() => {
+				const { inspection } = params.offeredDownload;
+				const provenExtensionStealer = isProvenExtensionStealer(inspection);
+				const inspectionSignals = Object.keys(inspection.signals);
+				const inspectionEndpoints = inspection.endpoints.slice(0, 10);
+				return {
+					url: params.offeredDownload.url,
+					userAgent: params.offeredDownload.userAgent,
+					pageUrl: params.offeredDownload.pageUrl,
+					fileName: params.offeredDownload.fileName,
+					...(inspection.browserExtension?.extensionId ? { extensionId: inspection.browserExtension.extensionId } : {}),
+					...(provenExtensionStealer ? { provenExtensionStealer: true } : {}),
+					...(inspection.browserExtension?.name ? { extensionName: inspection.browserExtension.name } : {}),
+					...(inspectionSignals.length ? { inspectionSignals } : {}),
+					...(inspectionEndpoints.length ? { inspectionEndpoints } : {}),
+				};
+			})(),
 		} : {}),
 		...(params.visitCapture?.backends.length ? { dataDrops: params.visitCapture.backends } : {}),
 	};

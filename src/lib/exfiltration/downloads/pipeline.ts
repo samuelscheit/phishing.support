@@ -27,6 +27,8 @@ export type DownloadPipelineConfig = {
 	uploadPermitted: ReadonlySet<VerdictProvider>;
 	/** Whether the operator explicitly permits submitting active confirmed malware URLs to URLhaus. */
 	urlhausUploadPermitted?: boolean;
+	/** Whether the operator explicitly permits emailing confirmed malware samples to AV vendors (ESET). */
+	esetUploadPermitted?: boolean;
 	retentionMs: number;
 };
 
@@ -35,10 +37,15 @@ export function downloadPipelineConfigFromEnvironment(environment: Readonly<Reco
 	if (storeRoot !== undefined && !storeRoot.startsWith("/")) throw new Error("EXFILTRATION_SAMPLE_STORE_DIR must be an absolute path.");
 	const uploadPermitted = new Set<VerdictProvider>();
 	let urlhausUploadPermitted = false;
+	let esetUploadPermitted = environment.ESET_SAMPLE_SUBMISSION_ENABLED?.trim().toLowerCase() === "true";
 	// Upload is opt-in per provider. No provider is enabled by default, and ANY.RUN is not a provider.
 	for (const provider of (environment.EXFILTRATION_PUBLIC_UPLOAD_PROVIDERS ?? "").split(",").map((value) => value.trim()).filter(Boolean)) {
 		if (provider === "urlhaus") {
 			urlhausUploadPermitted = true;
+			continue;
+		}
+		if (provider === "eset") {
+			esetUploadPermitted = true;
 			continue;
 		}
 		if (provider !== "malwarebazaar" && provider !== "virustotal" && provider !== "triage") {
@@ -54,6 +61,7 @@ export function downloadPipelineConfigFromEnvironment(environment: Readonly<Reco
 		triageApiKey: triageApiKey(environment),
 		uploadPermitted,
 		urlhausUploadPermitted,
+		esetUploadPermitted,
 		retentionMs: sampleRetentionMs(environment.SAMPLE_RETENTION_DAYS),
 	};
 }

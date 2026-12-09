@@ -33,6 +33,11 @@ type InvestigationOfferedDownload = {
 	fileName: string;
 	/** 32-char Chromium/Edge extension ID when the download is a browser extension. */
 	extensionId?: string;
+	/** True only when static inspection proved this browser extension steals cookies/credentials to an external endpoint. */
+	provenExtensionStealer?: boolean;
+	extensionName?: string;
+	inspectionSignals?: string[];
+	inspectionEndpoints?: string[];
 };
 
 /** The durable payload of one `investigate_report` job. */
@@ -68,12 +73,18 @@ function readOfferedDownload(value: unknown): InvestigationOfferedDownload | und
 	if (typeof download.url !== "string" || !/^https?:\/\//i.test(download.url) || typeof download.userAgent !== "string" || typeof download.pageUrl !== "string" || typeof download.fileName !== "string") {
 		throw new Error("Investigation job has a malformed payload.offeredDownload.");
 	}
+	const inspectionSignals = stringArray(download.inspectionSignals, 20);
+	const inspectionEndpoints = stringArray(download.inspectionEndpoints, 15);
 	return {
 		url: download.url,
 		userAgent: download.userAgent,
 		pageUrl: download.pageUrl,
 		fileName: download.fileName,
 		...(typeof download.extensionId === "string" && download.extensionId ? { extensionId: download.extensionId } : {}),
+		...(download.provenExtensionStealer === true ? { provenExtensionStealer: true } : {}),
+		...(typeof download.extensionName === "string" && download.extensionName ? { extensionName: download.extensionName } : {}),
+		...(inspectionSignals?.length ? { inspectionSignals } : {}),
+		...(inspectionEndpoints?.length ? { inspectionEndpoints } : {}),
 	};
 }
 

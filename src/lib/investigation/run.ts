@@ -5,12 +5,14 @@ import { reportRedirectors, type RedirectorPayloadSummary } from "../abuse/origi
 import { AbuseRepository } from "../abuse/repository";
 import { errorText } from "../util/error_text";
 import { downloadPipelineConfigFromEnvironment, investigateSample, type DownloadPipelineConfig } from "../exfiltration/downloads/pipeline";
+import { submitSampleToEset } from "../exfiltration/downloads/eset";
 import type { MalwareBazaarDeliveryMethod } from "../exfiltration/downloads/malwarebazaar";
 import { lookupUrlhaus, submitToUrlhaus } from "../exfiltration/downloads/urlhaus";
-import { awaitVirusTotalVerdict } from "../exfiltration/downloads/virustotal";
+import { awaitVirusTotalVerdict, lookupVirusTotalUrl, submitVirusTotalUrl } from "../exfiltration/downloads/virustotal";
 import { enrichBackendIdentity } from "../exfiltration/identity";
 import { reportExfiltrationBackend } from "../exfiltration/reporting";
 import type { ExfiltrationBackend } from "../exfiltration/types";
+import { analyzeExtensionArchive } from "../malware/download_inspection";
 import { downloaderUserAgent, fetchPayload, type FetchedPayload } from "../malware/payload_fetch";
 import { extensionIdFromCrx, isOfficialExtensionStoreCrxUrl } from "../malware/extension_id";
 import { payloadEvidence, payloadVerdictSentence, type PayloadEvidence } from "../malware/payload_evidence";
@@ -18,6 +20,7 @@ import { reportDataDrop, reportPayloadHost, type PayloadDelivery } from "../malw
 import type { ReporterMetadata } from "../http/reporter_headers";
 import { defangCommand } from "../malware/defang";
 import { serviceIdentity } from "../network/service_identity";
+import { asRecord } from "../util/values";
 import { isSameWebsite } from "../website/info/site";
 import type { InvestigationJobPayload } from "./payload";
 import { setInvestigationStatus } from "./status";
@@ -36,8 +39,11 @@ export type InvestigationDependencies = {
 	pipelineConfig(): DownloadPipelineConfig;
 	investigateSample: typeof investigateSample;
 	awaitVerdict: typeof awaitVirusTotalVerdict;
+	lookupVirusTotalUrl?: typeof lookupVirusTotalUrl;
+	submitVirusTotalUrl?: typeof submitVirusTotalUrl;
 	lookupUrlhaus?: typeof lookupUrlhaus;
 	submitToUrlhaus?: typeof submitToUrlhaus;
+	submitToEset?: typeof submitSampleToEset;
 	reportPayloadHost: typeof reportPayloadHost;
 	reportDataDrop: typeof reportDataDrop;
 	reportRedirectors: typeof reportRedirectors;
@@ -54,8 +60,11 @@ function defaultDependencies(): InvestigationDependencies {
 		pipelineConfig: () => downloadPipelineConfigFromEnvironment(),
 		investigateSample,
 		awaitVerdict: awaitVirusTotalVerdict,
+		lookupVirusTotalUrl,
+		submitVirusTotalUrl,
 		lookupUrlhaus,
 		submitToUrlhaus,
+		submitToEset: submitSampleToEset,
 		reportPayloadHost,
 		reportDataDrop,
 		reportRedirectors,
@@ -83,7 +92,7 @@ function fileExtensionOf(fileName: string | undefined): string | undefined {
 
 function sampleMetadataForDelivery(
 	delivery: PayloadDelivery,
-	context: { submissionId: bigint; pageUrl: string; fileName?: string },
+	context: { submissionId: bigint; pageUrl: string; fileName?: string; provenExtensionStealer?: boolean },
 ): {
 	corpusUploadAllowed: boolean;
 	extensionHint?: string;
@@ -112,6 +121,14 @@ function sampleMetadataForDelivery(
 			comment: `Drive-by exploit loader payload from ${context.pageUrl} (${caseUrl})`,
 		};
 	}
+	if (context.provenExtensionStealer) {
+		return {
+			corpusUploadAllowed: true,
+			deliveryMethod: "web_download",
+			tags: ["browser-extension", "stealer", ...(ext ? [ext] : [])],
+			comment: `Browser extension stealer offered on ${context.pageUrl} (${caseUrl})`,
+		};
+	}
 	return {
 		// Offered downloads stay out of vetted malware corpora until independently confirmed.
 		corpusUploadAllowed: false,
@@ -121,10 +138,26 @@ function sampleMetadataForDelivery(
 	};
 }
 
-type PayloadResult = { url: string; delivery: PayloadDelivery; evidence?: PayloadEvidence; error?: string };
+type PayloadSource = {
+	url: string;
+	delivery: PayloadDelivery;
+	extensionId?: string;
+	provenExtensionStealer?: boolean;
+	extensionName?: string;
+	inspectionSignals?: string[];
+	inspectionEndpoints?: string[];
+};
+
+type PayloadResult = {
+	url: string;
+	delivery: PayloadDelivery;
+	evidence?: PayloadEvidence;
+	extractedPayloads?: PayloadEvidence[];
+	error?: string;
+};
 
 /** Every payload the page gets onto a visitor's device, with how it does. */
-function payloadSources(payload: InvestigationJobPayload): Array<{ url: string; delivery: PayloadDelivery; extensionId?: string }> {
+function payloadSources(payload: InvestigationJobPayload): PayloadSource[] {
 	return [
 		...payload.pasteCommands.flatMap((command) => command.payloadUrls.map((url) => ({
 			url,
@@ -143,6 +176,10 @@ function payloadSources(payload: InvestigationJobPayload): Array<{ url: string; 
 			url: payload.offeredDownload.url,
 			delivery: { kind: "offered_download" as const, downloadedOn: payload.offeredDownload.pageUrl, userAgent: payload.offeredDownload.userAgent },
 			...(payload.offeredDownload.extensionId ? { extensionId: payload.offeredDownload.extensionId } : {}),
+			...(payload.offeredDownload.provenExtensionStealer ? { provenExtensionStealer: true } : {}),
+			...(payload.offeredDownload.extensionName ? { extensionName: payload.offeredDownload.extensionName } : {}),
+			...(payload.offeredDownload.inspectionSignals?.length ? { inspectionSignals: payload.offeredDownload.inspectionSignals } : {}),
+			...(payload.offeredDownload.inspectionEndpoints?.length ? { inspectionEndpoints: payload.offeredDownload.inspectionEndpoints } : {}),
 		}] : []),
 	];
 }
@@ -165,6 +202,11 @@ function deliveryUserAgent(delivery: PayloadDelivery): string {
 	return delivery.kind === "paste_command" ? downloaderUserAgent(delivery.interpreters) : delivery.userAgent;
 }
 
+function hasVirusTotalMaliciousVerdict(evidence: PayloadEvidence): boolean {
+	if (evidence.knownVerdict?.provider === "virustotal" && evidence.knownVerdict.verdict === "malicious") return true;
+	return evidence.knownVerdicts?.some((item) => item.provider === "virustotal" && item.verdict === "malicious") ?? false;
+}
+
 /**
  * Download, hash, and judge every payload the page gets onto its visitors'
  * devices, as the client that runs it would request it. A payload a database
@@ -173,15 +215,25 @@ function deliveryUserAgent(delivery: PayloadDelivery): string {
  * refuses the download is recorded, not retried.
  */
 async function investigatePayloads(
-	sources: ReadonlyArray<{ url: string; delivery: PayloadDelivery; extensionId?: string }>,
-	context: { submissionId: bigint; pageUrl: string },
+	sources: ReadonlyArray<PayloadSource>,
+	context: { reportId: bigint; submissionId: bigint; pageUrl: string },
 	deps: InvestigationDependencies,
 	signal: AbortSignal | undefined,
 ): Promise<PayloadResult[]> {
 	const config = deps.pipelineConfig();
 	const results: PayloadResult[] = [];
 	const seen = new Set<string>();
-	for (const { url, delivery, extensionId: knownExtensionId } of sources) {
+	const caseUrl = `${serviceIdentity.url}/submissions/${context.submissionId.toString()}`;
+	let esetSubmittedHashesPromise: Promise<Set<string>> | undefined;
+	const esetSubmittedHashes = () => (esetSubmittedHashesPromise ??= AbuseRepository.listEventsOfType("vendor_sample.eset_submitted")
+		.then((events) => new Set(events.flatMap((event) => {
+			const sha = asRecord(event.data)?.sha256;
+			return typeof sha === "string" && sha ? [sha.toLowerCase()] : [];
+		})))
+		.catch(() => new Set<string>()));
+
+	for (const source of sources) {
+		const { url, delivery, extensionId: knownExtensionId } = source;
 		if (seen.has(url) || seen.size >= MAX_PAYLOADS) continue;
 		seen.add(url);
 		signal?.throwIfAborted();
@@ -194,11 +246,19 @@ async function investigatePayloads(
 			continue;
 		}
 		const fetchedAt = deps.now();
-		const extensionId = knownExtensionId ?? extensionIdFromCrx(fetched.body);
+		const isOfficialStore = isOfficialExtensionStoreCrxUrl(url) || isOfficialExtensionStoreCrxUrl(fetched.finalUrl);
+		const extensionArchive = delivery.kind === "offered_download" && !isOfficialStore
+			? await analyzeExtensionArchive(fetched.body).catch(() => undefined)
+			: undefined;
+		const extensionId = knownExtensionId ?? extensionArchive?.extensionId ?? extensionIdFromCrx(fetched.body);
+		const provenExtensionStealer = delivery.kind === "offered_download" && !isOfficialStore && Boolean(
+			source.provenExtensionStealer || extensionArchive?.isProvenStealer,
+		);
 		const sampleMeta = sampleMetadataForDelivery(delivery, {
 			submissionId: context.submissionId,
 			pageUrl: context.pageUrl,
 			...(fetched.fileName ? { fileName: fetched.fileName } : {}),
+			...(provenExtensionStealer ? { provenExtensionStealer: true } : {}),
 		});
 		const outcome = await deps.investigateSample(
 			{
@@ -225,7 +285,32 @@ async function investigatePayloads(
 				evidence = { ...evidence, knownVerdict: { provider: verdict.provider, verdict: verdict.verdict }, knownVerdicts };
 			}
 		}
-		if (config.urlhausAuthKey && deps.lookupUrlhaus && !isOfficialExtensionStoreCrxUrl(url) && !isOfficialExtensionStoreCrxUrl(fetched.finalUrl)) {
+		if (!payloadHasMaliciousProof(evidence) && config.virusTotalApiKey && deps.lookupVirusTotalUrl && !isOfficialStore) {
+			const vtUrlLookup = await deps.lookupVirusTotalUrl({ url: fetched.finalUrl, apiKey: config.virusTotalApiKey, ...(signal ? { signal } : {}) });
+			if (vtUrlLookup.state === "known") {
+				const knownVerdicts = [
+					...(evidence.knownVerdicts ?? []).filter((item) => item.provider !== "virustotal_url"),
+					{ provider: "virustotal_url", verdict: vtUrlLookup.verdict, analysisId: vtUrlLookup.analysisId },
+				];
+				evidence = {
+					...evidence,
+					knownVerdicts,
+					...(vtUrlLookup.verdict === "malicious"
+						? { knownVerdict: { provider: "virustotal_url", verdict: "malicious", analysisId: vtUrlLookup.analysisId } }
+						: {}),
+				};
+			} else if (vtUrlLookup.state === "not_found" && config.uploadPermitted.has("virustotal") && deps.submitVirusTotalUrl) {
+				const submittedUrl = await deps.submitVirusTotalUrl({ url: fetched.finalUrl, apiKey: config.virusTotalApiKey, ...(signal ? { signal } : {}) });
+				if (submittedUrl.state === "submitted") {
+					const submittedAnalyses = [
+						...evidence.submittedAnalyses.filter((item) => item.provider !== "virustotal_url"),
+						{ provider: "virustotal_url", analysisId: submittedUrl.urlId },
+					];
+					evidence = { ...evidence, submittedAnalyses };
+				}
+			}
+		}
+		if (config.urlhausAuthKey && deps.lookupUrlhaus && !isOfficialStore) {
 			const urlhausLookup = await deps.lookupUrlhaus({ url: fetched.finalUrl, authKey: config.urlhausAuthKey, ...(signal ? { signal } : {}) });
 			if (urlhausLookup.state === "known") {
 				const analysisId = urlhausLookup.referenceUrl ?? urlhausLookup.id;
@@ -275,18 +360,108 @@ async function investigatePayloads(
 				}
 			}
 		}
-		results.push({ url, delivery, evidence });
+
+		// Extract and independently scan the highest-signal inner JavaScript files of
+		// sideloaded browser extensions so VirusTotal/MalwareBazaar/tria.ge evaluate
+		// the stealer code directly rather than only the outer .zip wrapper.
+		const extractedPayloads: PayloadEvidence[] = [];
+		const innerScripts = extensionArchive?.scripts ?? [];
+		for (const script of innerScripts) {
+			signal?.throwIfAborted();
+			const innerOutcome = await deps.investigateSample(
+				{
+					bytes: script.bytes,
+					remoteName: script.path,
+					corpusUploadAllowed: sampleMeta.corpusUploadAllowed,
+					extensionHint: "js",
+					deliveryMethod: sampleMeta.deliveryMethod,
+					tags: [...new Set([...sampleMeta.tags, "js"])],
+					comment: `Extracted ${script.path} from ${fetched.fileName ?? "extension.zip"} offered on ${context.pageUrl} (${caseUrl})`,
+				},
+				config,
+			);
+			let innerEvidence = payloadEvidence({
+				url: fetched.url,
+				finalUrl: fetched.finalUrl,
+				fetchedAt,
+				sizeBytes: script.bytes.byteLength,
+				contentType: "application/javascript",
+				fileName: script.path,
+				...(fetched.fileName ? { parentFileName: fetched.fileName } : {}),
+				innerPath: script.path,
+				outcome: innerOutcome,
+			});
+			const innerVtAnalysis = innerEvidence.submittedAnalyses.find((submitted) => submitted.provider === "virustotal");
+			if (!payloadHasMaliciousProof(innerEvidence) && innerVtAnalysis) {
+				const innerVerdict = await deps.awaitVerdict({
+					sha256: innerEvidence.sha256,
+					analysisId: innerVtAnalysis.analysisId,
+					apiKey: config.virusTotalApiKey,
+					...(signal ? { signal } : {}),
+				});
+				if (innerVerdict.state === "known") {
+					const knownVerdicts = [
+						...(innerEvidence.knownVerdicts ?? []).filter((item) => item.provider !== innerVerdict.provider),
+						{ provider: innerVerdict.provider, verdict: innerVerdict.verdict },
+					];
+					innerEvidence = { ...innerEvidence, knownVerdict: { provider: innerVerdict.provider, verdict: innerVerdict.verdict }, knownVerdicts };
+				}
+			}
+			extractedPayloads.push(innerEvidence);
+		}
+
+		// Best-effort vendor sample submission (ESET) for high-confidence malware
+		// samples that VirusTotal has not yet flagged as malicious.
+		if (sampleMeta.corpusUploadAllowed && config.esetUploadPermitted && deps.submitToEset && !isOfficialStore && !hasVirusTotalMaliciousVerdict(evidence)) {
+			const extensionName = extensionArchive?.extensionName ?? source.extensionName;
+			const signals = extensionArchive?.signals.length ? extensionArchive.signals : source.inspectionSignals;
+			const endpoints = extensionArchive?.endpoints.length ? extensionArchive.endpoints : source.inspectionEndpoints;
+			await deps.submitToEset(
+				{
+					sha256: evidence.sha256,
+					fileName: fetched.fileName ?? `${evidence.sha256.slice(0, 16)}.bin`,
+					bytes: fetched.body,
+					...(innerScripts.length ? { additionalEntries: innerScripts.map((script) => ({ name: script.path, bytes: script.bytes })) } : {}),
+					deliveryUrl: fetched.finalUrl,
+					pageUrl: context.pageUrl,
+					caseUrl,
+					...(extensionName ? { extensionName } : {}),
+					...(signals?.length ? { signals } : {}),
+					...(endpoints?.length ? { endpoints } : {}),
+				},
+				{
+					hasSubmitted: async (sha) => (await esetSubmittedHashes()).has(sha.toLowerCase()),
+					onSubmitted: async (details) => {
+						(await esetSubmittedHashes()).add(details.sha256.toLowerCase());
+						await AbuseRepository.appendEvent({
+							reportId: context.reportId,
+							eventType: "vendor_sample.eset_submitted",
+							data: {
+								submissionId: context.submissionId.toString(),
+								...details,
+							},
+						});
+					},
+				},
+			).catch(() => undefined);
+		}
+
+		results.push({ url, delivery, evidence, ...(extractedPayloads.length ? { extractedPayloads } : {}) });
 	}
 	return results;
 }
 
 function payloadFindings(results: readonly PayloadResult[]): string[] {
-	return results.flatMap(({ url, delivery, evidence, error }) => {
+	return results.flatMap(({ url, delivery, evidence, extractedPayloads, error }) => {
 		const phrase = deliveryPhrase(delivery, url);
 		if (!evidence) return [`${phrase.refused} refused the download during our check (${error}).`];
+		const extractedSentences = (extractedPayloads ?? [])
+			.filter((item) => item.knownVerdict?.verdict === "malicious" || item.knownVerdict?.verdict === "suspicious" || item.submittedAnalyses.length > 0)
+			.map((item) => payloadVerdictSentence(item));
 		return [
 			`We downloaded ${phrase.fetched.replace("{url}", evidence.url)} (${evidence.sizeBytes} bytes, SHA-256 ${evidence.sha256}) and did not run it.`,
 			payloadVerdictSentence(evidence),
+			...extractedSentences,
 		];
 	});
 }
@@ -315,7 +490,7 @@ export async function runReportInvestigation(
 	const brand = report.legalBrandUrl ? { legalBrandUrl: report.legalBrandUrl } : {};
 	await setInvestigationStatus(submissionId, { status: "running", updatedAt: deps.now().toISOString() });
 
-	const payloads = await investigatePayloads(payloadSources(payload), { submissionId, pageUrl: payload.pageUrl }, deps, signal);
+	const payloads = await investigatePayloads(payloadSources(payload), { reportId, submissionId, pageUrl: payload.pageUrl }, deps, signal);
 	// A payload or data drop on the page's own site is covered by the page's
 	// report; only another host gets a linked report of its own. Official Chrome/Edge
 	// store CRX update CDNs are never reported as rogue payload hosts.
@@ -325,13 +500,14 @@ export async function runReportInvestigation(
 	const lureScreenshot = () => (screenshot ??= lurePageScreenshot(reportId));
 	const pageScreenshot = linkedPayloads.length || dataDrops.length ? await lureScreenshot() : undefined;
 	// A payload host, data drop, redirector or backend in a site group an operator found legitimate is left out.
-	for (const { delivery, evidence } of linkedPayloads) {
+	for (const { delivery, evidence, extractedPayloads } of linkedPayloads) {
 		await unlessRetractedSite(deps.reportPayloadHost({
 			submissionId,
 			sourceReportId: reportId,
 			pageUrl: payload.pageUrl,
 			delivery,
 			payload: evidence!,
+			...(extractedPayloads?.length ? { extractedPayloads } : {}),
 			...(pageScreenshot ? { pageScreenshot } : {}),
 			...brand,
 			reporter,
@@ -371,13 +547,21 @@ export async function runReportInvestigation(
 	const reportedDrops = await reportCaseLinks({ reportId, submissionId, payload, reporter, signal, pageScreenshot: lureScreenshot, payloads: payloadSummaries, getPopular, ...brand }, deps);
 
 	const findings = [...payloadFindings(payloads), ...dataDropFindings(reportedDrops)];
-	const evidence = payloads.flatMap(({ evidence: item }) => item ? [{
+	const downloadedPayloads: PayloadEvidence[] = [];
+	const seenDownloadedSha = new Set<string>();
+	for (const entry of payloads) {
+		for (const item of [entry.evidence, ...(entry.extractedPayloads ?? [])]) {
+			if (!item || seenDownloadedSha.has(item.sha256)) continue;
+			seenDownloadedSha.add(item.sha256);
+			downloadedPayloads.push(item);
+		}
+	}
+	const evidence = downloadedPayloads.map((item) => ({
 		filename: `payload-${item.sha256.slice(0, 16)}.json`,
 		mimeType: "application/json",
 		buffer: Buffer.from(JSON.stringify(item, null, 2), "utf8"),
 		metadata: { payloadSha256: item.sha256 },
-	}] : []);
-	const downloadedPayloads = payloads.flatMap(({ evidence: item }) => (item ? [item] : []));
+	}));
 	const holdPayloads: MalwareProofPayload[] = report.allegationCategory === "malware" && downloadedPayloads.length > 0 && !downloadedPayloads.some(payloadHasMaliciousProof)
 		? downloadedPayloads.map(malwareProofPayloadFromEvidence)
 		: [];
