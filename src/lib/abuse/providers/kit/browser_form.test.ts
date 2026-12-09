@@ -321,7 +321,7 @@ describe("session", () => {
 		const seen: { url: string; init: RequestInit }[] = [];
 		globalThis.fetch = (async (url: string, init: RequestInit) => {
 			seen.push({ url, init });
-			return new Response('{"status":"mail_sent","message":"Thanks"}', { status: 200 });
+			return new Response('{"status":"mail_sent","message":"Thanks"}', { status: 200, headers: { "Content-Type": "application/json" } });
 		}) as never;
 		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
 		const answer = await session.postForm("https://example.test/wp-json/feedback", [
@@ -330,7 +330,7 @@ describe("session", () => {
 			["file[]", "x/two.png"],
 			["upload", { filename: "shot.png", mimeType: "image/png", base64: png.toString("base64") }],
 		]);
-		expect(answer).toEqual({ status: 200, text: '{"status":"mail_sent","message":"Thanks"}', json: { status: "mail_sent", message: "Thanks" } });
+		expect(answer).toEqual({ status: 200, text: '{"status":"mail_sent","message":"Thanks"}', json: { status: "mail_sent", message: "Thanks" }, headers: { "content-type": "application/json" } });
 		const init = seen[0]!.init;
 		expect(init).toMatchObject({ method: "POST", credentials: "include" });
 		expect(init.headers).not.toHaveProperty("content-type");
@@ -346,17 +346,18 @@ describe("session", () => {
 		const seen: RequestInit[] = [];
 		globalThis.fetch = (async (_url: string, init: RequestInit) => {
 			seen.push(init);
-			return { status: 200, url: "https://example.test/thank-you", text: async () => "<html>Thanks</html>" };
+			return { status: 200, url: "https://example.test/thank-you", headers: new Headers(), text: async () => "<html>Thanks</html>" };
 		}) as never;
 		const answer = await session.postForm("https://example.test/bin/lead", [["a", "1"]]);
-		expect(answer).toEqual({ status: 200, text: "<html>Thanks</html>", json: undefined, url: "https://example.test/thank-you" });
+		expect(answer).toEqual({ status: 200, text: "<html>Thanks</html>", json: undefined, url: "https://example.test/thank-you", headers: {} });
 		expect(seen[0]!.redirect).toBeUndefined();
 	});
 
-	test("a non-JSON answer keeps its status and text; a failed request names the stage", async () => {
+	test("a non-JSON answer keeps its status, text and headers (lower-cased); a failed request names the stage", async () => {
 		const { session } = await ready();
-		globalThis.fetch = (async () => new Response("<html>Just a moment</html>", { status: 403 })) as never;
-		expect(await session.postForm("https://example.test/x", [])).toEqual({ status: 403, text: "<html>Just a moment</html>", json: undefined });
+		// Cloudflare's challenge, which NameSilo's submission tells apart from a refusal by `cf-mitigated` (issue #40).
+		globalThis.fetch = (async () => new Response("<html>Just a moment</html>", { status: 403, headers: { "Content-Type": "text/html", "CF-Mitigated": "challenge" } })) as never;
+		expect(await session.postForm("https://example.test/x", [])).toEqual({ status: 403, text: "<html>Just a moment</html>", json: undefined, headers: { "content-type": "text/html", "cf-mitigated": "challenge" } });
 		globalThis.fetch = (async () => { throw new TypeError("Failed to fetch"); }) as never;
 		await expect(session.postForm("https://example.test/wp-json/feedback", [])).rejects.toMatchObject({ stage: "request", message: "PDR: the request to /wp-json/feedback failed (Failed to fetch)" });
 	});

@@ -169,7 +169,9 @@ describe("origin discovery", () => {
 		expect(readVerifiedEmailDraft(verifiedEmailProviderPayload({ target: ORIGIN, observedUrls: originTarget.observedUrls, recipient: "abuse@example-hosting.net", email: draft }), { recipient: "abuse@example-hosting.net", description: report.description, target: ORIGIN, observedUrls: originTarget.observedUrls, allowedUrls: [serviceIdentity.url, abuseEmailCaseUrl(report.submissionId)!] })).toBeDefined();
 
 		// The dossier: the host with its server address and the country Censys located it in.
-		expect(routeInfrastructure(route)).toEqual({ role: "hosting", name: "Example Hosting B.V.", resources: [ORIGIN, "AS64500"], hosts: [DOMAIN], networkCountry: "NL", serverCountry: "NL", contact: "abuse@example-hosting.net" });
+		expect(routeInfrastructure(route)).toEqual({ role: "hosting", name: "Example Hosting B.V.", resources: [ORIGIN, "AS64500"], hosts: [DOMAIN], networkCountry: "NL", serverCountry: "NL", contact: "abuse@example-hosting.net",
+			// Found behind the proxy by us, so the complaint says "Origin hinter Cloudflare".
+			originProvenance: { method: "discovered", proxy: "Cloudflare", observedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/) } });
 
 		const [event] = await discoveryEvents(site.reportId);
 		expect(event).toMatchObject({ outcome: "found", domain: DOMAIN, proxy: "Cloudflare", recipient: "abuse@example-hosting.net", servers: [{ ip: ORIGIN, discovery: "dns_history", matches: ["page_body", "page_structure"], countryCode: "NL" }] });

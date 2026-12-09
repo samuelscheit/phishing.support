@@ -46,7 +46,7 @@ export const evidenceArtifact = (bytes: Buffer = PNG, overrides: Partial<AbuseAr
 export const pngArtifact = (id: bigint, bytes = PNG, mimeType = "image/png") => evidenceArtifact(bytes, { id, reportId: 1n, name: "shot.png", mimeType });
 
 /** A browser form's answer carrying JSON. */
-export const formAnswer = (json: unknown, status = 200): BrowserFormResponse => ({ status, text: JSON.stringify(json), json });
+export const formAnswer = (json: unknown, status = 200): BrowserFormResponse => ({ status, text: JSON.stringify(json), json, headers: { "content-type": "application/json" } });
 
 /** An HTTP JSON answer. */
 export const jsonResponse = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });

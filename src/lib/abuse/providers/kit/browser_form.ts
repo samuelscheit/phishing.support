@@ -41,7 +41,8 @@ export type BrowserFormFile = { filename: string; mimeType: string; base64: stri
 /** One multipart part: text, or a file. A name may repeat (`upload[]`). */
 export type BrowserFormField = readonly [name: string, value: string | BrowserFormFile];
 /** `url` is the final URL of the page's fetch after the redirects it followed (always set by the real session). */
-export type BrowserFormResponse = { status: number; text: string; json: unknown; url?: string; headers?: Record<string, string> };
+/** `headers` are the answer's, names lower-cased. */
+export type BrowserFormResponse = { status: number; text: string; json: unknown; url?: string; headers: Record<string, string> };
 
 export type BrowserFormOptions = {
 	/** The provider's name, for errors. */
