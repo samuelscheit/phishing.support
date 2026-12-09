@@ -324,6 +324,25 @@ describe("routeStanding and the timeline from a route's own record", () => {
 		expect(nextStep(lost, routeStanding(lost))).toBe("No further automatic check; the report is looked into by hand.");
 		expect(shortUtc(new Date("2026-11-27T19:21:00Z"), trylevoAt("18:50:00"))).toBe("27 Nov 19:21");
 	});
+
+	test("a running decision follow-up is shown as active now, and a failed follow-up appears on the timeline", () => {
+		const active = route({
+			organisation: "Gname",
+			nextWork: [{ kind: "decision_answer", at: trylevoAt("19:00:00"), running: true }],
+		});
+		expect(nextStep(active, routeStanding(active), trylevoAt("19:00:00"))).toBe("Answering Gname's decision now.");
+
+		const failed = route({
+			organisation: "Gname",
+			decisionFollowUps: [{ outcome: "failed", decision: "needs_more_information", explanation: "Automatic follow-up failed and requires manual review.", occurredAt: trylevoAt("19:15:00") }],
+		});
+		expect(routeTimeline(failed, [failed]).at(-1)).toEqual({
+			kind: "answer_failed",
+			at: trylevoAt("19:15:00"),
+			decision: "needs_more_information",
+			explanation: "Automatic follow-up failed and requires manual review.",
+		});
+	});
 });
 
 describe("a planned step in words", () => {

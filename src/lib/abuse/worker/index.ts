@@ -7,12 +7,14 @@ import type { FabricCdpSessionAcquirer } from "../../browser/task/fabric";
 import { fabricBrowserSessionIdFromProviderPayload } from "../../browser/fabric_session";
 import type { Job } from "../schema";
 import { ensureRelayRefusalResends } from "./email";
+import { ensureDecisionFollowUps } from "./mail";
 import { ensureCorrespondencePolls } from "./correspondence";
 import { ensureReceiptLookups } from "./receipt";
 import { ensureOriginHostDisclosureJobs } from "../origin/disclosure";
 import { ensureOriginDiscoveries } from "../origin/discovery";
 import { cleanupUnproductiveWatchSubmissions } from "../origin/redirector_watch";
 import { boundedErrorText } from "../../util/error_text";
+import { asRecord } from "../../util/values";
 import { randomOwner, type WorkerServices } from "./shared";
 import type { JobClaimFilter } from "../persistence/jobs";
 import { releaseAfterFailedInvestigation, runJoinedCaseInvestigation, runReportInvestigation } from "../../investigation/run";
@@ -201,6 +203,7 @@ export class AbuseWorker {
 		this.stopped = false;
 		await AbuseRepository.recoverStaleJobs();
 		await ensureCorrespondencePolls();
+		await ensureDecisionFollowUps();
 		await ensureReceiptLookups();
 		await ensureOriginHostDisclosureJobs();
 		await ensureOriginDiscoveries();
@@ -465,6 +468,21 @@ export class AbuseWorker {
 			...giveUp,
 		})) return;
 		await AbuseRepository.failJob({ jobId: job.id, owner: this.owner, error });
+		if (job.jobType === "follow_up_provider_decision" && job.reportId && job.routeId) {
+			const payload = asRecord(job.payload) ?? {};
+			await AbuseRepository.appendEvent({
+				reportId: job.reportId,
+				routeId: job.routeId,
+				jobId: job.id,
+				eventType: "provider_decision.failed",
+				data: {
+					state: typeof payload.state === "string" && payload.state ? payload.state : "decision",
+					detail: typeof payload.detail === "string" && payload.detail ? payload.detail : null,
+					reason: giveUp.reason,
+					error,
+				},
+			});
+		}
 		if (job.routeId) {
 			const route = await AbuseRepository.getRoute(job.routeId);
 			if (route) {

@@ -56,8 +56,8 @@ export type SubmissionReportMessage = {
 	occurredAt: Date;
 };
 
-/** Work queued on a route that the case page tells as what happens next. */
-export type RouteNextWork = { kind: "receipt_lookup" | "status_check" | "decision_answer" | "submission"; at: Date };
+/** Work queued or currently running on a route that the case page tells as what happens now or next. */
+export type RouteNextWork = { kind: "receipt_lookup" | "status_check" | "decision_answer" | "submission"; at: Date; running?: boolean };
 
 const NEXT_WORK: Partial<Record<JobType, RouteNextWork["kind"]>> = {
 	find_provider_receipt: "receipt_lookup",
@@ -224,7 +224,7 @@ async function hydrateReports(reports: readonly AbuseReport[], now: Date): Promi
 		AbuseRepository.listArtifactMetadata(ids),
 		AbuseRepository.listEvents(ids),
 		Promise.all(ids.map((id) => AbuseRepository.listJoinedCases(id))),
-		AbuseRepository.listQueuedJobsForReport(ids),
+		AbuseRepository.listActiveJobsForReport(ids),
 		listSiteChecksForReport(ids),
 	]);
 	const byReport = <T extends { reportId: bigint | null }>(rows: readonly T[]) => Map.groupBy(rows, (row) => row.reportId);
@@ -256,7 +256,7 @@ type ReportRows = {
 	artifacts: Array<Omit<Awaited<ReturnType<typeof AbuseRepository.listArtifactMetadata>>[number], "reportId">>;
 	events: Awaited<ReturnType<typeof AbuseRepository.listEvents>>;
 	joinedCases: bigint[];
-	queuedJobs: Awaited<ReturnType<typeof AbuseRepository.listQueuedJobsForReport>>;
+	queuedJobs: Awaited<ReturnType<typeof AbuseRepository.listActiveJobsForReport>>;
 	checks: Awaited<ReturnType<typeof listSiteChecksForReport>>;
 	submission: Submission | undefined;
 	icons: Map<string, string>;
@@ -351,7 +351,7 @@ function hydrateSubmissionReport(report: AbuseReport, now: Date, { targets, rout
 				namedBy: namedByRoute !== undefined && namedByRoute !== route.id ? { routeId: namedByRoute, organisation: organisations.get(namedByRoute)?.name ?? "another provider" } : null,
 				nextWork: queuedJobs.flatMap((job) => {
 					const kind = NEXT_WORK[job.jobType];
-					return job.routeId === route.id && kind ? [{ kind, at: job.nextAttemptAt }] : [];
+					return job.routeId === route.id && kind ? [{ kind, at: job.nextAttemptAt, ...(job.status === "running" ? { running: true } : {}) }] : [];
 				}),
 				routeType: route.routeType,
 				recipient: route.verifiedEmail ?? null,

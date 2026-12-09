@@ -648,9 +648,13 @@ describe("generic email route decision follow-up", () => {
 			attachments: [],
 		});
 
-		const { model } = scripted(
+		const hiddenFrameBytes = Buffer.from(JSON.stringify({ url: "https://jdaram.com/gooll/gooll.html", sha256: "a".repeat(64), size: 1200, source: "eval(stage);" }));
+		await AbuseRepository.saveArtifact({ reportId: report.reportId, name: "hidden-frame-aaaaaaaaaaaaaaaa.json", kind: "user_evidence_original", mimeType: "application/json", buffer: hiddenFrameBytes });
+
+		const { model, inputs } = scripted(
+			[call("read_case_capture", { name: "hidden-frame-aaaaaaaaaaaaaaaa.json" })],
 			[call("recheck_page", { url: "https://jdaram.com/gooll/gooll.html", device: "case" })],
-			[call("answer", { text: "Attached is the fresh screenshot and technical details for GW2026120620097055.", attachments: ["recheck-1.png"], summary: "Supplied fresh screenshot and technical statement." })],
+			[call("answer", { text: "Attached is the fresh screenshot and technical details for GW2026120620097055.", attachments: ["recheck-2.png"], summary: "Supplied fresh screenshot and technical statement." })],
 		);
 		expect(await followUpProviderDecision({ routeId: route.id, state: "needs_more_information", detail: "Requested screenshots.", messageId: noticeId }, { model, tools, providerFor })).toBe("sent");
 		expect(submitted).toHaveLength(1);
@@ -660,6 +664,10 @@ describe("generic email route decision follow-up", () => {
 			body: "Attached is the fresh screenshot and technical details for GW2026120620097055.",
 			inboundMessages: [`Your abuse report case (No.GW2026120620097055) needs evidence: ${tokenUrl}`],
 		});
-		expect(submitted[0]!.attachments.map((file) => file.filename)).toEqual(["recheck-1.png"]);
+		// Form channels automatically receive structured hidden-frame JSON evidence alongside screenshots so PNG/PDF renders include it.
+		expect(submitted[0]!.attachments.map((file) => file.filename)).toEqual(["recheck-2.png", "hidden-frame-aaaaaaaaaaaaaaaa.json"]);
+		// The agent could read hidden-frame JSON directly via read_case_capture.
+		const toolOutput = JSON.stringify(inputs[1]);
+		expect(toolOutput).toContain("eval(stage);");
 	});
 });

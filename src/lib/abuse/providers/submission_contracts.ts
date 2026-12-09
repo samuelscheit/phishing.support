@@ -250,6 +250,8 @@ export type DecisionAnswer = {
 	confirmationId: string;
 	/** The URLs the report named, which the message is about. */
 	reportedUrls: readonly string[];
+	/** Public case page URL (`https://phishing.support/submissions/...`), when the report belongs to a case. */
+	caseUrl?: string;
 	body: string;
 	attachments: ReadonlyArray<{ filename: string; mimeType: string; content: Buffer }>;
 	/** Inbound message bodies already received on this route, oldest first (e.g. a one-time supplement link). */

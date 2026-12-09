@@ -101,7 +101,7 @@ export const DECISION_TOOL_DEFINITIONS = [
 	{
 		type: "function",
 		name: "read_case_capture",
-		description: "Read the text of one page the case captured when it was reported (names are listed in caseCaptures).",
+		description: "Read the text of one captured page (`caseCaptures`, e.g. `website.mhtml`) or structured JSON evidence artifact (`attachableFiles`, e.g. `hidden-frame-*.json`, `offered-download-*.json`) saved with the case.",
 		parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false },
 		strict: true,
 	},
@@ -292,6 +292,15 @@ async function fetchUrl(url: string, userAgent: string, dependencies: DecisionTo
 }
 
 async function readCaseCapture(name: string, context: DecisionToolContext) {
+	const attached = context.attachable.get(name);
+	if (attached && (attached.mimeType === "application/json" || attached.mimeType.startsWith("text/"))) {
+		return {
+			name: attached.filename,
+			mimeType: attached.mimeType,
+			bytes: attached.content.byteLength,
+			text: attached.content.toString("utf8").slice(0, MAX_TEXT),
+		};
+	}
 	if (context.submissionId === undefined) return { error: "This report has no case captures." };
 	const artifact = (await ArtifactsEntity.listForSubmission(context.submissionId)).find((item) => item.name === name);
 	const blob = artifact ? (await ArtifactsEntity.get(artifact.id))?.blob : undefined;

@@ -2,7 +2,8 @@ import { classifyProviderReply, extractVerifiedProviderLinks } from "../mail/rep
 import { isRelayRefusal } from "../mail/relay_refusal";
 import { isAttachmentRefusal } from "../mail/attachment_policy";
 import { isContentRefusal } from "../mail/content_refusal";
-import { getProviderSubmissionProvider, getProviderSubmissionProviderForMailbox } from "../providers";
+import { getProviderSubmissionProvider, getProviderSubmissionProviderForMailbox, listProviderSubmissionProviders } from "../providers";
+import { DAY_MS } from "../../util/date_time";
 import { verifiedDomainsForEmailRoute } from "../providers/email";
 import { AbuseRepository } from "../repository";
 import { remainingContacts, routeContact, withRouteContact, type fallbackContactsOf } from "../resolver/contact_chain";
@@ -41,6 +42,28 @@ async function enqueueDecisionFollowUp(route: AbuseProviderRoute, message: Abuse
 function providerContestsClassification(route: AbuseProviderRoute, classification: AbuseMailClassification): boolean {
 	if (route.routeType !== "provider_submission") return false;
 	return Boolean(getProviderSubmissionProvider(route.providerRegistryKey)?.decisionFollowUp?.contestedStates.includes(classification));
+}
+
+const DECISION_FOLLOW_UP_BACKFILL_WINDOW_MS = 14 * DAY_MS;
+
+/**
+ * At worker start: queue decision follow-ups for recent contested provider
+ * notifications that were classified before a provider's follow-up channel
+ * existed or before a deploy finished. `enqueueJobOnce` deduplicates by
+ * route and state so already-queued, completed, or failed follow-ups are
+ * never queued a second time.
+ */
+export async function ensureDecisionFollowUps(now = new Date()): Promise<void> {
+	const providers = listProviderSubmissionProviders().filter((provider) => provider.decisionFollowUp && provider.noticeChannel);
+	const keys = providers.map((provider) => provider.definition.key);
+	const classifications = [...new Set(providers.flatMap((provider) => provider.decisionFollowUp!.contestedStates))]
+		.filter((state): state is AbuseMailClassification => ["action_taken", "acknowledged", "rejected", "not_monitored", "needs_more_information", "ambiguous", "bounce", "relay_refused"].includes(state));
+	if (!keys.length || !classifications.length) return;
+	const since = new Date(now.getTime() - DECISION_FOLLOW_UP_BACKFILL_WINDOW_MS);
+	for (const { route, message } of await AbuseRepository.listContestedNotificationsSince({ providerRegistryKeys: keys, classifications, since })) {
+		if (!message.classification || !providerContestsClassification(route, message.classification)) continue;
+		await enqueueDecisionFollowUp(route, message, message.classification, message.disposition ?? undefined);
+	}
 }
 
 export async function classifyReply(messageId: bigint): Promise<void> {

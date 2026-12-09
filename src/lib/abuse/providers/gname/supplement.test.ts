@@ -10,6 +10,7 @@ import {
 	gnameSupplementTokenUrl,
 	gnameSupplementTokenUrlFromMessages,
 	renderGnameStatementPdf,
+	renderGnameStatementPngs,
 	submitGnameSupplement,
 	type GnameSupplementFormState,
 	type GnameSupplementSession,
@@ -201,6 +202,105 @@ describe("GNAME supplement form submission", () => {
 				sm: baseAnswer.body,
 			},
 		});
+	});
+
+	test("on image-only `ymjt` supplement forms, renders PNG sheets AND also sends `sm` text + clickable `files.zmwj` PDF", async () => {
+		const { calls, session } = fakeSession({
+			form: defaultForm({
+				fileFields: [{ name: "ymjt", maxFiles: 15, acceptsPdf: false, required: true }],
+				textFields: [],
+			}),
+		});
+		const hiddenFrame = {
+			url: "https://www.jcz001.com/gooll/gooll.html",
+			hiddenBy: "0×0 size",
+			sha256: "5a7dad2cf378a319db7ea04e4ffc104d59d0ec2fdaa2165caad6c7a9b7e80975",
+			size: 12357,
+			signals: { platformGate: ["iPhone OS"], runsFetchedCode: true, stageUrls: ["https://i.982240.com/bc_v2.js"], dataUploads: [] },
+			source: "eval(loader);",
+		};
+		let pdfCalled = false;
+		let receivedSections = 0;
+		await submitGnameSupplement({
+			...baseAnswer,
+			caseUrl: "https://phishing.support/submissions/388671909719447475",
+			attachments: [
+				{ filename: "website.png", mimeType: "image/png", content: PNG },
+				{ filename: "hidden-frame-5a7dad2cf378a319.json", mimeType: "application/json", content: Buffer.from(JSON.stringify(hiddenFrame)) },
+			],
+		}, async () => {}, {
+			openSession: async () => session,
+			renderStatementPdf: async () => { pdfCalled = true; return PDF; },
+			renderStatementPngs: async (_caseNo, _body, sections) => {
+				receivedSections = sections.length;
+				return [PNG, PNG];
+			},
+		});
+
+		expect(pdfCalled).toBeTrue();
+		expect(receivedSections).toBeGreaterThanOrEqual(2);
+		const uploads = calls.filter((call) => call.kind === "upload");
+		expect(uploads.map((call) => [call.fieldName, call.file.filename])).toEqual([
+			["pics", "supplement-statement-1.png"],
+			["pics", "supplement-statement-2.png"],
+			["pics", "website.png"],
+			["zmwj", "supplement-statement.pdf"],
+		]);
+		const posts = calls.filter((call): call is Extract<SupplementCall, { kind: "post" }> => call.kind === "post");
+		expect(posts).toHaveLength(1);
+		expect(posts[0]!.data).toMatchObject({
+			files: { zmwj: ["/upload/lyts/20261207/4-supplement-statement.pdf"] },
+			sm: baseAnswer.body,
+			pics: [
+				"/upload/lyts/20261207/1-supplement-statement-1.png",
+				"/upload/lyts/20261207/2-supplement-statement-2.png",
+				"/upload/lyts/20261207/3-website.png",
+			],
+		});
+	});
+
+	test("on image-only `ymjt` forms, falls back cleanly to `pics`-only if GNAME refuses extra `sm`/`files.zmwj` fields", async () => {
+		let postAttempt = 0;
+		const { calls, session } = fakeSession({
+			form: defaultForm({
+				fileFields: [{ name: "ymjt", maxFiles: 15, acceptsPdf: false, required: true }],
+				textFields: [],
+			}),
+			upload: (index, fieldName, file) => fieldName === "zmwj"
+				? { code: -1, msg: "Unsupported file type for this form" }
+				: { code: 1, msg: "", data: { path: `/upload/lyts/20261207/${index}-${file.filename}`, uptoken: `tok-${index}` } },
+			post: (_path, data) => {
+				postAttempt++;
+				return data.sm ? { code: -1, msg: "Unexpected field sm" } : { code: 1, msg: "ok", data: CASE_NO };
+			},
+		});
+		await submitGnameSupplement({
+			...baseAnswer,
+			attachments: [{ filename: "website.png", mimeType: "image/png", content: PNG }],
+		}, async () => {}, {
+			openSession: async () => session,
+			renderStatementPdf: async () => PDF,
+			renderStatementPngs: async () => [PNG],
+		});
+
+		expect(postAttempt).toBe(2);
+		const posts = calls.filter((call): call is Extract<SupplementCall, { kind: "post" }> => call.kind === "post");
+		expect(posts[0]!.data).toMatchObject({ sm: baseAnswer.body, files: {} });
+		expect(posts[1]!.data).not.toHaveProperty("sm");
+		expect(posts[1]!.data).toMatchObject({
+			files: {},
+			pics: [
+				"/upload/lyts/20261207/1-supplement-statement-1.png",
+				"/upload/lyts/20261207/2-website.png",
+			],
+		});
+	});
+
+	test("renderGnameStatementPngs produces real valid PNG bytes under GNAME's 2 MB limit", async () => {
+		const pages = await renderGnameStatementPngs(CASE_NO, baseAnswer.body);
+		expect(pages.length).toBe(1);
+		expect(pages[0]!.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+		expect(pages[0]!.byteLength).toBeLessThanOrEqual(2 * 1024 * 1024);
 	});
 
 	test("caps uploads to `maxFiles` while preserving the statement PDF, and skips oversized images", async () => {

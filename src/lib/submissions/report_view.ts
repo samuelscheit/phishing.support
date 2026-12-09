@@ -283,7 +283,9 @@ export function nextStep(route: SubmissionReportRoute, standing: RouteStanding, 
 	const lookup = next("receipt_lookup");
 	if (standing.bucket === "unconfirmed") {
 		parts.push(lookup
-			? `Looking for the report in ${route.organisation}'s list of received reports at ${shortUtc(lookup.at, reference)} UTC.`
+			? (lookup.running
+				? `Looking for the report in ${route.organisation}'s list of received reports now.`
+				: `Looking for the report in ${route.organisation}'s list of received reports at ${shortUtc(lookup.at, reference)} UTC.`)
 			: `No further automatic check; the report is looked into by hand.`);
 	}
 	if (standing.bucket === "declined") {
@@ -292,11 +294,11 @@ export function nextStep(route: SubmissionReportRoute, standing: RouteStanding, 
 		if (answered) parts.push(`We answered with evidence at ${shortUtc(answered.occurredAt, reference)} UTC; awaiting ${route.organisation}'s review.`);
 	}
 	const answer = next("decision_answer");
-	if (answer) parts.push(`Answering ${route.organisation}'s decision at ${shortUtc(answer.at, reference)} UTC.`);
+	if (answer) parts.push(answer.running ? `Answering ${route.organisation}'s decision now.` : `Answering ${route.organisation}'s decision at ${shortUtc(answer.at, reference)} UTC.`);
 	const sending = next("submission");
-	if (sending && standing.bucket === "waiting") parts.push(`Sending at ${shortUtc(sending.at, reference)} UTC.`);
+	if (sending && standing.bucket === "waiting") parts.push(sending.running ? "Sending now." : `Sending at ${shortUtc(sending.at, reference)} UTC.`);
 	const check = next("status_check");
-	if (check) parts.push(`Next status check at ${shortUtc(check.at, reference)} UTC.`);
+	if (check) parts.push(check.running ? `Checking ${route.organisation}'s status now.` : `Next status check at ${shortUtc(check.at, reference)} UTC.`);
 	const planned = route.escalation[0];
 	if (planned) parts.push(plannedLine(planned, route, reference));
 	if (noThreat) parts.unshift(parts.length ? `${route.organisation}'s automatic scan found no threat.` : `Nothing more is planned: ${route.organisation}'s automatic scan found no threat.`);
@@ -311,6 +313,7 @@ export type TimelineEntry =
 	| { kind: "states"; states: Array<{ state: string; detail: string | null; at: Date }> }
 	| { kind: "message"; at: Date; inbound: boolean; title: string; subject: string | null; sentence?: string; highlight: boolean; text: CleanMailText | null; rawArtifactId: bigint | null; failed: boolean; decision: ProviderDecision["outcome"] | null }
 	| { kind: "not_answered"; at: Date; decision: string; explanation: string }
+	| { kind: "answer_failed"; at: Date; decision: string; explanation: string }
 	| { kind: "next_hop"; at: Date; routeId: bigint; organisation: string; role: SubmissionReportRoute["role"] }
 	| { kind: "planned"; at: Date; step: PlannedEscalationStep; text: PlannedStepText };
 
@@ -378,6 +381,9 @@ export function routeTimeline(route: SubmissionReportRoute, siblings: readonly S
 	}
 	for (const followUp of route.decisionFollowUps.filter((item) => item.outcome === "not_replied")) {
 		entries.push({ kind: "not_answered", at: new Date(followUp.occurredAt), decision: followUp.decision, explanation: followUp.explanation });
+	}
+	for (const followUp of route.decisionFollowUps.filter((item) => item.outcome === "failed")) {
+		entries.push({ kind: "answer_failed", at: new Date(followUp.occurredAt), decision: followUp.decision, explanation: followUp.explanation });
 	}
 	for (const hop of siblings.filter((sibling) => sibling.namedBy?.routeId === route.id)) {
 		const at = hop.outcome.sentAt ?? hop.createdAt;

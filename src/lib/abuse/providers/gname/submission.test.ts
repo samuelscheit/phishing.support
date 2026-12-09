@@ -77,7 +77,7 @@ function routeContext(options: { allegationCategory?: "phishing" | "malware"; le
 	}) as never;
 }
 
-type Call = { kind: "post"; path: string; data: Record<string, unknown> } | { kind: "upload"; lx: number; file: GnameUpload } | { kind: "code"; email: string };
+type Call = { kind: "post"; path: string; data: Record<string, unknown> } | { kind: "upload"; lx: number; fieldName: string; file: GnameUpload } | { kind: "code"; email: string };
 
 function gnameApi(responses: { upload?: () => GnameResponse; code?: () => GnameResponse; post?: (path: string) => GnameResponse }) {
 	const calls: Call[] = [];
@@ -89,8 +89,8 @@ function gnameApi(responses: { upload?: () => GnameResponse; code?: () => GnameR
 			if (!responses.post) throw new Error(`unexpected GNAME post ${path}`);
 			return responses.post(path);
 		},
-		upload: async (lx, file) => {
-			calls.push({ kind: "upload", lx, file });
+		upload: async (lx, file, fieldName = "pics") => {
+			calls.push({ kind: "upload", lx, fieldName, file });
 			if (!responses.upload) throw new Error("unexpected GNAME upload");
 			return responses.upload();
 		},
@@ -662,8 +662,57 @@ describe("the description fits 1000 as GNAME counts it", () => {
 		const over = { ...payload, report: { ...(payload.report as Record<string, unknown>), description: REFUSED_996 } };
 		expect(storedGnameSubmissionPayload(over)).toBeUndefined();
 		expect(storedGnameSubmissionPayload({ ...payload, report: { ...(payload.report as Record<string, unknown>), description: FILED_975 } })).toBeDefined();
-		const rebuilt = makeGnameDescription({ target: "92haoyun.icu", observedUrl: "https://92haoyun.icu/pe_main.js", description: REFUSED_996.replace(/^A suspected[^.]*\.\s*/, "").replace(/ Please investigate.*$/, ""), allegationCategory: "malware" })!;
+		const rebuilt = makeGnameDescription({ target: "92haoyun.icu", observedUrl: "https://92haoyun.icu/pe_main.js", description: REFUSED_996.replace(/^A suspected[^.]*\.\s*/, "").replace(/ Please investigate.*$/, ""), allegationCategory: "malware", caseUrl: CASE_PAGE })!;
 		expect(gnameDescriptionLength(rebuilt)).toBeLessThanOrEqual(1_000);
 		expect(rebuilt).toContain("SHA-256 14aed1e0db772b13930d48e8bf53f1606b5cc5152abddcbc78971a20b42115e2");
+		expect(rebuilt).toContain(CASE_PAGE);
+	});
+
+	test("initial malware submission uploads extra screenshots, visual evidence card PNGs into `pics`, and a full dossier PDF into `files.zmwj`", async () => {
+		const secondPng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 2)]);
+		const hiddenFrameJson = Buffer.from(JSON.stringify({
+			url: "https://92haoyun.icu/gooll/gooll.html",
+			hiddenBy: "0×0 size",
+			sha256: "b".repeat(64),
+			size: 12000,
+			signals: { platformGate: ["iPhone OS"], runsFetchedCode: true, stageUrls: ["https://i.982240.com/bc_v2.js"], dataUploads: [] },
+			source: "eval(stage);",
+		}));
+		const jsonArtifact = { id: 80n, reportId: 9n, name: "hidden-frame-bbbbbbbbbbbbbbbb.json", kind: "user_evidence_original", mimeType: "application/json", sha256: sha256Hex(hiddenFrameJson), size: hiddenFrameJson.byteLength, blob: hiddenFrameJson, metadata: {}, createdAt: new Date() } as unknown as AbuseArtifact;
+		const artifacts = [artifact, pngArtifact(78n, secondPng, "website-step2.png"), jsonArtifact];
+		const payload = await readyPayload({ evidenceArtifacts: artifacts });
+		let uploadIndex = 0;
+		const api = gnameApi({
+			upload: () => ({ code: 1, msg: "", data: { path: `/upload/lyts/${++uploadIndex}`, uptoken: `tok-${uploadIndex}` } }),
+			code: CODE_SENT,
+			post: () => ({ code: 1, msg: "ok", data: "GW202612090001" }),
+		});
+		const preflight = await prepareGnameExternalSubmission({ routeId: 5n, payload }, {
+			openSession: api.openSession,
+			loadRouteContext: routeContext({ evidenceArtifacts: artifacts }),
+			getArtifact: async (_reportId, artifactId) => artifacts.find((a) => a.id === artifactId),
+			readCode: async () => "654321",
+			renderEvidencePngs: async () => [PNG],
+			renderEvidencePdf: async () => Buffer.from("%PDF-1.4\n%%EOF\n"),
+			environment: ENVIRONMENT,
+		});
+		await submit({ routeId: 5n, payload }, preflight);
+		await preflight.dispose?.();
+
+		const uploads = api.calls.filter((call): call is Extract<Call, { kind: "upload" }> => call.kind === "upload");
+		expect(uploads.map((u) => [u.fieldName, u.file.mimeType])).toEqual([
+			["pics", "image/png"],
+			["pics", "image/png"],
+			["pics", "image/png"],
+			["zmwj", "application/pdf"],
+		]);
+		const post = api.calls.find((call): call is Extract<Call, { kind: "post" }> => call.kind === "post")!;
+		expect(post.data).toMatchObject({
+			lx: 7,
+			pics: ["/upload/lyts/1", "/upload/lyts/2", "/upload/lyts/3"],
+			files: { zmwj: ["/upload/lyts/4"] },
+		});
+		expect(post.data).not.toHaveProperty("zmwj");
+		expect(String(post.data.sm)).toContain(CASE_PAGE);
 	});
 });

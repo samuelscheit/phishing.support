@@ -169,13 +169,24 @@ export async function hasJob(dedupeKey: string): Promise<boolean> {
 	return Boolean(db.select({ id: jobs.id }).from(jobs).where(eq(jobs.dedupeKey, dedupeKey)).get());
 }
 
-/** The report's jobs still waiting to run, soonest first: what the case page says happens next. */
+/** The report's jobs still waiting to run, soonest first. */
 export async function listQueuedJobsForReport(reportId: bigint | readonly bigint[]): Promise<Array<Pick<Job, "jobType" | "reportId" | "routeId" | "dedupeKey" | "nextAttemptAt">>> {
 	const db = await getDb();
 	return db
 		.select({ jobType: jobs.jobType, reportId: jobs.reportId, routeId: jobs.routeId, dedupeKey: jobs.dedupeKey, nextAttemptAt: jobs.nextAttemptAt })
 		.from(jobs)
 		.where(and(inArray(jobs.reportId, idList(reportId)), eq(jobs.status, "queued")))
+		.orderBy(asc(jobs.nextAttemptAt))
+		.all();
+}
+
+/** The report's queued or currently running jobs, soonest first: what the case page says is happening or happens next. */
+export async function listActiveJobsForReport(reportId: bigint | readonly bigint[]): Promise<Array<Pick<Job, "jobType" | "status" | "reportId" | "routeId" | "dedupeKey" | "nextAttemptAt">>> {
+	const db = await getDb();
+	return db
+		.select({ jobType: jobs.jobType, status: jobs.status, reportId: jobs.reportId, routeId: jobs.routeId, dedupeKey: jobs.dedupeKey, nextAttemptAt: jobs.nextAttemptAt })
+		.from(jobs)
+		.where(and(inArray(jobs.reportId, idList(reportId)), inArray(jobs.status, ["queued", "running"])))
 		.orderBy(asc(jobs.nextAttemptAt))
 		.all();
 }

@@ -2,11 +2,12 @@ import type { Page } from "rebrowser-puppeteer-core";
 
 import { getBrowser } from "../../../browser";
 import { waitForCaptchaOutcome } from "../../../browser/captcha_state";
+import { buildTechnicalEvidenceSections, renderStatementPdf, renderStatementPngPages, type StatementDocument } from "../../../evidence/statement_render";
 import { asRecord, parseJsonRecord } from "../../../util/values";
 import type { RegistrarTarget } from "../kit/stored";
 import { abuseEmailCaseUrl } from "../../mail/draft";
 import { createDraft, reportAccessOf, type VerifiedOf, type RouteDeps } from "../kit/draft";
-import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
+import { evidenceReferenceOf, evidenceFileOf, selectProviderEvidenceImageArtifacts, type EvidenceDependencies } from "../kit/evidence";
 import { preparedState, withPreflight } from "../kit/session";
 import { snippet } from "../../../util/text";
 import { sleep as realSleep, type Sleep } from "../../../util/sleep";
@@ -47,7 +48,7 @@ export type GnameUpload = { filename: string; mimeType: string; base64: string }
  */
 export type GnameSession = {
 	post(path: string, data: Record<string, unknown>): Promise<GnameResponse>;
-	upload(lx: number, file: GnameUpload): Promise<GnameResponse>;
+	upload(lx: number, file: GnameUpload, fieldName?: string): Promise<GnameResponse>;
 	/** Ask for the mailed code; the browser's solver passes the form's slider when it demands one. */
 	requestCode(email: string, signal?: AbortSignal): Promise<GnameResponse>;
 	close(): Promise<void>;
@@ -57,6 +58,8 @@ export type GnameDependencies = RouteDeps & {
 	openSession?: (kind: GnameComplaintKind) => Promise<GnameSession>;
 	readCode?: MailedCodeReader;
 	getArtifact?: EvidenceDependencies["getArtifact"];
+	renderEvidencePdf?: (document: StatementDocument) => Promise<Buffer>;
+	renderEvidencePngs?: (document: StatementDocument, options: { maxPages: number; maxBytesPerPage: number }) => Promise<Buffer[]>;
 	now?: () => Date;
 	/** Waits out GNAME's code cooldown. */
 	sleep?: Sleep;
@@ -67,7 +70,12 @@ export type GnameDependencies = RouteDeps & {
 };
 
 /** The complaint is filed under the mailbox the code went to: GNAME checks the code against it. */
-type GnamePreflightState = { session: GnameSession; code: string; pics: string[]; reporter: GnameReporter };
+type GnamePreflightState = { session: GnameSession; code: string; pics: string[]; zmwj?: string[]; reporter: GnameReporter };
+
+/** GNAME's initial form (`ymjt` / `pics`) accepts up to 15 images (≤ 2 MB each); `zmwj` accepts PDFs up to 10 MB. */
+const MAX_INITIAL_PICS = 15;
+const MAX_EVIDENCE_CARD_PAGES = 2;
+const MAX_ZMWJ_PDF_BYTES = 10 * 1024 * 1024;
 
 /** How long `send_email` may take to answer, the browser's solver passing its slider (refused tracks included) on the way. */
 const CODE_RESPONSE_TIMEOUT_MS = 120_000;
@@ -218,7 +226,7 @@ async function openGnameBrowserSession(kind: GnameComplaintKind): Promise<GnameS
 		await page.goto(GNAME_PROVIDER.complaintTypes[kind].pageUrl, { waitUntil: "networkidle2", timeout: 60_000 });
 		return {
 			post: (path, data) => postOnGnamePage(page, path, data),
-			upload: (lx, file) => uploadOnGnamePage(page, lx, "pics", file),
+			upload: (lx, file, fieldName = "pics") => uploadOnGnamePage(page, lx, fieldName, file),
 			requestCode: (email, signal) => requestGnameCodeOnPage(page, email, signal),
 			close: () => browser.close().catch(() => undefined),
 		};
@@ -259,6 +267,32 @@ export async function prepareGnameExternalSubmission(context: ProviderSubmission
 	const reporter = gnameReporter(dependencies.environment);
 	if (!reporter) throw new ProviderSubmissionNeedsHumanError("GNAME mails its verification code only to a mainstream mail provider, and GNAME_REPORTER_EMAIL names none.");
 	const { bytes } = await evidenceFileOf(GNAME_EVIDENCE_CONTRACT, "GNAME", payload.evidence, data, dependencies);
+	const extraScreenshots = selectProviderEvidenceImageArtifacts(data.evidenceArtifacts, GNAME_EVIDENCE_CONTRACT, MAX_INITIAL_PICS)
+		.filter((reference) => reference.sha256 !== payload.evidence.sha256)
+		.flatMap((reference) => {
+			const artifact = data.evidenceArtifacts.find((candidate) => candidate.id.toString() === reference.artifactId);
+			return artifact ? [{ filename: reference.filename, mimeType: reference.mimeType, base64: Buffer.from(artifact.blob).toString("base64") }] : [];
+		});
+	const jsonEvidence = data.evidenceArtifacts
+		.filter((artifact) => artifact.kind === "user_evidence_original" && artifact.mimeType === "application/json")
+		.map((artifact) => ({ filename: artifact.name, mimeType: artifact.mimeType, content: Buffer.from(artifact.blob) }));
+	const caseUrl = abuseEmailCaseUrl(data.report.submissionId);
+	const wantsDossierPdf = payload.report.kind === "malware" && (jsonEvidence.length > 0 || data.report.description.length > GNAME_PROVIDER.maximumDescriptionLength);
+	const wantsEvidenceCards = jsonEvidence.length > 0;
+	const technicalDocument: StatementDocument | undefined = (wantsDossierPdf || wantsEvidenceCards)
+		? {
+			title: `Abuse Evidence Report - ${payload.target.host}`,
+			subtitle: `${payload.report.kind === "malware" ? "Malware / Drive-by Exploit" : "Phishing / Fraud"} · phishing.support`,
+			body: data.report.description,
+			sections: buildTechnicalEvidenceSections({
+				caseUrl,
+				target: payload.target.host,
+				observedUrls: data.target.observedUrls,
+				userAgent: data.report.reportedUserAgent,
+				attachments: jsonEvidence,
+			}),
+		}
+		: undefined;
 	const { lx } = GNAME_PROVIDER.complaintTypes[payload.report.kind];
 	const now = dependencies.now ?? (() => new Date());
 	const sleep = dependencies.sleep ?? ((ms: number) => realSleep(ms, context.signal));
@@ -266,19 +300,65 @@ export async function prepareGnameExternalSubmission(context: ProviderSubmission
 		const uploaded = await session.upload(lx, { filename: payload.evidence.filename, mimeType: payload.evidence.mimeType, base64: bytes.toString("base64") });
 		const path = asRecord(uploaded.data)?.path;
 		if (!gnameSucceeded(uploaded) || typeof path !== "string" || !path) throw new Error(`GNAME screenshot upload failed: ${gnameFailure(uploaded)}`);
+		const pics = [path];
+
+		// Upload additional captured screenshots (best-effort within GNAME's 15-image cap).
+		for (const extra of extraScreenshots) {
+			if (pics.length >= MAX_INITIAL_PICS) break;
+			const extraUploaded = await session.upload(lx, extra).catch(() => undefined);
+			const extraPath = extraUploaded && gnameSucceeded(extraUploaded) ? asRecord(extraUploaded.data)?.path : undefined;
+			if (typeof extraPath === "string" && extraPath) pics.push(extraPath);
+		}
+
+		// For hidden-frame / offered-download malware where the page screenshot may show only a decoy,
+		// render visual evidence sheets into `pics` so the reviewer sees the code/IOCs in the gallery.
+		if (wantsEvidenceCards && technicalDocument && pics.length < MAX_INITIAL_PICS) {
+			const maxPages = Math.min(MAX_EVIDENCE_CARD_PAGES, MAX_INITIAL_PICS - pics.length);
+			const cards = await (dependencies.renderEvidencePngs ?? renderStatementPngPages)(technicalDocument, {
+				maxPages,
+				maxBytesPerPage: GNAME_PROVIDER.evidence.maximumBytes,
+			}).catch(() => []);
+			for (let index = 0; index < cards.length && pics.length < MAX_INITIAL_PICS; index++) {
+				const card = cards[index]!;
+				if (!card.byteLength || card.byteLength > GNAME_PROVIDER.evidence.maximumBytes) continue;
+				const cardUploaded = await session.upload(lx, {
+					filename: `technical-evidence-${index + 1}.png`,
+					mimeType: "image/png",
+					base64: card.toString("base64"),
+				}).catch(() => undefined);
+				const cardPath = cardUploaded && gnameSucceeded(cardUploaded) ? asRecord(cardUploaded.data)?.path : undefined;
+				if (typeof cardPath === "string" && cardPath) pics.push(cardPath);
+			}
+		}
+
+		// For `lx: 7` ("Other issue"), GNAME's form offers `zmwj` (PDF up to 10 MB): attach the full un-truncated dossier.
+		const zmwj: string[] = [];
+		if (wantsDossierPdf && technicalDocument) {
+			const pdf = await (dependencies.renderEvidencePdf ?? renderStatementPdf)(technicalDocument).catch(() => undefined);
+			if (pdf && pdf.byteLength > 0 && pdf.byteLength <= MAX_ZMWJ_PDF_BYTES) {
+				const pdfUploaded = await session.upload(lx, {
+					filename: "evidence-dossier.pdf",
+					mimeType: "application/pdf",
+					base64: pdf.toString("base64"),
+				}, "zmwj").catch(() => undefined);
+				const pdfPath = pdfUploaded && gnameSucceeded(pdfUploaded) ? asRecord(pdfUploaded.data)?.path : undefined;
+				if (typeof pdfPath === "string" && pdfPath) zmwj.push(pdfPath);
+			}
+		}
+
 		const requestedAt = await requestGnameCode(session, reporter.email, context, now, sleep);
 		const code = await (dependencies.readCode ?? mailedCodeReader(GNAME_PROVIDER.codeMail))(requestedAt, context.signal);
-		return { session, code, pics: [path], reporter } satisfies GnamePreflightState;
+		return { session, code, pics, ...(zmwj.length ? { zmwj } : {}), reporter } satisfies GnamePreflightState;
 	}), dependencies.leases ?? databaseLeases);
 }
 
-/** `lyts_add`'s fields, as the form's submit handler sends them. */
-export function gnameComplaintBody(payload: GnameSubmissionPayload, code: string, pics: readonly string[], reporter: GnameReporter): Record<string, unknown> {
+/** `lyts_add`'s fields, as the form's submit handler sends them (`lyts.js`). */
+export function gnameComplaintBody(payload: GnameSubmissionPayload, code: string, pics: readonly string[], reporter: GnameReporter, zmwj: readonly string[] = []): Record<string, unknown> {
 	const type = GNAME_PROVIDER.complaintTypes[payload.report.kind];
 	return {
 		lx: type.lx,
 		sm: payload.report.description,
-		zmwj: "",
+		...(zmwj.length > 0 ? { files: { zmwj: [...zmwj] } } : { zmwj: "" }),
 		...(type.legalBrandUrl ? { wzdz: payload.report.legalBrandUrl } : {}),
 		name: reporter.name,
 		email: reporter.email,
@@ -344,7 +424,7 @@ export function gnameDuplicateOfRejection(failureReason: string, target: Registr
 export async function submitGnameSubmission(context: ProviderSubmissionContext, preflight: ProviderSubmissionPreflight): Promise<ProviderSubmissionSuccess> {
 	const payload = gnameDraft.stored(context);
 	const state = preparedState<GnamePreflightState>(preflight, (candidate) => !!candidate.session && typeof candidate.code === "string" && !!candidate.code && Array.isArray(candidate.pics) && candidate.pics.length > 0 && !!candidate.reporter?.email, "GNAME submission requires a prepared verification code, an uploaded screenshot, the mailbox the code went to, and its browser session.");
-	const created = await state.session.post("/request/lyts_add", gnameComplaintBody(payload, state.code, state.pics, state.reporter));
+	const created = await state.session.post("/request/lyts_add", gnameComplaintBody(payload, state.code, state.pics, state.reporter, state.zmwj));
 	if (!gnameSucceeded(created)) {
 		const refusals = domainRefusalsOf(created.data);
 		throw codeRefusal(GNAME_PROVIDER.codeMail, gnameFailure(created), CODE_REFUSAL)

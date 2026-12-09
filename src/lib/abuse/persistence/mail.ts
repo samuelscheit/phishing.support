@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, sql } from "drizzle-orm";
 
 import { serviceIdentity } from "../../network/service_identity";
 import { getDb, type Transaction } from "../../db";
@@ -576,4 +576,35 @@ export async function setMailClassification(messageId: bigint, classification: A
 		.update(abuseMailMessages)
 		.set({ classification, disposition, processingAttempts: sql`${abuseMailMessages.processingAttempts} + 1`, updatedAt: now() })
 		.where(eq(abuseMailMessages.id, messageId));
+}
+
+/**
+ * Recent inbound notifications on submitted direct-provider routes whose
+ * classification is contested, oldest first, for startup follow-up backfill
+ * (e.g. a notification classified before a provider gained a supplement channel).
+ */
+export async function listContestedNotificationsSince(params: {
+	providerRegistryKeys: readonly string[];
+	classifications: readonly AbuseMailClassification[];
+	since: Date;
+}): Promise<Array<{ route: AbuseProviderRoute; message: typeof abuseMailMessages.$inferSelect }>> {
+	if (!params.providerRegistryKeys.length || !params.classifications.length) return [];
+	const db = await getDb();
+	return db
+		.select({ route: abuseProviderRoutes, message: abuseMailMessages })
+		.from(abuseMailMessages)
+		.innerJoin(abuseProviderRoutes, eq(abuseMailMessages.routeId, abuseProviderRoutes.id))
+		.where(
+			and(
+				eq(abuseProviderRoutes.routeType, "provider_submission"),
+				eq(abuseProviderRoutes.status, "submitted"),
+				inArray(abuseProviderRoutes.providerRegistryKey, [...params.providerRegistryKeys]),
+				eq(abuseMailMessages.direction, "inbound"),
+				eq(abuseMailMessages.kind, "notification"),
+				inArray(abuseMailMessages.classification, [...params.classifications]),
+				gte(abuseMailMessages.occurredAt, params.since),
+			),
+		)
+		.orderBy(asc(abuseMailMessages.occurredAt), asc(abuseMailMessages.id))
+		.all();
 }

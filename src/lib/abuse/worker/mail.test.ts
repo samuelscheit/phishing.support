@@ -20,7 +20,7 @@ import { useTemporaryDatabase } from "../../db/test_helpers";
 import { AbuseRepository } from "../repository";
 import { routeFixture } from "../providers/kit/testing";
 import { jobs } from "../schema";
-import { classifyReply } from "./mail";
+import { classifyReply, ensureDecisionFollowUps } from "./mail";
 
 useTemporaryDatabase();
 
@@ -235,6 +235,38 @@ describe("provider notification classification", () => {
 
 		// A duplicate supplement notice does not enqueue a second job.
 		await storeAndClassify("Reminder: please supplement materials.");
+		expect(await decisionFollowUpJobs(route.id)).toHaveLength(1);
+	});
+
+	test("ensureDecisionFollowUps backfills recent classified GNAME needs_more_information notifications idempotently", async () => {
+		const { created, route } = await routeFixture({ mailbox: { supplemental: "gname" }, providerName: "GNAME Abuse Complaint" });
+		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "verified", to: "running" });
+		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "running", to: "submitted" });
+		const uid = ++uidCounter;
+		const { id } = await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: created.reportId,
+			routeId: route.id,
+			kind: "notification",
+			fromAddress: "gname@gname.net",
+			toAddresses: ["chrome_hedger.4f@icloud.com"],
+			subject: "[GNAME] Abuse report update: GW2026120820475110",
+			textBody: "Please provide supporting evidence: https://www.gname.com/abuse/token/NjE4YTJWY2hPbWxscEI4YXU1ZjNqNmdWWmdyK25odUJNdkJ6SWs4ZUovNDM4Y1ZNVlRJSzJyaDBwZVhiVDUwZ3EwNysyaHR2S1E=",
+			messageId: `<gname-backfill-${uid}@alibaba.com>`,
+			mailbox: "INBOX",
+			uidValidity: 1,
+			uid,
+			rawMime: { name: `gname-backfill-${uid}.eml`, buffer: Buffer.from("Subject: GNAME\r\n\r\nPlease supplement") },
+			attachments: [],
+			occurredAt: new Date(),
+		});
+		// Simulate classification having happened on an older deploy before 12a34f98.
+		await AbuseRepository.setMailClassification(id, "needs_more_information", "Requested supporting evidence.");
+		expect(await decisionFollowUpJobs(route.id)).toHaveLength(0);
+
+		await ensureDecisionFollowUps();
+		expect(await decisionFollowUpJobs(route.id)).toHaveLength(1);
+		// Second run is idempotent.
+		await ensureDecisionFollowUps();
 		expect(await decisionFollowUpJobs(route.id)).toHaveLength(1);
 	});
 });

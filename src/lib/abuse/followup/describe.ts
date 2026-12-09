@@ -5,10 +5,10 @@ import { asRecord as record, text } from "../../util/values";
  * the agent answered and why, from the event `followup/decision.ts` recorded.
  */
 export type DecisionFollowUpSummary = {
-	outcome: "replied" | "not_replied";
+	outcome: "replied" | "not_replied" | "failed";
 	/** The provider's decision: a short code such as `no_abuse_found`, or its state such as `supplement required`. */
 	decision: string;
-	/** In the agent's own words: why it answered and what it asked for, or why it sent nothing. */
+	/** In the agent's own words: why it answered and what it asked for, why it sent nothing, or that automatic follow-up failed. */
 	explanation: string;
 	occurredAt: Date;
 };
@@ -26,6 +26,9 @@ export function describeDecisionFollowUp(event: { eventType: string; data: unkno
 	}
 	if (event.eventType === "provider_decision.not_answered") {
 		return { outcome: "not_replied", decision, explanation: text(data.reason) ?? "No answer was sent.", occurredAt: event.createdAt };
+	}
+	if (event.eventType === "provider_decision.failed") {
+		return { outcome: "failed", decision, explanation: "Automatic follow-up failed and requires manual review.", occurredAt: event.createdAt };
 	}
 	return undefined;
 }

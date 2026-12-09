@@ -201,8 +201,13 @@ export async function followUpProviderDecision(
 		return "skipped";
 	}
 
-	const attachments = outcome.attachments.map((name) => attachable.get(name)).filter((file): file is AttachableFile => file !== undefined);
-	const answer = { route, runId: run.id, confirmationId, reportedUrls: target.observedUrls, subject, body: outcome.text, attachments, correlationKey, inboundMessages };
+	const chosen = outcome.attachments.map((name) => attachable.get(name)).filter((file): file is AttachableFile => file !== undefined);
+	// Form channels (e.g. GNAME's supplement form) render structured technical JSON artifacts into PDF/PNG evidence sheets alongside the agent's text.
+	const technicalExtras = channel?.kind === "form"
+		? [...attachable.values()].filter((file) => file.mimeType === "application/json" && /^(?:hidden-frame|offered-download)-/i.test(file.filename) && !chosen.some((existing) => existing.filename === file.filename))
+		: [];
+	const attachments = [...chosen, ...technicalExtras];
+	const answer = { route, runId: run.id, confirmationId, reportedUrls: target.observedUrls, ...(caseUrl ? { caseUrl } : {}), subject, body: outcome.text, attachments, correlationKey, inboundMessages };
 	const messageId = channel?.kind === "form"
 		? await messageThroughForm({ ...answer, channel })
 		: await messageByMail({

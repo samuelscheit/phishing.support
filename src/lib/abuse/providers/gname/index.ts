@@ -40,7 +40,7 @@ export const gnameProvider = defineProvider({
 	noticeChannel: {
 		kind: "form",
 		name: "GNAME's supplement form",
-		requirements: "The supplement form takes evidence files (PNG or JPG up to 2 MB, PDF up to 10 MB, up to 8 files); attach at least one screenshot. Your written explanation is placed in the form's text field if requested, or otherwise attached as a PDF alongside the screenshots.",
+		requirements: "The supplement form takes screenshots (PNG/JPG up to 2 MB, up to 15 images) and sometimes supporting documents (PDF up to 10 MB, up to 8 files); attach at least one screenshot and any technical JSON evidence artifacts (such as hidden-frame-*.json or offered-download-*.json) when relevant. Your written explanation (and any attached technical JSON evidence) is placed in the text field if requested, attached as a PDF if documents are accepted, or rendered as readable PNG evidence sheet(s) alongside the screenshots on screenshot-only forms—keep your message clear, structured, and self-contained with the case URL, exact IOCs, hashes, and key code/evidence excerpts.",
 		requiresAttachment: true,
 		available: ({ inboundMessages }) => gnameSupplementTokenUrlFromMessages(inboundMessages) !== undefined,
 		submit: submitGnameSupplement,

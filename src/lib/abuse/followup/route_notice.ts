@@ -27,6 +27,8 @@ export type RouteMessage = {
 	confirmationId: string;
 	/** The URLs the route's report named. */
 	reportedUrls: readonly string[];
+	/** Public case page URL, when the report belongs to a case. */
+	caseUrl?: string;
 	subject: string;
 	body: string;
 	attachments: AttachableFile[];
@@ -99,6 +101,7 @@ export async function messageThroughForm(message: RouteMessage & { channel: Extr
 		await message.channel.submit({
 			confirmationId: message.confirmationId,
 			reportedUrls: message.reportedUrls,
+			...(message.caseUrl ? { caseUrl: message.caseUrl } : {}),
 			body: message.body,
 			attachments: message.attachments,
 			...(message.inboundMessages ? { inboundMessages: message.inboundMessages } : {}),

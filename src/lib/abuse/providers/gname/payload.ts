@@ -47,18 +47,29 @@ export function gnameDescriptionLength(text: string): number {
 	return Buffer.byteLength(text.replace(/[&"'<>]/g, (character) => HTML_ESCAPES[character]!), "utf8");
 }
 
-/** The complaint's `sm`, within GNAME's count. */
+/** The complaint's `sm`, within GNAME's count, always keeping the case page link when available. */
 export function makeGnameDescription(params: { target?: string; observedUrl?: string; description: string; allegationCategory?: string; legalBrandUrl?: string } & ReportAccess): string | undefined {
-	return fitToMeasure((maximumLength) => buildProviderReportNarrative({
-		provider: "gname",
-		target: params.target,
-		observedUrls: params.observedUrl ? [params.observedUrl] : [],
-		description: params.description,
-		...reportAccess(params),
-		...(params.allegationCategory ? { allegationCategory: params.allegationCategory } : {}),
-		...(params.legalBrandUrl ? { legalBrandUrl: params.legalBrandUrl } : {}),
-		maximumLength,
-	}), GNAME_PROVIDER.maximumDescriptionLength, gnameDescriptionLength);
+	const caseUrl = params.caseUrl?.trim();
+	const caseSuffix = caseUrl ? ` Case details: ${caseUrl}.` : "";
+	const build = (maximumLength: number) => {
+		const reserve = caseSuffix && maximumLength > caseSuffix.length + 120 ? caseSuffix.length : 0;
+		const narrative = buildProviderReportNarrative({
+			provider: "gname",
+			target: params.target,
+			observedUrls: params.observedUrl ? [params.observedUrl] : [],
+			description: params.description,
+			...reportAccess(params),
+			...(params.allegationCategory ? { allegationCategory: params.allegationCategory } : {}),
+			...(params.legalBrandUrl ? { legalBrandUrl: params.legalBrandUrl } : {}),
+			maximumLength: maximumLength - reserve,
+		});
+		if (!narrative) return undefined;
+		if (caseUrl && !narrative.includes(caseUrl) && narrative.length + caseSuffix.length <= maximumLength) {
+			return `${narrative}${caseSuffix}`;
+		}
+		return narrative;
+	};
+	return fitToMeasure(build, GNAME_PROVIDER.maximumDescriptionLength, gnameDescriptionLength);
 }
 
 /** The durable, secret-free GNAME draft: everything but the mailed code and the upload paths. */

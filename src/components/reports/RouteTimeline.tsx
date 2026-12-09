@@ -137,6 +137,14 @@ function Entry({ entry, route, reportId, artifacts, reference, now }: { entry: T
 					<p className="mt-1 text-sm text-muted-foreground">{entry.explanation}</p>
 				</>
 			);
+		case "answer_failed":
+			return (
+				<>
+					<Node tone="bad" />
+					<Head at={entry.at} reference={reference}><span className="font-medium">Automatic follow-up for “{entry.decision.replaceAll("_", " ")}” failed</span></Head>
+					<p className="mt-1 text-sm text-muted-foreground">{entry.explanation}</p>
+				</>
+			);
 		case "next_hop":
 			return (
 				<>

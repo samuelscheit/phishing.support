@@ -1,6 +1,5 @@
-import { PDFDocument, StandardFonts, rgb, type PDFFont } from "pdf-lib";
-
 import { getBrowser } from "../../../browser";
+import { buildTechnicalEvidenceSections, renderStatementPdf, renderStatementPngPages, type StatementSection } from "../../../evidence/statement_render";
 import { asRecord } from "../../../util/values";
 import { ProviderSubmissionRejectedError, type DecisionAnswer } from "../submission_contracts";
 import { GNAME_PROVIDER } from "./definition";
@@ -9,6 +8,7 @@ import { gnameFailure, gnameSucceeded, postOnGnamePage, uploadOnGnamePage, type 
 
 /** GNAME's supplement form accepts JPG/PNG up to 2 MB and PDF up to 10 MB (page tip, 2026-12-07). */
 const MAX_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_STATEMENT_PNG_PAGES = 4;
 const DEFAULT_MAX_FILES = 8;
 /** Status code `9` on `/abuse/token/...` (`_data.tszt`) means "Submit Supplementary Materials". */
 const SUPPLEMENT_STATUS_CODE = "9";
@@ -50,7 +50,8 @@ export type GnameSupplementSession = {
 
 export type GnameSupplementDependencies = {
 	openSession?: (tokenUrl: string) => Promise<GnameSupplementSession>;
-	renderStatementPdf?: (caseNo: string, body: string) => Promise<Buffer>;
+	renderStatementPdf?: (caseNo: string, body: string, sections?: readonly StatementSection[]) => Promise<Buffer>;
+	renderStatementPngs?: (caseNo: string, body: string, sections: readonly StatementSection[], maxPages: number) => Promise<Buffer[]>;
 };
 
 /**
@@ -89,119 +90,41 @@ export function gnameSupplementTokenUrlFromMessages(messages: readonly string[])
 	return undefined;
 }
 
-const WINANSI_REPLACEMENTS: Readonly<Record<string, string>> = {
-	"\u2013": "-",
-	"\u2014": "-",
-	"\u2015": "-",
-	"\u2212": "-",
-	"\u2018": "'",
-	"\u2019": "'",
-	"\u201a": ",",
-	"\u201c": "\"",
-	"\u201d": "\"",
-	"\u2026": "...",
-	"\u2022": "*",
-	"\u00a0": " ",
-	"\u00d7": "x",
-	"\u2192": "->",
-	"\u2190": "<-",
-};
-
-/** Map text to printable ASCII/Latin-1 safe for pdf-lib's StandardFonts WinAnsi encoding. */
-function toWinAnsi(text: string): string {
-	let out = "";
-	for (const character of text) {
-		const mapped = WINANSI_REPLACEMENTS[character];
-		if (mapped !== undefined) {
-			out += mapped;
-			continue;
-		}
-		const code = character.codePointAt(0)!;
-		if (code >= 0xff01 && code <= 0xff5e) {
-			out += String.fromCodePoint(code - 0xfee0);
-		} else if (code === 0x3000) {
-			out += " ";
-		} else if (code === 0x09) {
-			out += "    ";
-		} else if (code === 0x0a || (code >= 0x20 && code <= 0x7e) || (code >= 0xa1 && code <= 0xff)) {
-			out += character;
-		} else if (code >= 0x20) {
-			out += "?";
-		}
-	}
-	return out;
-}
-
-function wrapLine(line: string, font: PDFFont, fontSize: number, maxWidth: number): string[] {
-	if (!line) return [""];
-	const words = line.split(" ");
-	const lines: string[] = [];
-	let current = "";
-	const pushChunked = (word: string) => {
-		let chunk = "";
-		for (const char of word) {
-			if (chunk && font.widthOfTextAtSize(chunk + char, fontSize) > maxWidth) {
-				lines.push(chunk);
-				chunk = char;
-			} else {
-				chunk += char;
-			}
-		}
-		if (chunk) current = chunk;
-	};
-	for (const word of words) {
-		const candidate = current ? `${current} ${word}` : word;
-		if (font.widthOfTextAtSize(candidate, fontSize) <= maxWidth) {
-			current = candidate;
-			continue;
-		}
-		if (current) {
-			lines.push(current);
-			current = "";
-		}
-		if (font.widthOfTextAtSize(word, fontSize) <= maxWidth) current = word;
-		else pushChunked(word);
-	}
-	if (current) lines.push(current);
-	return lines;
+/**
+ * Render the written follow-up explanation (plus any structured technical
+ * evidence sections) as a clean multi-page PDF for GNAME supplement forms
+ * that offer a PDF-accepting upload (`zmwj`) and no text box.
+ */
+export async function renderGnameStatementPdf(caseNo: string, body: string, sections?: readonly StatementSection[]): Promise<Buffer> {
+	return renderStatementPdf({
+		title: `Supplemental Abuse Evidence - Case ${caseNo}`,
+		subtitle: "Verified abuse evidence · phishing.support",
+		body,
+		...(sections?.length ? { sections } : {}),
+	});
 }
 
 /**
- * Render the written follow-up explanation as a clean multi-page PDF for
- * GNAME supplement forms that only offer file upload (`zmwj`) and no text box.
+ * Render the written follow-up explanation (plus any structured technical
+ * evidence sections) as readable PNG evidence sheets for GNAME supplement
+ * forms that only accept images (`ymjt`, `data-lx="1"`) and have no text box
+ * or PDF upload field.
  */
-export async function renderGnameStatementPdf(caseNo: string, body: string): Promise<Buffer> {
-	const doc = await PDFDocument.create();
-	const regular = await doc.embedFont(StandardFonts.Helvetica);
-	const bold = await doc.embedFont(StandardFonts.HelveticaBold);
-	const pageWidth = 595.28;
-	const pageHeight = 841.89;
-	const margin = 48;
-	const maxWidth = pageWidth - margin * 2;
-	const titleSize = 13;
-	const bodySize = 10;
-	const lineHeight = 14;
-
-	let page = doc.addPage([pageWidth, pageHeight]);
-	let y = pageHeight - margin;
-	const title = toWinAnsi(`Supplemental Abuse Evidence - Case ${caseNo}`);
-	page.drawText(title, { x: margin, y, size: titleSize, font: bold, color: rgb(0.1, 0.1, 0.1) });
-	y -= 24;
-
-	const normalized = toWinAnsi(body.replace(/\r\n?/g, "\n")).trim();
-	for (const paragraph of normalized.split("\n")) {
-		const wrapped = wrapLine(paragraph, regular, bodySize, maxWidth);
-		for (const line of wrapped) {
-			if (y < margin) {
-				page = doc.addPage([pageWidth, pageHeight]);
-				y = pageHeight - margin;
-			}
-			if (line) page.drawText(line, { x: margin, y, size: bodySize, font: regular, color: rgb(0.15, 0.15, 0.15) });
-			y -= lineHeight;
-		}
-	}
-
-	return Buffer.from(await doc.save());
+export async function renderGnameStatementPngs(
+	caseNo: string,
+	body: string,
+	sections: readonly StatementSection[] = [],
+	maxPages = MAX_STATEMENT_PNG_PAGES,
+): Promise<Buffer[]> {
+	return renderStatementPngPages(
+		{
+			title: `Supplemental Abuse Evidence - Case ${caseNo}`,
+			subtitle: "Verified abuse evidence · phishing.support",
+			body,
+			...(sections.length ? { sections } : {}),
+		},
+		{ maxPages, maxBytesPerPage: GNAME_PROVIDER.evidence.maximumBytes },
+	);
 }
 
 /** Fit plain text into a GNAME text field, honouring HTML-escaped byte limits on `sm`. */
@@ -345,11 +268,33 @@ export async function submitGnameSupplement(
 			}
 		}
 
+		const technicalSections = buildTechnicalEvidenceSections({
+			...(answer.caseUrl ? { caseUrl: answer.caseUrl } : {}),
+			observedUrls: answer.reportedUrls,
+			attachments: answer.attachments,
+		});
+		const hasPdfField = form.fileFields.some((field) => field.acceptsPdf);
+		const isImageOnlyForm = !hasDescriptionField && !hasPdfField && form.fileFields.length > 0;
 		let statementPdf: DecisionAnswer["attachments"][number] | undefined;
-		if (!hasDescriptionField && answer.body.trim() && form.fileFields.some((field) => field.acceptsPdf)) {
-			const bytes = await (dependencies.renderStatementPdf ?? renderGnameStatementPdf)(form.caseNo, answer.body);
-			if (bytes.byteLength > 0 && bytes.byteLength <= MAX_PDF_BYTES) {
-				statementPdf = { filename: "supplement-statement.pdf", mimeType: "application/pdf", content: bytes };
+		let statementPngs: DecisionAnswer["attachments"][number][] = [];
+		if (!hasDescriptionField && answer.body.trim()) {
+			if (hasPdfField || isImageOnlyForm) {
+				const bytes = await (dependencies.renderStatementPdf ?? renderGnameStatementPdf)(form.caseNo, answer.body, technicalSections);
+				if (bytes.byteLength > 0 && bytes.byteLength <= MAX_PDF_BYTES) {
+					statementPdf = { filename: "supplement-statement.pdf", mimeType: "application/pdf", content: bytes };
+				}
+			}
+			if (isImageOnlyForm) {
+				const primaryImageField = form.fileFields[0]!;
+				const maxStatementPages = Math.min(MAX_STATEMENT_PNG_PAGES, Math.max(1, primaryImageField.maxFiles - 1 || 1));
+				const pages = await (dependencies.renderStatementPngs ?? renderGnameStatementPngs)(form.caseNo, answer.body, technicalSections, maxStatementPages);
+				statementPngs = pages
+					.filter((bytes) => bytes.byteLength > 0 && bytes.byteLength <= GNAME_PROVIDER.evidence.maximumBytes)
+					.map((content, index) => ({
+						filename: `supplement-statement-${index + 1}.png`,
+						mimeType: "image/png",
+						content,
+					}));
 			}
 		}
 
@@ -359,11 +304,21 @@ export async function submitGnameSupplement(
 
 		for (const field of form.fileFields) {
 			const eligible = answer.attachments.filter((file) => acceptSupplementFile(file, field.acceptsPdf));
-			const attachStatement = Boolean(statementPdf && field.acceptsPdf && !statementAttached);
-			const selected = attachStatement
-				? [...eligible.slice(0, Math.max(0, field.maxFiles - 1)), statementPdf!]
-				: eligible.slice(0, field.maxFiles);
-			if (attachStatement) statementAttached = true;
+			const attachPdf = Boolean(statementPdf && field.acceptsPdf && !statementAttached);
+			const attachPngs = Boolean(!attachPdf && statementPngs.length > 0 && !statementAttached);
+			let selected: Array<DecisionAnswer["attachments"][number]>;
+			if (attachPdf) {
+				selected = [...eligible.slice(0, Math.max(0, field.maxFiles - 1)), statementPdf!];
+				statementAttached = true;
+			} else if (attachPngs) {
+				// Place rendered statement/evidence sheets first so image-only reviewers immediately see the explanation and IOCs.
+				const pngLimit = Math.min(statementPngs.length, eligible.length > 0 ? Math.max(1, field.maxFiles - 1) : field.maxFiles);
+				const chosenStatements = statementPngs.slice(0, pngLimit);
+				selected = [...chosenStatements, ...eligible.slice(0, Math.max(0, field.maxFiles - chosenStatements.length))];
+				statementAttached = true;
+			} else {
+				selected = eligible.slice(0, field.maxFiles);
+			}
 
 			if (field.required && selected.length === 0) {
 				throw new Error(`GNAME's supplement form requires an accepted evidence file for ${field.name}, and the answer has none.`);
@@ -394,7 +349,7 @@ export async function submitGnameSupplement(
 			throw new Error("GNAME's supplement form had no accepted fields or evidence to submit.");
 		}
 
-		const body: Record<string, unknown> = {
+		const baseBody: Record<string, unknown> = {
 			...form.hiddenFields,
 			no: form.caseNo,
 			lx: form.lx,
@@ -404,8 +359,36 @@ export async function submitGnameSupplement(
 			...filledTextFields,
 		};
 
+		// On image-only (`ymjt`) supplement forms, GNAME's UI hides `sm` and `zmwj`, making links in PNGs
+		// non-clickable. Best-effort upload the clickable-link PDF under `zmwj` and include `sm` text in
+		// `lyts_bcxx`, falling back cleanly to `baseBody` (`pics` only) if GNAME refuses the extra fields.
+		let enrichedBody: Record<string, unknown> | undefined;
+		if (isImageOnlyForm && answer.body.trim()) {
+			const extraSm = fitGnameTextField(answer.body, GNAME_PROVIDER.maximumDescriptionLength, true);
+			let extraZmwjPath: string | undefined;
+			if (statementPdf) {
+				const pdfUpload = await session.upload(form.lx, "zmwj", {
+					filename: statementPdf.filename,
+					mimeType: statementPdf.mimeType,
+					base64: statementPdf.content.toString("base64"),
+				}).catch(() => undefined);
+				const path = pdfUpload && gnameSucceeded(pdfUpload) ? asRecord(pdfUpload.data)?.path : undefined;
+				if (typeof path === "string" && path) extraZmwjPath = path;
+			}
+			if (extraSm || extraZmwjPath) {
+				enrichedBody = {
+					...baseBody,
+					...(extraZmwjPath ? { files: { ...uploadedFiles, zmwj: [extraZmwjPath] } } : {}),
+					...(extraSm ? { sm: extraSm } : {}),
+				};
+			}
+		}
+
 		await markSending();
-		const submitted = await session.post("/request/lyts_bcxx", body);
+		let submitted = await session.post("/request/lyts_bcxx", enrichedBody ?? baseBody);
+		if (!gnameSucceeded(submitted) && enrichedBody) {
+			submitted = await session.post("/request/lyts_bcxx", baseBody);
+		}
 		if (!gnameSucceeded(submitted)) {
 			throw new ProviderSubmissionRejectedError(`GNAME refused the supplement: ${gnameFailure(submitted)}`);
 		}

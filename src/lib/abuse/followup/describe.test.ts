@@ -22,6 +22,14 @@ describe("decision follow-up summaries", () => {
 		})).toEqual({ outcome: "not_replied", decision: "supplement required", explanation: "The payload host no longer answers; there is nothing new to show them.", occurredAt: at });
 	});
 
+	test("a failed follow-up records a safe public failure summary", () => {
+		expect(describeDecisionFollowUp({
+			eventType: "provider_decision.failed",
+			createdAt: at,
+			data: { state: "needs_more_information", detail: "Asked for screenshots.", error: "Internal stack trace" },
+		})).toEqual({ outcome: "failed", decision: "Asked for screenshots.", explanation: "Automatic follow-up failed and requires manual review.", occurredAt: at });
+	});
+
 	test("other events are not follow-ups", () => {
 		expect(describeDecisionFollowUp({ eventType: "route.status_changed", createdAt: at, data: {} })).toBeUndefined();
 	});
