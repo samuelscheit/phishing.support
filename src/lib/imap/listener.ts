@@ -138,25 +138,35 @@ export class MailboxListener {
 				logger: false,
 			});
 			this.activeClient = client;
+			let socketError: unknown;
+			const onError = (error: unknown) => {
+				socketError ??= error;
+			};
+			// ImapFlow emits `error` on the client when an established socket fails
+			// (e.g. ETIMEDOUT during IDLE); without a listener Node/Bun turns it into
+			// a fatal uncaughtException.
+			client.on("error", onError);
 			let delay: number | undefined;
 			try {
 				await this.session(client, () => {
 					failures = 0;
-				});
+				}, () => socketError);
 			} catch (error) {
 				if (!this.stopped) {
+					const cause = !client.usable && socketError && errorText(error) === "IMAP connection lost." ? socketError : error;
 					failures++;
 					delay = Math.min(RECONNECT_MS * 2 ** (failures - 1), MAX_RECONNECT_MS);
 					const mailbox = this.config.mailbox;
 					if (client.usable) {
-						console.error(`IMAP session for ${mailbox} failed; reconnecting in ${delay / 1000}s:`, error);
-						void this.report({ source: "imap", category: "session_error", error, context: { mailbox } });
+						console.error(`IMAP session for ${mailbox} failed; reconnecting in ${delay / 1000}s:`, cause);
+						void this.report({ source: "imap", category: "session_error", error: cause, context: { mailbox } });
 					} else {
-						console.warn(`IMAP connection for ${mailbox} lost (${errorText(error)}); reconnecting in ${delay / 1000}s.`);
-						if (failures === REPORT_OUTAGE_AFTER) void this.report({ source: "imap", category: "connection_lost", error, context: { mailbox, attempts: failures } });
+						console.warn(`IMAP connection for ${mailbox} lost (${errorText(cause)}); reconnecting in ${delay / 1000}s.`);
+						if (failures === REPORT_OUTAGE_AFTER) void this.report({ source: "imap", category: "connection_lost", error: cause, context: { mailbox, attempts: failures } });
 					}
 				}
 			} finally {
+				client.off("error", onError);
 				this.activeClient = undefined;
 				client.close();
 			}
@@ -165,7 +175,7 @@ export class MailboxListener {
 	}
 
 	/** One connection: select the folder, read it, then wait in IDLE for new mail until the connection or the listener ends. */
-	private async session(client: ImapClient, onHealthy: () => void): Promise<void> {
+	private async session(client: ImapClient, onHealthy: () => void, getSocketError: () => unknown): Promise<void> {
 		await client.connect();
 		const lock = await client.getMailboxLock(this.config.mailbox);
 		try {
@@ -203,6 +213,8 @@ export class MailboxListener {
 				while (!this.stopped) {
 					if (processing) await processing;
 					if (failure) throw failure;
+					const socketError = getSocketError();
+					if (socketError) throw socketError;
 					requireConnection(client);
 					await client.idle();
 				}
@@ -251,19 +263,60 @@ export class MailboxListener {
 
 		const handled = await MailIngestEntity.terminalUids({ mailbox, uidValidity });
 		const markSeen = candidates.filter((uid) => handled.has(uid) && unseen.has(uid));
-		for (const range of uidSets(candidates.filter((uid) => !handled.has(uid)))) {
-			for await (const message of client.fetch(range, { uid: true, source: true, flags: true, envelope: true, internalDate: true }, { uid: true })) {
-				if (!message.uid) continue;
-				const result = await ingestFetchedMail(message, { mailbox, uidValidity, intakeAddress });
-				if (result.disposition === "terminal") {
-					if (!isSeen(message.flags)) markSeen.push(message.uid);
-				} else if (result.disposition === "retry") {
-					console.error(`IMAP message ${message.uid} will be retried: ${result.reason}`);
-					void this.report({ source: "imap", category: "message_retry", error: result.reason, context: { mailbox, uid: message.uid } });
+		const pending = new Set(candidates.filter((uid) => !handled.has(uid)));
+		const ingest = async (message: FetchMessageObject) => {
+			const result = await ingestFetchedMail(message, { mailbox, uidValidity, intakeAddress });
+			if (result.disposition === "terminal") {
+				if (!isSeen(message.flags)) markSeen.push(message.uid);
+			} else if (result.disposition === "retry") {
+				console.error(`IMAP message ${message.uid} will be retried: ${result.reason}`);
+				void this.report({ source: "imap", category: "message_retry", error: result.reason, context: { mailbox, uid: message.uid } });
+			}
+		};
+		const mergeMessage = (earlier: FetchMessageObject | undefined, next: FetchMessageObject): FetchMessageObject => earlier
+			? {
+				...earlier,
+				...next,
+				flags: next.flags ?? earlier.flags,
+				envelope: next.envelope ?? earlier.envelope,
+				internalDate: next.internalDate ?? earlier.internalDate,
+				source: next.source?.byteLength ? next.source : earlier.source,
+			}
+			: next;
+
+		const missingSource = new Map<number, FetchMessageObject>();
+		const receivedSource = new Set<number>();
+		const sourceQuery = { uid: true, source: true, flags: true, envelope: true, internalDate: true };
+		for (const range of uidSets(pending)) {
+			for await (const message of client.fetch(range, sourceQuery, { uid: true })) {
+				if (!message.uid || !pending.has(message.uid)) continue;
+				const merged = mergeMessage(missingSource.get(message.uid), message);
+				if (!merged.source?.byteLength) {
+					if (!receivedSource.has(message.uid)) missingSource.set(message.uid, merged);
+					continue;
 				}
+				missingSource.delete(message.uid);
+				receivedSource.add(message.uid);
+				await ingest(merged);
 			}
 		}
 		requireConnection(client);
+
+		// A server may send unsolicited FETCH updates (e.g. FLAGS) or split FLAGS and
+		// BODY[] across untagged FETCH responses. Re-fetch each UID still lacking source
+		// once on the live connection so split/racing updates settle cleanly and expunged
+		// messages do not spuriously report retries.
+		for (const [uid, partial] of missingSource) {
+			let fetched: FetchMessageObject | undefined;
+			for await (const message of client.fetch(String(uid), sourceQuery, { uid: true })) {
+				if (message.uid !== uid) continue;
+				fetched = mergeMessage(fetched, message);
+				if (fetched.source?.byteLength) break;
+			}
+			requireConnection(client);
+			if (!fetched) continue;
+			await ingest(mergeMessage(partial, fetched));
+		}
 
 		try {
 			for (const range of uidSets(markSeen)) await client.messageFlagsAdd(range, ["\\Seen"], { uid: true });

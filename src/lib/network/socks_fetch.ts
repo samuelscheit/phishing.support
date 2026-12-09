@@ -37,19 +37,26 @@ export function socksFetch(proxyUrl: string, options: { timeoutMs?: number } = {
 			destination: { host: url.hostname, port },
 			timeout: timeoutMs,
 		});
+		socket.on("error", () => undefined);
 		const connection = https ? tls.connect({ socket, servername: url.hostname }) : socket;
-		const answer = await requestAtAddress({
-			ip: url.hostname,
-			host: url.host,
-			scheme: https ? "https" : "http",
-			path: `${url.pathname}${url.search}`,
-			headers: Object.fromEntries(new Headers(init?.headers).entries()),
-			timeoutMs,
-			maxBytes: MAX_BODY_BYTES,
-			...(signal ? { signal } : {}),
-			connection: () => connection,
-		});
-		connection.destroy();
+		if (connection !== socket) connection.on("error", () => undefined);
+		let answer: Awaited<ReturnType<typeof requestAtAddress>>;
+		try {
+			answer = await requestAtAddress({
+				ip: url.hostname,
+				host: url.host,
+				scheme: https ? "https" : "http",
+				path: `${url.pathname}${url.search}`,
+				headers: Object.fromEntries(new Headers(init?.headers).entries()),
+				timeoutMs,
+				maxBytes: MAX_BODY_BYTES,
+				...(signal ? { signal } : {}),
+				connection: () => connection,
+			});
+		} finally {
+			connection.destroy();
+			if (connection !== socket) socket.destroy();
+		}
 		signal?.throwIfAborted();
 		if (!answer) throw new Error(`No answer from ${url.hostname} through the SOCKS proxy ${proxy.host}:${proxy.port}.`);
 		return new Response(answer.body.byteLength ? new Uint8Array(answer.body) : null, { status: answer.status, headers: answer.headers });

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
 
 import type { ImapConfig } from "../../../mail/config";
@@ -322,6 +323,26 @@ describe("a code is the answer to one request", () => {
 		await expect(reader(requestedAt)).resolves.toBe("111111");
 		// Newest first.
 		expect(asked).toEqual(["Alibaba Cloud:<b@mail>", "Alibaba Cloud:<a@mail>"]);
+	});
+
+	test("an error emitted on the IMAP client during polling rejects the read instead of throwing uncaught", async () => {
+		const emitter = new EventEmitter();
+		const fake = Object.assign(emitter, {
+			connect: async () => {},
+			logout: async () => {},
+			close: () => {},
+			getMailboxLock: async () => ({ release: () => {} }),
+			search: async () => [],
+			async *fetch() {},
+		});
+		const reader = mailedCodeReader({ ...spec, waitMs: 5_000 }, {
+			...io,
+			imap: () => fake as never,
+			sleep: async () => {
+				fake.emit("error", Object.assign(new Error("ETIMEDOUT: connection timed out, read"), { code: "ETIMEDOUT" }));
+			},
+		});
+		await expect(reader(requestedAt)).rejects.toThrow("ETIMEDOUT: connection timed out, read");
 	});
 });
 

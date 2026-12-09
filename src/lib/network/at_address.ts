@@ -72,13 +72,13 @@ export function requestAtAddress(request: AddressRequest): Promise<AddressAnswer
 				chunks.push(chunk);
 			});
 			response.once("end", () => finish({ status: response.statusCode ?? 0, headers: headersOf(response.headers), body: Buffer.concat(chunks, bytes) }));
-			response.once("error", () => finish(undefined));
+			response.on("error", () => finish(undefined));
 		};
 		outgoing = request.scheme === "https"
 			? https.request({ ...options, servername: request.host, rejectUnauthorized: false }, onResponse)
 			: http.request(options, onResponse);
 		outgoing.once("timeout", () => finish(undefined));
-		outgoing.once("error", () => finish(undefined));
+		outgoing.on("error", () => finish(undefined));
 		if (request.signal?.aborted) finish(undefined);
 		else request.signal?.addEventListener("abort", abort, { once: true });
 		outgoing.end();

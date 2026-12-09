@@ -43,7 +43,7 @@ async function defaultPort43Query(server: string, query: string): Promise<string
 					finish(() => reject(error));
 				};
 				socket.setTimeout(WHOIS_TIMEOUT_MS, () => fail(new Error("WHOIS query timed out.")));
-				socket.once("error", (error) => fail(error));
+				socket.on("error", (error) => fail(error));
 				socket.once("connect", () => socket.write(`${query}\r\n`, "utf8"));
 				socket.on("data", (chunk: Buffer) => {
 					size += chunk.byteLength;

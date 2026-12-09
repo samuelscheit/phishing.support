@@ -39,6 +39,8 @@ class FakeImapServer {
 	dropOn: ((command: Command) => boolean) | undefined;
 	/** Runs before each message a FETCH returns. */
 	beforeMessage: ((uid: number, query: string[]) => void) | undefined;
+	/** Custom extra or overridden FETCH responses for testing unsolicited/split/missing-source frames. */
+	fetchOverride: ((range: string, query: Record<string, unknown>, client: FakeImapClient) => Array<Record<string, unknown>> | undefined) | undefined;
 	/** STORE is answered with NO. */
 	refuseStore = false;
 
@@ -144,6 +146,14 @@ class FakeImapClient extends EventEmitter {
 		if (!this.mailbox) return;
 		const fields = Object.keys(query).filter((field) => query[field]);
 		this.command("FETCH", range, fields);
+		const custom = this.server.fetchOverride?.(String(range), query, this);
+		if (custom) {
+			for (const entry of custom) {
+				if (!this.usable) throw connectionError("EConnectionClosed");
+				yield entry;
+			}
+			return;
+		}
 		for (const uid of this.server.resolve(range)) {
 			this.server.beforeMessage?.(uid, fields);
 			if (!this.usable) throw connectionError("EConnectionClosed");
@@ -341,5 +351,75 @@ describe("IMAP listener sessions", () => {
 		expect(sleeps).toEqual([]);
 		expect(server.clients).toHaveLength(1);
 		expect(deadCommands()).toEqual([]);
+	});
+
+	test("a socket error emitted during IDLE does not throw an uncaught error and reconnects cleanly", async () => {
+		// Issue #37: ImapFlow emits `error` on established sockets (e.g. ETIMEDOUT
+		// during IDLE); without an error listener it crashed the server process.
+		server.add(1);
+		listener.start();
+		await until(() => allSeen() && idling(0), "initial pass finished and entered IDLE");
+
+		const client = server.clients[0]!;
+		client.usable = false;
+		client.mailbox = false;
+		client.emit("error", Object.assign(new Error("ETIMEDOUT: connection timed out, read"), { code: "ETIMEDOUT" }));
+		client.close();
+
+		await until(() => idling(1), "listener reconnected after socket error");
+		expect(sleeps).toEqual([2_000]);
+		expect(reports).toEqual([]);
+	});
+
+	test("unsolicited and split FETCH responses without source are ignored or merged instead of reporting message_retry", async () => {
+		// Issue #44: unsolicited FLAGS FETCHes or split FLAGS/BODY[] responses during
+		// a range FETCH must not trigger spurious message_retry reports.
+		server.add(10, { seen: true });
+		await MailIngestEntity.recordTerminal({ mailbox: config.mailbox, uidValidity: server.uidValidity, uid: 10, route: "ignored", reason: "no_report_match" });
+		server.add(11);
+		server.add(12);
+		server.add(13);
+
+		let singleRefetches = 0;
+		server.fetchOverride = (range, query) => {
+			if (!query.source) return undefined;
+			if (range === "11:13") {
+				return [
+					// Unsolicited FLAGS update for an already-handled message outside pending set.
+					{ uid: 10, seq: 10, flags: new Set(["\\Seen"]) },
+					// Split response for UID 11: metadata first, source second.
+					{ uid: 11, seq: 11, flags: new Set() },
+					{ uid: 11, seq: 11, source: server.messages.get(11)!.source },
+					// Sourceless unsolicited FLAGS update for UID 12 only in batch fetch; single refetch supplies source.
+					{ uid: 12, seq: 12, flags: new Set() },
+					// UID 13 gets a sourceless update and is then expunged before refetch.
+					{ uid: 13, seq: 13, flags: new Set() },
+				];
+			}
+			singleRefetches += 1;
+			if (range === "12") return [{ uid: 12, seq: 12, flags: new Set(), source: server.messages.get(12)!.source }];
+			if (range === "13") return [];
+			return undefined;
+		};
+
+		listener.start();
+		await until(() => server.seen(11) && server.seen(12) && idling(0), "split and refetched messages were ingested and marked seen");
+		expect(singleRefetches).toBe(2);
+		expect(reports).toEqual([]);
+		expect(await MailIngestEntity.get({ mailbox: config.mailbox, uidValidity: server.uidValidity, uid: 11 })).toMatchObject({ terminal: true, attempts: 1 });
+		expect(await MailIngestEntity.get({ mailbox: config.mailbox, uidValidity: server.uidValidity, uid: 12 })).toMatchObject({ terminal: true, attempts: 1 });
+		expect(await MailIngestEntity.get({ mailbox: config.mailbox, uidValidity: server.uidValidity, uid: 13 })).toBeUndefined();
+	});
+
+	test("a message that still lacks RFC 5322 source on a single-UID refetch still reports message_retry once", async () => {
+		server.add(20);
+		server.fetchOverride = (range, query) => {
+			if (!query.source) return undefined;
+			return [{ uid: 20, seq: 20, flags: new Set() }];
+		};
+		listener.start();
+		await until(() => idling(0), "pass completed");
+		expect(reports).toEqual([{ category: "message_retry", context: { mailbox: config.mailbox, uid: 20 } }]);
+		expect(await MailIngestEntity.get({ mailbox: config.mailbox, uidValidity: server.uidValidity, uid: 20 })).toMatchObject({ terminal: false, attempts: 1 });
 	});
 });

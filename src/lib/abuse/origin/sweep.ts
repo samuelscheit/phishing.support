@@ -142,7 +142,7 @@ function tlsHandshake<T>(ip: string, serverName: string | undefined, timeoutMs: 
 		const abort = () => finish(undefined);
 		const timer = setTimeout(() => finish(undefined), timeoutMs);
 		const tcpSocket = net.connect({ host: ip, port: options.port ?? 443 });
-		tcpSocket.once("error", () => finish(undefined));
+		tcpSocket.on("error", () => finish(undefined));
 		tcpSocket.once("close", () => finish(undefined));
 		tcpSocket.once("connect", () => {
 			if (settled) return;
@@ -166,7 +166,7 @@ function tlsHandshake<T>(ip: string, serverName: string | undefined, timeoutMs: 
 			});
 			tlsSocket = upgraded;
 			upgraded.once("timeout", () => finish(undefined));
-			upgraded.once("error", () => finish(undefined));
+			upgraded.on("error", () => finish(undefined));
 		});
 		if (options.signal?.aborted) finish(undefined);
 		else options.signal?.addEventListener("abort", abort, { once: true });

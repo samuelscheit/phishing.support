@@ -100,7 +100,7 @@ export function mailedCodeFrom(spec: MailedCodeSpec, mail: { from: string; subje
  */
 export type MailedCodeIo = {
 	config?: () => ImapConfig | undefined;
-	imap?: (options: ImapFlowOptions) => Pick<ImapFlow, "connect" | "getMailboxLock" | "search" | "fetch" | "logout">;
+	imap?: (options: ImapFlowOptions) => Pick<ImapFlow, "connect" | "getMailboxLock" | "search" | "fetch" | "logout"> & Partial<Pick<ImapFlow, "on" | "off" | "close">>;
 	sleep?: Sleep;
 	/** Takes a code mail for one read (`claimCodeMail`). */
 	claim?: (key: string) => Promise<boolean>;
@@ -127,12 +127,20 @@ export function mailedCodeReader(spec: MailedCodeSpec, io: MailedCodeIo = {}): M
 		if (!config) throw new Error(`${spec.provider} reporting requires the IMAP mailbox to receive its verification code.`);
 		const deadline = Date.now() + spec.waitMs;
 		const client = openImap({ host: config.host, port: config.port, secure: config.secure, auth: { user: config.user, pass: config.pass }, logger: false, disableAutoIdle: true });
-		await client.connect();
-		// Per mailbox, the highest UID already read: each poll after the first reads only newer mail.
-		const seen = new Map<string, number>();
+		let socketError: unknown;
+		const onError = (error: unknown) => {
+			socketError ??= error;
+		};
+		// ImapFlow emits `error` on established connections (e.g. ETIMEDOUT during sleep);
+		// without a listener it escapes as an uncaughtException and kills the server.
+		client.on?.("error", onError);
 		try {
+			await client.connect();
+			// Per mailbox, the highest UID already read: each poll after the first reads only newer mail.
+			const seen = new Map<string, number>();
 			while (Date.now() < deadline) {
 				signal?.throwIfAborted();
+				if (socketError) throw socketError;
 				// A code mail no server rule filed stays in a shared folder; the search by sender reads nothing else there.
 				for (const mailbox of [...config.mailboxes, ...config.sharedMailboxes]) {
 					const lock = await client.getMailboxLock(mailbox, { readOnly: true });
@@ -170,11 +178,15 @@ export function mailedCodeReader(spec: MailedCodeSpec, io: MailedCodeIo = {}): M
 						lock.release();
 					}
 				}
+				if (socketError) throw socketError;
 				await sleep(POLL_MS);
 			}
+			if (socketError) throw socketError;
 			throw new Error(`${spec.provider}'s verification code did not arrive in time.`);
 		} finally {
+			client.off?.("error", onError);
 			await client.logout().catch(() => undefined);
+			client.close?.();
 		}
 	};
 }
