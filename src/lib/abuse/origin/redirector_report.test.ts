@@ -77,6 +77,53 @@ describe("the report of a redirector", () => {
 		expect(request.idempotencyKey).toMatch(/^redirector:[a-f0-9]{32}$/);
 	});
 
+	test("collapses consecutive hops on the same site in the delivery chain and omits it for two-site hops", () => {
+		const repeatedTwoSiteHops = [
+			navigationHop(0, "https://custemere-area.gauravwebdev1991.workers.dev/"),
+			navigationHop(1, "https://custemere-area.gauravwebdev1991.workers.dev/"),
+			navigationHop(2, "https://tuvan.acman.vn/arubait/login.php"),
+			navigationHop(3, "https://tuvan.acman.vn/arubait/log.php"),
+			navigationHop(4, "https://tuvan.acman.vn/arubait/"),
+			navigationHop(5, "https://tuvan.acman.vn/arubait/"),
+		];
+		const twoSite = buildRedirectorRequest({
+			submissionId: 389480179669405866n,
+			sourceReportId: 389487183477610907n,
+			redirector: {
+				url: "https://custemere-area.gauravwebdev1991.workers.dev/",
+				destinationUrl: "https://tuvan.acman.vn/arubait/login.php",
+				recorded: { caseId: 389480179669405866n, createdAt: CAPTURED_AT, hops: repeatedTwoSiteHops },
+				reportedInCase: false,
+			},
+			destination: { url: "https://tuvan.acman.vn/arubait/login.php", finding: X_LOGIN },
+			check: { kind: "stays", urls: ["https://custemere-area.gauravwebdev1991.workers.dev/"], checkedAt: CHECKED_AT },
+		});
+		expect(twoSite.description).not.toContain("Observed delivery chain:");
+
+		const threeSiteHops = [
+			navigationHop(0, "https://doorway-test.org/start"),
+			navigationHop(1, "https://doorway-test.org/start"),
+			navigationHop(2, "https://hop-test.net/go"),
+			navigationHop(3, "https://hop-test.net/go?step=2"),
+			navigationHop(4, "https://phish-test.com/login"),
+			navigationHop(5, "https://phish-test.com/card"),
+			navigationHop(6, "https://phish-test.com/card"),
+		];
+		const threeSite = buildRedirectorRequest({
+			submissionId: 389480179669405866n,
+			sourceReportId: 389487183477610907n,
+			redirector: {
+				url: "https://doorway-test.org/start",
+				destinationUrl: "https://phish-test.com/login",
+				recorded: { caseId: 389480179669405866n, createdAt: CAPTURED_AT, hops: threeSiteHops },
+				reportedInCase: false,
+			},
+			destination: { url: "https://phish-test.com/login", finding: X_LOGIN },
+			check: { kind: "stays", urls: ["https://doorway-test.org/start"], checkedAt: CHECKED_AT },
+		});
+		expect(threeSite.description).toContain("Observed delivery chain: https://doorway-test.org/start -> https://hop-test.net/go -> https://phish-test.com/login.");
+	});
+
 	test("says when the redirector has moved on, redirects by HTTP, or only forwards browsers", () => {
 		const build = (check: RedirectorCheck, finding = X_LOGIN as Parameters<typeof buildRedirectorRequest>[0]["destination"]["finding"]) => buildRedirectorRequest({
 			submissionId: 1n,

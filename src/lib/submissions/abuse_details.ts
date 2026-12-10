@@ -223,7 +223,12 @@ function providerReportBody(params: {
 		const body = nonEmptyString(payload.body);
 		if (body) return { body, bodySource: "historical" };
 	}
-	const prepared = [asRecord(payload?.report)?.reason, asRecord(payload?.report)?.explanation, asRecord(payload?.form)?.justification].map(nonEmptyString).find(Boolean);
+	const prepared = [
+		asRecord(payload?.report)?.reason,
+		asRecord(payload?.report)?.explanation,
+		asRecord(payload?.report)?.justification,
+		asRecord(payload?.form)?.justification,
+	].map(nonEmptyString).find(Boolean);
 	if (prepared) return { body: prepared, bodySource: "prepared" };
 
 	const provider = getProviderSubmissionProvider(params.providerRegistryKey);

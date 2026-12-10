@@ -44,6 +44,30 @@ describe("the access steps of a case's report", () => {
 		expect(websiteAccessSteps({ url: login, routes: [{ hops: [hop(0, inbox)] }] }, [inbox])).toEqual([]);
 	});
 
+	test("scope steps to the reported site so redirectors do not inherit destination form steps", () => {
+		const redirectorUrl = "https://custemere-area.gauravwebdev1991.workers.dev/";
+		const doorwayUrl = "https://doorway.example/gate";
+		const redirectorRoute: WebsiteRoute = {
+			hops: [hop(0, redirectorUrl), hop(1, login), hop(2, inbox, { contentCaptured: true })],
+			visit: { outcome: "completed", actions: [], accessSteps: steps, dataSent: [], downloadFailures: [] },
+		};
+		const website: WebsiteSubmissionData = { url: redirectorUrl, routes: [redirectorRoute], analyzedRoute: 0 };
+		// The redirector had no in-page actions of its own; destination steps do not belong to it.
+		expect(websiteAccessSteps(website, [redirectorUrl])).toEqual([]);
+		// The destination keeps its own steps.
+		expect(websiteAccessSteps(website, [login, inbox])).toEqual(steps);
+
+		// A doorway that required a click keeps only its own step, not the destination's login steps.
+		const doorwayStep: WebsiteAccessStep = { actor: "agent", pageUrl: doorwayUrl, action: "click", field: "Continue", at };
+		const doorwayRoute: WebsiteRoute = {
+			hops: [hop(0, doorwayUrl), hop(1, login), hop(2, inbox, { contentCaptured: true })],
+			visit: { outcome: "completed", actions: [], accessSteps: [doorwayStep, ...steps], dataSent: [], downloadFailures: [] },
+		};
+		const doorwaySite: WebsiteSubmissionData = { url: doorwayUrl, routes: [doorwayRoute], analyzedRoute: 0 };
+		expect(websiteAccessSteps(doorwaySite, [doorwayUrl])).toEqual([doorwayStep]);
+		expect(websiteAccessSteps(doorwaySite, [login])).toEqual([doorwayStep, ...steps]);
+	});
+
 	test("the description states them after the gate, in place of the pages the visit passed", () => {
 		const hops = [hop(0, login, { visitorStep: { submitted: ["email", "password"] } }), hop(1, inbox, { contentCaptured: true })];
 		const classification = { finding: "phishing" as const, phishingBasis: "credential_theft" as const };

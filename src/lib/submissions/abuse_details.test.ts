@@ -250,7 +250,7 @@ describe("submission report read model", () => {
 		});
 		const unresolved = await AbuseRepository.beginProviderExecution({
 			routeId: unresolvedRoute.id,
-			providerPayload: { form: { justification: "The Cloudflare report explains the impersonation evidence.", privateCookie: "do-not-expose" } },
+			providerPayload: { report: { justification: "The Cloudflare report explains the impersonation evidence.", privateCookie: "do-not-expose" } },
 			correlationKey: `cloudflare:${submissionId.toString()}`,
 			expectedStatus: "verified",
 		});

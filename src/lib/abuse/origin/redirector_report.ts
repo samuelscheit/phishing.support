@@ -64,9 +64,13 @@ function checkStatement(check: RedirectorCheck & { checkedAt: string }, destinat
 
 function chainSummaryLine(redirector: RedirectorOf): string | undefined {
 	const distinctHosts: string[] = [];
+	let lastSite: string | undefined;
 	for (const hop of redirector.recorded.hops) {
 		const site = websiteSite(hop.url);
-		if (distinctHosts.at(-1) !== site) distinctHosts.push(hop.url);
+		if (site !== lastSite) {
+			distinctHosts.push(hop.url);
+			lastSite = site;
+		}
 	}
 	if (distinctHosts.length <= 2) return undefined;
 	return `Observed delivery chain: ${distinctHosts.join(" -> ")}.`;

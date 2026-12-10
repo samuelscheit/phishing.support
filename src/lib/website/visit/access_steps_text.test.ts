@@ -124,4 +124,45 @@ describe("the access steps as text", () => {
 		expect(withoutAccessSteps(accessStepsText(withPerson, { maxLength: 10_000, inline: true }))).toBe("");
 		expect(withoutAccessSteps("No steps here.")).toBe("No steps here.");
 	});
+
+	test("drops combobox focus noise and collapses repeated form-retry loops on the same page", () => {
+		const cardPage = "https://tuvan.acman.vn/arubait/";
+		const cardAttempt = (withDropdownNoise: boolean): WebsiteAccessStep[] => [
+			{ actor: "agent", pageUrl: cardPage, action: "type", field: "Mario Rossi", value: "Phishing Support", at },
+			{ actor: "agent", pageUrl: cardPage, action: "type", field: "4444444444444448", value: "7595818083038175", synthetic: "cardNumber", at },
+			...(withDropdownNoise ? [
+				{ actor: "agent" as const, pageUrl: cardPage, action: "click" as const, field: "expm", at },
+				{ actor: "agent" as const, pageUrl: cardPage, action: "press" as const, value: "End", at },
+			] : []),
+			{ actor: "agent", pageUrl: cardPage, action: "select", field: "expm", value: "12", at },
+			{ actor: "agent", pageUrl: cardPage, action: "select", field: "expy", value: "30", at },
+			{ actor: "agent", pageUrl: cardPage, action: "click", field: "PROCEDI", at },
+		];
+		const steps: WebsiteAccessStep[] = [
+			{ actor: "agent", pageUrl: login, action: "type", field: "log", value: "probe.1", at },
+			{ actor: "agent", pageUrl: login, action: "click", field: "ACCEDI", at },
+			...cardAttempt(true),
+			...cardAttempt(false),
+			...cardAttempt(false),
+		];
+		expect(accessStepsText(steps, { maxLength: 10_000 })).toBe([
+			"How to reach the content (every value was made up by us and belongs to no one):",
+			`1. Open ${login}`,
+			`2. In "log" enter "probe.1"`,
+			`3. Click "ACCEDI"`,
+			`4. Continue on ${cardPage}`,
+			`5. In "Mario Rossi" enter "Phishing Support"`,
+			`6. In "4444444444444448" enter "7595818083038175" (our made-up card number)`,
+			`7. In "expm" choose "12"`,
+			`8. In "expy" choose "30"`,
+			`9. Click "PROCEDI"`,
+		].join("\n"));
+
+		// Genuine repeated single button clicks (e.g. a multi-step wizard on one URL) stay intact.
+		const wizardClicks: WebsiteAccessStep[] = [
+			{ actor: "agent", pageUrl: login, action: "click", field: "Next", at },
+			{ actor: "agent", pageUrl: login, action: "click", field: "Next", at },
+		];
+		expect(accessStepsText(wizardClicks, { maxLength: 10_000 })).toContain(`2. Click "Next"\n3. Click "Next"`);
+	});
 });
