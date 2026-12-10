@@ -14,7 +14,7 @@ import { cn } from "@/lib/util/cn";
 import { instructionsDraft, ReporterInstructionsFields } from "@/components/ReporterInstructionsFields";
 
 /** The report form; `defaultTab` opens it on the email or the website tab. */
-export function SubmissionForm({ defaultTab = "email" }: { defaultTab?: "email" | "url" }) {
+export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | "url" }) {
 	const router = useRouter();
 	const [url, setUrl] = useState("");
 	const [file, setFile] = useState<File | null>(null);
