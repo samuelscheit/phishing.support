@@ -33,7 +33,7 @@ export function homeShareCard(size: { width: number; height: number } = SHARE_CA
 	const scale = size.width / SHARE_CARD_SIZE.width;
 	const px = (n: number) => Math.round(n * scale);
 	const { shield, regular, bold } = shareCardAssets();
-	const routes = ["Cloudflare", "Registrar", "Netcraft"];
+	const routes = ["Hoster", "Registrar", "Blocklist"];
 
 	return new ImageResponse(
 		(
