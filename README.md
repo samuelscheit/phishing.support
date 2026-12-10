@@ -1,5 +1,7 @@
 # [Phishing Support](https://phishing.support/)
 
+![Phishing Support — Forward phishing. We take it down.](public/social-banner-4k.png)
+
 Phishing Support is an open-source tool to help automate the analysis, reporting, and tracking of phishing emails and malicious websites. It extracts indicators (links, domains, sender headers), performs quick automated checks, and helps to takedown by reporting it to the appropriate providers.
 
 ## Goal
