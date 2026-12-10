@@ -22,7 +22,7 @@ const PINS: Record<string, string[]> = {
 	netcraft: ["2026-10-27.1", "3618822d9297a7da2fb09086671e4d5acdbabc85ca9252e32550097b7f10b6a4"],
 	netcraft_mail: ["2026-10-26.1", "6447fbe9cc2f7877c48380ec1a89bf0d711d1d7abe786e9096c9586452ec10aa"],
 	apwg_report_mail: ["2026-12-06.1", "eb4524492472e5448255dbfd82c2334467e8c816440269491d485e1d93bd2605"],
-	spamhaus: ["2026-12-06.1", "13b5f28c2a271ec883cc0a09a368ed3f9eee91118e142c69e0306010f66a8f60"],
+	spamhaus: ["2026-12-06.1", "edf29346b24b1a6dcae60258de3f7ab07a89dd884a3760ff1944e4fb43b80c9f"],
 	discord_webhook: ["2026-11-14.1", "483391dba93ac6a9308cde188ceb77ce7a8f55e121ad1eaab9de0e13f625e44e"],
 	discord_dsa: ["2026-11-14.1", "f35e9e621d5064786b95b2a78917e008294b005aa71b894c8ddd1b1d2d9451e9"],
 	tucows_bullwark: ["2026-11-22.1", "0a4523c6dfcaec37cde415d7fbdabb0423d2dbdaaf34e084a1b3d2b2230ab6c8"],
@@ -34,6 +34,7 @@ const PINS: Record<string, string[]> = {
 	globaldomaingroup: ["2026-12-10.1", "5fb0731a6a5471907f09c030b756b39394a9504e41ba189fa3dc5fe89c46558e"],
 	digitalocean: ["2026-11-22.1", "9a6126f037cc07fe983d64f106c3c4efdf757a3cb82281fc43c1366126fbcc83"],
 	squarespace: ["2026-12-04.1", "cc5e89ed1b91088533947eac4985544d9421d94b4987b30700e27c792c9f6093"],
+	banxa: ["2026-12-10.1", "dab78dae7d6abadd2be320db16459ddc0841289c681ab5543476dc9a08be806d"],
 };
 
 test("every provider definition keeps its pinned version and content hash", () => {

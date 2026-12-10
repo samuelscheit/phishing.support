@@ -2,6 +2,7 @@ import type { AbuseTargetType } from "../schema";
 import { alibabaCloudProvider } from "./alibaba_cloud";
 import { apwgReportMailProvider } from "./apwg_report_mail";
 import { awsProvider } from "./aws";
+import { banxaProvider } from "./banxa";
 import { cloudflareProvider } from "./cloudflare";
 import { digitalOceanProvider } from "./digitalocean";
 import { discordDsaProvider } from "./discord_dsa";
@@ -58,6 +59,7 @@ const registry = createProviderSubmissionRegistry([
 	globalDomainGroupProvider,
 	digitalOceanProvider,
 	squarespaceProvider,
+	banxaProvider,
 ]);
 
 export function listProviderSubmissionProviders(): readonly ProviderSubmissionProvider[] {

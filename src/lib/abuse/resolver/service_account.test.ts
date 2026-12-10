@@ -28,7 +28,7 @@ describe("service account abuse routing", () => {
 		expect(result.routes.some((route) => route.verifiedEmail)).toBe(false);
 	});
 
-	test("routes Banxa merchants to fraud@banxa.com", () => {
+	test("routes Banxa merchants to Banxa's native portal with fraud@banxa.com fallback", () => {
 		const result = resolveServiceAccountTarget({
 			normalizedTarget: "banxa-merchant:or2",
 			targetType: "service_account",
@@ -37,13 +37,16 @@ describe("service account abuse routing", () => {
 		expect(result.status).toBe("resolved");
 		expect(result.routes).toHaveLength(1);
 		expect(result.routes[0]).toMatchObject({
-			routeType: "email",
+			routeType: "provider_submission",
+			providerRegistryKey: "banxa",
 			verifiedEmail: "fraud@banxa.com",
-			providerDisplayName: "Banxa Compliance",
+			providerDisplayName: "Banxa Fraud & Scam Portal",
 			resolverProvenance: {
 				source: "service_account_registry",
 				service: "banxa",
 				accountType: "merchant",
+				match: "exact_provider_abuse_mailbox",
+				providerRegistryKey: "banxa",
 			},
 		});
 	});

@@ -5,6 +5,7 @@ import { SubmissionsEntity } from "../../../db/entities/submissions";
 import { getDb } from "../../../db";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
 import { reportExfiltrationBackend } from "../../../exfiltration/reporting";
+import { reportPaymentOnramp } from "../../../payment_onramps/reporting";
 import { AbuseRepository } from "../../repository";
 import { resolveAbuseTarget } from "../../resolver";
 import { abuseEvents, abuseProviderRoutes, abuseTargets } from "../../schema";
@@ -78,6 +79,35 @@ const webhookFixture = (providerKey: string) => async () => {
 	return { route, targetId: target!.id };
 };
 
+/** A Banxa payment-onramp value-drop report resolved to the native Banxa portal. */
+const banxaFixture = () => async () => {
+	const submissionId = 379996268098752599n;
+	await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: "https://whalewins.site/" } }, dedupeKey: "contract-banxa" });
+	const report = await reportPaymentOnramp({
+		submissionId,
+		sourceReportId: 1n,
+		drop: {
+			provider: "banxa",
+			key: "banxa:or2",
+			targetId: "or2",
+			merchantId: "or2",
+			endpointUrl: "https://or2.banxa.com/verification?coinType=BTC",
+			hostname: "or2.banxa.com",
+			walletAddresses: ["bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"],
+			cryptoAsset: "BTC",
+			fiatCurrency: "EUR",
+		},
+		pageUrl: "https://whalewins.site/",
+		observedAt: new Date("2026-12-10T10:00:00.000Z"),
+		reasonSummary: "Unlicensed casino impersonating Curaçao license.",
+		reporter: {},
+	});
+	const [target] = await AbuseRepository.listTargets(report.reportId);
+	const resolved = await resolveAbuseTarget(target!);
+	const route = await AbuseRepository.upsertResolvedRoute(target!.id, resolved.routes.find((candidate) => candidate.providerRegistryKey === "banxa")!);
+	return { route, targetId: target!.id };
+};
+
 /** A confirmed phishing email, resolved to its Netcraft mail route. */
 /** The email target's route to `key`; APWG's mailbox is resolved only while it is switched on and SMTP is configured. */
 const emailFixture = (key: string) => async () => {
@@ -147,6 +177,7 @@ const ROWS: Row[] = [
 	{ key: "spamhaus", route: { mailbox: { supplemental: "spamhaus" }, providerName: "Spamhaus" }, reasonPrefix: "spamhaus", targetReason: "spamhaus_requires_a_web_or_email_target", refusedTargetType: "service_account", tamper: (p) => ({ ...p, report: { ...p.report, reason: edited(p.report.reason) } }) },
 	{ key: "discord_webhook", route: webhookFixture("discord_webhook"), reasonPrefix: "discord_webhook", targetReason: "discord_webhook_requires_a_webhook_target", tamper: (p) => ({ ...p, webhook: { ...p.webhook, token: "x".repeat(40) } }) },
 	{ key: "discord_dsa", route: webhookFixture("discord_dsa"), reasonPrefix: "discord_dsa", targetReason: "discord_dsa_requires_a_webhook_target", tamper: (p) => ({ ...p, report: { ...p.report, description: `${p.report.description} edited` } }) },
+	{ key: "banxa", route: banxaFixture(), reasonPrefix: "banxa", targetReason: "banxa_requires_a_banxa_merchant_target", tamper: (p) => ({ ...p, report: { ...p.report, descriptionText: edited(p.report.descriptionText) } }), reference: (p) => p.report.trackingId },
 ];
 
 const read = (value: unknown) => value as Record<string, unknown>;

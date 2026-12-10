@@ -1,5 +1,5 @@
 import type { ResolvedAbuseTarget, ResolverTarget } from "./types";
-import { emailRoute } from "../providers";
+import { contactRoute } from "./routes";
 
 const TELEGRAM_BOT = /^telegram-bot:(\d{1,20})$/;
 const DISCORD_WEBHOOK = /^discord-webhook:(\d{1,20})$/;
@@ -17,7 +17,7 @@ export function resolveServiceAccountTarget(target: ResolverTarget): ResolvedAbu
 		return {
 			status: "resolved",
 			resolverSnapshot: snapshot,
-			routes: [emailRoute({
+			routes: [contactRoute({
 				email: "abuse@telegram.org",
 				providerName: "Telegram Abuse",
 				provenance: { source: "service_account_registry", service: "telegram", accountType: "bot" },
@@ -50,7 +50,7 @@ export function resolveServiceAccountTarget(target: ResolverTarget): ResolvedAbu
 		return {
 			status: "resolved",
 			resolverSnapshot: snapshot,
-			routes: [emailRoute({
+			routes: [contactRoute({
 				email: "fraud@banxa.com",
 				providerName: "Banxa Compliance",
 				provenance: { source: "service_account_registry", service: "banxa", accountType: "merchant" },
@@ -62,7 +62,7 @@ export function resolveServiceAccountTarget(target: ResolverTarget): ResolvedAbu
 		return {
 			status: "resolved",
 			resolverSnapshot: snapshot,
-			routes: [emailRoute({
+			routes: [contactRoute({
 				email: "support@onramper.com",
 				providerName: "Onramper Compliance",
 				provenance: { source: "service_account_registry", service: "onramper", accountType: "merchant" },
