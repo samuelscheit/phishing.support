@@ -26,6 +26,7 @@ const ROLE_BY_SOURCE: Readonly<Record<string, ProviderRole>> = {
 	registrar_rdap: "registrar",
 	domain_rdap: "registrar",
 	domain_whois: "registrar",
+	cctld_registry: "registrar",
 	domain_infrastructure_ip: "host",
 	ip_rdap: "host",
 	ip_whois: "host",

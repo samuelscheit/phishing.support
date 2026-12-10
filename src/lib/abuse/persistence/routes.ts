@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 
 import { getDb } from "../../db";
 import { generateId } from "../../db/ids";
@@ -224,4 +224,36 @@ export async function markUnknownExternalState(params: {
 		},
 		{ behavior: "immediate" },
 	);
+}
+
+/**
+ * Find the most recently RDAP-verified abuse mailbox(es) for an IANA registrar
+ * ID from prior resolved routes. Used when a ccTLD WHOIS names an
+ * ICANN-accredited registrar (e.g. Gransy #1505 on .at) whose own RDAP does
+ * not serve that ccTLD.
+ */
+export async function findVerifiedRegistrarMailboxes(registrarId: number): Promise<string[]> {
+	if (!Number.isSafeInteger(registrarId) || registrarId <= 0) return [];
+	const db = await getDb();
+	const row = db
+		.select({
+			verifiedEmail: abuseProviderRoutes.verifiedEmail,
+			resolverProvenance: abuseProviderRoutes.resolverProvenance,
+		})
+		.from(abuseProviderRoutes)
+		.where(and(
+			isNotNull(abuseProviderRoutes.verifiedEmail),
+			inArray(abuseProviderRoutes.routeType, ["email", "provider_submission"]),
+			sql`json_extract(${abuseProviderRoutes.resolutionSnapshot}, '$.registrar.id') = ${registrarId}`,
+			sql`json_extract(${abuseProviderRoutes.resolverProvenance}, '$.source') IN ('registrar_rdap', 'domain_rdap')`,
+		))
+		.orderBy(desc(abuseProviderRoutes.createdAt))
+		.limit(1)
+		.get();
+	if (!row?.verifiedEmail) return [];
+	const provenance = row.resolverProvenance as { fallbackContacts?: Array<{ email?: unknown }> } | null;
+	const fallbacks = (provenance?.fallbackContacts ?? [])
+		.map((item) => (typeof item?.email === "string" ? item.email : undefined))
+		.filter((email): email is string => Boolean(email));
+	return [...new Set([row.verifiedEmail, ...fallbacks])];
 }

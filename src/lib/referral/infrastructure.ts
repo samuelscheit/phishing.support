@@ -56,7 +56,7 @@ export type InfrastructureNode = {
 /** What one takedown route says about the infrastructure, before country lookups. */
 export type InfrastructureClaim = Omit<InfrastructureNode, "lead" | "country" | "via" | "originHost" | "sites" | "contacts"> & { contact?: string };
 
-const REGISTRAR_SOURCES = new Set(["domain_rdap", "registrar_rdap"]);
+const REGISTRAR_SOURCES = new Set(["domain_rdap", "registrar_rdap", "domain_whois", "cctld_registry"]);
 const NETWORK_SOURCES = new Set(["domain_infrastructure_ip", "ip_rdap"]);
 const COUNTRY_CODE = /^[A-Z]{2}$/;
 

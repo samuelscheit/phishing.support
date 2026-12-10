@@ -1,5 +1,6 @@
 import { safeJsonFetch } from "../../abuse/resolver/http";
-import { queryPort43 } from "../../abuse/resolver/port43";
+import { queryPort43, resolveTldWhoisServer } from "../../abuse/resolver/port43";
+import { parseWhoisRegistrarName } from "../../abuse/resolver/whois";
 import { defaultRdapLocator } from "../../network/rdap_bootstrap";
 import { entityVcardText, extractRegistrarIdFromRdap, firstEntityWithRole, registrarRdapUrl } from "../../abuse/resolver/rdap";
 import type { JsonRecord, ResolverDependencies } from "../../abuse/resolver/types";
@@ -75,9 +76,6 @@ function disclosedRegistrant(record: JsonRecord | undefined): string | undefined
 	return disclosed(entityVcardText(firstEntityWithRole(record, "registrant"), "org"));
 }
 
-/** IANA's WHOIS names each top-level domain's registry WHOIS server. */
-const IANA_WHOIS = "whois.iana.org";
-
 /** The value of the first `<name>: <value>` line of a WHOIS answer whose name matches. */
 function whoisField(raw: string, name: RegExp): string | undefined {
 	for (const line of raw.split(/\r?\n/)) {
@@ -85,6 +83,18 @@ function whoisField(raw: string, name: RegExp): string | undefined {
 		if (match && name.test(match[1]!.trim())) return match[2]!.trim();
 	}
 	return undefined;
+}
+
+/** Parse standard WHOIS timestamps as well as compact `YYYYMMDD HH:MM:SS` dates (e.g. nic.at). */
+function parseWhoisDate(value: string): Date | undefined {
+	const compact = /^(\d{4})(\d{2})(\d{2})(?:\s+(\d{2}):(\d{2}):(\d{2}))?$/.exec(value.trim());
+	if (compact) {
+		const [, y, m, d, hh = "00", mm = "00", ss = "00"] = compact;
+		const parsed = new Date(`${y}-${m}-${d}T${hh}:${mm}:${ss}Z`);
+		return Number.isFinite(parsed.getTime()) ? parsed : undefined;
+	}
+	const parsed = new Date(value);
+	return Number.isFinite(parsed.getTime()) ? parsed : undefined;
 }
 
 /**
@@ -95,20 +105,19 @@ function whoisField(raw: string, name: RegExp): string | undefined {
  * reached throws, so the answer is not kept.
  */
 async function whoisRegistration(domain: string, dependencies: ResolverDependencies): Promise<DomainRegistration | undefined> {
-	const referral = await queryPort43(IANA_WHOIS, domain.slice(domain.lastIndexOf(".") + 1), dependencies);
+	const referral = await resolveTldWhoisServer(domain, dependencies);
 	if (referral.error) throw new Error(`IANA's WHOIS: ${referral.error}`);
-	const server = referral.raw && whoisField(referral.raw, /^whois$/i);
-	if (!server) return undefined;
-	const { raw, error } = await queryPort43(server, domain, dependencies);
-	if (error || !raw) throw new Error(`${server}: ${error ?? "no answer"}`);
-	const created = whoisField(raw, /^(?:creation date|created(?: on)?|registered on|registration (?:date|time)|domain registration date)$/i);
-	const registeredAt = created ? new Date(created) : undefined;
-	const registered = registeredAt && Number.isFinite(registeredAt.getTime()) ? utcDate(registeredAt) : undefined;
+	if (!referral.server) return undefined;
+	const { raw, error } = await queryPort43(referral.server, domain, dependencies);
+	if (error || !raw) throw new Error(`${referral.server}: ${error ?? "no answer"}`);
+	const created = whoisField(raw, /^(?:creation date|created(?: on)?|registered(?: on)?|registration (?:date|time)|domain registration date)$/i);
+	const registeredAt = created ? parseWhoisDate(created) : undefined;
+	const registered = registeredAt ? utcDate(registeredAt) : undefined;
 	const registrarId = Number(whoisField(raw, /^registrar iana id$/i));
-	const registrar = BRAND_PROTECTION_REGISTRARS[registrarId] ?? whoisField(raw, /^(?:sponsoring )?registrar(?: name)?$/i);
+	const registrar = BRAND_PROTECTION_REGISTRARS[registrarId] ?? parseWhoisRegistrarName(raw);
 	if (!registered && !registrar) return undefined;
 	const registrant = disclosed(whoisField(raw, /^registrant organi[sz]ation$/i));
-	const nameservers = [...new Set(raw.split(/\r?\n/).flatMap((line) => /^\s*name ?servers?:\s*([a-z0-9.-]+)\s*$/i.exec(line)?.[1] ?? []).map((name) => canonicalHost(name)))];
+	const nameservers = [...new Set(raw.split(/\r?\n/).flatMap((line) => /^\s*(?:name ?servers?|nserver):\s*([a-z0-9.-]+)\s*$/i.exec(line)?.[1] ?? []).map((name) => canonicalHost(name)))];
 	return {
 		domain,
 		...(registrar ? { registrar } : {}),

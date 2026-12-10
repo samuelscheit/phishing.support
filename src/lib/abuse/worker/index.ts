@@ -177,7 +177,11 @@ export class AbuseWorker {
 		this.abortGraceMs = Math.max(0, options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS);
 		this.laneOutages = { visit: new OutageBackoff(options.visitOutageBackoffMs ?? OUTAGE_BACKOFF_MS) };
 		this.processJobOverride = options.processJob;
-		this.resolveTarget = options.resolveTarget ?? resolveAbuseTarget;
+		this.resolveTarget = options.resolveTarget ?? ((target, dependencies) =>
+			resolveAbuseTarget(target, {
+				lookupVerifiedRegistrarMailboxes: AbuseRepository.findVerifiedRegistrarMailboxes,
+				...dependencies,
+			}));
 		this.investigateReport = options.investigateReport ?? runReportInvestigation;
 		this.investigateJoinedCase = options.investigateJoinedCase ?? runJoinedCaseInvestigation;
 		this.services = {

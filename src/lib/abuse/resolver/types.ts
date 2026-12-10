@@ -1,5 +1,6 @@
 import type { ResolvedRouteInput } from "../route_contracts";
 import type { AbuseTargetType } from "../schema";
+import type { IanaRegistrarLookup } from "../../network/iana_registrars";
 import type { RdapLocator } from "../../network/rdap_bootstrap";
 
 import type { JsonRecord } from "../../util/values";
@@ -26,6 +27,14 @@ export type ResolverDependencies = {
 	resolveDomainAddresses?: (domain: string) => Promise<string[]>;
 	/** Finds the authoritative RDAP server. Production reads IANA's bootstrap registries. */
 	rdapLocator?: RdapLocator;
+	/** Matches a WHOIS registrar name or ID against IANA's accredited registrar registry. */
+	lookupIanaRegistrar?: IanaRegistrarLookup;
+	/**
+	 * Looks up previously RDAP-verified abuse mailboxes for an IANA registrar ID
+	 * (e.g. when a ccTLD WHOIS names an ICANN-accredited registrar whose own RDAP
+	 * does not serve that ccTLD).
+	 */
+	lookupVerifiedRegistrarMailboxes?: (registrarId: number) => Promise<string[]>;
 };
 
 export type ResolverTarget = {
@@ -59,7 +68,7 @@ export type FunnelContactSource = "funnel_security_txt" | "funnel_website" | "fu
 export type AbuseMailbox = {
 	email: string;
 	source:
-		| "registrar_rdap" | "domain_rdap" | "domain_whois" | "ip_rdap" | "ip_whois" | "parent_ip_rdap" | "asn_rdap" | "upstream_asn_rdap"
+		| "registrar_rdap" | "domain_rdap" | "domain_whois" | "cctld_registry" | "ip_rdap" | "ip_whois" | "parent_ip_rdap" | "asn_rdap" | "upstream_asn_rdap"
 		| FunnelContactSource;
 	/** The page or record that publishes the mailbox, when it is not the resolver's own lookup. */
 	foundAt?: string;

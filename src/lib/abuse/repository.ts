@@ -113,6 +113,7 @@ import {
 } from "./persistence/reports";
 import { recomputeReportStatus } from "./persistence/report_status";
 import {
+	findVerifiedRegistrarMailboxes,
 	markUnknownExternalState,
 	setTargetResolution,
 	transitionRouteStatus,
@@ -146,6 +147,7 @@ export const AbuseRepository = {
 	transitionReportStatus,
 	setTargetResolution,
 	upsertResolvedRoute,
+	findVerifiedRegistrarMailboxes,
 	transitionRouteStatus,
 	markUnknownExternalState,
 	createProviderRun,

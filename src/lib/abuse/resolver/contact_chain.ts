@@ -28,7 +28,7 @@ export function contactChainProvenance([primary, ...fallbacks]: readonly [AbuseM
 }
 
 /** Where a domain's registrar is told: its registration's abuse contacts and the registrars' own forms. */
-const REGISTRAR_SOURCES = new Set(["registrar_rdap", "domain_rdap", "domain_whois"]);
+const REGISTRAR_SOURCES = new Set(["registrar_rdap", "domain_rdap", "domain_whois", "cctld_registry"]);
 
 /** Whether a route reports to the registrar of its target's domain (not to a host, CDN or network). */
 export function isRegistrarRoute(route: { resolverProvenance: unknown }): boolean {
