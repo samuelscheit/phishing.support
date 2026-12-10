@@ -20,7 +20,7 @@ export type CapturedNetworkRequest = {
 	requestHeaders?: Record<string, string>;
 	/** The server's answer, when one arrived while the visit was recorded. */
 	/** The server's answer. No address: the browser reaches sites through an egress proxy, so the peer it sees is the proxy. */
-	response?: { status: number; statusText?: string; receivedAt: string; mimeType?: string };
+	response?: { status: number; statusText?: string; receivedAt: string; mimeType?: string; body?: string };
 };
 
 export type ExfiltrationBackend = {

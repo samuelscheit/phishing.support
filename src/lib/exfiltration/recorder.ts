@@ -5,13 +5,20 @@ import type { CapturedNetworkRequest } from "./types";
 
 const MAX_CAPTURE_COUNT = 2_000;
 const MAX_VALUE_BYTES = 256 * 1024;
+const MAX_RESPONSE_BODY_BYTES = 64 * 1024;
 const MAX_CAPTURE_BYTES = 10 * 1024 * 1024;
 
-function bounded(value: unknown): string | undefined {
+function bounded(value: unknown, maxBytes: number = MAX_VALUE_BYTES): string | undefined {
 	if (typeof value !== "string" || !value) return undefined;
-	return Buffer.byteLength(value) <= MAX_VALUE_BYTES
+	return Buffer.byteLength(value) <= maxBytes
 		? value
-		: Buffer.from(value).subarray(0, MAX_VALUE_BYTES).toString("utf8");
+		: Buffer.from(value).subarray(0, maxBytes).toString("utf8");
+}
+
+function isCapturableJsonMimeType(mimeType: string | undefined): boolean {
+	if (!mimeType) return false;
+	const lower = mimeType.toLowerCase();
+	return lower.includes("json");
 }
 
 /** CDP target types that own a network stack the kit can send from. */
@@ -104,6 +111,7 @@ export class ExfiltrationNetworkRecorder {
 	private record(session: CDPSession): void {
 		type CdpResponse = { status: number; statusText?: string; mimeType?: string };
 		const pending = new Map<string, CapturedNetworkRequest>();
+		const pendingJsonBody = new Map<string, CapturedNetworkRequest>();
 		/** The server's answer to a recorded request; a redirect answers it as well as a final response. */
 		const answer = (requestId: string, response: CdpResponse) => {
 			const request = pending.get(requestId);
@@ -115,8 +123,31 @@ export class ExfiltrationNetworkRecorder {
 				receivedAt: new Date().toISOString(),
 				...(response.mimeType ? { mimeType: response.mimeType } : {}),
 			};
+			if (response.status >= 200 && response.status < 300 && isCapturableJsonMimeType(response.mimeType)) {
+				pendingJsonBody.set(requestId, request);
+			}
 		};
 		session.on("Network.responseReceived", (event: { requestId: string; response: CdpResponse }) => answer(event.requestId, event.response));
+		session.on("Network.loadingFinished", (event: { requestId: string }) => {
+			const request = pendingJsonBody.get(event.requestId);
+			if (!request) return;
+			pendingJsonBody.delete(event.requestId);
+			if (this.stopped) return;
+			void session.send("Network.getResponseBody", { requestId: event.requestId })
+				.then((result: { body?: string; base64Encoded?: boolean }) => {
+					if (this.stopped || result.base64Encoded || !result.body || !request.response) return;
+					const text = bounded(result.body, MAX_RESPONSE_BODY_BYTES);
+					if (!text) return;
+					const size = Buffer.byteLength(text);
+					if (this.capturedBytes + size > MAX_CAPTURE_BYTES) return;
+					this.capturedBytes += size;
+					request.response.body = text;
+				})
+				.catch(() => undefined);
+		});
+		session.on("Network.loadingFailed", (event: { requestId: string }) => {
+			pendingJsonBody.delete(event.requestId);
+		});
 		const webSockets = new Map<string, string>();
 		session.on("Network.webSocketCreated", (event: { requestId: string; url: string }) => {
 			if (!isBrowserInternalRequest(event.url)) webSockets.set(event.requestId, event.url);

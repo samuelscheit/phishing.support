@@ -14,6 +14,7 @@ import type { VisitDataSent, WebsiteLinkedExtension, WebsiteOfferedDownload } fr
 import type { ClipboardWrite } from "../../browser/clipboard";
 import type { PopularDomains } from "../../abuse/origin/popular_domains";
 import type { BrandAffiliationCheck } from "./brand_affiliation";
+import type { VerifyLicenseClaimsOptions } from "../../license_verification/verify";
 
 export type WebsiteCapture = WebsiteArchiveResult & {
 	offeredDownload?: WebsiteOfferedDownload;
@@ -54,4 +55,6 @@ export type WebsiteAnalysisDependencies = {
 	brandAffiliation?: BrandAffiliationCheck;
 	/** The well-known sites (Tranco top list) a deceptive funnel's report treats with care. */
 	popularDomains?: () => Promise<PopularDomains>;
+	/** Optional overrides for deterministic license/regulator claim verification (e.g. injectable fetch/verifiers in tests). */
+	licenseVerification?: VerifyLicenseClaimsOptions;
 };

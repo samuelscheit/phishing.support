@@ -102,9 +102,11 @@ export function deceptiveFunnels(routes: readonly WebsiteRoute[]): DeceptiveRout
 	return routes.flatMap(({ funnel }, route) => (funnel?.verdict.finding === "deceptive_funnel" ? [{ route, funnel: { ...funnel, verdict: funnel.verdict } }] : []));
 }
 
-/** Whether a route found anything reportable: a phishing or malware site, or a deceptive funnel. */
+/** Whether a route found anything reportable: a phishing or malware site, confirmed license impersonation, or a deceptive funnel. */
 export function routeHasFinding(route: WebsiteRoute): boolean {
-	return (route.siteAssessments ?? []).some(isReportable) || route.funnel?.verdict.finding === "deceptive_funnel";
+	return (route.siteAssessments ?? []).some(isReportable)
+		|| route.licenseVerification?.impersonationConfirmed === true
+		|| route.funnel?.verdict.finding === "deceptive_funnel";
 }
 
 /** A route's label, numbered from 1 as the capture files are. */

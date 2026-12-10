@@ -16,6 +16,8 @@ import type { InvestigationJobPayload } from "../investigation/payload";
 import type { CapturedNetworkRequest, ExfiltrationBackend, ExfiltrationCanaries } from "../exfiltration/types";
 import { hashStableJson, sha256Hex, stableJson } from "../util/hash";
 import { RetractedSiteError } from "./persistence/retraction";
+import type { LicenseVerificationResult } from "../license_verification/types";
+import { licenseVerificationEvidenceAttachment } from "../license_verification/report";
 
 const MAX_REPORT_DESCRIPTION_LENGTH = 30_000;
 /** Netcraft's documented raw-message limit, which is also the strictest mail-evidence consumer. */
@@ -65,6 +67,8 @@ export type ConfirmedWebsiteAbuse = SubmissionReportBase & {
 	visitCapture?: { canaries: ExfiltrationCanaries; requests: CapturedNetworkRequest[]; backends: ExfiltrationBackend[] };
 	/** The impersonated brand's own official site; providers want the real brand linked. */
 	legalBrandUrl?: string;
+	/** Confirmed regulator/corporate license impersonation evidence to attach alongside the primary report. */
+	licenseVerification?: LicenseVerificationResult;
 };
 
 export type ConfirmedEmailPhishing = SubmissionReportBase & {
@@ -163,6 +167,9 @@ async function buildWebsiteAbuseRequest(params: ConfirmedWebsiteAbuse): Promise<
 			...(await Promise.all((params.screenshots ?? []).map(({ filename, png }) => screenshotEvidence(filename, png)))).flat(),
 			...(params.hiddenFrame ? [hiddenFrameEvidence(params.hiddenFrame)] : []),
 			...(params.offeredDownload ? [offeredDownloadEvidence(params.offeredDownload)] : []),
+			...(params.licenseVerification?.impersonationConfirmed
+				? [licenseVerificationEvidenceAttachment({ targetDomain: new URL(observedUrls[0]!).hostname, primaryUrl: observedUrls[0], result: params.licenseVerification })]
+				: []),
 		],
 		source: { kind: "website", urls: params.urls },
 		...(params.legalBrandUrl ? { legalBrandUrl: params.legalBrandUrl } : {}),

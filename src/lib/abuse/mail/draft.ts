@@ -22,6 +22,12 @@ import { isRegistrarRoute, routeContact } from "../resolver/contact_chain";
 import { utcDate } from "../../util/date_time";
 import { accessStepsText, withoutAccessSteps } from "../../website/visit/access_steps_text";
 import type { WebsiteAccessStep } from "../../website/types";
+import {
+	formatLicenseVerificationProof,
+	LICENSE_VERIFICATION_EVIDENCE_NAME,
+	licenseVerificationAllowedUrls,
+	readLicenseVerificationEvidence,
+} from "../../license_verification/report";
 
 const MAX_DESCRIPTION_INPUT = 12_000;
 const MAX_SUMMARY_LENGTH = 1_200;
@@ -488,6 +494,7 @@ function bodyFor(params: {
 	sentPhishingEmail: boolean;
 	recipientLabel: string;
 	summary: string;
+	licenseVerificationProof?: string;
 	attachmentNames: string[];
 	accessSteps?: readonly WebsiteAccessStep[];
 }): string {
@@ -519,6 +526,7 @@ function bodyFor(params: {
 		"",
 		"Evidence summary:",
 		params.summary,
+		...(params.licenseVerificationProof ? ["", params.licenseVerificationProof] : []),
 		"",
 		attachments,
 		params.bgpOriginAsn !== undefined
@@ -574,10 +582,16 @@ export async function createAbuseEmailDraft(input: DraftInput, dependencies: Abu
 	// score that and undo it before their blocklist lookup (see malware/defang.ts).
 	// Undone here, a restored URL is then held to the approved list like any other.
 	const summary = plainSummary(refangText(generated ?? ""));
+	const licenseAttachment = input.evidence?.find((item) => item.filename === LICENSE_VERIFICATION_EVIDENCE_NAME && item.mimeType === "application/json");
+	const licenseDoc = licenseAttachment ? readLicenseVerificationEvidence(licenseAttachment.content) : undefined;
+	const licenseVerificationProof = licenseDoc?.result.impersonationConfirmed
+		? formatLicenseVerificationProof(licenseDoc.result)
+		: undefined;
 	const allowedSummaryUrls = [
 		...observedUrls,
 		...(groupHosts?.urls ?? []),
 		...(legalBrandUrl ? [legalBrandUrl] : []),
+		...(licenseDoc?.result.impersonationConfirmed ? licenseVerificationAllowedUrls(licenseDoc.result) : []),
 	];
 	const safeSummary = summary
 		&& !hasSubstantialCopiedPassage(input.report.description, summary)
@@ -603,6 +617,7 @@ export async function createAbuseEmailDraft(input: DraftInput, dependencies: Abu
 			sentPhishingEmail: input.attachmentMimeTypes?.includes("message/rfc822") ?? false,
 			recipientLabel,
 			summary: safeSummary,
+			...(licenseVerificationProof ? { licenseVerificationProof } : {}),
 			attachmentNames,
 			...(input.accessSteps ? { accessSteps: input.accessSteps } : {}),
 		}),

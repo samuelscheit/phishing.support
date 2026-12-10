@@ -3,6 +3,11 @@ import sharp from "sharp";
 
 import { escapeHtml } from "../util/html";
 import { asRecord } from "../util/values";
+import {
+	formatLicenseVerificationProof,
+	LICENSE_VERIFICATION_EVIDENCE_NAME,
+	readLicenseVerificationEvidence,
+} from "../license_verification/report";
 
 const FONT = "DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif";
 const MONO = "DejaVu Sans Mono, Liberation Mono, Menlo, Consolas, monospace";
@@ -643,6 +648,21 @@ export function buildTechnicalEvidenceSections(params: {
 					sections.push({
 						heading: "Malicious Download Code Excerpts",
 						text: combined.length > MAX_EXCERPT_CHARS ? `${combined.slice(0, MAX_EXCERPT_CHARS)}\n... [truncated]` : combined,
+						monospace: true,
+					});
+				}
+			}
+			continue;
+		}
+
+		if (attachment.filename === LICENSE_VERIFICATION_EVIDENCE_NAME) {
+			const doc = readLicenseVerificationEvidence(attachment.content);
+			if (doc?.result.impersonationConfirmed) {
+				const proof = formatLicenseVerificationProof(doc.result);
+				if (proof) {
+					sections.push({
+						heading: "Regulator & Corporate License Impersonation Verification",
+						text: proof,
 						monospace: true,
 					});
 				}

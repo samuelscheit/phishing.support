@@ -120,7 +120,7 @@ export type WebsiteChainSite = {
 };
 
 /** A page the visit showed, as the narrative and the funnel read it: the hop that served it, when, and the page its capture files are named after. */
-export type WebsiteShownPage = NarrativeVisitPage & { hopIndex: number; capturedAt: Date; page: CapturePage };
+export type WebsiteShownPage = NarrativeVisitPage & { hopIndex: number; capturedAt: Date; page: CapturePage; html?: string };
 
 /** A site's verdict: the page it rests on and what that page was found to be. */
 type SiteVerdict = { judgedHopIndex: number; classification: WebsiteSiteClassification };
@@ -148,6 +148,8 @@ export type WebsiteVisitResult = {
 	record: WebsiteVisitRecord;
 	/** Every page the visit showed, in order, earlier visits of a revisit first. */
 	pages: WebsiteShownPage[];
+	/** Captured network requests (including JSON API response bodies) observed during the visit. */
+	requests?: CapturedNetworkRequest[];
 	/** Set when the visit could not finish and nothing it saw is reportable: no verdict, another visit may. */
 	inconclusive?: string;
 	/** Set when the flow's destination answered every network tried with nothing and sent the visit back. */
@@ -369,6 +371,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 				url: page.url,
 				...(pageTitle(page.html) ? { title: pageTitle(page.html) } : {}),
 				text: page.text.toString("utf-8"),
+				html: page.documentHtml ?? page.html.toString("utf-8"),
 				...(evasion.length ? { evasion } : {}),
 				hopIndex: capturedArchiveHop(page).index,
 				capturedAt: page.archivedAt,
@@ -475,7 +478,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		const { position, capturedHop, classification } = verdicts.get(site)!;
 		return { archive: archives[position]!, capturedHop, classification, ...siteTraffic(site) };
 	});
-	const judged = { ...base, chain, assessments, reportable, pages: shownPages };
+	const judged = { ...base, chain, assessments, reportable, pages: shownPages, requests: recording.requests };
 	if (reportable.length) {
 		const [headline] = reportable;
 		return { ...judged, archive: headline!.archive, capturedHop: headline!.capturedHop, classification: headline!.classification };

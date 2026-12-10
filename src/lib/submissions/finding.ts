@@ -19,14 +19,18 @@ export function caseFinding(data: SubmissionData): WebsiteSiteFinding | undefine
  * its confirmed sites (phishing, malware or both), else the deceptive funnel a
  * route is. An email is reported only as phishing.
  */
-export type ReportedAs = "phishing" | "malware" | "phishing_and_malware" | "deceptive_funnel";
+export type ReportedAs = "phishing" | "malware" | "phishing_and_malware" | "deceptive_funnel" | "impersonation";
 
 /** What a case was reported for, from what it found; undefined when it found none of it (a case reported before its verdicts were kept). */
-export function reportedAsOf(kind: SubmissionKind, found: { phishing: boolean; malware: boolean; deceptiveFunnel: boolean }): ReportedAs | undefined {
+export function reportedAsOf(
+	kind: SubmissionKind,
+	found: { phishing: boolean; malware: boolean; deceptiveFunnel: boolean; licenseImpersonation?: boolean },
+): ReportedAs | undefined {
 	if (kind === "email") return "phishing";
 	if (found.phishing && found.malware) return "phishing_and_malware";
 	if (found.phishing) return "phishing";
 	if (found.malware) return "malware";
+	if (found.licenseImpersonation) return "impersonation";
 	return found.deceptiveFunnel ? "deceptive_funnel" : undefined;
 }
 
@@ -38,5 +42,6 @@ export function caseReportedAs(data: SubmissionData): ReportedAs | undefined {
 		phishing: findings.has("phishing"),
 		malware: findings.has("malware"),
 		deceptiveFunnel: routes.some((route) => route.funnel?.verdict.finding === "deceptive_funnel"),
+		licenseImpersonation: routes.some((route) => route.licenseVerification?.impersonationConfirmed === true),
 	});
 }

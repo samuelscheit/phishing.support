@@ -8,6 +8,8 @@ import { detectHopBodyEvasionSignals, detectPageEvasionSignals, notableEvasionSc
 import { reporterNote } from "./reporter_note";
 import { revisitWording, type WebsiteKitResource, type WebsiteNavigationHop, type WebsiteVisitRecord, canaryFieldList } from "../types";
 import { DAY_MS } from "../../util/date_time";
+import type { LicenseVerificationResult } from "../../license_verification/types";
+import { formatLicenseVerificationProof } from "../../license_verification/report";
 
 /**
  * The case analysis of a reported website, written for a person: what the
@@ -40,6 +42,8 @@ export type WebsiteNarrativeContext = {
 	capturedAt?: Date;
 	/** The case's whole chain, when it went on past the analyzed page (another site, a funnel's merchant). */
 	chain?: readonly WebsiteNavigationHop[];
+	/** Deterministic regulator/corporate license claim verification result, when claims were checked. */
+	licenseVerification?: LicenseVerificationResult;
 };
 
 const ANALYSIS_SECTIONS = `Write the analysis in Markdown with these sections, in this order, each short and factual:
@@ -139,6 +143,14 @@ export function visitNarrativeEvidence(context: WebsiteNarrativeContext): string
 	for (const hop of detectHopBodyEvasionSignals(context.chain ?? [], context.hopBodies)) recordEvasion(hop.url, hop.signals);
 	if (observedEvasion.length) {
 		parts.push(`Observed client-side evasion techniques by page or intermediate hop (attribute each strictly to the URL listed, never to another host):\n${toon.encode({ evasion_by_url: observedEvasion })}`);
+	}
+	if (context.licenseVerification) {
+		const lv = context.licenseVerification;
+		if (lv.impersonationConfirmed) {
+			parts.push(`Deterministic license / regulator verification (CONFIRMED impersonation):\n${formatLicenseVerificationProof(lv)}`);
+		} else {
+			parts.push(`Deterministic license / regulator verification (impersonation NOT confirmed — do not speculate or claim impersonation):\n${lv.summary}`);
+		}
 	}
 	return parts.length ? `\n${parts.join("\n\n")}\n` : "";
 }

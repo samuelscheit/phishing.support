@@ -69,3 +69,30 @@ export {
 	verifyLicenseClaims,
 	type VerifyLicenseClaimsOptions,
 } from "./verify";
+export {
+	buildLicenseClaimExtractionPrompt,
+	extractCandidateLicenseSignals,
+	extractLicenseClaims,
+	LICENSE_CLAIM_EXTRACTION_FORMAT,
+	type CandidateLicenseSignals,
+	type CandidateValidatorUrl,
+	type ExtractLicenseClaimsDependencies,
+	type LicenseClaimPageInput,
+	type RelevantNetworkJson,
+} from "./extract";
+export {
+	buildForgedValidatorHostRequest,
+	buildPrimaryLicenseImpersonationRequest,
+	formatLicenseVerificationProof,
+	isReportableSecondaryValidatorDomain,
+	LICENSE_VERIFICATION_EVIDENCE_NAME,
+	licenseVerificationAllowedUrls,
+	licenseVerificationEvidenceAttachment,
+	officialRegulatorUrlForFindings,
+	readLicenseVerificationEvidence,
+	reportLicenseImpersonation,
+	type LicenseImpersonationReportOutcome,
+	type LicenseVerificationEvidenceDocument,
+	type ReportLicenseImpersonationDependencies,
+	type SecondaryValidatorReportOutcome,
+} from "./report";

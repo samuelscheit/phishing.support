@@ -37,6 +37,10 @@ import { BROWSER_BACKOFF_MS, failWebsiteAnalysis, recordWebsiteAnalysisFailure }
 import type { WebsiteAnalysisDependencies, WebsiteCapture } from "./analysis_types";
 import type { ReporterInstructions } from "../../submissions/instructions";
 import { deceptiveFunnelFinding, funnelOutcomeText, judgeCaseFunnel, reportCaseFunnel } from "./funnel";
+import { licenseVerificationFinding, licenseVerificationOutcomeLines, verifyCaseLicenseClaims } from "./license_verification";
+import { formatLicenseVerificationProof, reportLicenseImpersonation } from "../../license_verification/report";
+import type { LicenseVerificationResult } from "../../license_verification/types";
+import { normalizeDomainOrUrlHost } from "../../license_verification/domain";
 
 export type AnalyzeWebsiteOptions = {
 	mhtmlSnapshot?: Buffer;
@@ -148,8 +152,13 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			// phishing page may still mislead visitors through tracking links into a merchant's offer.
 			const { chain: funnelChain, funnel } = await judgeCaseFunnel({ submissionId, chain: visited.chain, pages: visited.pages }, dependencies);
 			const deceptive = funnel?.verdict.finding === "deceptive_funnel" ? { ...funnel, verdict: funnel.verdict } : undefined;
+			// Deterministic regulator/corporate license claim verification over captured pages & network traffic.
+			const licenseVerification = await verifyCaseLicenseClaims(
+				{ submissionId, targetUrl: visited.archive.url, pages: visited.pages, requests: visited.requests },
+				dependencies,
+			);
 			const network = visited.archive.route;
-			return { route, visitor: { browser: browser.label, ...(network ? { network } : {}) }, visited, confirmed, funnelChain, funnel, deceptive };
+			return { route, visitor: { browser: browser.label, ...(network ? { network } : {}) }, visited, confirmed, funnelChain, funnel, deceptive, licenseVerification };
 		};
 		const geoTorCountry = targetCountryForGeoTor(url, reporterCountry);
 		const firstBrowser = firstWalkBrowser(visitor);
@@ -169,7 +178,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		// from another country (e.g. PL), try a country-pinned Tor exit ({PL}) before giving up:
 		// geo-only filters pass where a DE exit is filtered out. (`visited.cloakedDestination`
 		// already retried Tor with `egressCountry` inside `visitWebsite`.)
-		const firstFound = firstRoute.confirmed.length > 0 || firstRoute.deceptive !== undefined;
+		const firstFound = firstRoute.confirmed.length > 0 || firstRoute.deceptive !== undefined || firstRoute.licenseVerification?.impersonationConfirmed === true;
 		const landedOtherSite = (() => {
 			try {
 				return websiteSite(archive.url) !== websiteSite(url);
@@ -193,7 +202,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 						return true;
 					},
 				});
-				if (geoRoute && (geoRoute.confirmed.length > 0 || geoRoute.deceptive !== undefined)) {
+				if (geoRoute && (geoRoute.confirmed.length > 0 || geoRoute.deceptive !== undefined || geoRoute.licenseVerification?.impersonationConfirmed === true)) {
 					walked.push(geoRoute);
 				}
 			} catch (error) {
@@ -233,9 +242,12 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			...(dependencies.signal ? { signal: dependencies.signal } : {}),
 		}) : undefined;
 
-		const found = walked.some((route) => route.confirmed.length > 0 || route.deceptive !== undefined);
-		// The case's headline: the first route with a reportable site, else the first that is a deceptive funnel, else the first walk.
-		const headlineRoute = walked.find((route) => route.confirmed.length) ?? walked.find((route) => route.deceptive) ?? firstRoute!;
+		const found = walked.some((route) => route.confirmed.length > 0 || route.deceptive !== undefined || route.licenseVerification?.impersonationConfirmed === true);
+		// The case's headline: the first route with a reportable site, else confirmed license impersonation, else a deceptive funnel, else the first walk.
+		const headlineRoute = walked.find((route) => route.confirmed.length)
+			?? walked.find((route) => route.licenseVerification?.impersonationConfirmed)
+			?? walked.find((route) => route.deceptive)
+			?? firstRoute!;
 		const headline = headlineRoute.confirmed[0] ?? { archive: headlineRoute.visited.archive, capturedHop: headlineRoute.visited.capturedHop, classification: headlineRoute.visited.classification };
 		const whoisInfo = await startedWhois();
 		// A scripted jump of the residential exit to a chain that shows nothing reportable led to a decoy.
@@ -248,10 +260,11 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		const routeName = (route: WalkedRoute) => (walked.length > 1 ? `Route ${route.route + 1} of ${walked.length}${names[route.route] ? `, via ${names[route.route]}` : ""}: ` : "");
 		const routeFinding = (route: WalkedRoute) => [
 			...(route.confirmed.length ? [`${route.confirmed.map((site) => buildWebsiteReportEvidence(site.classification, site.capture)).join("\n\n")}\n${route.confirmed.length === 1 ? "The site is reported to the responsible providers." : "Each of these sites is reported to its responsible providers."}`] : []),
+			...(route.licenseVerification?.impersonationConfirmed ? [licenseVerificationFinding(route.licenseVerification)] : []),
 			...(route.deceptive ? [deceptiveFunnelFinding(route.deceptive.verdict)] : []),
 		].join("\n\n");
 		const caseFinding = found
-			? walked.filter((route) => route.confirmed.length || route.deceptive).map((route) => `${routeName(route)}${routeFinding(route)}`).join("\n\n")
+			? walked.filter((route) => route.confirmed.length || route.deceptive || route.licenseVerification?.impersonationConfirmed).map((route) => `${routeName(route)}${routeFinding(route)}`).join("\n\n")
 			: decoy ? cloakingSuspectedInfo(decoy)
 			: visited.cloakedDestination ? cloakedDestinationInfo(visited.cloakedDestination)
 			: inconclusive ?? unreportedVerdict(visited.classification, archive.url);
@@ -269,6 +282,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 						analyzedHopIndex: (route.confirmed[0]?.capturedHop ?? route.visited.capturedHop).index,
 						siteAssessments: route.visited.assessments,
 						...(route.funnel ? { funnel: route.funnel } : {}),
+						...(route.licenseVerification ? { licenseVerification: route.licenseVerification } : {}),
 						visit: route.visited.record,
 						visitor: route.visitor,
 					})),
@@ -286,7 +300,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			analysisKind: "analysis",
 			options: {
 				model: defaultResponseModel,
-				input: buildWebsiteAnalysisInput(headline.archive, { finding: caseFinding, analysisInstructions: instructions?.analysis, whois: whoisInfo, pages: headlineRoute.visited.pages, visit: headlineRoute.visited.record, kitResources: headline.archive.kitResources, hopBodies: headline.archive.hopBodies, capturedAt: headline.archive.archivedAt, chain: headlineRoute.visited.chain }),
+				input: buildWebsiteAnalysisInput(headline.archive, { finding: caseFinding, analysisInstructions: instructions?.analysis, whois: whoisInfo, pages: headlineRoute.visited.pages, visit: headlineRoute.visited.record, kitResources: headline.archive.kitResources, hopBodies: headline.archive.hopBodies, capturedAt: headline.archive.archivedAt, chain: headlineRoute.visited.chain, ...(headlineRoute.licenseVerification ? { licenseVerification: headlineRoute.licenseVerification } : {}) }),
 				reasoning: defaultReasoning,
 				tools: [{ type: "web_search" }],
 				stream: true,
@@ -384,6 +398,7 @@ type WalkedRoute = {
 	funnelChain: FunnelChain;
 	funnel?: WebsiteFunnel;
 	deceptive?: WebsiteFunnel & { verdict: DeceptiveFunnelFinding };
+	licenseVerification?: LicenseVerificationResult;
 };
 
 /**
@@ -410,10 +425,13 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 		const accessGate = await reportAccessGate(chain, site.capturedHop.url, site.archive.userAgent, dependencies.bareVisit);
 		// Kept with the case for answers to providers: the gate of the page its verdict rests on.
 		if (accessGate && context.headline && position === 0) await SubmissionsEntity.setWebsiteField(submissionId, "accessGate", accessGate);
+		const baseAnalysisText = buildWebsiteReportEvidence(site.classification, { ...site.capture, ...(reporterBrowser ? { reporterUserAgent: reporterBrowser.override.userAgent } : {}), accessGate, caseUrl: abuseEmailCaseUrl(submissionId), accessSteps: visited.record.accessSteps });
+		const licenseProof = walked.licenseVerification?.impersonationConfirmed ? formatLicenseVerificationProof(walked.licenseVerification) : "";
+		const analysisText = licenseProof ? `${baseAnalysisText}\n\n${licenseProof}` : baseAnalysisText;
 		const created = await unlessRetractedSite(reportConfirmedWebsiteAbuse({
 			submissionId,
 			urls: reportUrls,
-			analysisText: buildWebsiteReportEvidence(site.classification, { ...site.capture, ...(reporterBrowser ? { reporterUserAgent: reporterBrowser.override.userAgent } : {}), accessGate, caseUrl: abuseEmailCaseUrl(submissionId), accessSteps: visited.record.accessSteps }),
+			analysisText,
 			...(site.archive.userAgent ? { userAgent: site.archive.userAgent } : {}),
 			screenshots: await capturedPageScreenshots(submissionId, { route, step: analyzedCaptureStep(site.archive.navigationHops) }),
 			reporter,
@@ -424,6 +442,7 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 			...(site.classification.impersonatedBrand ? { legalBrandUrl: site.classification.impersonatedBrand.officialUrl } : {}),
 			...(site.classification.hiddenFrame ? { hiddenFrame: classifiedHiddenFrame(site.classification, site.archive.hiddenFrames)! } : {}),
 			...(site.backends.length ? { visitCapture: { canaries: visited.canaries, requests: site.requests, backends: site.backends } } : {}),
+			...(walked.licenseVerification?.impersonationConfirmed ? { licenseVerification: walked.licenseVerification } : {}),
 		}));
 		if (!created) {
 			const blocked = await retractedSiteGroup(reportUrls[0]!);
@@ -434,6 +453,26 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 		}
 		filed = true;
 		outcomes.push(reportOutcome(finding, site.capturedHop.url, reportUrls, created));
+	}
+	if (walked.licenseVerification?.impersonationConfirmed) {
+		const primaryHop = walked.confirmed[0]?.capturedHop ?? visited.capturedHop;
+		const primaryArchive = walked.confirmed[0]?.archive ?? visited.archive;
+		const primaryUrls = websiteReportUrls(chain, primaryHop);
+		const targetDomain = normalizeDomainOrUrlHost(primaryHop.url) ?? new URL(primaryHop.url).hostname;
+		const screenshots = await capturedPageScreenshots(submissionId, { route, step: analyzedCaptureStep(primaryArchive.navigationHops) });
+		const licenseOutcome = await reportLicenseImpersonation({
+			submissionId,
+			primaryUrls,
+			targetDomain,
+			result: walked.licenseVerification,
+			analysisText: licenseVerificationFinding(walked.licenseVerification),
+			reportPrimary: walked.confirmed.length === 0,
+			reporter,
+			...(primaryArchive.userAgent ? { userAgent: primaryArchive.userAgent } : {}),
+			screenshots,
+		});
+		outcomes.push(...licenseVerificationOutcomeLines(primaryHop.url, licenseOutcome));
+		filed ||= Boolean(licenseOutcome.primary) || licenseOutcome.secondary.some((item) => item.kind === "reported");
 	}
 	if (walked.deceptive) {
 		const funnelOutcomes = await reportCaseFunnel({ submissionId, chain: walked.funnelChain, funnel: walked.deceptive, reporter }, dependencies);

@@ -67,6 +67,13 @@ describe("the site visit task", () => {
 		expect(goal).toContain("The visit has a time limit of about 20 minutes.");
 	});
 
+	test("instructs visiting on-site license or legal footer pages on deposit, crypto, or KYC sites while staying on the same site", () => {
+		expect(goal).toContain("When a site collects deposits, crypto payments, or KYC/identity details");
+		expect(goal).toContain("visit the site's own /licenses or legal/footer page while staying on the same site");
+		expect(goal).toContain("footer/license API responses and seal URLs are captured in the recording");
+		expect(goal).toContain("Still never follow external social, advertisement, or brand links, and never submit contact or support forms.");
+	});
+
 	test("names the page it starts on, with the origin of a document the page made in the browser; refuses one the agent cannot act on", () => {
 		expect(goal).toContain("The browser is already on its page (https://phish.example/).");
 		expect(buildSiteVisitTask({ url: "blob:https://solatclock.com/d23bb6f3-711d-487f-a2bb-308e4305ce77#", origin: "https://solatclock.com" }, canaries, 80).goal)

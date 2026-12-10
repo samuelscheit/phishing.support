@@ -11,6 +11,7 @@ const REPORTED_AS_LABELS: Record<ReportedAs, string> = {
 	malware: "Malware",
 	phishing_and_malware: "Phishing & malware",
 	deceptive_funnel: "Deceptive funnel",
+	impersonation: "License impersonation",
 };
 
 /**
