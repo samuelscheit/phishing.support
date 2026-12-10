@@ -27,4 +27,56 @@ describe("service account abuse routing", () => {
 		expect(result.routes).toEqual([expect.objectContaining({ routeType: "manual_unroutable" })]);
 		expect(result.routes.some((route) => route.verifiedEmail)).toBe(false);
 	});
+
+	test("routes Banxa merchants to fraud@banxa.com", () => {
+		const result = resolveServiceAccountTarget({
+			normalizedTarget: "banxa-merchant:or2",
+			targetType: "service_account",
+			observedUrls: ["https://or2.banxa.com/verification"],
+		});
+		expect(result.status).toBe("resolved");
+		expect(result.routes).toHaveLength(1);
+		expect(result.routes[0]).toMatchObject({
+			routeType: "email",
+			verifiedEmail: "fraud@banxa.com",
+			providerDisplayName: "Banxa Compliance",
+			resolverProvenance: {
+				source: "service_account_registry",
+				service: "banxa",
+				accountType: "merchant",
+			},
+		});
+	});
+
+	test("routes Onramper merchants to support@onramper.com", () => {
+		const result = resolveServiceAccountTarget({
+			normalizedTarget: "onramper-merchant:pk_prod_01HXYZ9876543210",
+			targetType: "service_account",
+			observedUrls: ["https://buy.onramper.com/?apiKey=pk_prod_01HXYZ9876543210"],
+		});
+		expect(result.status).toBe("resolved");
+		expect(result.routes).toHaveLength(1);
+		expect(result.routes[0]).toMatchObject({
+			routeType: "email",
+			verifiedEmail: "support@onramper.com",
+			providerDisplayName: "Onramper Compliance",
+			resolverProvenance: {
+				source: "service_account_registry",
+				service: "onramper",
+				accountType: "merchant",
+			},
+		});
+	});
+
+	test("rejects malformed payment onramp merchant identifiers as unknown_service_account", () => {
+		for (const target of ["banxa-merchant:a", "banxa-merchant:bad/id", "onramper-merchant:"]) {
+			const result = resolveServiceAccountTarget({
+				normalizedTarget: target,
+				targetType: "service_account",
+				observedUrls: [],
+			});
+			expect(result.status).toBe("no_route");
+			expect(result.disposition).toBe("unknown_service_account");
+		}
+	});
 });

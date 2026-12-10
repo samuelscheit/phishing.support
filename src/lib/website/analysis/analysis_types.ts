@@ -15,6 +15,7 @@ import type { ClipboardWrite } from "../../browser/clipboard";
 import type { PopularDomains } from "../../abuse/origin/popular_domains";
 import type { BrandAffiliationCheck } from "./brand_affiliation";
 import type { VerifyLicenseClaimsOptions } from "../../license_verification/verify";
+import type { ReportPaymentOnrampDependencies } from "../../payment_onramps/reporting";
 
 export type WebsiteCapture = WebsiteArchiveResult & {
 	offeredDownload?: WebsiteOfferedDownload;
@@ -57,4 +58,6 @@ export type WebsiteAnalysisDependencies = {
 	popularDomains?: () => Promise<PopularDomains>;
 	/** Optional overrides for deterministic license/regulator claim verification (e.g. injectable fetch/verifiers in tests). */
 	licenseVerification?: VerifyLicenseClaimsOptions;
+	/** Optional overrides for payment-onramp compliance reporting (e.g. injectable createReport in tests). */
+	paymentOnrampReporting?: ReportPaymentOnrampDependencies;
 };

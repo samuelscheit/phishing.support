@@ -5,6 +5,7 @@ import type { MalExtMatch } from "../exfiltration/downloads/malext";
 import type { ExtensionStore } from "../malware/extension_id";
 import type { FunnelExtraction } from "../abuse/funnel/extract";
 import type { LicenseVerificationResult } from "../license_verification/types";
+import type { PaymentOnrampDrop } from "../payment_onramps/types";
 
 export type WebsiteNavigationHop = {
 	index: number;
@@ -83,6 +84,8 @@ export type WebsiteRoute = {
 	funnel?: WebsiteFunnel;
 	/** Deterministic regulator/corporate license claim verification over the route's pages and network traffic. */
 	licenseVerification?: LicenseVerificationResult;
+	/** Payment onramp value drops (e.g. Banxa, Onramper) observed during the route's visit. */
+	paymentOnramps?: PaymentOnrampDrop[];
 	/** The walk through the route's sites: what the agent did and where the synthetic values went. */
 	visit?: WebsiteVisitRecord;
 	/** How the walk opened the link: the browser it presented and the network it came from. */

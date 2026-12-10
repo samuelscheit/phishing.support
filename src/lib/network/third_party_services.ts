@@ -108,6 +108,8 @@ const THIRD_PARTY_SERVICES: Readonly<Record<string, ThirdPartyService>> = {
 	"primer.io": service("Primer", "payment"),
 	"spreedly.com": service("Spreedly", "payment"),
 	"solidgate.com": service("Solidgate", "payment"),
+	"banxa.com": service("Banxa", "payment"),
+	"onramper.com": service("Onramper", "payment"),
 	// Error tracking and real-user monitoring.
 	"sentry.io": service("Sentry", "telemetry"),
 	"datadoghq.com": service("Datadog", "telemetry"),

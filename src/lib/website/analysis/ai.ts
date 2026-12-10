@@ -41,6 +41,8 @@ import { licenseVerificationFinding, licenseVerificationOutcomeLines, verifyCase
 import { formatLicenseVerificationProof, reportLicenseImpersonation } from "../../license_verification/report";
 import type { LicenseVerificationResult } from "../../license_verification/types";
 import { normalizeDomainOrUrlHost } from "../../license_verification/domain";
+import type { PaymentOnrampDrop } from "../../payment_onramps/types";
+import { extractRoutePaymentOnramps, reportRoutePaymentOnramps } from "./payment_onramps";
 
 export type AnalyzeWebsiteOptions = {
 	mhtmlSnapshot?: Buffer;
@@ -157,8 +159,25 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 				{ submissionId, targetUrl: visited.archive.url, pages: visited.pages, requests: visited.requests },
 				dependencies,
 			);
+			const paymentOnramps = extractRoutePaymentOnramps({
+				chain: visited.chain,
+				pages: visited.pages,
+				requests: visited.requests,
+				sourceOrigin: visited.archive.url,
+				...(visited.archive.archivedAt ? { observedAt: visited.archive.archivedAt.toISOString() } : {}),
+			});
 			const network = visited.archive.route;
-			return { route, visitor: { browser: browser.label, ...(network ? { network } : {}) }, visited, confirmed, funnelChain, funnel, deceptive, licenseVerification };
+			return {
+				route,
+				visitor: { browser: browser.label, ...(network ? { network } : {}) },
+				visited,
+				confirmed,
+				funnelChain,
+				funnel,
+				deceptive,
+				licenseVerification,
+				...(paymentOnramps.length ? { paymentOnramps } : {}),
+			};
 		};
 		const geoTorCountry = targetCountryForGeoTor(url, reporterCountry);
 		const firstBrowser = firstWalkBrowser(visitor);
@@ -283,6 +302,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 						siteAssessments: route.visited.assessments,
 						...(route.funnel ? { funnel: route.funnel } : {}),
 						...(route.licenseVerification ? { licenseVerification: route.licenseVerification } : {}),
+						...(route.paymentOnramps?.length ? { paymentOnramps: route.paymentOnramps } : {}),
 						visit: route.visited.record,
 						visitor: route.visitor,
 					})),
@@ -399,6 +419,7 @@ type WalkedRoute = {
 	funnel?: WebsiteFunnel;
 	deceptive?: WebsiteFunnel & { verdict: DeceptiveFunnelFinding };
 	licenseVerification?: LicenseVerificationResult;
+	paymentOnramps?: PaymentOnrampDrop[];
 };
 
 /**
@@ -417,6 +438,9 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 	const reporterBrowser = route === 0 ? reporterBrowserIdentity(reporter.reporterHeaders) : undefined;
 	const outcomes: string[] = [];
 	let filed = false;
+	let primarySourceReportId: bigint | undefined;
+	const primaryReasons: string[] = [];
+	let primaryLegalBrandUrl: string | undefined;
 	// Each site's own traffic goes with its report, whose investigation reports each of its data drops once;
 	// for a site another case already reports, this case's own job reports them against that report.
 	for (const [position, site] of walked.confirmed.entries()) {
@@ -452,6 +476,12 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 			continue;
 		}
 		filed = true;
+		if (primarySourceReportId === undefined) primarySourceReportId = created.reportId;
+		const reasonLabel = finding.finding === "malware" ? "malware distribution" : "phishing";
+		if (!primaryReasons.includes(reasonLabel)) primaryReasons.push(reasonLabel);
+		if (!primaryLegalBrandUrl && site.classification.impersonatedBrand?.officialUrl) {
+			primaryLegalBrandUrl = site.classification.impersonatedBrand.officialUrl;
+		}
 		outcomes.push(reportOutcome(finding, site.capturedHop.url, reportUrls, created));
 	}
 	if (walked.licenseVerification?.impersonationConfirmed) {
@@ -472,7 +502,38 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 			screenshots,
 		});
 		outcomes.push(...licenseVerificationOutcomeLines(primaryHop.url, licenseOutcome));
+		if (licenseOutcome.primary && primarySourceReportId === undefined) {
+			primarySourceReportId = licenseOutcome.primary.reportId;
+		}
+		if (licenseOutcome.primary || walked.confirmed.length > 0) {
+			if (!primaryReasons.includes("verified corporate/regulator license impersonation")) {
+				primaryReasons.push("verified corporate/regulator license impersonation");
+			}
+		}
 		filed ||= Boolean(licenseOutcome.primary) || licenseOutcome.secondary.some((item) => item.kind === "reported");
+	}
+	if (primarySourceReportId !== undefined && walked.paymentOnramps?.length) {
+		const primaryHop = walked.confirmed[0]?.capturedHop ?? visited.capturedHop;
+		const primaryArchive = walked.confirmed[0]?.archive ?? visited.archive;
+		const screenshots = await capturedPageScreenshots(submissionId, { route, step: analyzedCaptureStep(primaryArchive.navigationHops) });
+		const firstScreenshot = screenshots[0]?.png?.byteLength
+			? { buffer: screenshots[0].png, mimeType: "image/png" as const }
+			: undefined;
+		const onrampResult = await reportRoutePaymentOnramps(
+			{
+				submissionId,
+				sourceReportId: primarySourceReportId,
+				drops: walked.paymentOnramps,
+				pageUrl: primaryHop.url,
+				reasonSummary: primaryReasons.join(" and ") || "confirmed fraudulent website",
+				...(walked.licenseVerification?.impersonationConfirmed ? { licenseVerification: walked.licenseVerification } : {}),
+				...(firstScreenshot ? { pageScreenshot: firstScreenshot } : {}),
+				...(primaryLegalBrandUrl ? { legalBrandUrl: primaryLegalBrandUrl } : {}),
+				reporter,
+			},
+			dependencies.paymentOnrampReporting,
+		);
+		outcomes.push(...onrampResult.outcomes);
 	}
 	if (walked.deceptive) {
 		const funnelOutcomes = await reportCaseFunnel({ submissionId, chain: walked.funnelChain, funnel: walked.deceptive, reporter }, dependencies);
