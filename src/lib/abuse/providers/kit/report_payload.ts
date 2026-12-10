@@ -104,6 +104,7 @@ export type ProviderReportProfile =
 	| "newfold"
 	| "godaddy"
 	| "dynadot"
+	| "globaldomaingroup"
 	| "digitalocean"
 	| "squarespace";
 
@@ -361,6 +362,12 @@ function profileCopy(provider: ProviderReportProfile, target: string, observedUr
 		case "dynadot":
 			return {
 				lead: `A suspected ${allegation} domain report is being submitted to Dynadot for ${target}.`,
+				action: "Please investigate the captured evidence and suspend the domain under your registrar abuse policy.",
+				urlContext,
+			};
+		case "globaldomaingroup":
+			return {
+				lead: `A suspected ${allegation} domain report is being submitted to Global Domain Group for ${target}.`,
 				action: "Please investigate the captured evidence and suspend the domain under your registrar abuse policy.",
 				urlContext,
 			};

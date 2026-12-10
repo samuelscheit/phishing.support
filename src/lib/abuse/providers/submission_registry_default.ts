@@ -8,6 +8,7 @@ import { discordDsaProvider } from "./discord_dsa";
 import { discordWebhookProvider } from "./discord_webhook";
 import { dynadotProvider } from "./dynadot";
 import { eranetProvider } from "./eranet";
+import { globalDomainGroupProvider } from "./globaldomaingroup";
 import { gnameProvider } from "./gname";
 import { goDaddyProvider } from "./godaddy";
 import { jumingProvider } from "./juming";
@@ -54,6 +55,7 @@ const registry = createProviderSubmissionRegistry([
 	goDaddyProvider,
 	nameComProvider,
 	dynadotProvider,
+	globalDomainGroupProvider,
 	digitalOceanProvider,
 	squarespaceProvider,
 ]);

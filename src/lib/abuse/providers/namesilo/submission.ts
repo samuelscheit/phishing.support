@@ -163,20 +163,24 @@ function storedPreflightState(preflight: ProviderSubmissionPreflight, now: () =>
 }
 
 /**
- * Rewrite HTML/XSS angle brackets and shell command-chaining operators in the
- * free-text report so Cloudflare's Managed WAF in front of NameSilo does not
- * mistake quoted malware commands or markup for an attack payload (production
- * case 375628583143477248 and issue #40). Ordinary prose and URLs stay intact.
+ * Rewrite HTML/XSS angle brackets, JS code-block/call syntax, and shell
+ * command-chaining operators in the free-text report so Cloudflare's Managed
+ * WAF in front of NameSilo does not mistake quoted malware commands, snippets,
+ * or markup for an attack payload (production cases 375628583143477248,
+ * 388627833057972461, and issue #40). Ordinary prose and URLs stay intact.
  */
 export function nameSiloReportText(text: string): string {
 	return text
 		.replace(/&lt;|</gi, "＜")
 		.replace(/&gt;|>/gi, "＞")
+		.replace(/\{/g, "｛")
+		.replace(/\}/g, "｝")
+		.replace(/\$\(/g, "$[(]")
+		.replace(/([A-Za-z_$][\w$]*|\))\(/g, "$1（")
 		.replace(/\s*\|\|\s*/g, " [or] ")
 		.replace(/\s*&&\s*/g, " [and] ")
 		.replace(/\s*\|\s*/g, " [pipe] ")
 		.replace(/`/g, "'")
-		.replace(/\$\(/g, "$[(]")
 		.replace(/\s*;\s*(?=(?:curl|wget|bash|sh|zsh|python\d*|perl|php|nc|powershell|pwsh|cmd|echo|base64|chmod|rm|osascript|eval|exec)\b)/gi, " [then] ");
 }
 

@@ -51,6 +51,7 @@ const KNOWN: ReadonlyArray<Organisation & { role: ProviderRole; providerKeys?: r
 	{ slug: "markmonitor", name: "MarkMonitor", role: "registrar", mailDomains: ["markmonitor.com"] },
 	{ slug: "spaceship", name: "Spaceship", role: "registrar", mailDomains: ["spaceship.com"] },
 	{ slug: "dynadot", name: "Dynadot", role: "registrar", providerKeys: ["dynadot"], mailDomains: ["dynadot.com"] },
+	{ slug: "global-domain-group", name: "Global Domain Group", role: "registrar", providerKeys: ["globaldomaingroup"], mailDomains: ["globaldomaingroup.com"] },
 	{ slug: "contabo", name: "Contabo", role: "host", mailDomains: ["contabo.de", "contabo.com"], site: "contabo.com" },
 	{ slug: "key-systems", name: "Key-Systems", role: "registrar", mailDomains: ["key-systems.net"] },
 	// Hosting Concepts B.V. trades as Registrar.eu and answers from Openprovider's desk.
