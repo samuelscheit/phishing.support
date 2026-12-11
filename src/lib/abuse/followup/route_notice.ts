@@ -4,7 +4,7 @@ import { serviceIdentity } from "../../network/service_identity";
 import { errorText as describeError } from "../../util/error_text";
 import { asRecord } from "../../util/values";
 import { isFilteredFile } from "../mail/attachment_policy";
-import { unlinkedTexts } from "../mail/content_refusal";
+import { routeRequiresUnlinkedHosts, unlinkedTexts } from "../mail/content_refusal";
 import { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
 import { verifiedDomainsForEmailRoute } from "../providers/email";
@@ -40,14 +40,16 @@ export type RouteMessage = {
 
 /**
  * The message as a mail on its route may carry it. A route whose report a
- * spam filter refused went out with the reported hosts unlinked
- * (worker/email.ts `hostsUnlinked`, on its `email-run` run): every later mail
- * on it is unlinked the same way and leaves out the files that hold them as
- * links, or the same filter refuses it.
+ * spam filter refused (via SMTP bounce `hostsUnlinked` on its `email-run`, or
+ * via an inbound rejected reply flagging the message as suspicious/spam) sends
+ * every later mail with the reported hosts unlinked and without the files that
+ * hold them as links, or the same filter refuses it.
  */
 async function asRouteMail(message: RouteMessage): Promise<Pick<RouteMessage, "subject" | "body" | "attachments">> {
 	const run = await AbuseRepository.getProviderRunByCorrelationKey(`email-run:${message.route.id.toString()}`);
-	const target = asRecord(run?.providerPayload)?.hostsUnlinked === true ? await AbuseRepository.getTarget(message.route.targetId) : undefined;
+	const needsUnlink = asRecord(run?.providerPayload)?.hostsUnlinked === true
+		|| routeRequiresUnlinkedHosts(run, await AbuseRepository.listMailForReport(message.route.reportId), message.route.id);
+	const target = needsUnlink ? await AbuseRepository.getTarget(message.route.targetId) : undefined;
 	if (!target) return message;
 	const report = await AbuseRepository.getReport(message.route.reportId);
 	const [subject, body] = unlinkedTexts([message.subject, message.body], { reported: [target.normalizedTarget, ...target.observedUrls], keepUrls: [serviceIdentity.url, report?.legalBrandUrl] });

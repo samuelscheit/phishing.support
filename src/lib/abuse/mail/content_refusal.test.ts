@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { parse } from "tldts";
 
 import { registrableDomain } from "../security/security";
-import { isContentRefusal, unlinkedDraft, unlinkedHost, unlinkedTexts } from "./content_refusal";
+import { isContentRefusal, isReplyContentRefusal, unlinkedDraft, unlinkedHost, unlinkedTexts } from "./content_refusal";
 
 describe("isContentRefusal", () => {
 	test("a spam filter's refusal of the mail, or of a blocklisted URL in it", () => {
@@ -15,6 +15,8 @@ describe("isContentRefusal", () => {
 			"554 5.7.1 Message rejected: contains a blocklisted domain",
 			"550 5.7.1 Rejected: listed in multi.surbl.org",
 			"550 5.7.1 URIBL listed URL in message body",
+			"550 5.7.1 Message evaluated as suspicious and rejected",
+			"554 5.7.1 Suspicious content detected",
 		]) expect(isContentRefusal(diagnostic)).toBe(true);
 	});
 
@@ -26,8 +28,38 @@ describe("isContentRefusal", () => {
 			"550 Attached file 'phishing-email.eml' has disallowed extension",
 			"552 5.2.2 Mailbox full",
 			"550 5.7.1 Your IP is listed as spam source",
+			"550 5.7.1 Your IP had suspicious activity",
 			"554 5.7.1 Sender domain blacklisted",
 		]) expect(isContentRefusal(diagnostic)).toBe(false);
+	});
+});
+
+describe("isReplyContentRefusal", () => {
+	test("detects provider replies rejecting or closing our report as suspicious or spam", () => {
+		for (const reply of [
+			// Gransy / regtons.com (case 389393374173466696)
+			"Vážený zákazníku, přijali jsme Váš dotaz/požadavek pod číslem [Abuse@15900224], ale tato zpráva byla vyhodnocena jako podezřelá a uzavřena. --------------------------- Dear Customer, We have received your email message, our ID: [Abuse@15900224], but your meessage was evaluated as suspicious and closed.",
+			"Vážený zákazníku, tato zpráva byla vyhodnocena jako podezřelá a uzavřena.",
+			"Your message was flagged as suspicious and closed.",
+			"Your email was blocked by our spam filter.",
+			"This email contains a suspicious link and could not be processed.",
+			"Ihre Nachricht wurde als verdächtig eingestuft und geschlossen.",
+			"Votre message a été classé comme suspect et fermé.",
+			"Su mensaje fue evaluado como sospechoso y cerrado.",
+		]) expect(isReplyContentRefusal(reply)).toBe(true);
+		// Also matches via the English classifier rationale when the raw reply uses another language.
+		expect(isReplyContentRefusal("ご送信いただいたメールは不審な内容のため拒否されました。", "The provider evaluated the email as suspicious and closed the ticket.")).toBe(true);
+	});
+
+	test("does not match ordinary rejections discussing suspicious content on the reported website", () => {
+		for (const reply of [
+			"We reviewed maccy.at and did not find any suspicious content on the website.",
+			"We investigated the reported domain and found no suspicious activity.",
+			"Thank you for reporting this suspicious website. We have suspended the domain.",
+			"We do not handle spam reports; please contact the hosting provider.",
+			"We are not the host for this domain.",
+			"This mailbox is not monitored. Please submit suspicious URLs via our web form.",
+		]) expect(isReplyContentRefusal(reply)).toBe(false);
 	});
 });
 

@@ -592,6 +592,44 @@ describe("generic email route decision follow-up", () => {
 		expect(again.inputs).toHaveLength(0);
 	});
 
+	test("defangs follow-up mail and sets defangReportedHosts when a provider rejects our email as suspicious, and instructs the agent to match the responder's language", async () => {
+		const { route, replyId } = await genericEmailRoute({
+			state: "rejected",
+			replyFrom: "abuse@nicenic.net",
+			replySubject: "[Abuse@15900224] Abuse report for studiofork.net",
+			replyText: "Vážený zákazníku, tato zpráva byla vyhodnocena jako podezřelá a uzavřena. --------------------------- Dear Customer, We have received your email message, our ID: [Abuse@15900224], but your meessage was evaluated as suspicious and closed.",
+		});
+		const { sent, send } = recordingSend();
+		const captured: { instructions?: string } = {};
+		const { model: baseModel, inputs } = scripted([
+			call("answer", {
+				text: "Dobrý den,\n\nprosíme o znovuotevření tiketu [Abuse@15900224]. Stránka https://studiofork.net/login je stále aktivní.\n\nS pozdravem,\nphishing.support",
+				attachments: ["capture.png"],
+				summary: "Asked the registrar in Czech to reopen the ticket with defanged links.",
+			}),
+		]);
+		const model: DecisionAgentModel = async (req) => {
+			captured.instructions = req.instructions;
+			return baseModel(req);
+		};
+
+		expect(await followUpProviderDecision(
+			{ routeId: route.id, state: "rejected", detail: "Message was evaluated as suspicious and closed.", messageId: replyId },
+			{ model, tools, send },
+		)).toBe("sent");
+
+		const context = JSON.parse(((inputs[0]![0] as { content: Array<{ text: string }> }).content[0]!).text);
+		expect(context.defangReportedHosts).toBe(true);
+		expect(captured.instructions).toContain("same language the responder used");
+		expect(captured.instructions).toContain("defang every reported domain and URL");
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0]!.subject).toBe("Re: [Abuse@15900224] Abuse report for studiofork . net");
+		expect(sent[0]!.body).toContain("studiofork . net/login");
+		expect(sent[0]!.body).not.toContain("https://studiofork.net");
+		expect(sent[0]!.attachments!.map((file) => file.filename)).toEqual(["capture.png"]);
+	});
+
 	test("answers GNAME's supplement request through GNAME's supplement form with inboundMessages once a token link is present, and skips without one", async () => {
 		const request = await validateAbuseReportRequest({
 			targets: ["jdaram.com"],

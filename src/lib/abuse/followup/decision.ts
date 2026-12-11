@@ -1,5 +1,6 @@
 import { reporterBrowserIdentity } from "../../browser/reporter_identity";
 import { SubmissionsEntity } from "../../db/entities/submissions";
+import { routeRequiresUnlinkedHosts } from "../mail/content_refusal";
 import { abuseEmailCaseUrl } from "../mail/draft";
 import type { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
@@ -119,6 +120,7 @@ export async function followUpProviderDecision(
 	// The gate kept with the case, with its direct visit, is that of the page it was checked for; any other page's is read from the chain.
 	const keptGate = website?.accessGate?.bareVisit && website.accessGate.bareVisit.url === capturedUrl ? website.accessGate : undefined;
 
+	const defangReportedHosts = routeRequiresUnlinkedHosts(run, mail, route.id);
 	const context = {
 		now: (dependencies.now ?? (() => new Date()))().toISOString(),
 		we: "phishing.support (support@phishing.support, https://phishing.support)",
@@ -128,6 +130,7 @@ export async function followUpProviderDecision(
 				? { kind: "email", to: channel.replyAddress, subject }
 				: { kind: "form", name: channel.name, ...(channel.requirements ? { requirements: channel.requirements } : {}) })
 			: { kind: "email", to: recipient, subject },
+		...(defangReportedHosts ? { defangReportedHosts: true } : {}),
 		decision: { state: params.state, reason: params.detail ?? null },
 		// Our own check of the reported URLs just now. A suspended or undelegated domain is down whatever a stale resolver still says.
 		liveness: liveness.map(({ url, state, detail, domainStatuses, resolvedAddresses }) => ({ url, state, detail, registryStatuses: domainStatuses, resolvedAddresses })),

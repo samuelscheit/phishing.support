@@ -167,6 +167,33 @@ describe("an operator's follow-up on a route", () => {
 		expect(sent[1]!.body).toBe("https://trylevo.app/ still serves the kit.");
 	});
 
+	test("a route whose rejected reply flagged our report as suspicious takes its follow-up unlinked too, while a benign rejection keeps links", async () => {
+		const { site } = await seed();
+		const host = await routeOf(site.reportId, "origin-host-email");
+		const reply = await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: site.reportId,
+			routeId: host.id,
+			kind: "reply",
+			fromAddress: "abuse-ams@v-sys.org",
+			toAddresses: ["support@phishing.support"],
+			subject: "[Abuse@15900224] Abuse report for trylevo.app",
+			textBody: "Dear Customer, We have received your email message, but your meessage was evaluated as suspicious and closed.",
+			messageId: "<suspicious-refusal@v-sys.org>",
+			mailbox: "INBOX",
+			uidValidity: 1,
+			uid: 9201,
+			rawMime: { name: "reply.eml", buffer: Buffer.from("Subject: Re\r\n\r\nsuspicious") },
+			attachments: [],
+		});
+		await AbuseRepository.setMailClassification(reply.id, "rejected", "Evaluated as suspicious and closed.");
+		const { send, sent } = recordingSend();
+		const json = { filename: "payload.json", mimeType: "application/json", content: Buffer.from("{}") };
+		await sendRouteNotice(host, { body: "Hello,\n\nhttps://trylevo.app/ still serves malware; see https://phishing.support/submissions/1.", attachments: [PNG, json], correlationKey: "test:suspicious-unlinked" }, { send });
+		expect(sent[0]!.body).toBe("Hello,\n\ntrylevo . app/ still serves malware; see https://phishing.support/submissions/1.");
+		expect(sent[0]!.subject).not.toContain("trylevo.app");
+		expect(sent[0]!.attachments!.map((file) => file.filename)).toEqual(["recheck.png"]);
+	});
+
 	test("a route that does not exist is refused", async () => {
 		await expect(sendOperatorFollowUp({ routeId: 1n, summary: "", body: "x" })).rejects.toThrow("does not exist");
 	});

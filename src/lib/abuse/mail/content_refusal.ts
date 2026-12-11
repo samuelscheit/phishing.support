@@ -1,20 +1,60 @@
+import { asRecord } from "../../util/values";
 import { registrableDomain } from "../security/security";
 import type { AbuseEmailDraft } from "./draft";
 
 /**
  * A spam filter's refusal of the report's content, not of the mailbox: the
- * server calls the mail spam or names a URL blocklist. A report names the
- * site it reports, and a phishing domain is soon on the blocklists spam
- * filters look up for every host a mail names (Spamhaus DBL, SURBL, URIBL):
- * Proton refused the report of direktlieferung.click, listed in the DBL, with
- * `550 5.7.0 Rejected by spam filter` (case 387677458209443842, 2026-12-05).
- * A refusal of the sender's address (`blocked using zen.spamhaus.org`) is no
- * refusal of the content, nor is one of the sender (`sender domain
- * blacklisted`, `your IP is listed as spam source`).
+ * server calls the mail spam or suspicious, or names a URL blocklist. A report
+ * names the site it reports, and a phishing domain is soon on the blocklists
+ * spam filters look up for every host a mail names (Spamhaus DBL, SURBL,
+ * URIBL): Proton refused the report of direktlieferung.click, listed in the
+ * DBL, with `550 5.7.0 Rejected by spam filter` (case 387677458209443842,
+ * 2026-12-05). A refusal of the sender's address (`blocked using
+ * zen.spamhaus.org`) is no refusal of the content, nor is one of the sender
+ * (`sender domain blacklisted`, `your IP is listed as spam source`).
  */
 export function isContentRefusal(diagnostic: string): boolean {
 	if (/\b(?:sender|client|your (?:IP|domain|server)|IP address|source IP)\b/i.test(diagnostic)) return false;
-	return /\bspam\b|\b(?:DBL|SURBL|URIBL)\b|\b(?:block|black)[- ]?listed\b[^;\n]{0,60}?\b(?:URL|URI|link|domain)s?\b|\b(?:URL|URI|link|domain)s?\b[^;\n]{0,60}?\b(?:block|black)[- ]?listed\b/i.test(diagnostic);
+	return /\b(?:spam|suspicious)\b|\b(?:DBL|SURBL|URIBL)\b|\b(?:block|black)[- ]?listed\b[^;\n]{0,60}?\b(?:URL|URI|link|domain)s?\b|\b(?:URL|URI|link|domain)s?\b[^;\n]{0,60}?\b(?:block|black)[- ]?listed\b/i.test(diagnostic);
+}
+
+const REPLY_CONTENT_REFUSAL_PATTERNS = [
+	// Ticket systems / mail gateways replying that our message was evaluated/flagged/rejected as suspicious or spam
+	// (e.g. Gransy / regtons.com: "your meessage was evaluated as suspicious and closed", case 389393374173466696).
+	/\b(?:evaluated|flagged|marked|classified|detected|identified|rejected|blocked|filtered|quarantined|treated|categorized|categorised)\b[^.\n]{0,40}?\bas\s+(?:a\s+)?(?:suspicious|spam|junk|malicious|unsafe)\b/i,
+	/\b(?:rejected|blocked|filtered|quarantined|flagged|caught|stopped|dropped|closed|refused)\b[^.\n]{0,40}?\bby\b[^.\n]{0,30}?\b(?:spam|phishing|malware|content|security)\s+filter\b/i,
+	/\b(?:message|meessage|e-?mail|mail|report)\b[^.\n]{0,40}?\bcontains?\b[^.\n]{0,30}?\b(?:a\s+)?(?:suspicious|malicious|block[- ]?listed|black[- ]?listed|unsafe)\s+(?:URL|URI|link|domain|content|attachment)s?\b/i,
+	// Non-English equivalents when the reply body itself is checked without an English classifier rationale.
+	/vyhodnocen[ao]?\s+jako\s+podezřel/i,
+	/\bals\s+(?:verdächtig|spam)\s+(?:eingestuft|erkannt|markiert|abgelehnt|blockiert|gefiltert)\b/i,
+	/\b(?:évalué|marqué|classé|détecté|rejeté|bloqué|filtré)e?\s+comme\s+(?:suspect|spam|indésirable)\b/i,
+	/\b(?:evaluado|marcado|clasificado|detectado|rechazado|bloqueado|filtrado)\s+como\s+(?:sospechoso|spam)\b/i,
+];
+
+/**
+ * A provider reply email (not an SMTP bounce) rejecting or closing our report
+ * because the message itself was flagged as suspicious, spam, or carrying
+ * malicious links — as opposed to a review finding no suspicious activity on
+ * the reported website. Checks both the raw reply body and, when present, the
+ * classifier's English rationale (`disposition`).
+ */
+export function isReplyContentRefusal(text: string, disposition?: string | null): boolean {
+	return [text, disposition ?? ""].some((candidate) => candidate.length > 0 && REPLY_CONTENT_REFUSAL_PATTERNS.some((pattern) => pattern.test(candidate)));
+}
+
+/**
+ * Whether outbound mail on `routeId` must unlink reported hosts and omit
+ * filtered attachments (`.eml`, `.json`): either its initial report bounced
+ * with a content refusal (`hostsUnlinked`) or a rejected inbound reply on the
+ * route flagged our report as suspicious/spam (`isReplyContentRefusal`).
+ */
+export function routeRequiresUnlinkedHosts(
+	run: { providerPayload?: unknown } | undefined,
+	mail: ReadonlyArray<{ routeId: bigint; direction: string; classification?: string | null; textBody?: string | null; disposition?: string | null }>,
+	routeId: bigint,
+): boolean {
+	if (asRecord(run?.providerPayload)?.hostsUnlinked === true) return true;
+	return mail.some((message) => message.routeId === routeId && message.direction === "inbound" && message.classification === "rejected" && isReplyContentRefusal(message.textBody ?? "", message.disposition));
 }
 
 const URL_PATTERN = /https?:\/\/[^\s<>'"`]+/gi;
