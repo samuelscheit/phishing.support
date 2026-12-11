@@ -4,6 +4,7 @@ const INDICATOR_FORMS: Record<string, readonly [singular: string, plural: string
 	operator_server: ["server", "servers"],
 	payment_receiver: ["payment", "payments"],
 	delivery_command: ["delivery", "deliveries"],
+	ad_pixel: ["ad pixel", "ad pixels"],
 	origin_ip: ["origin IP", "origin IPs"],
 };
 
@@ -12,6 +13,7 @@ export const INDICATOR_DETAIL_LABEL: Record<string, string> = {
 	payment_receiver: "Payment receiver",
 	delivery_command: "Delivery command",
 	kit_fingerprint: "Kit file",
+	ad_pixel: "Ad pixel",
 	registered_domain: "Registered domain",
 	origin_ip: "Origin server",
 };

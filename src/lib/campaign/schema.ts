@@ -13,10 +13,11 @@ import type { VisitorGuidance } from "./guidance";
  * - `payment_receiver`: an account the page asks visitors to pay (IBAN, crypto wallet).
  * - `delivery_command`: the SHA-256 of the template of the command a page makes visitors paste (`evidence.template`): every layer, decoded, with URLs, encoded blobs and printed decoy text blanked out, so a rotated payload host or app name leaves it unchanged. Only a command with an encoded layer, a decoy or several statements links sites; a bare one-liner is shared by unrelated actors.
  * - `kit_fingerprint`: the SHA-256 of a script or hidden-frame document of the kit itself, not of a public library, or of the reported page's body or tag structure (`fileKind` `page_document`, `page_structure`).
+ * - `ad_pixel`: an ad-network tracking pixel ID embedded in a first-party kit script (e.g. `x-pixel:rlwi9`), linking sites funded by the same ad account even across rotated domains and burner handles.
  * - `origin_ip`: the server behind the site; it describes the infrastructure but never links sites, because shared hosting puts unrelated operators on one address.
  * - `registered_domain`: the registrable domain the site's host is of (`siteGroupOf`): one registration, one operator, so every host of slon10.to is one campaign. A platform tenant or an address has none, and a popular domain's hosts link nothing.
  */
-export const campaignIndicatorKinds = ["operator_server", "payment_receiver", "delivery_command", "kit_fingerprint", "origin_ip", "registered_domain"] as const;
+export const campaignIndicatorKinds = ["operator_server", "payment_receiver", "delivery_command", "kit_fingerprint", "ad_pixel", "origin_ip", "registered_domain"] as const;
 export type CampaignIndicatorKind = (typeof campaignIndicatorKinds)[number];
 
 /** What an operator server did for a site: receive what visitors entered, or deliver the malware they were made to run or download. */

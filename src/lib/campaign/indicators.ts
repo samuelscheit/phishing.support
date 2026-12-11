@@ -275,6 +275,32 @@ export async function extractIndicators(member: CampaignSite, dependencies: Indi
 		}
 	}
 
+	// Ad-network tracking pixels embedded in first-party kit scripts (e.g. X Ads `twq('config', 'rlwi9')`).
+	if (headline && website.kitResources?.length) {
+		const popular = await popularSites();
+		for (const resource of website.kitResources) {
+			if (!resource.adPixels?.length) continue;
+			let servedFrom: string;
+			try {
+				servedFrom = new URL(resource.url).hostname;
+			} catch {
+				continue;
+			}
+			if (isPopularSite(servedFrom, popular)) continue;
+			for (const pixel of resource.adPixels) {
+				const [prefix, pixelId] = pixel.split(":", 2);
+				const platform = prefix?.replace(/-pixel$/, "");
+				if (!platform || !pixelId) continue;
+				add({
+					kind: "ad_pixel",
+					value: pixel,
+					links: true,
+					evidence: { platform, pixelId, url: resource.url },
+				});
+			}
+		}
+	}
+
 	// The page itself: a kit deployed under many domains serves the same body, or one template's structure, on each.
 	const judged = judgedSitePage(website, member.site);
 	const page = judged ? await (dependencies.loadPageFingerprints ?? loadPageFingerprints)(member.submissionId, judged) : {};

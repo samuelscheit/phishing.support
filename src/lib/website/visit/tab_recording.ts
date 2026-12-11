@@ -3,6 +3,7 @@ import type { ObservedHop, ObservedResponse } from "../../browser/tab_traffic";
 import type { WebsiteKitResource, WebsiteNavigationHop } from "../types";
 import { sha256Hex } from "../../util/hash";
 import { thirdPartyBundle } from "../../abuse/origin/third_party_code";
+import { extractXPixelIds } from "../../campaign/ad_pixels";
 import type { DocumentAnswer } from "./document_bodies";
 
 /**
@@ -81,12 +82,16 @@ function recordKitResources(): { observe: (response: ObservedResponse) => void; 
 				const body = await response.body();
 				if (body.byteLength === 0 || body.byteLength > MAX_KIT_RESOURCE_BYTES) return undefined;
 				const thirdParty = response.resourceType === "script" ? thirdPartyBundle(body) : undefined;
+				const adPixels = response.resourceType === "script" && thirdParty === undefined
+					? extractXPixelIds(body.toString("utf8")).map((id) => `x-pixel:${id}`)
+					: [];
 				return {
 					url: response.url,
 					mimeType: (response.headers["content-type"] ?? "").split(";", 1)[0]!.trim().toLowerCase() || response.resourceType,
 					size: body.byteLength,
 					sha256: sha256Hex(body),
 					...(thirdParty !== undefined ? { thirdParty } : {}),
+					...(adPixels.length ? { adPixels } : {}),
 				};
 			})().catch(() => undefined));
 		},

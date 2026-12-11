@@ -236,6 +236,21 @@ describe("reporting a confirmed page's redirector", () => {
 			.toMatchObject([{ kind: "skipped", role: "redirector", reason: "a shared link service, whose links are reported to the service itself" }]);
 		expect(shortenerNet.listLoads()).toBe(0);
 
+		const supportedShortener = await confirmedThrough(440000000000000015n, [
+			navigationHop(0, "https://upstream-above-shortener.example/go", { status: 302, redirectTo: "https://tinyurl.com/notchy123" }),
+			navigationHop(1, "https://tinyurl.com/notchy123", { status: 301, redirectTo: "https://kit-short-host.com/" }),
+			navigationHop(2, "https://kit-short-host.com/", { contentCaptured: true }),
+		]);
+		const supportedNet = offline({ kind: "destination", url: "https://kit-short-host.com/", urls: ["https://tinyurl.com/notchy123", "https://kit-short-host.com/"] });
+		const supportedOutcomes = await reportRedirectors({ reportId: supportedShortener.reportId, pageUrl: supportedShortener.pageUrl, submissionId: 440000000000000015n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, supportedNet.dependencies);
+		expect(supportedOutcomes).toHaveLength(1);
+		expect(supportedOutcomes[0]).toMatchObject({ kind: "reported", role: "redirector", url: "https://tinyurl.com/notchy123", report: { created: true } });
+		const shortReports = await reportsOn(440000000000000015n);
+		const shortReport = shortReports.find((r) => r.id !== supportedShortener.reportId);
+		expect(shortReport).toBeDefined();
+		const shortTargets = await AbuseRepository.listTargets(shortReport!.id);
+		expect(shortTargets).toMatchObject([{ normalizedTarget: "short-link:tinyurl.com/notchy123", targetType: "service_account" }]);
+
 		const gone = await confirmedThrough(440000000000000016n, ROTATOR_HOPS.map((item) => ({ ...item, url: item.url.replace("assistdeparments-x.com", "kit-c-host.com"), redirectTo: item.redirectTo?.replace("assistdeparments-x.com", "kit-c-host.com") })));
 		expect(await reportRedirectors({ reportId: gone.reportId, pageUrl: gone.pageUrl, submissionId: 440000000000000016n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined }, offline({ kind: "unreachable", reason: "queryA ENOTFOUND openanonymity.chat", urls: [] }).dependencies))
 			.toEqual([{ kind: "skipped", role: "redirector", url: ROTATOR, reason: "it no longer answers (queryA ENOTFOUND openanonymity.chat)" }]);

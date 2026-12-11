@@ -24,7 +24,7 @@ export type CampaignFacts = {
 	/** Hosting providers the sites were reported to. */
 	providers: string[];
 	/** Kinds of indicator that tie the sites together. */
-	links: Array<"same_code" | "same_page" | "same_backend" | "same_delivery" | "same_payment_account">;
+	links: Array<"same_code" | "same_page" | "same_backend" | "same_delivery" | "same_payment_account" | "same_ad_pixel">;
 	/** The analyses of a few sites, as stored; untrusted page text may be quoted in them. */
 	analyses: string[];
 };
@@ -63,6 +63,7 @@ const LINK_PHRASE: Record<CampaignFacts["links"][number], string> = {
 	same_backend: "rely on the same server of their operator",
 	same_delivery: "make visitors paste the same command",
 	same_payment_account: "name the same payment account",
+	same_ad_pixel: "share the same ad tracking pixel",
 };
 
 /** The description written from the facts alone, used when no model is configured or its answer is unusable. */

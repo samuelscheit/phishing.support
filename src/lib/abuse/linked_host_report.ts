@@ -29,6 +29,8 @@ export type LinkedHostReport = {
 	allegationCategory: (typeof allegationCategories)[number];
 	/** The URL on the reported host the evidence is about. */
 	url: string;
+	/** Override the default domain/IP target (e.g. a `service_account` for a shared short-link provider). */
+	target?: { normalizedTarget: string; targetType: "service_account" };
 	description: string;
 	originalRequest: Record<string, unknown>;
 	evidenceName: string;
@@ -51,7 +53,7 @@ export type LinkedBrand = Pick<ValidatedAbuseReportRequest, "legalBrandUrl">;
  */
 export function linkedHostRequest(params: LinkedHostReport): ValidatedAbuseReportRequest {
 	const observedUrl = normalizeObservedUrl(params.url);
-	const target = normalizeAbuseTarget(new URL(observedUrl).hostname);
+	const target = params.target ?? normalizeAbuseTarget(new URL(observedUrl).hostname);
 	const evidence = Buffer.from(stableJson(params.originalRequest), "utf8");
 	const site = sha256Hex(websiteSite(observedUrl)).slice(0, 32);
 	const idempotencyKey = params.scope === "host" ? `${params.kind}:${site}` : `${params.kind}:${params.submissionId.toString()}:${site}`;

@@ -10,6 +10,7 @@ import type { ValidatedAbuseReportRequest } from "../contracts";
 import { linkedHostRequest, type LinkedBrand, type PageScreenshot } from "../linked_host_report";
 import { unlessRetractedSite } from "../persistence/retraction";
 import { AbuseRepository, type CreatedAbuseReport } from "../repository";
+import { shortLinkServiceAccount, shortLinkServiceForHost } from "../resolver/service_account";
 import { classifyDoorwayHop, type DoorwayClassification, type DoorwayClassificationContext, type DoorwayClassifyDependencies } from "./doorway_classify";
 import { isPopularSite, loadPopularDomains, type PopularDomains } from "./popular_domains";
 import {
@@ -127,6 +128,7 @@ export function buildRedirectorRequest(params: {
 		"Disabling this URL stops the links already handed out for this campaign from reaching its current page and the ones it moves to next.",
 	].join("\n");
 	const capturedSnippet = params.capturedPageHtml?.slice(0, MAX_CAPTURED_PAGE_CHARACTERS);
+	const shortLinkTarget = shortLinkServiceAccount(redirector.url);
 	return linkedHostRequest({
 		submissionId: params.submissionId,
 		kind: role === "doorway" ? "doorway" : "redirector",
@@ -135,6 +137,7 @@ export function buildRedirectorRequest(params: {
 		scope: "host",
 		allegationCategory: destination.finding.finding === "malware" ? "malware" : "phishing",
 		url: redirector.url,
+		...(shortLinkTarget ? { target: { normalizedTarget: shortLinkTarget, targetType: "service_account" } } : {}),
 		description,
 		originalRequest: {
 			kind: "phishing_redirector",
@@ -253,11 +256,12 @@ export async function reportRedirectors(
 			continue;
 		}
 		const { hostname } = new URL(feeder.url);
-		if (hasPathTenants(hostname)) {
+		const isPathTenant = hasPathTenants(hostname);
+		if (isPathTenant && (!shortLinkServiceForHost(hostname) || !shortLinkServiceAccount(feeder.url))) {
 			outcomes.push({ kind: "skipped", role, url: feeder.url, reason: "a shared link service, whose links are reported to the service itself" });
 			break;
 		}
-		if (isPopularSite(hostname, await getPopular())) {
+		if (!isPathTenant && isPopularSite(hostname, await getPopular())) {
 			outcomes.push({ kind: "skipped", role, url: feeder.url, reason: "a well-known site (Tranco top list), such as a mail provider's click tracker" });
 			break;
 		}
@@ -335,6 +339,7 @@ export async function reportRedirectors(
 				now,
 			});
 		}
+		if (isPathTenant) break;
 	}
 
 	// Upgrade automatic redirector watch to the top-most reported automatic hop

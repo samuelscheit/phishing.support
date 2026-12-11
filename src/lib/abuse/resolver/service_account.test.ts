@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { resolveServiceAccountTarget } from "./service_account";
+import { resolveServiceAccountTarget, shortLinkServiceAccount } from "./service_account";
 
 describe("service account abuse routing", () => {
 	test("routes Telegram bots only to Telegram's abuse mailbox", () => {
@@ -81,5 +81,44 @@ describe("service account abuse routing", () => {
 			expect(result.status).toBe("no_route");
 			expect(result.disposition).toBe("unknown_service_account");
 		}
+	});
+
+	test("routes supported shared short-link services directly to their own abuse mailboxes", () => {
+		expect(shortLinkServiceAccount("https://tinyurl.com/abc123/extra")).toBe("short-link:tinyurl.com/abc123");
+		expect(shortLinkServiceAccount("https://tinyurl.com/")).toBeUndefined();
+		expect(shortLinkServiceAccount("https://bit.ly/3kitXyz")).toBeUndefined();
+
+		const cases = [
+			["short-link:tinyurl.com/abc123", "abuse@tinyurl.com", "TinyURL Abuse"],
+			["short-link:rebrand.ly/xyz", "abuse@rebrandly.com", "Rebrandly Abuse"],
+			["short-link:rb.gy/xyz", "abuse@rebrandly.com", "Rebrandly Abuse"],
+			["short-link:is.gd/abc", "abuse@is.gd", "is.gd Abuse"],
+			["short-link:v.gd/abc", "abuse@is.gd", "is.gd Abuse"],
+			["short-link:t.ly/abc", "support@t.ly", "T.LY Support"],
+			["short-link:qrco.de/abc", "support@qr-code-generator.com", "QR Code Generator Support"],
+		] as const;
+
+		for (const [normalizedTarget, verifiedEmail, providerDisplayName] of cases) {
+			const result = resolveServiceAccountTarget({
+				normalizedTarget,
+				targetType: "service_account",
+				observedUrls: [`https://${normalizedTarget.slice("short-link:".length)}`],
+			});
+			expect(result.status, normalizedTarget).toBe("resolved");
+			expect(result.routes[0], normalizedTarget).toMatchObject({
+				routeType: "email",
+				verifiedEmail,
+				providerDisplayName,
+				resolverProvenance: { source: "service_account_registry", accountType: "short_link" },
+			});
+		}
+
+		const unsupported = resolveServiceAccountTarget({
+			normalizedTarget: "short-link:bit.ly/3kitXyz",
+			targetType: "service_account",
+			observedUrls: ["https://bit.ly/3kitXyz"],
+		});
+		expect(unsupported.status).toBe("no_route");
+		expect(unsupported.disposition).toBe("unknown_service_account");
 	});
 });

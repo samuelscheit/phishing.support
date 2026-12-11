@@ -1,3 +1,4 @@
+import { websiteSite } from "../../website/info/site";
 import type { ResolvedAbuseTarget, ResolverTarget } from "./types";
 import { contactRoute } from "./routes";
 
@@ -5,6 +6,43 @@ const TELEGRAM_BOT = /^telegram-bot:(\d{1,20})$/;
 const DISCORD_WEBHOOK = /^discord-webhook:(\d{1,20})$/;
 const BANXA_MERCHANT = /^banxa-merchant:([A-Za-z0-9._-]{2,80})$/;
 const ONRAMPER_MERCHANT = /^onramper-merchant:([A-Za-z0-9._-]{2,80})$/;
+const SHORT_LINK = /^short-link:([a-z0-9.-]+)\/([^\s/]+)$/;
+
+type ShortLinkService = { email: string; providerName: string; service: string };
+
+/**
+ * Shared path-tenant URL shorteners with verified abuse mailboxes. Links on
+ * these hosts are reported as `service_account` targets (`short-link:<host>/<code>`)
+ * so they go only to the shortener's own abuse desk, never its registrar or CDN.
+ */
+const SHORT_LINK_SERVICES: Record<string, ShortLinkService> = {
+	"tinyurl.com": { email: "abuse@tinyurl.com", providerName: "TinyURL Abuse", service: "tinyurl" },
+	"rebrand.ly": { email: "abuse@rebrandly.com", providerName: "Rebrandly Abuse", service: "rebrandly" },
+	"rb.gy": { email: "abuse@rebrandly.com", providerName: "Rebrandly Abuse", service: "rebrandly" },
+	"is.gd": { email: "abuse@is.gd", providerName: "is.gd Abuse", service: "isgd" },
+	"v.gd": { email: "abuse@is.gd", providerName: "is.gd Abuse", service: "isgd" },
+	"t.ly": { email: "support@t.ly", providerName: "T.LY Support", service: "tly" },
+	"qrco.de": { email: "support@qr-code-generator.com", providerName: "QR Code Generator Support", service: "qrcodegenerator" },
+};
+
+export function shortLinkServiceForHost(hostname: string): ShortLinkService | undefined {
+	const host = hostname.toLowerCase();
+	return Object.hasOwn(SHORT_LINK_SERVICES, host) ? SHORT_LINK_SERVICES[host] : undefined;
+}
+
+/** The `service_account` target for a link on a supported shared shortener, or undefined if none applies. */
+export function shortLinkServiceAccount(url: string): string | undefined {
+	try {
+		const parsed = new URL(url);
+		const host = parsed.hostname.toLowerCase();
+		if (!shortLinkServiceForHost(host)) return undefined;
+		const site = websiteSite(parsed);
+		if (site === host || !site.startsWith(`${host}/`)) return undefined;
+		return `short-link:${site}`;
+	} catch {
+		return undefined;
+	}
+}
 
 /** Route shared-service identities to the service, never to its registrar or hosting network. */
 export function resolveServiceAccountTarget(target: ResolverTarget): ResolvedAbuseTarget {
@@ -69,6 +107,23 @@ export function resolveServiceAccountTarget(target: ResolverTarget): ResolvedAbu
 				snapshot,
 			})],
 		};
+	}
+	const shortLinkMatch = SHORT_LINK.exec(target.normalizedTarget);
+	if (shortLinkMatch) {
+		const shortenerHost = shortLinkMatch[1]!;
+		const service = shortLinkServiceForHost(shortenerHost);
+		if (service) {
+			return {
+				status: "resolved",
+				resolverSnapshot: snapshot,
+				routes: [contactRoute({
+					email: service.email,
+					providerName: service.providerName,
+					provenance: { source: "service_account_registry", service: service.service, accountType: "short_link", shortenerHost },
+					snapshot,
+				})],
+			};
+		}
 	}
 	return {
 		status: "no_route",

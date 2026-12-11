@@ -446,6 +446,8 @@ export type WebsiteKitResource = {
 	 * when its content could not be judged or was not read (older captures).
 	 */
 	thirdParty?: string | null;
+	/** Ad-network pixel IDs embedded in a first-party script (e.g. `x-pixel:rlwi9`). */
+	adPixels?: string[];
 };
 
 /**

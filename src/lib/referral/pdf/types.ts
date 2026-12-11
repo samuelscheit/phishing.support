@@ -324,6 +324,8 @@ export function indicatorCategoryLabel(kind: DossierIndicator["kind"]): string {
 			return "Schadsoftware-Befehl";
 		case "kit_fingerprint":
 			return "Identische Seitenvorlage / Code";
+		case "ad_pixel":
+			return "Gemeinsames Werbe-Tracking-Pixel";
 		case "origin_ip":
 			return "Gemeinsamer Server (IP-Adresse)";
 		default:
