@@ -48,6 +48,9 @@ services:
       # Cloudflare host disclosures trigger a bounded origin TLS sweep. Matching
       # captured kit files are searched on urlscan; anonymous quota is the fallback.
       URLSCAN_API_KEY: ${URLSCAN_API_KEY:-}
+      # Direct RFC 6962 Certificate Transparency log tailer for proactive campaign TLD-rotation discovery (enabled unless "false").
+      CT_TAILER_ENABLED: ${CT_TAILER_ENABLED:-}
+      CT_TAILER_MAX_LOGS: ${CT_TAILER_MAX_LOGS:-}
       # Malware payload lookups and opt-in public submissions (VirusTotal,
       # Hatching Triage, MalwareBazaar, URLhaus, ESET) plus protected sample storage.
       VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY:-}

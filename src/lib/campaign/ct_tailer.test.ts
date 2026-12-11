@@ -1,0 +1,376 @@
+import { describe, expect, test } from "bun:test";
+import { createSign, generateKeyPairSync } from "node:crypto";
+
+import {
+	BoundedTtlCache,
+	CtTailer,
+	extractDomainsFromTbsCertificate,
+	isCtTailerEnabled,
+	parseMerkleTreeLeafDomains,
+	selectUsableCtLogs,
+} from "./ct_tailer";
+import type { ActiveCampaignWatch } from "./proactive_discovery";
+
+// ---------------------------------------------------------------------------
+// Minimal DER / RFC 6962 test fixture builders
+// ---------------------------------------------------------------------------
+
+function derLength(len: number): Buffer {
+	if (len < 0x80) return Buffer.from([len]);
+	if (len < 0x100) return Buffer.from([0x81, len]);
+	return Buffer.from([0x82, (len >> 8) & 0xff, len & 0xff]);
+}
+
+function derTlv(tag: number, content: Buffer): Buffer {
+	return Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
+}
+
+const derSeq = (...items: Buffer[]) => derTlv(0x30, Buffer.concat(items));
+const derSet = (...items: Buffer[]) => derTlv(0x31, Buffer.concat(items));
+const derInt = (val: number) => derTlv(0x02, Buffer.from([val]));
+const derOid = (bytes: number[]) => derTlv(0x06, Buffer.from(bytes));
+const derUtf8 = (s: string) => derTlv(0x0c, Buffer.from(s, "utf8"));
+const derOctet = (b: Buffer) => derTlv(0x04, b);
+const derUtcTime = (s: string) => derTlv(0x17, Buffer.from(s, "ascii"));
+
+// sha256WithRSAEncryption OID: 1.2.840.113549.1.1.11
+const OID_SHA256_RSA = derOid([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]);
+const ALG_SHA256_RSA = derSeq(OID_SHA256_RSA, derTlv(0x05, Buffer.alloc(0)));
+const OID_CN = derOid([0x55, 0x04, 0x03]);
+const OID_SAN = derOid([0x55, 0x1d, 0x11]);
+
+function buildTbsCertificateDer(options: { cn: string; sanDns?: string[]; spkiDer?: Buffer }): Buffer {
+	const version = derTlv(0xa0, derInt(2)); // v3
+	const serial = derInt(1);
+	const name = derSeq(derSet(derSeq(OID_CN, derUtf8(options.cn))));
+	const validity = derSeq(derUtcTime("260101000000Z"), derUtcTime("270101000000Z"));
+	const spki = options.spkiDer ?? derSeq(ALG_SHA256_RSA, derTlv(0x03, Buffer.from([0x00, 0x01])));
+
+	const fields = [version, serial, ALG_SHA256_RSA, name, validity, name, spki];
+	if (options.sanDns && options.sanDns.length > 0) {
+		const generalNames = derSeq(...options.sanDns.map((dns) => derTlv(0x82, Buffer.from(dns, "ascii"))));
+		const sanExt = derSeq(OID_SAN, derOctet(generalNames));
+		fields.push(derTlv(0xa3, derSeq(sanExt)));
+	}
+	return derSeq(...fields);
+}
+
+function buildSelfSignedX509Der(options: { cn: string; sanDns?: string[] }): Buffer {
+	const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 1024 });
+	const spkiDer = publicKey.export({ type: "spki", format: "der" }) as Buffer;
+	const tbs = buildTbsCertificateDer({ ...options, spkiDer });
+	const signer = createSign("RSA-SHA256");
+	signer.update(tbs);
+	const signature = signer.sign(privateKey);
+	const sigBitString = derTlv(0x03, Buffer.concat([Buffer.from([0x00]), signature]));
+	return derSeq(tbs, ALG_SHA256_RSA, sigBitString);
+}
+
+function buildX509LeafBase64(certDer: Buffer): string {
+	const header = Buffer.alloc(15);
+	header[0] = 0; // version v1
+	header[1] = 0; // timestamped_entry
+	header.writeBigUInt64BE(BigInt(Date.now()), 2);
+	header.writeUInt16BE(0, 10); // x509_entry
+	header[12] = (certDer.length >> 16) & 0xff;
+	header[13] = (certDer.length >> 8) & 0xff;
+	header[14] = certDer.length & 0xff;
+	const extensions = Buffer.from([0x00, 0x00]);
+	return Buffer.concat([header, certDer, extensions]).toString("base64");
+}
+
+function buildPrecertLeafBase64(tbsDer: Buffer): string {
+	const header = Buffer.alloc(47);
+	header[0] = 0; // version v1
+	header[1] = 0; // timestamped_entry
+	header.writeBigUInt64BE(BigInt(Date.now()), 2);
+	header.writeUInt16BE(1, 10); // precert_entry
+	// bytes 12..43 = 32-byte issuer_key_hash (zeroes are fine for fixture)
+	header[44] = (tbsDer.length >> 16) & 0xff;
+	header[45] = (tbsDer.length >> 8) & 0xff;
+	header[46] = tbsDer.length & 0xff;
+	const extensions = Buffer.from([0x00, 0x00]);
+	return Buffer.concat([header, tbsDer, extensions]).toString("base64");
+}
+
+function sampleWatch(sldLabels: string[]): ActiveCampaignWatch {
+	return {
+		campaignId: 42n,
+		reportId: 99n,
+		sldLabels,
+		knownHosts: new Set(["notchy.top"]),
+		fingerprints: [{ sha256: "a".repeat(64), pathname: "/assets/scripts/install.js", url: "https://notchy.top/assets/scripts/install.js", size: 2048 }],
+		fingerprintHashes: new Set(["a".repeat(64)]),
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+describe("RFC 6962 MerkleTreeLeaf parsing", () => {
+	test("parses x509_entry with SAN dNSName and strips wildcards", () => {
+		const certDer = buildSelfSignedX509Der({ cn: "notchy.fit", sanDns: ["*.notchy.fit", "app.notchy.fit", "notchy.fit"] });
+		const leafB64 = buildX509LeafBase64(certDer);
+		expect(parseMerkleTreeLeafDomains(leafB64)).toEqual(["notchy.fit", "app.notchy.fit"]);
+	});
+
+	test("parses x509_entry CN fallback when SAN is absent", () => {
+		const certDer = buildSelfSignedX509Der({ cn: "*.notchy.cc" });
+		const leafB64 = buildX509LeafBase64(certDer);
+		expect(parseMerkleTreeLeafDomains(leafB64)).toEqual(["notchy.cc"]);
+	});
+
+	test("parses precert_entry TBSCertificate SAN dNSName and strips wildcards", () => {
+		const tbs = buildTbsCertificateDer({ cn: "ignored.example.com", sanDns: ["*.notchy.fit", "cdn.notchy.fit"] });
+		const leafB64 = buildPrecertLeafBase64(tbs);
+		expect(parseMerkleTreeLeafDomains(leafB64)).toEqual(["notchy.fit", "cdn.notchy.fit"]);
+	});
+
+	test("parses precert_entry TBSCertificate CN fallback when SAN is absent", () => {
+		const tbs = buildTbsCertificateDer({ cn: "*.notchy.xyz" });
+		expect(extractDomainsFromTbsCertificate(tbs)).toEqual(["notchy.xyz"]);
+	});
+
+	test("safely ignores truncated or unsupported leaves", () => {
+		expect(parseMerkleTreeLeafDomains("")).toEqual([]);
+		expect(parseMerkleTreeLeafDomains(Buffer.from([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))).toEqual([]);
+		expect(parseMerkleTreeLeafDomains(Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 5]))).toEqual([]);
+	});
+});
+
+describe("selectUsableCtLogs & env config", () => {
+	test("selects only usable https logs in priority order and respects maxLogs", () => {
+		const selected = selectUsableCtLogs(
+			{
+				operators: [
+					{
+						name: "Other",
+						logs: [
+							{ description: "Other Usable", url: "https://other.ct.example/2026/", state: { usable: { timestamp: "2026-01-01" } } },
+							{ description: "Retired Log", url: "https://retired.ct.example/2025/", state: {} },
+							{ description: "Insecure HTTP", url: "http://http.ct.example/2026/", state: { usable: {} } },
+						],
+					},
+					{
+						name: "Cloudflare",
+						logs: [{ description: "Cloudflare 'Nimbus2026'", url: "https://ct.cloudflare.com/logs/nimbus2026/", state: { usable: {} } }],
+					},
+					{
+						name: "Let's Encrypt",
+						logs: [{ description: "Let's Encrypt 'Oak2026h2'", url: "https://oak.ct.letsencrypt.org/2026h2/", state: { usable: {} } }],
+					},
+					{
+						name: "Google",
+						logs: [{ description: "Google 'Argon2026h2'", url: "https://ct.googleapis.com/logs/us1/argon2026h2/", state: { usable: {} } }],
+					},
+				],
+			},
+			3,
+		);
+
+		expect(selected.map((l) => l.url)).toEqual([
+			"https://oak.ct.letsencrypt.org/2026h2",
+			"https://ct.googleapis.com/logs/us1/argon2026h2",
+			"https://ct.cloudflare.com/logs/nimbus2026",
+		]);
+	});
+
+	test("isCtTailerEnabled defaults to true unless explicitly false/0", () => {
+		expect(isCtTailerEnabled({})).toBe(true);
+		expect(isCtTailerEnabled({ CT_TAILER_ENABLED: "true" })).toBe(true);
+		expect(isCtTailerEnabled({ CT_TAILER_ENABLED: "false" })).toBe(false);
+		expect(isCtTailerEnabled({ CT_TAILER_ENABLED: "FALSE" })).toBe(false);
+		expect(isCtTailerEnabled({ CT_TAILER_ENABLED: "0" })).toBe(false);
+	});
+});
+
+describe("BoundedTtlCache", () => {
+	test("evicts oldest entries at capacity and expires entries after TTL", () => {
+		let now = 1_000;
+		const cache = new BoundedTtlCache(2, 500, () => now);
+		cache.add("a");
+		cache.add("b");
+		expect(cache.has("a")).toBe(true);
+		expect(cache.has("b")).toBe(true);
+
+		cache.add("c");
+		expect(cache.size).toBe(2);
+		expect(cache.has("a")).toBe(false);
+		expect(cache.has("b")).toBe(true);
+		expect(cache.has("c")).toBe(true);
+
+		now = 1_600;
+		expect(cache.has("b")).toBe(false);
+		expect(cache.has("c")).toBe(false);
+	});
+});
+
+describe("CtTailer polling & resilience", () => {
+	test("initializes at tip, polls new entries, deduplicates matches, and invokes verifier", async () => {
+		let treeSize = 1_000;
+		const precertNotchy = buildPrecertLeafBase64(buildTbsCertificateDer({ cn: "notchy.fit", sanDns: ["*.notchy.fit"] }));
+		const precertUnrelated = buildPrecertLeafBase64(buildTbsCertificateDer({ cn: "unrelated-shop.com", sanDns: ["unrelated-shop.com"] }));
+		const requestedUrls: string[] = [];
+
+		const fetch = async (input: string | URL) => {
+			const url = String(input);
+			requestedUrls.push(url);
+			if (url.endsWith("/log_list.json")) {
+				return new Response(
+					JSON.stringify({
+						operators: [
+							{ name: "Let's Encrypt", logs: [{ description: "Oak2026", url: "https://oak.test/2026/", state: { usable: {} } }] },
+						],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url === "https://oak.test/2026/ct/v1/get-sth") {
+				return new Response(JSON.stringify({ tree_size: treeSize }), { status: 200 });
+			}
+			if (url.startsWith("https://oak.test/2026/ct/v1/get-entries")) {
+				// Return two duplicate precerts for notchy.fit + one unrelated domain.
+				return new Response(
+					JSON.stringify({
+						entries: [
+							{ leaf_input: precertNotchy },
+							{ leaf_input: precertNotchy },
+							{ leaf_input: precertUnrelated },
+						],
+					}),
+					{ status: 200 },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const verifiedDomains: string[] = [];
+		const tailer = new CtTailer({
+			fetch,
+			logListUrl: "https://ct.test/log_list.json",
+			loadWatches: async () => [sampleWatch(["notchy"])],
+			verifyCandidate: async ({ domain, source }) => {
+				expect(source).toBe("ct_log");
+				verifiedDomains.push(domain);
+				return { status: "verified", url: `https://${domain}/`, matchedHashes: ["a".repeat(64)], matchedVia: "direct_asset", probedUrls: [] };
+			},
+		});
+
+		// First poll initializes cursor at live tip (1000) without fetching old entries.
+		const initSummary = await tailer.pollOnce();
+		expect(initSummary.logsPolled).toBe(0);
+		expect(tailer.getCursors()).toHaveLength(1);
+		expect(tailer.getCursors()[0]!.nextIndex).toBe(1_000);
+		expect(requestedUrls.some((u) => u.includes("get-entries"))).toBe(false);
+
+		// Tree advances by 3 entries -> second poll fetches 1000..1002 and probes notchy.fit once (deduped).
+		treeSize = 1_003;
+		const pollSummary = await tailer.pollOnce();
+		expect(pollSummary).toEqual({
+			logsPolled: 1,
+			entriesProcessed: 3,
+			entriesSkipped: 0,
+			candidatesChecked: 1,
+			candidatesVerified: 1,
+		});
+		expect(verifiedDomains).toEqual(["notchy.fit"]);
+		expect(tailer.getCursors()[0]!.nextIndex).toBe(1_003);
+	});
+
+	test("applies bounded skip-ahead when a log advances faster than maxEntriesPerPoll", async () => {
+		let treeSize = 100;
+		const precert = buildPrecertLeafBase64(buildTbsCertificateDer({ cn: "other.com", sanDns: ["other.com"] }));
+		const entryRanges: string[] = [];
+
+		const fetch = async (input: string | URL) => {
+			const url = String(input);
+			if (url.endsWith("/log_list.json")) {
+				return new Response(
+					JSON.stringify({ operators: [{ name: "LE", logs: [{ description: "Oak", url: "https://oak.test/", state: { usable: {} } }] }] }),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/ct/v1/get-sth")) return new Response(JSON.stringify({ tree_size: treeSize }), { status: 200 });
+			if (url.includes("/ct/v1/get-entries")) {
+				const parsed = new URL(url);
+				const start = Number(parsed.searchParams.get("start"));
+				const end = Number(parsed.searchParams.get("end"));
+				entryRanges.push(`${start}-${end}`);
+				const count = end - start + 1;
+				return new Response(JSON.stringify({ entries: Array.from({ length: count }, () => ({ leaf_input: precert })) }), { status: 200 });
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const tailer = new CtTailer({
+			fetch,
+			logListUrl: "https://ct.test/log_list.json",
+			maxEntriesPerPoll: 10,
+			chunkSize: 5,
+			loadWatches: async () => [sampleWatch(["notchy"])],
+		});
+
+		await tailer.pollOnce(); // init at 100
+		treeSize = 5_100; // jumped by 5,000
+		const summary = await tailer.pollOnce();
+		expect(summary.entriesSkipped).toBe(4_990);
+		expect(summary.entriesProcessed).toBe(10);
+		expect(entryRanges).toEqual(["5090-5094", "5095-5099"]);
+		expect(tailer.getCursors()[0]!.nextIndex).toBe(5_100);
+	});
+
+	test("isolates failing logs and verifier errors without aborting healthy logs", async () => {
+		let treeSize = 50;
+		const precert = buildPrecertLeafBase64(buildTbsCertificateDer({ cn: "notchy.fit", sanDns: ["notchy.fit"] }));
+		const errors: string[] = [];
+
+		const fetch = async (input: string | URL) => {
+			const url = String(input);
+			if (url.endsWith("/log_list.json")) {
+				return new Response(
+					JSON.stringify({
+						operators: [
+							{
+								name: "Let's Encrypt",
+								logs: [
+									{ description: "Oak Broken", url: "https://broken.test/", state: { usable: {} } },
+									{ description: "Oak Healthy", url: "https://healthy.test/", state: { usable: {} } },
+								],
+							},
+						],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.startsWith("https://broken.test/")) {
+				if (treeSize > 50) return new Response("boom", { status: 500 });
+				return new Response(JSON.stringify({ tree_size: treeSize }), { status: 200 });
+			}
+			if (url === "https://healthy.test/ct/v1/get-sth") return new Response(JSON.stringify({ tree_size: treeSize }), { status: 200 });
+			if (url.startsWith("https://healthy.test/ct/v1/get-entries")) {
+				return new Response(JSON.stringify({ entries: [{ leaf_input: precert }] }), { status: 200 });
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const tailer = new CtTailer({
+			fetch,
+			logListUrl: "https://ct.test/log_list.json",
+			loadWatches: async () => [sampleWatch(["notchy"])],
+			verifyCandidate: async () => {
+				throw new Error("verifier transient error");
+			},
+			onError: (ctx) => errors.push(ctx),
+		});
+
+		await tailer.pollOnce(); // init both logs at 50
+		treeSize = 51;
+		const summary = await tailer.pollOnce();
+		expect(summary.logsPolled).toBe(1);
+		expect(summary.candidatesChecked).toBe(1);
+		expect(summary.candidatesVerified).toBe(0);
+		expect(errors.some((e) => e.includes("Oak Broken"))).toBe(true);
+		expect(errors.some((e) => e.includes("verify notchy.fit"))).toBe(true);
+	});
+});

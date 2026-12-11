@@ -23,6 +23,7 @@ import { setInvestigationStatus } from "../../investigation/status";
 import { startSamplePurgeSchedule } from "../../exfiltration/downloads/sample_purge_job";
 import { startFaviconRefresh } from "../../favicon/refresh";
 import { startMjpWorker } from "../../referral/mjp/worker";
+import { startCtTailer } from "../../campaign/ct_tailer";
 import { enqueueRulesSweep } from "../../campaign/sweep";
 import { enqueueBrandReportSweep } from "../../brand_report/job";
 import { ensureLivenessChecks } from "../../liveness/schedule";
@@ -531,17 +532,21 @@ export class AbuseWorker {
 let singletonWorker: AbuseWorker | undefined;
 let stopFaviconRefresh: (() => void) | undefined;
 let stopMjpWorker: (() => void) | undefined;
+let stopCtTailer: (() => void) | undefined;
 
-/** The service's worker, and with it the background refresh of provider icons and MJP session/queue maintenance. */
+/** The service's worker, and with it the background refresh of provider icons, MJP session/queue maintenance, and CT log tailing. */
 export async function startAbuseWorker(): Promise<AbuseWorker> {
 	singletonWorker ??= new AbuseWorker();
 	await singletonWorker.start();
 	stopFaviconRefresh ??= startFaviconRefresh();
 	stopMjpWorker ??= startMjpWorker();
+	stopCtTailer ??= startCtTailer();
 	return singletonWorker;
 }
 
 export async function stopAbuseWorker(): Promise<void> {
+	stopCtTailer?.();
+	stopCtTailer = undefined;
 	stopMjpWorker?.();
 	stopMjpWorker = undefined;
 	stopFaviconRefresh?.();
