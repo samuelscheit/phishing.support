@@ -8,7 +8,7 @@ export type ProviderSubmissionRegistry = {
 	getForMailbox(mailbox: string | undefined): ProviderSubmissionProvider | undefined;
 	getForRegistrarId(registrarId: number | undefined): ProviderSubmissionProvider | undefined;
 	listSupplemental(): readonly ProviderSubmissionProvider[];
-	listSupplementalForTarget(target: { targetType: AbuseTargetType; observedUrls: readonly string[]; allegationCategory?: string }): readonly ProviderSubmissionProvider[];
+	listSupplementalForTarget(target: { targetType: AbuseTargetType; normalizedTarget?: string; observedUrls: readonly string[]; allegationCategory?: string }): readonly ProviderSubmissionProvider[];
 };
 
 /**
@@ -58,6 +58,7 @@ export function createProviderSubmissionRegistry(providers: readonly ProviderSub
 				throw new Error(`Supplemental provider submission ${definition.key} has an invalid target type.`);
 			}
 			if (rule.observedUrlPattern !== undefined) new RegExp(rule.observedUrlPattern);
+			if (rule.normalizedTargetPattern !== undefined) new RegExp(rule.normalizedTargetPattern);
 		}
 
 		byKey.set(definition.key, provider);
@@ -89,6 +90,7 @@ export function createProviderSubmissionRegistry(providers: readonly ProviderSub
 				rule.targetType === target.targetType
 				&& (!rule.requiresObservedUrl || target.observedUrls.length > 0)
 				&& (rule.observedUrlPattern === undefined || target.observedUrls.some((url) => new RegExp(rule.observedUrlPattern!).test(url)))
+				&& (rule.normalizedTargetPattern === undefined || (target.normalizedTarget !== undefined && new RegExp(rule.normalizedTargetPattern).test(target.normalizedTarget)))
 				&& (rule.allegationCategories === undefined || target.allegationCategory === undefined || rule.allegationCategories.includes(target.allegationCategory)),
 			),
 		),

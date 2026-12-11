@@ -40,6 +40,8 @@ export type ProviderSubmissionDefinition = {
 		readonly requiresObservedUrl?: boolean;
 		/** Regular-expression source an observed URL must match, e.g. one service's webhook URLs. */
 		readonly observedUrlPattern?: string;
+		/** Regular-expression source the normalized target must match, e.g. `^short-link:` for shared short-link service accounts. */
+		readonly normalizedTargetPattern?: string;
 		/** Report allegation categories this supplemental provider accepts for the target type. */
 		readonly allegationCategories?: readonly string[];
 	}[];

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { resolveAbuseTarget } from "./index";
 import { resolveServiceAccountTarget, shortLinkServiceAccount } from "./service_account";
 
 describe("service account abuse routing", () => {
@@ -120,5 +121,22 @@ describe("service account abuse routing", () => {
 		});
 		expect(unsupported.status).toBe("no_route");
 		expect(unsupported.disposition).toBe("unknown_service_account");
+	});
+
+	test("adds Netcraft supplemental route for short-link service accounts, never for Telegram bots", async () => {
+		const shortLink = await resolveAbuseTarget({
+			normalizedTarget: "short-link:tinyurl.com/abc123",
+			targetType: "service_account",
+			observedUrls: ["https://tinyurl.com/abc123"],
+		});
+		expect(shortLink.status).toBe("resolved");
+		expect(shortLink.routes.map((route) => route.providerRegistryKey)).toEqual(["email:tinyurl.com", "netcraft"]);
+
+		const telegram = await resolveAbuseTarget({
+			normalizedTarget: "telegram-bot:123456789",
+			targetType: "service_account",
+			observedUrls: ["https://api.telegram.org/botTOKEN/sendMessage"],
+		});
+		expect(telegram.routes.map((route) => route.providerRegistryKey)).toEqual(["email:telegram.org"]);
 	});
 });

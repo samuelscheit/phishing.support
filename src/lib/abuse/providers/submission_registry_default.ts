@@ -85,6 +85,7 @@ export function providerReporterMailboxes(): string[] {
 
 export function listSupplementalProviderSubmissionProvidersForTarget(target: {
 	targetType: AbuseTargetType;
+	normalizedTarget?: string;
 	observedUrls: readonly string[];
 	allegationCategory?: string;
 }): readonly ProviderSubmissionProvider[] {
