@@ -447,6 +447,8 @@ export const abuseEvents = sqliteTable(
 	(table) => [
 		index("abuse_events_report_created_idx").on(table.reportId, table.createdAt),
 		index("abuse_events_route_created_idx").on(table.routeId, table.createdAt),
+		index("abuse_events_event_type_idx").on(table.eventType, table.createdAt),
+		index("abuse_events_report_type_created_idx").on(table.reportId, table.eventType, table.createdAt),
 	]
 );
 

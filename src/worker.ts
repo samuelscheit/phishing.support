@@ -1,0 +1,63 @@
+import { SubmissionsEntity } from "./lib/db/entities/submissions";
+import { startAbuseWorker, stopAbuseWorker } from "./lib/abuse/worker";
+import { startMailboxListener, stopMailboxListener } from "./lib/imap/listener";
+import { startRelayBounceIntake, stopRelayBounceIntake } from "./lib/imap/maildir";
+import { flushProductionErrors, reportProductionError, stopProductionErrorReporter } from "./lib/monitoring";
+
+let fatalExceptionHandling = false;
+process.on("unhandledRejection", (reason) => {
+	console.error("Worker unhandled promise rejection:", reason);
+	void reportProductionError({ source: "worker", category: "unhandled_rejection", error: reason });
+});
+process.on("uncaughtException", (error) => {
+	console.error("Worker uncaught exception:", error);
+	if (fatalExceptionHandling) process.exit(1);
+	fatalExceptionHandling = true;
+	void reportProductionError({ source: "worker", category: "uncaught_exception", error })
+		.then(() => flushProductionErrors(3_000))
+		.finally(() => process.exit(1));
+});
+
+// An email analysis the last process died in is marked failed. Website visits
+// are jobs of the reporting worker's visit queue: it resumes them on start.
+try {
+	const failed = await SubmissionsEntity.failRunningEmails();
+	if (failed.length > 0) console.warn(`Marked ${failed.length} running email analyses as failed on startup.`);
+} catch (err) {
+	console.error("Failed to mark running email analyses as failed on startup:", err);
+	void reportProductionError({ source: "worker", category: "startup", error: err, context: { step: "failRunningEmails" } });
+}
+
+// The durable reporting worker files every confirmed report; the mailbox
+// listener turns forwarded phishing mail into submissions and records provider
+// replies. A misconfigured mailbox must not prevent the worker from booting.
+try {
+	await startAbuseWorker();
+	console.log("Reporting worker started.");
+} catch (err) {
+	console.error("Reporting worker failed to start:", err);
+	void reportProductionError({ source: "worker", category: "startup", error: err, context: { step: "startAbuseWorker" } });
+}
+try {
+	if (!startMailboxListener()) console.warn("IMAP is not configured; mail intake and provider replies are disabled.");
+	if (!startRelayBounceIntake()) console.warn("RELAY_BOUNCE_MAILDIR is not set; bounces of reports are not read.");
+} catch (err) {
+	console.error("Mailbox listener failed to start:", err);
+	void reportProductionError({ source: "worker", category: "startup", error: err, context: { step: "startMailboxListener" } });
+}
+
+let shuttingDown = false;
+const shutdown = async (signal: string) => {
+	if (shuttingDown) return;
+	shuttingDown = true;
+	console.log(`Worker received ${signal}, shutting down...`);
+	await stopMailboxListener();
+	await stopRelayBounceIntake();
+	await stopAbuseWorker();
+	await flushProductionErrors(3_000);
+	stopProductionErrorReporter();
+	process.exit(0);
+};
+
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));

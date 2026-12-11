@@ -223,7 +223,9 @@ describe("Cloudflare correspondence polling", () => {
 		expect(nextCorrespondencePollDelayMs(minute)).toBe(4 * minute);
 		expect(nextCorrespondencePollDelayMs(5 * minute + 1)).toBe(10 * minute - 1);
 		expect(nextCorrespondencePollDelayMs(15 * minute)).toBe(60 * minute);
-		expect(nextCorrespondencePollDelayMs(3 * 24 * 60 * minute)).toBe(60 * minute);
+		expect(nextCorrespondencePollDelayMs(23 * 60 * minute)).toBe(60 * minute);
+		expect(nextCorrespondencePollDelayMs(3 * 24 * 60 * minute)).toBe(6 * 60 * minute);
+		expect(nextCorrespondencePollDelayMs(10 * 24 * 60 * minute)).toBe(24 * 60 * minute);
 		// A clock that runs behind the run's creation time never schedules in the past or too late.
 		expect(nextCorrespondencePollDelayMs(-5_000)).toBe(minute);
 	});

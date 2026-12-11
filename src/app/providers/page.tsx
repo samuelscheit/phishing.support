@@ -87,11 +87,20 @@ function ProviderTable({ providers, icons }: { providers: readonly ProviderStats
 	);
 }
 
-function RoleSection({ entry, sort, icons }: { entry: RoleOverview; sort: Sort; icons: Record<string, string> }) {
+function providersHref(sort: Sort, showAll: boolean): string {
+	const params = new URLSearchParams();
+	if (sort !== "reports") params.set("sort", sort);
+	if (showAll) params.set("all", "1");
+	const query = params.toString();
+	return query ? `/providers?${query}` : "/providers";
+}
+
+function RoleSection({ entry, sort, showAll, icons }: { entry: RoleOverview; sort: Sort; showAll: boolean; icons: Record<string, string> }) {
 	const { total } = entry;
 	const providers = ranked(entry.providers, sort);
 	const main = providers.filter((stats) => stats.delivered >= LOW_DATA_THRESHOLD);
 	const few = providers.filter((stats) => stats.delivered < LOW_DATA_THRESHOLD);
+	const expandFew = showAll || !main.length;
 	return (
 		<section id={entry.role} className="scroll-mt-6 space-y-4">
 			<div className="max-w-3xl space-y-1">
@@ -103,19 +112,30 @@ function RoleSection({ entry, sort, icons }: { entry: RoleOverview; sort: Sort; 
 			</div>
 			{main.length ? <ProviderTable providers={main} icons={icons} /> : null}
 			{few.length ? (
-				<details className="group rounded-xl border border-dashed" open={!main.length}>
-					<summary className="cursor-pointer list-none px-4 py-2.5 text-sm text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
-						<span aria-hidden className="group-open:hidden">▸</span><span aria-hidden className="hidden group-open:inline">▾</span> {few.length} {few.length === 1 ? "provider" : "providers"} with fewer than {LOW_DATA_THRESHOLD} reports: too few for their rates to say much
-					</summary>
-					<div className="p-2 pt-0"><ProviderTable providers={few} icons={icons} /></div>
-				</details>
+				expandFew ? (
+					<div className="rounded-xl border border-dashed">
+						<div className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm text-muted-foreground">
+							<span>▾ {few.length} {few.length === 1 ? "provider" : "providers"} with fewer than {LOW_DATA_THRESHOLD} reports: too few for their rates to say much</span>
+							{main.length ? <Link href={`${providersHref(sort, false)}#${entry.role}`} scroll={false} className="whitespace-nowrap text-foreground hover:underline">Hide</Link> : null}
+						</div>
+						<div className="p-2 pt-0"><ProviderTable providers={few} icons={icons} /></div>
+					</div>
+				) : (
+					<div className="rounded-xl border border-dashed px-4 py-2.5 text-sm text-muted-foreground">
+						<Link href={`${providersHref(sort, true)}#${entry.role}`} scroll={false} className="hover:text-foreground">
+							▸ Show {few.length} {few.length === 1 ? "provider" : "providers"} with fewer than {LOW_DATA_THRESHOLD} reports (too few for their rates to say much)
+						</Link>
+					</div>
+				)
 			) : null}
 		</section>
 	);
 }
 
 export default async function ProvidersPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
-	const sort = sortOf((await searchParams).sort);
+	const params = await searchParams;
+	const sort = sortOf(params.sort);
+	const showAll = params.all === "1";
 	const overview = await getProviderOverview();
 	return (
 		<PageShell current="/providers">
@@ -138,7 +158,7 @@ export default async function ProvidersPage({ searchParams }: { searchParams: Pr
 					</nav>
 					<div className="flex flex-wrap items-center gap-1 text-sm">
 						<span className="mr-1 text-muted-foreground">Sort</span>
-						{(Object.keys(SORTS) as Sort[]).map((key) => <Link key={key} href={key === "reports" ? "/providers" : `/providers?sort=${key}`} scroll={false} className={cn("whitespace-nowrap rounded-md px-2.5 py-1", key === sort ? "bg-foreground text-background" : "hover:bg-muted")}>{SORTS[key].label}</Link>)}
+						{(Object.keys(SORTS) as Sort[]).map((key) => <Link key={key} href={providersHref(key, showAll)} scroll={false} className={cn("whitespace-nowrap rounded-md px-2.5 py-1", key === sort ? "bg-foreground text-background" : "hover:bg-muted")}>{SORTS[key].label}</Link>)}
 					</div>
 				</div>
 				<ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
@@ -146,7 +166,7 @@ export default async function ProvidersPage({ searchParams }: { searchParams: Pr
 				</ul>
 			</header>
 
-			{overview.roles.map((entry) => <RoleSection key={entry.role} entry={entry} sort={sort} icons={overview.icons} />)}
+			{overview.roles.map((entry) => <RoleSection key={entry.role} entry={entry} sort={sort} showAll={showAll} icons={overview.icons} />)}
 
 			<Methodology />
 		</PageShell>

@@ -30,17 +30,21 @@ function serialKeyOf(params: Pick<NewJob, "serialKey" | "routeId">): string | un
 	return params.serialKey ?? (params.routeId === undefined ? undefined : `route:${params.routeId.toString()}`);
 }
 
+/** Routine lifecycle events skipped for high-frequency correspondence polling to keep `abuse_events` bounded. */
+const QUIET_POLL_LIFECYCLE_EVENTS = new Set(["job.queued", "job.claimed", "job.completed"]);
+
 /**
  * A job's lifecycle event on its report's audit trail. A job without a report
  * (a website visit) has no trail there: its case records its runs and retries.
  */
 function recordJobEvent(
 	tx: DbExecutor,
-	job: { id: bigint; reportId?: bigint | null; routeId?: bigint | null; runId?: bigint | null },
+	job: { id: bigint; jobType?: JobType; reportId?: bigint | null; routeId?: bigint | null; runId?: bigint | null },
 	eventType: string,
 	data?: Record<string, unknown>,
 ): void {
 	if (job.reportId === undefined || job.reportId === null) return;
+	if (job.jobType === "poll_provider_correspondence" && QUIET_POLL_LIFECYCLE_EVENTS.has(eventType)) return;
 	recordEvent(tx, { reportId: job.reportId, routeId: job.routeId ?? undefined, runId: job.runId ?? undefined, jobId: job.id, eventType, ...(data ? { data } : {}) });
 }
 

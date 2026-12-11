@@ -24,7 +24,7 @@ import {
 	settleCorrelatedEmailBounce,
 	settleEmailDelivery,
 } from "./persistence/email_delivery";
-import { appendEvent, getEvent, listEvents, listEventsOfType } from "./persistence/events";
+import { appendEvent, getEvent, listEvents, listEventsOfType, listNonJobEvents } from "./persistence/events";
 import { approveDraftedRoute, getCampaignReport, listCampaignRoutesByRegistryKey, listRoutesAwaitingApproval, listRoutesWithPendingSend, saveApprovalDraft, setCaseReference } from "./persistence/approvals";
 import {
 	advanceQueuedJobsForReport,
@@ -105,8 +105,10 @@ import {
 	getRoute,
 	getTarget,
 	listRoutes,
+	listRouteSummaries,
 	listSubmittedRoutesWithReceipt,
 	listTargets,
+	listTargetSummaries,
 	listUnresolvedProviderRuns,
 	upsertDerivedTarget,
 	transitionReportStatus,
@@ -137,8 +139,10 @@ export const AbuseRepository = {
 	listJoinedReportsForSubmission,
 	listJoinedCases,
 	listTargets,
+	listTargetSummaries,
 	upsertDerivedTarget,
 	listRoutes,
+	listRouteSummaries,
 	listSubmittedRoutesWithReceipt,
 	listUnresolvedProviderRuns,
 	getRoute,
@@ -224,6 +228,7 @@ export const AbuseRepository = {
 	getInboundMailByMessageId,
 	setMailClassification,
 	listEvents,
+	listNonJobEvents,
 	listEventsOfType,
 	getEvent,
 	appendEvent,

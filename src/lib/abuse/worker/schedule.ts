@@ -12,7 +12,9 @@ export async function queueRouteDelivery(route: Pick<AbuseProviderRoute, "id" | 
 
 /** How long, and how often, a submitted report's provider correspondence is read. */
 export const CORRESPONDENCE_POLL_WINDOW_MS = 30 * DAY_MS;
-const CORRESPONDENCE_POLL_INTERVAL_MS = 60 * 60_000;
+const CORRESPONDENCE_POLL_INTERVAL_MS = HOUR_MS;
+const CORRESPONDENCE_POLL_MID_INTERVAL_MS = 6 * HOUR_MS;
+const CORRESPONDENCE_POLL_LATE_INTERVAL_MS = DAY_MS;
 /**
  * Reads soon after submitting, measured from it, before the hourly ones.
  * Cloudflare emails its receipt and the hosting provider it names within
@@ -21,10 +23,18 @@ const CORRESPONDENCE_POLL_INTERVAL_MS = 60 * 60_000;
  */
 const CORRESPONDENCE_EARLY_POLLS_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
 
-/** How long after a read the next one is due, by the time since the report was submitted. */
+/**
+ * How long after a read the next one is due, by the time since the report was
+ * submitted: early checks at 1/5/15 min, hourly for the first day, every 6 h
+ * through day 7, then daily until the 30-day window closes.
+ */
 export function nextCorrespondencePollDelayMs(sinceSubmittedMs: number): number {
-	const early = CORRESPONDENCE_EARLY_POLLS_MS.find((offset) => offset > sinceSubmittedMs);
-	return early === undefined ? CORRESPONDENCE_POLL_INTERVAL_MS : early - Math.max(0, sinceSubmittedMs);
+	const elapsed = Math.max(0, sinceSubmittedMs);
+	const early = CORRESPONDENCE_EARLY_POLLS_MS.find((offset) => offset > elapsed);
+	if (early !== undefined) return early - elapsed;
+	if (elapsed < DAY_MS) return CORRESPONDENCE_POLL_INTERVAL_MS;
+	if (elapsed < 7 * DAY_MS) return CORRESPONDENCE_POLL_MID_INTERVAL_MS;
+	return CORRESPONDENCE_POLL_LATE_INTERVAL_MS;
 }
 
 /**

@@ -37,7 +37,22 @@ function routeTakedown(checks: readonly SiteCheck[] | undefined, since: Date) {
 export async function loadProviderRouteRecords(): Promise<ProviderRouteRecord[]> {
 	const db = await getDb();
 	const routes = db
-		.select({ route: abuseProviderRoutes, target: { normalizedTarget: abuseTargets.normalizedTarget, targetType: abuseTargets.targetType }, report: { createdAt: abuseReports.createdAt, submissionId: abuseReports.submissionId } })
+		.select({
+			route: {
+				id: abuseProviderRoutes.id,
+				reportId: abuseProviderRoutes.reportId,
+				targetId: abuseProviderRoutes.targetId,
+				routeType: abuseProviderRoutes.routeType,
+				status: abuseProviderRoutes.status,
+				providerRegistryKey: abuseProviderRoutes.providerRegistryKey,
+				providerDisplayName: abuseProviderRoutes.providerDisplayName,
+				verifiedEmail: abuseProviderRoutes.verifiedEmail,
+				resolverProvenance: abuseProviderRoutes.resolverProvenance,
+				createdAt: abuseProviderRoutes.createdAt,
+			},
+			target: { normalizedTarget: abuseTargets.normalizedTarget, targetType: abuseTargets.targetType },
+			report: { createdAt: abuseReports.createdAt, submissionId: abuseReports.submissionId },
+		})
 		.from(abuseProviderRoutes)
 		.innerJoin(abuseTargets, eq(abuseTargets.id, abuseProviderRoutes.targetId))
 		.innerJoin(abuseReports, eq(abuseReports.id, abuseProviderRoutes.reportId))
@@ -119,17 +134,31 @@ export async function loadReportSummaries(): Promise<ReportSummary[]> {
 
 export type ProviderDataset = { records: ProviderRouteRecord[]; reports: ReportSummary[] };
 
-let cached: { at: number; dataset: Promise<ProviderDataset> } | undefined;
+let served: { at: number; dataset: ProviderDataset } | undefined;
+let refreshing: Promise<ProviderDataset> | undefined;
 
-/** Every route record and report, shared by every request within the cache period. */
-export function providerDataset(now = Date.now()): Promise<ProviderDataset> {
-	if (!cached || now - cached.at > CACHE_MS) {
-		const dataset = Promise.all([loadProviderRouteRecords(), loadReportSummaries()]).then(([records, reports]) => ({ records, reports }));
-		cached = { at: now, dataset };
-		// A failed load must not be served from the cache to later requests.
-		dataset.catch(() => {
-			if (cached?.dataset === dataset) cached = undefined;
+function refreshDataset(now: number): Promise<ProviderDataset> {
+	if (refreshing) return refreshing;
+	const pending = Promise.all([loadProviderRouteRecords(), loadReportSummaries()])
+		.then(([records, reports]) => {
+			const dataset = { records, reports };
+			served = { at: now, dataset };
+			return dataset;
+		})
+		.finally(() => {
+			if (refreshing === pending) refreshing = undefined;
 		});
-	}
-	return cached.dataset;
+	refreshing = pending;
+	return pending;
+}
+
+/**
+ * Every route record and report, stale-while-revalidate: after the first load,
+ * requests past CACHE_MS receive the previous snapshot immediately while one
+ * refresh updates it in the background.
+ */
+export async function providerDataset(now = Date.now()): Promise<ProviderDataset> {
+	if (!served) return refreshDataset(now);
+	if (now - served.at > CACHE_MS) refreshDataset(now).catch((error: unknown) => console.error("Provider dataset refresh failed", error));
+	return served.dataset;
 }

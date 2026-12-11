@@ -1,0 +1,3 @@
+DELETE FROM `abuse_events` WHERE `event_type` IN ('job.queued', 'job.claimed', 'job.completed') AND `job_id` IN (SELECT `id` FROM `jobs` WHERE `job_type` = 'poll_provider_correspondence' AND `status` = 'completed');--> statement-breakpoint
+CREATE INDEX `abuse_events_event_type_idx` ON `abuse_events` (`event_type`,`created_at`);--> statement-breakpoint
+CREATE INDEX `abuse_events_report_type_created_idx` ON `abuse_events` (`report_id`,`event_type`,`created_at`);

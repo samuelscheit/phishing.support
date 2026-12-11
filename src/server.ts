@@ -1,12 +1,11 @@
 import next from "next";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createServer } from "node:http";
+import { join } from "node:path";
 
-import { SubmissionsEntity } from "./lib/db/entities/submissions";
-import { startAbuseWorker, stopAbuseWorker } from "./lib/abuse/worker";
-import { startMailboxListener, stopMailboxListener } from "./lib/imap/listener";
-import { startRelayBounceIntake, stopRelayBounceIntake } from "./lib/imap/maildir";
+import { getDb } from "./lib/db";
 import { flushProductionErrors, reportProductionError, stopProductionErrorReporter } from "./lib/monitoring";
+import { envBool } from "./lib/util/env";
 
 const dev = process.env.NODE_ENV !== "production";
 const parsedPort = Number.parseInt(process.env.PORT ?? "", 10);
@@ -39,33 +38,40 @@ const handler = app.getRequestHandler();
 
 await app.prepare();
 
-// An email analysis the last process died in is marked failed. Website visits
-// are jobs of the reporting worker's visit queue: it resumes them on start.
-try {
-	const failed = await SubmissionsEntity.failRunningEmails();
-	if (failed.length > 0) console.warn(`Marked ${failed.length} running email analyses as failed on startup.`);
-} catch (err) {
-	console.error("Failed to mark running email analyses as failed on startup:", err);
-	void reportProductionError({ source: "server", category: "startup", error: err, context: { step: "failRunningEmails" } });
+// Apply SQLite migrations once before spawning the worker process so both
+// processes never race on schema initialization.
+await getDb();
+
+// Run the abuse worker and mailbox listeners in a dedicated child Bun process
+// so synchronous SQLite queries and heavy worker work never block HTTP requests.
+const WORKER_RESTART_DELAY_MS = 5_000;
+const workerEntry = join(import.meta.dir, "worker.ts");
+let workerProcess: ReturnType<typeof Bun.spawn> | undefined;
+let workerRestartTimer: ReturnType<typeof setTimeout> | undefined;
+let shuttingDown = false;
+
+function spawnWorkerProcess() {
+	if (shuttingDown || envBool("DISABLE_EMBEDDED_WORKER", false)) return;
+	const child = Bun.spawn([process.execPath, workerEntry], {
+		stdin: "ignore",
+		stdout: "inherit",
+		stderr: "inherit",
+		env: process.env,
+	});
+	workerProcess = child;
+	void child.exited.then((code) => {
+		if (workerProcess === child) workerProcess = undefined;
+		if (shuttingDown) return;
+		console.error(`Worker process exited unexpectedly with code ${code}; restarting in ${WORKER_RESTART_DELAY_MS}ms.`);
+		void reportProductionError({ source: "server", category: "worker_exit", error: new Error(`Worker exited with code ${code}`) });
+		workerRestartTimer = setTimeout(() => {
+			workerRestartTimer = undefined;
+			spawnWorkerProcess();
+		}, WORKER_RESTART_DELAY_MS);
+	});
 }
 
-// The durable reporting worker files every confirmed report; the mailbox
-// listener turns forwarded phishing mail into submissions and records provider
-// replies. A misconfigured mailbox must not prevent the HTTP service from booting.
-try {
-	await startAbuseWorker();
-	console.log("Reporting worker started.");
-} catch (err) {
-	console.error("Reporting worker failed to start:", err);
-	void reportProductionError({ source: "server", category: "startup", error: err, context: { step: "startAbuseWorker" } });
-}
-try {
-	if (!startMailboxListener()) console.warn("IMAP is not configured; mail intake and provider replies are disabled.");
-	if (!startRelayBounceIntake()) console.warn("RELAY_BOUNCE_MAILDIR is not set; bounces of reports are not read.");
-} catch (err) {
-	console.error("Mailbox listener failed to start:", err);
-	void reportProductionError({ source: "server", category: "startup", error: err, context: { step: "startMailboxListener" } });
-}
+spawnWorkerProcess();
 
 server.on("request", (req, res) => {
 	try {
@@ -85,10 +91,21 @@ server.on("request", (req, res) => {
 });
 
 const shutdown = async (signal: string) => {
+	if (shuttingDown) return;
+	shuttingDown = true;
 	console.log(`Received ${signal}, shutting down...`);
-	await stopMailboxListener();
-	await stopRelayBounceIntake();
-	await stopAbuseWorker();
+	if (workerRestartTimer) {
+		clearTimeout(workerRestartTimer);
+		workerRestartTimer = undefined;
+	}
+	if (workerProcess) {
+		try {
+			workerProcess.kill(signal === "SIGINT" ? "SIGINT" : "SIGTERM");
+		} catch {
+			// Worker may have already exited.
+		}
+		await Promise.race([workerProcess.exited, new Promise((resolve) => setTimeout(resolve, 10_000))]);
+	}
 	await flushProductionErrors(3_000);
 	stopProductionErrorReporter();
 	server.close(() => {

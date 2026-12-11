@@ -37,7 +37,8 @@ export type PlannedEscalationStep = {
 };
 
 type RouteView = Omit<SubmissionReportRoute, "escalation">;
-type State = LadderRouteState<AbuseProviderRoute, RouteView>;
+type PlannedRoute = Pick<AbuseProviderRoute, "id" | "targetId" | "routeType" | "providerRegistryKey" | "providerDisplayName" | "verifiedEmail" | "resolverProvenance" | "resolutionSnapshot" | "status" | "createdAt">;
+type State = LadderRouteState<PlannedRoute, RouteView>;
 
 /**
  * Whom a route's step reaches and what it sends, as far as known now; undefined
@@ -74,7 +75,7 @@ function reach(step: EscalationStep, state: State, reached: ReadonlyArray<string
 export function plannedEscalation(params: {
 	report: Pick<AbuseReport, "status" | "submissionId" | "allegationCategory" | "legalBrandUrl">;
 	targets: readonly Pick<AbuseTarget, "id" | "normalizedTarget" | "observedUrls">[];
-	routes: readonly AbuseProviderRoute[];
+	routes: readonly PlannedRoute[];
 	views: readonly RouteView[];
 	events: readonly AbuseEvent[];
 	checks: readonly Pick<SiteCheck, "targetId" | "hosting">[];

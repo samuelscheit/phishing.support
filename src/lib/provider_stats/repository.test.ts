@@ -119,10 +119,36 @@ describe("provider statistics from the database", () => {
 		expect(reportFeedOf(dataset, { verdict: "not_delivered" }, 1).entries.map((entry) => entry.reportId)).toEqual([first.reportId]);
 	});
 
-	test("the dataset is loaded once per cache period and again after it", async () => {
+	test("the dataset is served stale-while-revalidate after its cache period", async () => {
 		const first = await providerDataset(1_000_000);
 		expect(await providerDataset(1_000_000 + 60_000)).toBe(first);
-		expect(await providerDataset(1_000_000 + 6 * 60_000)).not.toBe(first);
+		// Past CACHE_MS: returns the cached snapshot immediately and refreshes in the background.
+		expect(await providerDataset(1_000_000 + 6 * 60_000)).toBe(first);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(await providerDataset(1_000_000 + 6 * 60_000 + 1)).not.toBe(first);
+	});
+
+	test("listNonJobEvents skips job.* lifecycle rows and poll_provider_correspondence stays quiet", async () => {
+		const t0 = new Date(Date.UTC(2026, 5, 1));
+		const owner = await report("quiet-poll.com", t0);
+		const routeId = await route(owner, { key: "cloudflare", type: "provider_submission", status: "submitted", source: "domain_infrastructure_ip" });
+		await event(owner, routeId, "route.status_changed", { from: "running", to: "submitted" }, t0);
+		await AbuseRepository.enqueueJob({ jobType: "poll_provider_correspondence", reportId: owner.reportId, routeId, dedupeKey: `poll:${routeId}` });
+		const claimed = await AbuseRepository.claimNextJob("test-worker", 60_000, { jobTypes: ["poll_provider_correspondence"] });
+		expect(claimed).toBeDefined();
+		await AbuseRepository.completeJob(claimed!.id, "test-worker");
+
+		const allEvents = await AbuseRepository.listEvents(owner.reportId);
+		const pollJobEvents = allEvents.filter((row) => row.jobId === claimed!.id);
+		expect(pollJobEvents).toHaveLength(0);
+
+		// Other job types still emit job.* events, which listNonJobEvents excludes.
+		await AbuseRepository.enqueueJob({ jobType: "escalate_target", reportId: owner.reportId, routeId, dedupeKey: `esc:${routeId}` });
+		const allAfterEscalate = await AbuseRepository.listEvents(owner.reportId);
+		expect(allAfterEscalate.some((row) => row.eventType === "job.queued")).toBe(true);
+		const nonJob = await AbuseRepository.listNonJobEvents(owner.reportId);
+		expect(nonJob.some((row) => row.eventType.startsWith("job."))).toBe(false);
+		expect(nonJob.some((row) => row.eventType === "route.status_changed")).toBe(true);
 	});
 });
 

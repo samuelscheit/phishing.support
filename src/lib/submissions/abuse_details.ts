@@ -264,18 +264,24 @@ async function hydrateReports(reports: readonly AbuseReport[], now: Date): Promi
 	if (!reports.length) return [];
 	const ids = reports.map((report) => report.id);
 	const [targets, routes, runs, messages, artifacts, events, joinedCases, queuedJobs, checks] = await Promise.all([
-		AbuseRepository.listTargets(ids),
-		AbuseRepository.listRoutes(ids),
+		AbuseRepository.listTargetSummaries(ids),
+		AbuseRepository.listRouteSummaries(ids),
 		AbuseRepository.listProviderRunsForReport(ids),
 		AbuseRepository.listMailForReport(ids),
 		AbuseRepository.listArtifactMetadata(ids),
-		AbuseRepository.listEvents(ids),
+		AbuseRepository.listNonJobEvents(ids),
 		Promise.all(ids.map((id) => AbuseRepository.listJoinedCases(id))),
 		AbuseRepository.listActiveJobsForReport(ids),
 		listSiteChecksForReport(ids),
 	]);
 	const byReport = <T extends { reportId: bigint | null }>(rows: readonly T[]) => Map.groupBy(rows, (row) => row.reportId);
-	const rows = { targets: byReport(targets), routes: byReport(routes), runs: byReport(runs), messages: byReport(messages), artifacts: byReport(artifacts), events: byReport(events), queuedJobs: byReport(queuedJobs), checks: byReport(checks) };
+	// Only reports with a queued `escalate_target` job need `resolutionSnapshot` (for planned follow-up greetings).
+	const escalatingReportIds = [...new Set(queuedJobs.filter((job) => job.jobType === "escalate_target" && job.reportId !== null).map((job) => job.reportId!))];
+	const fullRoutesById = escalatingReportIds.length
+		? new Map((await AbuseRepository.listRoutes(escalatingReportIds)).map((route) => [route.id, route.resolutionSnapshot]))
+		: new Map<bigint, Record<string, unknown>>();
+	const routesWithOptionalSnapshot = routes.map((route) => ({ ...route, resolutionSnapshot: fullRoutesById.get(route.id) ?? {} }));
+	const rows = { targets: byReport(targets), routes: byReport(routesWithOptionalSnapshot), runs: byReport(runs), messages: byReport(messages), artifacts: byReport(artifacts), events: byReport(events), queuedJobs: byReport(queuedJobs), checks: byReport(checks) };
 	// A provider's draft preview tells the reviewer how the case's walk reached the content.
 	const previewed = new Set(routes.filter((route) => route.routeType === "provider_submission").map((route) => route.reportId));
 	const submissions = new Map((await SubmissionsEntity.getMany([...new Set(reports.flatMap((report) => (report.submissionId !== null && previewed.has(report.id) ? [report.submissionId] : [])))])).map((submission) => [submission.id, submission]));
@@ -296,12 +302,12 @@ async function hydrateReports(reports: readonly AbuseReport[], now: Date): Promi
 }
 
 type ReportRows = {
-	targets: Awaited<ReturnType<typeof AbuseRepository.listTargets>>;
-	routes: Awaited<ReturnType<typeof AbuseRepository.listRoutes>>;
+	targets: Awaited<ReturnType<typeof AbuseRepository.listTargetSummaries>>;
+	routes: Array<Awaited<ReturnType<typeof AbuseRepository.listRouteSummaries>>[number] & { resolutionSnapshot: Record<string, unknown> }>;
 	runs: Awaited<ReturnType<typeof AbuseRepository.listProviderRunsForReport>>;
 	messages: Awaited<ReturnType<typeof AbuseRepository.listMailForReport>>;
 	artifacts: Array<Omit<Awaited<ReturnType<typeof AbuseRepository.listArtifactMetadata>>[number], "reportId">>;
-	events: Awaited<ReturnType<typeof AbuseRepository.listEvents>>;
+	events: Awaited<ReturnType<typeof AbuseRepository.listNonJobEvents>>;
 	joinedCases: bigint[];
 	queuedJobs: Awaited<ReturnType<typeof AbuseRepository.listActiveJobsForReport>>;
 	checks: Awaited<ReturnType<typeof listSiteChecksForReport>>;
@@ -330,7 +336,7 @@ function hydrateSubmissionReport(report: AbuseReport, now: Date, { targets, rout
 	}));
 
 	/** A stored message as the case page shows it: its text cleaned, a review state told apart, and the decision it states. */
-	const messageView = (route: AbuseProviderRoute, message: (typeof messages)[number]): SubmissionReportMessage => {
+	const messageView = (route: Pick<AbuseProviderRoute, "providerRegistryKey">, message: (typeof messages)[number]): SubmissionReportMessage => {
 		const { providerState, text, decision } = readProviderMessage(route, message);
 		return {
 			id: message.id,

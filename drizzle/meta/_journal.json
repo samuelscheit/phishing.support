@@ -337,6 +337,13 @@
       "when": 1796593848721,
       "tag": "0047_mjp_referrals",
       "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "6",
+      "when": 1797010079279,
+      "tag": "0048_abuse_events_perf_indexes",
+      "breakpoints": true
     }
   ]
 }

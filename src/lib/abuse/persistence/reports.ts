@@ -726,6 +726,30 @@ export async function listTargets(reportId: bigint | readonly bigint[]) {
 	return db.select().from(abuseTargets).where(inArray(abuseTargets.reportId, idList(reportId))).orderBy(asc(abuseTargets.ordinal)).all();
 }
 
+/** Targets without `resolverSnapshot` (a multi-megabyte JSON blob unused by report/campaign views). */
+export async function listTargetSummaries(reportId: bigint | readonly bigint[]) {
+	const db = await getDb();
+	return db
+		.select({
+			id: abuseTargets.id,
+			reportId: abuseTargets.reportId,
+			ordinal: abuseTargets.ordinal,
+			originalInput: abuseTargets.originalInput,
+			originalInputs: abuseTargets.originalInputs,
+			normalizedTarget: abuseTargets.normalizedTarget,
+			targetType: abuseTargets.targetType,
+			observedUrls: abuseTargets.observedUrls,
+			resolutionStatus: abuseTargets.resolutionStatus,
+			disposition: abuseTargets.disposition,
+			createdAt: abuseTargets.createdAt,
+			updatedAt: abuseTargets.updatedAt,
+		})
+		.from(abuseTargets)
+		.where(inArray(abuseTargets.reportId, idList(reportId)))
+		.orderBy(asc(abuseTargets.ordinal))
+		.all();
+}
+
 /** Add or refresh a code-derived target without duplicating it on job replay. */
 export async function upsertDerivedTarget(params: {
 	reportId: bigint;
@@ -786,6 +810,30 @@ export async function upsertDerivedTarget(params: {
 export async function listRoutes(reportId: bigint | readonly bigint[]) {
 	const db = await getDb();
 	return db.select().from(abuseProviderRoutes).where(inArray(abuseProviderRoutes.reportId, idList(reportId))).orderBy(asc(abuseProviderRoutes.createdAt)).all();
+}
+
+/** Routes without `resolutionSnapshot` (150+ MB across routes, unused by report/provider summary views). */
+export async function listRouteSummaries(reportId: bigint | readonly bigint[]) {
+	const db = await getDb();
+	return db
+		.select({
+			id: abuseProviderRoutes.id,
+			reportId: abuseProviderRoutes.reportId,
+			targetId: abuseProviderRoutes.targetId,
+			routeKey: abuseProviderRoutes.routeKey,
+			providerRegistryKey: abuseProviderRoutes.providerRegistryKey,
+			providerDisplayName: abuseProviderRoutes.providerDisplayName,
+			routeType: abuseProviderRoutes.routeType,
+			verifiedEmail: abuseProviderRoutes.verifiedEmail,
+			resolverProvenance: abuseProviderRoutes.resolverProvenance,
+			status: abuseProviderRoutes.status,
+			createdAt: abuseProviderRoutes.createdAt,
+			updatedAt: abuseProviderRoutes.updatedAt,
+		})
+		.from(abuseProviderRoutes)
+		.where(inArray(abuseProviderRoutes.reportId, idList(reportId)))
+		.orderBy(asc(abuseProviderRoutes.createdAt))
+		.all();
 }
 
 export async function getRoute(routeId: bigint): Promise<AbuseProviderRoute | undefined> {
