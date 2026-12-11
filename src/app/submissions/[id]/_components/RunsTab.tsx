@@ -59,6 +59,6 @@ export function RunsTab({ submission, runs, isRunning }: { submission: Submissio
 	}
 	if (isRunning) return <AnalysisLogs streamId={submission.id} status={submission.status} progressOnly />;
 	if (submission.status === "queued") return <UnvisitedNote text="No analysis yet: the site waits for its visit." />;
-	if (submission.status === "collected") return <UnvisitedNote text="No analysis: the site was not visited, because its domain is already reported." />;
+	if (submission.status === "collected" && submission.analysisRuns.length === 0) return <UnvisitedNote text="No analysis: the site was not visited, because it was added to an existing report." />;
 	return <div className="text-center py-10 text-muted-foreground">No analysis runs yet.</div>;
 }

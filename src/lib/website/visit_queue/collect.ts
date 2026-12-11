@@ -1,12 +1,16 @@
+import { checkRedirector, enqueueFeederWatch } from "@/lib/abuse/origin/redirector_watch";
 import { discardQueuedJob, enqueueJobOnce, latestJobByDedupeKey } from "@/lib/abuse/persistence/jobs";
 import { collectCaseIntoReport, getReportForSubmission, listTargets, releaseCollectedCase, siteGroupReport } from "@/lib/abuse/persistence/reports";
+import { normalizePublicHttpUrl } from "@/lib/abuse/security/security";
 import { queueCaseSiteLinks } from "@/lib/campaign/queue";
 import { CampaignRepository } from "@/lib/campaign/repository";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
 import type { Submission, WebsiteCollection, WebsiteSubmissionData } from "@/lib/db/schema";
 import { verifyReportedContent } from "@/lib/liveness/content";
 import { siteGroupOf } from "@/lib/network/registered_domain";
+import { websiteSite } from "@/lib/website/info/site";
 import { enqueueWebsiteVisit, visitJobKey } from "./queue";
+import { caseSiteGroup } from "./site_group";
 
 /**
  * How many distinct hosts of a site group are visited before the group's
@@ -118,6 +122,77 @@ export async function applySiblingDecision(submission: WebsiteCase, decision: Si
 	return decision.kind !== "visit";
 }
 
+export type RedirectorCollectionMatch = {
+	reportId: bigint;
+	submissionId: bigint;
+	destinationUrl: string;
+	destinationSite: string;
+};
+
+/**
+ * Pre-flight check for a submitted URL that redirects to a destination site
+ * already covered by an open (not yet taken down) report: avoids a redundant
+ * full browser/AI visit while still attaching the redirector to that report
+ * and enrolling it for continuous monitoring.
+ */
+export async function decideRedirectorCollection(
+	submission: WebsiteCase,
+	dependencies: { checkRedirector?: typeof checkRedirector; signal?: AbortSignal } = {},
+): Promise<RedirectorCollectionMatch | undefined> {
+	if (isExtraVisit(submission)) return undefined;
+	const submittedUrl = normalizePublicHttpUrl(submission.data.website.url);
+	if (!submittedUrl) return undefined;
+	const check = await (dependencies.checkRedirector ?? checkRedirector)(submittedUrl, { signal: dependencies.signal });
+	if (check.kind !== "destination") return undefined;
+	const destinationSite = websiteSite(check.url);
+	if (destinationSite === websiteSite(submittedUrl)) return undefined;
+	const destinationGroup = caseSiteGroup(check.url);
+	if (!destinationGroup) return undefined;
+	const report = await siteGroupReport(destinationGroup);
+	if (!report || report.takenDown || report.submissionId === submission.id) return undefined;
+	return {
+		reportId: report.reportId,
+		submissionId: report.submissionId,
+		destinationUrl: check.url,
+		destinationSite,
+	};
+}
+
+/**
+ * Attach a submitted redirector to its destination's existing report, enroll
+ * it in `watch_redirector`, and mark the submission `collected` without
+ * running a redundant browser visit.
+ */
+export async function collectRedirectorIntoReport(
+	submission: WebsiteCase,
+	match: RedirectorCollectionMatch,
+): Promise<void> {
+	const { website } = submission.data;
+	const submittedUrl = normalizePublicHttpUrl(website.url) ?? website.url;
+	await collectCaseIntoReport(match.reportId, submission.id, submittedUrl);
+	const collected: WebsiteCollection = {
+		reason: "redirector_joined",
+		destinationUrl: match.destinationUrl,
+		destinationSite: match.destinationSite,
+		reportId: match.reportId.toString(),
+		intoSubmissionId: match.submissionId.toString(),
+		at: new Date().toISOString(),
+		visited: false,
+	};
+	await SubmissionsEntity.update(submission.id, {
+		status: "collected",
+		info: `Not visited: redirects to ${match.destinationUrl}, which is already being reported in case ${match.submissionId.toString()}. Added to that report and enrolled for redirector monitoring.`,
+		data: { kind: "website", website: { ...website, autoRetry: undefined, collected } },
+	});
+	await discardQueuedJob(visitJobKey(submission.id));
+	await queueCaseSiteLinks(submission.id);
+	await enqueueFeederWatch({
+		reportId: match.reportId,
+		url: submittedUrl,
+		destinationUrl: match.destinationUrl,
+	});
+}
+
 /**
  * Collect every host of a site group that waits for nothing a visit could
  * still tell: queued ones not yet being visited, failed ones awaiting their
@@ -158,7 +233,7 @@ export async function collectSiblingsOf(submissionId: bigint): Promise<number> {
  */
 export async function releaseCollection(submission: WebsiteCase): Promise<WebsiteSubmissionData> {
 	const { collected, ...website } = submission.data.website;
-	if (collected?.reason === "sibling_reported") {
+	if (collected?.reason === "sibling_reported" || collected?.reason === "redirector_joined") {
 		const reportId = BigInt(collected.reportId);
 		await releaseCollectedCase(reportId, submission.id);
 		await CampaignRepository.removeMember({ submissionId: submission.id, reportId });

@@ -1,3 +1,4 @@
+import type { checkRedirector } from "@/lib/abuse/origin/redirector_watch";
 import { activeJobByDedupeKey } from "@/lib/abuse/persistence/jobs";
 import type { Job } from "@/lib/abuse/schema";
 import { getDb } from "@/lib/db";
@@ -10,7 +11,7 @@ import { analyzeWebsite, type AnalyzeWebsiteOptions } from "../analysis/ai";
 import { failWebsiteAnalysis } from "../analysis/failure";
 import { analyzedPage, latestArtifactNamed, navigationToPage, websiteCaptureFileNames } from "../visit/capture_files";
 import { isNetworkDocument } from "../visit/tab_recording";
-import { applySiblingDecision, decideSiblingVisit, isWebsiteCase, type WebsiteCase } from "./collect";
+import { applySiblingDecision, collectRedirectorIntoReport, decideRedirectorCollection, decideSiblingVisit, isWebsiteCase, type WebsiteCase } from "./collect";
 import { enqueueWebsiteVisit, REPORTER_MHTML_NAME, visitJobKey, type VisitTrigger, type WebsiteVisitPayload } from "./queue";
 
 function readPayload(payload: Job["payload"]): { submissionId: bigint; trigger: VisitTrigger; fromStatus?: SubmissionStatus; revisit: boolean; freshVisit: boolean } {
@@ -117,6 +118,7 @@ export type WebsiteVisitDependencies = {
 	/** The job's signal: aborted, the visit ends at its next step and the case waits for the job's recovery. */
 	signal?: AbortSignal;
 	analyzeWebsite?: (options: AnalyzeWebsiteOptions, dependencies: { signal?: AbortSignal }) => Promise<unknown>;
+	checkRedirector?: typeof checkRedirector;
 };
 
 /**
@@ -142,6 +144,19 @@ export async function runWebsiteVisit(job: Pick<Job, "payload">, dependencies: W
 	if (trigger !== "manual" && !revisit && !deferredRetry && (submission.status === "queued" || submission.status === "failed")) {
 		if (trigger === "automatic" && submission.status !== "failed") return;
 		if (await applySiblingDecision(submission, await decideSiblingVisit(submission))) return;
+		if (trigger === "initial") {
+			const uploaded = latestArtifactNamed(await ArtifactsEntity.listForSubmission(submission.id), REPORTER_MHTML_NAME);
+			if (!uploaded) {
+				const redirectorMatch = await decideRedirectorCollection(submission, {
+					...(dependencies.checkRedirector ? { checkRedirector: dependencies.checkRedirector } : {}),
+					signal: dependencies.signal,
+				});
+				if (redirectorMatch) {
+					await collectRedirectorIntoReport(submission, redirectorMatch);
+					return;
+				}
+			}
+		}
 	}
 	let options: AnalyzeWebsiteOptions;
 	if (trigger === "automatic") {

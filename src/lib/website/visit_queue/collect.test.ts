@@ -16,6 +16,7 @@ import type { ContentVerification } from "@/lib/liveness/content";
 import { siteChecks } from "@/lib/liveness/schema";
 import { createWebsiteSubmission, retryWebsiteAnalysis } from "@/lib/submissions/website";
 import { collectSiblingsOf, collectSiteGroup, probeCollectedHost, SIBLING_TRIAL_LIMIT } from "./collect";
+import { runWebsiteVisit } from "./run";
 import { queuedVisits, runQueuedVisits } from "./test_helpers";
 
 useTemporaryDatabase();
@@ -33,7 +34,7 @@ async function reported(url: string) {
 
 const caseOf = async (id: bigint) => (await SubmissionsEntity.get(id))!;
 const joinedCases = async (reportId: bigint) => (await getDb()).select({ submissionId: abuseReportCases.submissionId }).from(abuseReportCases).where(eq(abuseReportCases.reportId, reportId)).all().map((row) => row.submissionId);
-const jobsOf = async (type: "probe_collected_host" | "link_campaign") => (await getDb()).select().from(jobs).where(eq(jobs.jobType, type)).all();
+const jobsOf = async (type: "probe_collected_host" | "link_campaign" | "watch_redirector") => (await getDb()).select().from(jobs).where(eq(jobs.jobType, type)).all();
 
 describe("a host of a reported domain", () => {
 	test("is collected into the domain's report when it is submitted: never queued, never visited", async () => {
@@ -309,5 +310,55 @@ describe("the clean-up of a flood visited host by host before the queue existed 
 		for (const id of reportedIds) expect((await caseOf(id)).status).toBe("reported");
 		expect([(await caseOf(running)).status, (await caseOf(other)).status]).toEqual(["running", "invalid"]);
 		expect((await jobsOf("probe_collected_host")).length).toBe(14);
+	});
+});
+
+describe("s.gy tenants and pre-flight redirector collection", () => {
+	test("s.gy subdomains get independent site groups and do not collect each other", async () => {
+		const first = await createWebsiteSubmission({ url: "https://multi-rb.s.gy/", ...REPORTER });
+		const second = await createWebsiteSubmission({ url: "https://notchy.s.gy/dev", ...REPORTER });
+		expect((await caseOf(first.id)).siteGroup).toBe("multi-rb.s.gy");
+		expect((await caseOf(second.id)).siteGroup).toBe("notchy.s.gy");
+	});
+
+	test("a redirector pointing to an already-reported destination is collected without a browser visit and enrolled for watching", async () => {
+		const dest = await createWebsiteSubmission({ url: "https://www.notchy.cc/", ...REPORTER });
+		const { reportId } = await reportCaseSite(dest.id, "https://www.notchy.cc/");
+		await SubmissionsEntity.update(dest.id, { status: "reported" });
+		await (await getDb()).delete(jobs).where(eq(jobs.dedupeKey, `website-visit:${dest.id}`)).run();
+
+		const redir = await createWebsiteSubmission({ url: "https://notchy.s.gy/dev", ...REPORTER });
+		const [visitJob] = await queuedVisits();
+		expect(visitJob).toBeDefined();
+
+		const analyzed: string[] = [];
+		await runWebsiteVisit(visitJob!, {
+			analyzeWebsite: async (opts) => { analyzed.push(opts.url); },
+			checkRedirector: async () => ({ kind: "destination", url: "https://www.notchy.cc/", urls: ["https://notchy.s.gy/dev", "https://www.notchy.cc/"] }),
+		});
+
+		expect(analyzed).toEqual([]);
+		const updated = await caseOf(redir.id);
+		expect(updated.status).toBe("collected");
+		expect(updated.data.kind).toBe("website");
+		if (updated.data.kind === "website") {
+			expect(updated.data.website.collected).toMatchObject({
+				reason: "redirector_joined",
+				destinationUrl: "https://www.notchy.cc/",
+				destinationSite: "www.notchy.cc",
+				reportId: reportId.toString(),
+				intoSubmissionId: dest.id.toString(),
+				visited: false,
+			});
+		}
+		expect(await joinedCases(reportId)).toContain(redir.id);
+		const watches = await jobsOf("watch_redirector");
+		expect(watches.map((w) => w.dedupeKey)).toContain("watch-redirector:https://notchy.s.gy/dev");
+
+		// Explicit manual retry releases the collection and visits separately.
+		await retryWebsiteAnalysis(redir.id);
+		const released = await caseOf(redir.id);
+		expect(released.status).toBe("queued");
+		expect(await joinedCases(reportId)).not.toContain(redir.id);
 	});
 });

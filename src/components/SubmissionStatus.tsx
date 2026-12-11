@@ -50,7 +50,7 @@ export function SubmissionStatus({ status, reportedAs, queue, className }: { sta
 			<Badge variant="outline" className={cn("gap-1 border-violet-200 bg-violet-50 text-violet-700", className)}>
 				<Link2 className="h-3.5 w-3.5" aria-hidden />
 				{submissionStatusLabel(status)}
-				<span className="sr-only">: not visited, added to the report of its domain</span>
+				<span className="sr-only">: added to an existing report</span>
 			</Badge>
 		);
 	}

@@ -166,6 +166,15 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 			related={{ href: `/submissions/${website.collected.intoSubmissionId}`, label: `Open the ${website.collected.siteGroup} report` }}
 			analyzeAgain={{ ...analyzeAgain, label: "Visit this host", hint: "Analyzes this host separately and reports it on its own." }}
 		/>
+	) : statusKey === "collected" && website?.collected?.reason === "redirector_joined" ? (
+		<OutcomePanel
+			title="Joined existing report"
+			info={submission.info || `Redirects to ${website.collected.destinationSite}, which is already being reported.`}
+			related={{ href: `/submissions/${website.collected.intoSubmissionId}`, label: `Open the ${website.collected.destinationSite} report` }}
+			analyzeAgain={website.collected.visited
+				? { ...analyzeAgain, offered: false }
+				: { ...analyzeAgain, label: "Visit separately", hint: "Runs a full browser analysis on this URL." }}
+		/>
 	) : statusKey === "queued" ? (
 		<QueuedVisit queue={submission.visitQueue} />
 	) : null;
@@ -174,7 +183,8 @@ export function SubmissionPageClient({ id, initialSubmission, locale }: { id: st
 		? [...new Set(reports.map((report) => String(report.submissionId)))]
 		: [];
 	const submittedHost = website?.url ? (targetName ?? null) : null;
-	const summary = isReported && !retraction && reportCount > 0
+	const showTakedownSummary = (isReported || (statusKey === "collected" && website?.collected?.reason === "redirector_joined")) && !retraction && reportCount > 0;
+	const summary = showTakedownSummary
 		? takedownSummary(reports, id, { submittedHost, watchFollowUps: submission.watchFollowUps })
 		: undefined;
 	const takenDown = summary?.takenDown;

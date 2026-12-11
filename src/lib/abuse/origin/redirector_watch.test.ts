@@ -14,15 +14,20 @@ import { AbuseRepository } from "../repository";
 import { abuseReportCases, jobs, type Job } from "../schema";
 import { sha256Hex } from "../../util/hash";
 import {
+	addManualRedirectorWatch,
 	checkRedirector,
 	cleanupUnproductiveWatchSubmissions,
 	documentRedirect,
 	enqueueFeederWatch,
 	enqueueRedirectorWatch,
+	ensureRedirectorWatches,
 	extractRedirectMechanism,
+	listRedirectorWatches,
 	REDIRECTOR_WATCH_INTERVAL_MS,
 	REDIRECTOR_WATCH_TAKEDOWN_DELAY_MS,
 	REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS,
+	removeRedirectorWatch,
+	triggerRedirectorWatchNow,
 	chainDestination,
 	redirectorHop,
 	upstreamFeederHops,
@@ -758,6 +763,79 @@ describe("a daily redirector check", () => {
 
 		for (const gone of [501n, 502n, 503n]) expect(await SubmissionsEntity.get(gone)).toBeUndefined();
 		for (const kept of [601n, 602n, 603n, 604n, 605n, 606n, 607n, 608n]) expect(await SubmissionsEntity.get(kept)).toBeDefined();
+	});
+
+	test("manual standalone watches run without a reportId, persist metadata, and never auto-expire", async () => {
+		const added = await addManualRedirectorWatch({
+			url: "https://notchy.s.gy/dev",
+			note: "twitter ad rotator",
+			intervalHours: 12,
+			now: new Date("2026-11-11T12:00:00.000Z"),
+		});
+		expect(added.created).toBe(true);
+		const listed = await listRedirectorWatches();
+		expect(listed).toHaveLength(1);
+		expect(listed[0]).toMatchObject({
+			url: "https://notchy.s.gy/dev",
+			manual: true,
+			reportId: null,
+			note: "twitter ad rotator",
+			intervalHours: 12,
+			sites: [],
+		});
+
+		const job = (await getDb()).select().from(jobs).where(eq(jobs.id, BigInt(added.id))).get()!;
+		// Run after 40 days of quiet + 3 misses: manual watch must stay alive and re-queue with 12h interval.
+		const farFuture = new Date("2026-12-25T12:00:00.000Z");
+		await watch(
+			{ job: { ...job, payload: { ...(job.payload as Record<string, unknown>), misses: 3 } } },
+			{
+				checkRedirector: checkFinds({ kind: "unreachable", reason: "timeout", urls: [] }),
+				analyzeWebsite: browser({ status: "failed" }).analyzeWebsite,
+				now: () => farFuture,
+			},
+		);
+		// Worker marks the finished job completed after watchRedirector succeeds.
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, job.id)).run();
+		const after = await listRedirectorWatches();
+		expect(after).toHaveLength(1);
+		expect(after[0]).toMatchObject({
+			status: "queued",
+			manual: true,
+			checks: 1,
+			misses: 4,
+			intervalHours: 12,
+			lastCheckedAt: farFuture.toISOString(),
+		});
+		expect(after[0]!.nextAttemptAt).toBe(new Date(farFuture.getTime() + 12 * 60 * 60_000).toISOString());
+
+		// Trigger now + remove
+		const triggered = await triggerRedirectorWatchNow(BigInt(after[0]!.id), farFuture);
+		expect(triggered.id).toBe(after[0]!.id);
+		expect(await removeRedirectorWatch(BigInt(after[0]!.id))).toBe(true);
+		expect(await listRedirectorWatches()).toHaveLength(0);
+	});
+
+	test("ensureRedirectorWatches recovers watches that failed on a 24h visit-wait timeout", async () => {
+		const report = await confirmedDestination();
+		const failedJob = await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			reportId: report.reportId,
+			payload: { url: ROTATOR, sites: ["x-com.email"], checks: 2, misses: 0, lastNewAt: "2026-11-11T12:00:00.000Z" },
+			dedupeKey: `watch-redirector:${ROTATOR}`,
+		});
+		(await getDb())
+			.update(jobs)
+			.set({ status: "failed", lastError: "The visit of case 123 has not finished yet. The website visit it needs was still not done after 24 h." })
+			.where(eq(jobs.id, failedJob.id))
+			.run();
+
+		expect(await ensureRedirectorWatches(new Date("2026-11-12T12:00:00.000Z"))).toBe(1);
+		// Second pass is idempotent because an active watch now exists.
+		expect(await ensureRedirectorWatches(new Date("2026-11-12T12:05:00.000Z"))).toBe(0);
+		const watches = await listRedirectorWatches();
+		expect(watches).toHaveLength(1);
+		expect(watches[0]).toMatchObject({ status: "queued", url: ROTATOR, checks: 2 });
 	});
 });
 

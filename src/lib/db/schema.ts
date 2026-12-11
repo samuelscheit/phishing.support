@@ -49,6 +49,7 @@ export type EmailSubmissionData = MailData & {
  */
 export type WebsiteCollection =
 	| { reason: "sibling_reported"; siteGroup: string; reportId: string; intoSubmissionId: string; at: string; probe?: { verdict: "same" | "gone" | "unknown"; at: string } }
+	| { reason: "redirector_joined"; destinationUrl: string; destinationSite: string; reportId: string; intoSubmissionId: string; at: string; visited?: boolean }
 	| { reason: "siblings_inconclusive"; siteGroup: string; tried: number; at: string };
 
 export type WebsiteSubmissionData = {

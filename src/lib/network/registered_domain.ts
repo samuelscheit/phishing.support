@@ -28,6 +28,8 @@ const UNLISTED_PLATFORMS = [
 	"my.canva.site",
 	"canva.site",
 	"surge.sh",
+	// Branded subdomain link shorteners (Short.io `*.s.gy`): each subdomain is an independent tenant.
+	"s.gy",
 	// Hosting: Host.it's free development sites (<site>.sviluppo.host), Contabo's object storage endpoints.
 	"sviluppo.host",
 	"contabostorage.com",

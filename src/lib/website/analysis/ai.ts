@@ -332,10 +332,14 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			await step("reporting", 90);
 			const outcomes: string[] = [];
 			let filed = false;
+			let createdNew = false;
+			let firstJoined: { reportId: bigint; submissionId: bigint; pageUrl: string } | undefined;
 			for (const route of walked) {
 				const reported = await reportRoute(route, { submissionId, reporter, headline: route === headlineRoute, dependencies });
 				outcomes.push(...reported.outcomes.map((outcome) => `${routeName(route)}${outcome}`));
 				filed ||= reported.filed;
+				createdNew ||= reported.createdNew;
+				firstJoined ??= reported.firstJoined;
 			}
 			// A case whose every finding was left out (each business of its funnel) is reported nowhere: it says so instead.
 			if (!filed) {
@@ -343,9 +347,27 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 				await step("completed", 100);
 				return submissionId;
 			}
-			await SubmissionsEntity.update(submissionId, { status: "reported", info: outcomes.join("\n") });
-			// The other hosts of its domain still waiting for a visit join the report instead.
-			await collectSiblingsOf(submissionId);
+			if (!createdNew && firstJoined) {
+				const current = await SubmissionsEntity.get(submissionId);
+				const collected = {
+					reason: "redirector_joined" as const,
+					destinationUrl: firstJoined.pageUrl,
+					destinationSite: websiteSite(firstJoined.pageUrl),
+					reportId: firstJoined.reportId.toString(),
+					intoSubmissionId: firstJoined.submissionId.toString(),
+					at: new Date().toISOString(),
+					visited: true,
+				};
+				await SubmissionsEntity.update(submissionId, {
+					status: "collected",
+					info: outcomes.join("\n"),
+					...(current?.data.kind === "website" ? { data: { kind: "website", website: { ...current.data.website, collected } } } : {}),
+				});
+			} else {
+				await SubmissionsEntity.update(submissionId, { status: "reported", info: outcomes.join("\n") });
+				// The other hosts of its domain still waiting for a visit join the report instead.
+				await collectSiblingsOf(submissionId);
+			}
 		} else if (visited.inconclusive && inconclusive) {
 			// The visit did not finish, so the last page it reached is no verdict on the site.
 			await failWebsiteAnalysis(submissionId, {
@@ -430,7 +452,10 @@ type WalkedRoute = {
  * left out. `filed` is false when nothing was reported or joined: every site
  * and every business of its funnel was left out.
  */
-async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint; reporter: ReporterMetadata; headline: boolean; dependencies: WebsiteAnalysisDependencies }): Promise<{ outcomes: string[]; filed: boolean }> {
+async function reportRoute(
+	walked: WalkedRoute,
+	context: { submissionId: bigint; reporter: ReporterMetadata; headline: boolean; dependencies: WebsiteAnalysisDependencies },
+): Promise<{ outcomes: string[]; filed: boolean; createdNew: boolean; firstJoined?: { reportId: bigint; submissionId: bigint; pageUrl: string } }> {
 	const { submissionId, reporter, dependencies } = context;
 	const { visited, route } = walked;
 	const chain = visited.chain;
@@ -438,6 +463,8 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 	const reporterBrowser = route === 0 ? reporterBrowserIdentity(reporter.reporterHeaders) : undefined;
 	const outcomes: string[] = [];
 	let filed = false;
+	let createdNew = false;
+	let firstJoined: { reportId: bigint; submissionId: bigint; pageUrl: string } | undefined;
 	let primarySourceReportId: bigint | undefined;
 	const primaryReasons: string[] = [];
 	let primaryLegalBrandUrl: string | undefined;
@@ -476,6 +503,11 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 			continue;
 		}
 		filed = true;
+		if (created.joined) {
+			firstJoined ??= { reportId: created.reportId, submissionId: created.joined.submissionId, pageUrl: site.capturedHop.url };
+		} else {
+			createdNew = true;
+		}
 		if (primarySourceReportId === undefined) primarySourceReportId = created.reportId;
 		const reasonLabel = finding.finding === "malware" ? "malware distribution" : "phishing";
 		if (!primaryReasons.includes(reasonLabel)) primaryReasons.push(reasonLabel);
@@ -510,6 +542,8 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 				primaryReasons.push("verified corporate/regulator license impersonation");
 			}
 		}
+		if (licenseOutcome.primary && !licenseOutcome.primary.joined) createdNew = true;
+		if (licenseOutcome.secondary.some((item) => item.kind === "reported")) createdNew = true;
 		filed ||= Boolean(licenseOutcome.primary) || licenseOutcome.secondary.some((item) => item.kind === "reported");
 	}
 	if (primarySourceReportId !== undefined && walked.paymentOnramps?.length) {
@@ -540,9 +574,10 @@ async function reportRoute(walked: WalkedRoute, context: { submissionId: bigint;
 		outcomes.push(...funnelOutcomes.map(funnelOutcomeText));
 		const skipped = funnelOutcomes.flatMap((outcome) => outcome.kind === "skipped" ? [{ site: outcome.site, role: outcome.role, reason: outcome.reason }] : []);
 		if (skipped.length) await SubmissionsEntity.setWebsiteField(submissionId, `routes[${route}].funnel`, { ...walked.deceptive, skipped });
+		if (skipped.length < funnelOutcomes.length) createdNew = true;
 		filed ||= skipped.length < funnelOutcomes.length;
 	}
-	return { outcomes, filed };
+	return { outcomes, filed, createdNew, firstJoined };
 }
 
 /** What the report about one site's finding is built from: the page's own capture and what it sent off and copied. */

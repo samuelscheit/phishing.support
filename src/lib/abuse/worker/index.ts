@@ -12,7 +12,7 @@ import { ensureCorrespondencePolls } from "./correspondence";
 import { ensureReceiptLookups } from "./receipt";
 import { ensureOriginHostDisclosureJobs } from "../origin/disclosure";
 import { ensureOriginDiscoveries } from "../origin/discovery";
-import { cleanupUnproductiveWatchSubmissions } from "../origin/redirector_watch";
+import { cleanupUnproductiveWatchSubmissions, ensureRedirectorWatches } from "../origin/redirector_watch";
 import { boundedErrorText } from "../../util/error_text";
 import { asRecord } from "../../util/values";
 import { randomOwner, type WorkerServices } from "./shared";
@@ -212,6 +212,7 @@ export class AbuseWorker {
 		await ensureOriginHostDisclosureJobs();
 		await ensureOriginDiscoveries();
 		await ensureLivenessChecks();
+		await ensureRedirectorWatches();
 		await ensureRelayRefusalResends();
 		await ensureMalwareProofChecks();
 		// Website cases waiting for a visit get their job: the queue resumes after a restart.

@@ -1,4 +1,4 @@
-import { and, eq, inArray, like, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, like, notInArray, sql } from "drizzle-orm";
 import { parse } from "node-html-parser";
 import { z } from "zod";
 
@@ -217,7 +217,7 @@ export async function checkRedirector(url: string, dependencies: RedirectorCheck
 const watchStateSchema = z.object({
 	url: z.string(),
 	/** Every site the redirector has led to, the one that started the watch first. */
-	sites: z.array(z.string()).min(1),
+	sites: z.array(z.string()),
 	checks: z.number().int().nonnegative(),
 	misses: z.number().int().nonnegative(),
 	/** When the redirector last led somewhere new, ISO 8601. */
@@ -230,6 +230,20 @@ const watchStateSchema = z.object({
 	forceBrowser: z.boolean().optional(),
 	/** Schedule one +6h follow-up check after a takedown wake if no rotation is seen yet. */
 	takedownRecheck: z.boolean().optional(),
+	/** Operator-enrolled standalone watch: runs without a reportId and does not auto-expire. */
+	manual: z.boolean().optional(),
+	/** Optional operator note describing why this URL is watched. */
+	note: z.string().optional(),
+	/** Check cadence in hours (defaults to 24h). */
+	intervalHours: z.number().int().min(1).max(168).optional(),
+	/** ISO timestamp of the most recent completed check. */
+	lastCheckedAt: z.string().datetime().optional(),
+	/** Destination URL seen on the most recent check, if any. */
+	lastDestination: z.string().optional(),
+	/** Short summary of the most recent check outcome. */
+	lastOutcome: z.string().optional(),
+}).refine((state) => Boolean(state.manual) || state.sites.length > 0, {
+	message: "Non-manual redirector watch requires at least one known site.",
 });
 export type RedirectorWatchState = z.infer<typeof watchStateSchema>;
 
@@ -562,10 +576,10 @@ async function capturedBareError(submissionId: bigint, website: { routes?: Websi
  * visit counts against the share of the case the redirector was reported in.
  */
 async function visitRedirector(job: Job, state: RedirectorWatchState): Promise<RedirectorVisit> {
-	const report = await AbuseRepository.getReport(job.reportId!);
+	const report = job.reportId ? await AbuseRepository.getReport(job.reportId) : undefined;
 	const { id } = await createWebsiteSubmission({
 		url: state.url,
-		source: `redirector-watch:${job.reportId!.toString()}`,
+		source: job.reportId ? `redirector-watch:${job.reportId.toString()}` : "redirector-watch:manual",
 		visit: `watch-${job.id.toString()}`,
 		reporterIp: report?.requesterIp ?? undefined,
 		reporterCountry: report?.requesterCountry ?? undefined,
@@ -581,7 +595,7 @@ async function visitRedirector(job: Job, state: RedirectorWatchState): Promise<R
  * could not reach it (a cloaker may refuse the server's own address), and on
  * every seventh check regardless. The watch queues its next check, or ends
  * after three days on which nothing reached the redirector, or thirty days
- * without a new host.
+ * without a new host (manual watches keep running until removed).
  */
 export async function watchRedirector(
 	params: { job: Job; signal?: AbortSignal },
@@ -589,7 +603,7 @@ export async function watchRedirector(
 ): Promise<void> {
 	const { job, signal } = params;
 	const parsed = watchStateSchema.safeParse(job.payload);
-	if (!parsed.success || !job.reportId) throw new Error("Redirector watch job has an invalid state.");
+	if (!parsed.success || (!job.reportId && !parsed.data.manual)) throw new Error("Redirector watch job has an invalid state.");
 	const state = parsed.data;
 	const now = (dependencies.now ?? (() => new Date()))();
 	const checks = state.checks + 1;
@@ -621,6 +635,18 @@ export async function watchRedirector(
 	// The browser reaching the redirector at all (its own page, a decoy) is an answer; its server's bare not-found or error page is none.
 	const answered = check.kind !== "unreachable" || (visit !== undefined && visit.status !== "failed" && !visit.bareError);
 	const scheduleFollowUp = Boolean(state.takedownRecheck && found.length === 0 && answered);
+	const lastDestination = visit?.destination ?? (check.kind === "destination" ? check.url : undefined);
+	const lastOutcome = found.length
+		? `new destination: ${found.join(", ")}`
+		: check.kind === "destination"
+			? `known destination (${checkedSite})`
+			: check.kind === "unreachable"
+				? answered
+					? `browser answered (${visit?.status ?? "ok"})`
+					: `unreachable (${check.reason})`
+				: visit
+					? `stayed (${visit.status})`
+					: "unchanged";
 	const next: RedirectorWatchState = {
 		url: state.url,
 		sites: [...state.sites, ...found],
@@ -628,33 +654,44 @@ export async function watchRedirector(
 		misses: answered ? 0 : state.misses + 1,
 		lastNewAt: found.length ? now.toISOString() : state.lastNewAt,
 		...(state.doorway ? { doorway: true } : {}),
+		...(state.manual ? { manual: true } : {}),
+		...(state.note ? { note: state.note } : {}),
+		...(state.intervalHours ? { intervalHours: state.intervalHours } : {}),
 		...(pageSha256 ? { lastPageSha256: pageSha256 } : state.lastPageSha256 ? { lastPageSha256: state.lastPageSha256 } : {}),
 		...(scheduleFollowUp && state.doorway ? { forceBrowser: true } : {}),
+		lastCheckedAt: now.toISOString(),
+		...(lastDestination ? { lastDestination } : state.lastDestination ? { lastDestination: state.lastDestination } : {}),
+		lastOutcome,
 	};
-	const ended = next.misses >= REDIRECTOR_WATCH_MAX_MISSES
-		? `nothing reached the redirector on ${next.misses} daily checks in a row`
-		: now.getTime() - Date.parse(next.lastNewAt) >= REDIRECTOR_WATCH_QUIET_MS
-			? `the redirector led nowhere new in ${Math.round(REDIRECTOR_WATCH_QUIET_MS / DAY_MS)} days`
-			: undefined;
+	const ended = state.manual
+		? undefined
+		: next.misses >= REDIRECTOR_WATCH_MAX_MISSES
+			? `nothing reached the redirector on ${next.misses} daily checks in a row`
+			: now.getTime() - Date.parse(next.lastNewAt) >= REDIRECTOR_WATCH_QUIET_MS
+				? `the redirector led nowhere new in ${Math.round(REDIRECTOR_WATCH_QUIET_MS / DAY_MS)} days`
+				: undefined;
 
-	await AbuseRepository.appendEvent({
-		reportId: job.reportId,
-		jobId: job.id,
-		eventType: "redirector_watch.checked",
-		data: {
-			url: state.url,
-			check: check.kind === "destination" ? { kind: check.kind, url: check.url } : check.kind === "unreachable" ? { kind: check.kind, reason: check.reason } : { kind: check.kind },
-			...(visit ? { visit: { submissionId: visit.submissionId.toString(), status: visit.status, ...(visit.destination ? { destination: visit.destination } : {}), ...(visit.bareError ? { bareError: visit.bareError } : {}) } } : {}),
-			newSites: found,
-			checks,
-			...(ended ? { ended } : {}),
-		},
-	});
+	if (job.reportId) {
+		await AbuseRepository.appendEvent({
+			reportId: job.reportId,
+			jobId: job.id,
+			eventType: "redirector_watch.checked",
+			data: {
+				url: state.url,
+				check: check.kind === "destination" ? { kind: check.kind, url: check.url } : check.kind === "unreachable" ? { kind: check.kind, reason: check.reason } : { kind: check.kind },
+				...(visit ? { visit: { submissionId: visit.submissionId.toString(), status: visit.status, ...(visit.destination ? { destination: visit.destination } : {}), ...(visit.bareError ? { bareError: visit.bareError } : {}) } } : {}),
+				newSites: found,
+				checks,
+				...(ended ? { ended } : {}),
+			},
+		});
+	}
 	if (!ended) {
-		const nextDelay = scheduleFollowUp ? REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS : REDIRECTOR_WATCH_INTERVAL_MS;
+		const intervalMs = state.intervalHours ? state.intervalHours * HOUR_MS : REDIRECTOR_WATCH_INTERVAL_MS;
+		const nextDelay = scheduleFollowUp ? REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS : intervalMs;
 		await AbuseRepository.enqueueJob({
 			jobType: "watch_redirector",
-			reportId: job.reportId,
+			...(job.reportId ? { reportId: job.reportId } : {}),
 			payload: next,
 			dedupeKey: watchDedupeKey(state.url),
 			nextAttemptAt: new Date(now.getTime() + nextDelay),
@@ -666,4 +703,227 @@ export async function watchRedirector(
 		const keepVisit = visit.status === "reported" && Boolean(visitSite && !state.sites.includes(visitSite));
 		if (!keepVisit) await discardUnproductiveWatchSubmission(visit.submissionId);
 	}
+}
+
+export type RedirectorWatchListItem = {
+	id: string;
+	status: "queued" | "running" | "failed";
+	reportId: string | null;
+	url: string;
+	sites: string[];
+	checks: number;
+	misses: number;
+	manual: boolean;
+	doorway: boolean;
+	note: string | null;
+	intervalHours: number;
+	lastNewAt: string;
+	lastCheckedAt: string | null;
+	lastDestination: string | null;
+	lastOutcome: string | null;
+	nextAttemptAt: string;
+	createdAt: string;
+	lastError: string | null;
+};
+
+/**
+ * Re-queue redirector watches that failed because a probe visit timed out
+ * waiting (>24 h) and have no active replacement, so a temporary queue stall
+ * does not silently kill a watch forever.
+ */
+export async function ensureRedirectorWatches(now = new Date()): Promise<number> {
+	const db = await getDb();
+	const activeKeys = new Set(
+		db.select({ dedupeKey: jobs.dedupeKey })
+			.from(jobs)
+			.where(and(eq(jobs.jobType, "watch_redirector"), inArray(jobs.status, ["queued", "running"])))
+			.all()
+			.map((row) => row.dedupeKey)
+			.filter((key): key is string => Boolean(key)),
+	);
+	const failed = db.select()
+		.from(jobs)
+		.where(and(eq(jobs.jobType, "watch_redirector"), eq(jobs.status, "failed")))
+		.orderBy(desc(jobs.createdAt))
+		.all();
+	let recovered = 0;
+	for (const job of failed) {
+		if (!job.dedupeKey || activeKeys.has(job.dedupeKey)) continue;
+		if (!job.lastError || !/has not finished yet/i.test(job.lastError)) continue;
+		const parsed = watchStateSchema.safeParse(job.payload);
+		if (!parsed.success) continue;
+		const state = parsed.data;
+		if (!state.manual && now.getTime() - Date.parse(state.lastNewAt) >= REDIRECTOR_WATCH_QUIET_MS) continue;
+		const stuck = await SubmissionsEntity.findIdByDedupeKey(redirectorVisitKey(job, state));
+		if (stuck !== undefined) await discardUnproductiveWatchSubmission(stuck);
+		await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			...(job.reportId ? { reportId: job.reportId } : {}),
+			payload: { ...state, forceBrowser: true },
+			dedupeKey: job.dedupeKey,
+			nextAttemptAt: new Date(now.getTime() + 5 * 60_000),
+		});
+		activeKeys.add(job.dedupeKey);
+		recovered++;
+	}
+	return recovered;
+}
+
+/** List all active (`queued` / `running`) and unrecovered `failed` redirector watches for the operator subpage. */
+export async function listRedirectorWatches(): Promise<RedirectorWatchListItem[]> {
+	const db = await getDb();
+	const rows = db.select()
+		.from(jobs)
+		.where(and(eq(jobs.jobType, "watch_redirector"), inArray(jobs.status, ["queued", "running", "failed"])))
+		.orderBy(desc(jobs.createdAt))
+		.all();
+	const activeKeys = new Set(
+		rows.filter((row) => row.status === "queued" || row.status === "running").map((row) => row.dedupeKey).filter((k): k is string => Boolean(k)),
+	);
+	const seenFailed = new Set<string>();
+	const items: RedirectorWatchListItem[] = [];
+	for (const row of rows) {
+		if (row.status === "failed") {
+			if (!row.dedupeKey || activeKeys.has(row.dedupeKey) || seenFailed.has(row.dedupeKey)) continue;
+			seenFailed.add(row.dedupeKey);
+		}
+		const parsed = watchStateSchema.safeParse(row.payload);
+		if (!parsed.success) continue;
+		const state = parsed.data;
+		items.push({
+			id: row.id.toString(),
+			status: row.status as "queued" | "running" | "failed",
+			reportId: row.reportId ? row.reportId.toString() : null,
+			url: state.url,
+			sites: state.sites,
+			checks: state.checks,
+			misses: state.misses,
+			manual: Boolean(state.manual),
+			doorway: Boolean(state.doorway),
+			note: state.note ?? null,
+			intervalHours: state.intervalHours ?? Math.round(REDIRECTOR_WATCH_INTERVAL_MS / HOUR_MS),
+			lastNewAt: state.lastNewAt,
+			lastCheckedAt: state.lastCheckedAt ?? null,
+			lastDestination: state.lastDestination ?? null,
+			lastOutcome: state.lastOutcome ?? null,
+			nextAttemptAt: row.nextAttemptAt.toISOString(),
+			createdAt: row.createdAt.toISOString(),
+			lastError: row.lastError ?? null,
+		});
+	}
+	return items;
+}
+
+/** Enroll a URL into continuous monitoring without requiring a prior phishing report. */
+export async function addManualRedirectorWatch(params: {
+	url: string;
+	note?: string;
+	intervalHours?: number;
+	doorway?: boolean;
+	now?: Date;
+}): Promise<{ id: string; url: string; created: boolean }> {
+	const url = normalizePublicHttpUrl(params.url.trim());
+	if (!url) throw new Error("Enter a valid public http(s) URL to watch.");
+	const now = params.now ?? new Date();
+	const intervalHours = params.intervalHours !== undefined
+		? Math.max(1, Math.min(168, Math.round(params.intervalHours)))
+		: 24;
+	const note = params.note?.trim() || undefined;
+	const key = watchDedupeKey(url);
+	const db = await getDb();
+	const existing = db.select()
+		.from(jobs)
+		.where(and(eq(jobs.jobType, "watch_redirector"), eq(jobs.dedupeKey, key), inArray(jobs.status, ["queued", "running"])))
+		.limit(1)
+		.get();
+	if (existing) {
+		if (existing.status === "queued") {
+			const parsed = watchStateSchema.safeParse(existing.payload);
+			const nextPayload: RedirectorWatchState = parsed.success
+				? {
+					...parsed.data,
+					manual: true,
+					forceBrowser: true,
+					intervalHours,
+					...(note !== undefined ? { note } : {}),
+					...(params.doorway !== undefined ? (params.doorway ? { doorway: true } : { doorway: undefined }) : {}),
+				}
+				: {
+					url,
+					sites: [],
+					checks: 0,
+					misses: 0,
+					lastNewAt: now.toISOString(),
+					manual: true,
+					forceBrowser: true,
+					intervalHours,
+					...(note ? { note } : {}),
+					...(params.doorway ? { doorway: true } : {}),
+				};
+			db.update(jobs)
+				.set({ payload: nextPayload, nextAttemptAt: now, updatedAt: now })
+				.where(eq(jobs.id, existing.id))
+				.run();
+		}
+		return { id: existing.id.toString(), url, created: false };
+	}
+	const state: RedirectorWatchState = {
+		url,
+		sites: [],
+		checks: 0,
+		misses: 0,
+		lastNewAt: now.toISOString(),
+		manual: true,
+		forceBrowser: true,
+		intervalHours,
+		...(note ? { note } : {}),
+		...(params.doorway ? { doorway: true } : {}),
+	};
+	const job = await AbuseRepository.enqueueJob({
+		jobType: "watch_redirector",
+		payload: state,
+		dedupeKey: key,
+		nextAttemptAt: now,
+	});
+	return { id: job.id.toString(), url, created: true };
+}
+
+/** Trigger an immediate browser check for a queued watch, or re-queue a failed watch. */
+export async function triggerRedirectorWatchNow(jobId: bigint, now = new Date()): Promise<{ id: string }> {
+	const db = await getDb();
+	const job = db.select().from(jobs).where(and(eq(jobs.id, jobId), eq(jobs.jobType, "watch_redirector"))).limit(1).get();
+	if (!job) throw new Error("Watch not found.");
+	const parsed = watchStateSchema.safeParse(job.payload);
+	if (!parsed.success) throw new Error("Watch has an invalid state.");
+	if (job.status === "running") return { id: job.id.toString() };
+	if (job.status === "queued") {
+		db.update(jobs)
+			.set({ payload: { ...parsed.data, forceBrowser: true }, nextAttemptAt: now, updatedAt: now })
+			.where(eq(jobs.id, job.id))
+			.run();
+		return { id: job.id.toString() };
+	}
+	if (job.status === "failed") {
+		const stuck = await SubmissionsEntity.findIdByDedupeKey(redirectorVisitKey(job, parsed.data));
+		if (stuck !== undefined) await discardUnproductiveWatchSubmission(stuck);
+		const queued = await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			...(job.reportId ? { reportId: job.reportId } : {}),
+			payload: { ...parsed.data, forceBrowser: true },
+			dedupeKey: watchDedupeKey(parsed.data.url),
+			nextAttemptAt: now,
+		});
+		return { id: queued.id.toString() };
+	}
+	throw new Error(`Watch cannot be triggered from status "${job.status}".`);
+}
+
+/** Stop and remove a queued or failed watch. */
+export async function removeRedirectorWatch(jobId: bigint): Promise<boolean> {
+	const db = await getDb();
+	const deleted = db.delete(jobs)
+		.where(and(eq(jobs.id, jobId), eq(jobs.jobType, "watch_redirector"), inArray(jobs.status, ["queued", "failed"])))
+		.returning({ id: jobs.id })
+		.all();
+	return deleted.length > 0;
 }
