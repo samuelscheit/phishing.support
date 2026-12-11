@@ -4,6 +4,7 @@ import { gzipSync } from "node:zlib";
 import type { FetchLike } from "../http/fetch";
 import {
 	NrdWatcher,
+	isNrdNsPivotEnabled,
 	isNrdWatcherEnabled,
 	parseNrdLine,
 	parseZoneFileNsRecords,
@@ -12,11 +13,17 @@ import {
 } from "./nrd_watcher";
 import type { ActiveCampaignWatch, VerifyCandidateResult } from "./proactive_discovery";
 
-function sampleWatch(sldLabels: string[], campaignId = 42n): ActiveCampaignWatch {
+function sampleWatch(
+	sldLabels: string[],
+	campaignId = 42n,
+	extras: Partial<Pick<ActiveCampaignWatch, "cloudflareNsPairs" | "observedTlds">> = {},
+): ActiveCampaignWatch {
 	return {
 		campaignId,
 		reportId: 99n,
 		sldLabels,
+		cloudflareNsPairs: extras.cloudflareNsPairs ?? [],
+		observedTlds: extras.observedTlds ?? [],
 		knownHosts: new Set(["notchy.top"]),
 		fingerprints: [
 			{
@@ -457,5 +464,222 @@ describe("NrdWatcher — graceful error handling & lifecycle", () => {
 		await new Promise((resolve) => setTimeout(resolve, 35));
 		stop();
 		expect(calls).toBeGreaterThanOrEqual(1);
+	});
+});
+
+describe("NrdWatcher — Cloudflare NS-pair delta pivoting", () => {
+	const CF_PAIR = "jobs.ns.cloudflare.com,sima.ns.cloudflare.com";
+
+	test("isNrdNsPivotEnabled is enabled by default and disabled only for false or 0", () => {
+		expect(isNrdNsPivotEnabled({})).toBe(true);
+		expect(isNrdNsPivotEnabled({ NRD_NS_PIVOT_ENABLED: "true" })).toBe(true);
+		expect(isNrdNsPivotEnabled({ NRD_NS_PIVOT_ENABLED: "false" })).toBe(false);
+		expect(isNrdNsPivotEnabled({ NRD_NS_PIVOT_ENABLED: "FALSE" })).toBe(false);
+		expect(isNrdNsPivotEnabled({ NRD_NS_PIVOT_ENABLED: "0" })).toBe(false);
+	});
+
+	test("CZDS NS-pair delta seeds baseline on pass 1 without probing and verifies fresh deltas on pass 2 with source ns_pair_czds", async () => {
+		const zonePass1 = [
+			"top. 172800 IN SOA ns1.nic.top. hostmaster.nic.top. 1 3600 600 86400 300",
+			"legacy-one.top. 172800 IN NS JOBS.NS.CLOUDFLARE.COM.",
+			"legacy-one.top. 172800 IN NS SIMA.NS.CLOUDFLARE.COM.",
+			"legacy-two.top. 172800 IN NS sima.ns.cloudflare.com.",
+			"legacy-two.top. 172800 IN NS jobs.ns.cloudflare.com.",
+			"unrelated.top. 172800 IN NS ns1.dnsowl.com.",
+			"unrelated.top. 172800 IN NS ns2.dnsowl.com.",
+		].join("\n");
+
+		const zonePass2 = [
+			zonePass1,
+			"brand-new-clone.top. 172800 IN NS sima.ns.cloudflare.com.",
+			"brand-new-clone.top. 172800 IN NS jobs.ns.cloudflare.com.",
+			"other-cf.top. 172800 IN NS ada.ns.cloudflare.com.",
+			"other-cf.top. 172800 IN NS bob.ns.cloudflare.com.",
+		].join("\n");
+
+		let zoneDownloadCount = 0;
+		const mockFetch: FetchLike = async (input) => {
+			const url = String(input);
+			if (url === "https://nrd.example.test/empty.txt") {
+				return new Response("", { status: 200 });
+			}
+			if (url === "https://auth.icann.test/api/authenticate") {
+				return new Response(JSON.stringify({ accessToken: "tok" }), { status: 200 });
+			}
+			if (url === "https://czds.icann.test/czds/downloads/links") {
+				return new Response(JSON.stringify(["https://czds.icann.test/czds/downloads/top.zone"]), { status: 200 });
+			}
+			if (url === "https://czds.icann.test/czds/downloads/top.zone") {
+				zoneDownloadCount += 1;
+				if (zoneDownloadCount === 1) {
+					return new Response(zonePass1, { status: 200, headers: { ETag: '"v1"' } });
+				}
+				return new Response(zonePass2, { status: 200, headers: { ETag: '"v2"' } });
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const verifiedCalls: Array<{ domain: string; source: string; campaignId: bigint }> = [];
+		const watcher = new NrdWatcher(
+			{
+				fetch: mockFetch,
+				feedUrls: ["https://nrd.example.test/empty.txt"],
+				nsPivotEnabled: false, // isolate CZDS path
+				czds: {
+					username: "u",
+					password: "p",
+					authUrl: "https://auth.icann.test/api/authenticate",
+					baseUrl: "https://czds.icann.test",
+				},
+				// No SLD labels — proves NS-pair pivoting works even without SLD matches.
+				loadWatches: async () => [sampleWatch([], 77n, { cloudflareNsPairs: [CF_PAIR], observedTlds: ["top"] })],
+				verifyCandidate: async ({ domain, campaign, source }): Promise<VerifyCandidateResult> => {
+					verifiedCalls.push({ domain, source, campaignId: campaign.campaignId });
+					return {
+						status: "verified",
+						url: `https://${domain}/`,
+						matchedHashes: ["a".repeat(64)],
+						matchedVia: "direct_asset",
+						probedUrls: [],
+					};
+				},
+			},
+			{},
+		);
+
+		// Pass 1: seeds baseline, zero probes.
+		const pass1 = await watcher.pollOnce();
+		expect(pass1.watchedNsPairs).toBe(1);
+		expect(pass1.czds.status).toBe("ok");
+		expect(pass1.czds.nsPairDeltas).toBe(0);
+		expect(pass1.czds.candidatesChecked).toBe(0);
+		expect(verifiedCalls).toEqual([]);
+
+		// Pass 2: emits only brand-new-clone.top with source "ns_pair_czds".
+		const pass2 = await watcher.pollOnce();
+		expect(pass2.czds.status).toBe("ok");
+		expect(pass2.czds.nsPairDeltas).toBe(1);
+		expect(pass2.czds.candidatesChecked).toBe(1);
+		expect(pass2.czds.candidatesVerified).toBe(1);
+		expect(verifiedCalls).toEqual([
+			{ domain: "brand-new-clone.top", source: "ns_pair_czds", campaignId: 77n },
+		]);
+	});
+
+	test("NRD NS-pair pivot prioritizes observed TLDs then common abuse TLDs under lookup cap, survives DNS timeouts/NXDOMAIN, and verifies via kit hash gate", async () => {
+		const feedBody = [
+			"notchy.top", // SLD match -> handled by nrd_feed, skipped from NS lookup queue
+			"other1.example", // tier 3 (not observed, not common abuse)
+			"other2.example", // tier 3
+			"abuse1.xyz", // tier 2 (common abuse TLD)
+			"abuse2.shop", // tier 2 (common abuse TLD)
+			"obs-timeout.cc", // tier 1 (observed TLD) -> hangs and times out
+			"obs-nxdomain.cc", // tier 1 (observed TLD) -> NXDOMAIN
+			"obs-hit-match.cc", // tier 1 (observed TLD) -> matching CF NS pair + kit matches
+			"obs-hit-benign.cc", // tier 1 (observed TLD) -> matching CF NS pair + kit does NOT match
+		].join("\n");
+
+		const mockFetch: FetchLike = async () => new Response(feedBody, { status: 200 });
+
+		const lookedUp: string[] = [];
+		let inFlightLookups = 0;
+		let maxInFlightLookups = 0;
+
+		const resolveNs = async (domain: string): Promise<string[]> => {
+			lookedUp.push(domain);
+			inFlightLookups += 1;
+			maxInFlightLookups = Math.max(maxInFlightLookups, inFlightLookups);
+			try {
+				if (domain === "obs-timeout.cc") {
+					// Hang longer than nsLookupTimeoutMs (60ms)
+					await new Promise((resolve) => setTimeout(resolve, 250));
+					return ["jobs.ns.cloudflare.com", "sima.ns.cloudflare.com"];
+				}
+				await new Promise((resolve) => setTimeout(resolve, 5));
+				if (domain === "obs-nxdomain.cc") {
+					const err = new Error("queryNs ENOTFOUND obs-nxdomain.cc");
+					throw err;
+				}
+				if (domain === "obs-hit-match.cc" || domain === "obs-hit-benign.cc") {
+					return ["SIMA.NS.CLOUDFLARE.COM.", "jobs.ns.cloudflare.com"];
+				}
+				return ["ns1.dnsowl.com", "ns2.dnsowl.com"];
+			} finally {
+				inFlightLookups -= 1;
+			}
+		};
+
+		const verifiedCalls: Array<{ domain: string; source: string }> = [];
+		const watcher = new NrdWatcher(
+			{
+				fetch: mockFetch,
+				feedUrls: ["https://nrd.example.test/today.txt"],
+				nsPivotMaxLookups: 5, // 4 tier-1 (.cc) + 1 tier-2 (.xyz); drops abuse2.shop and tier-3 .example
+				nsLookupConcurrency: 3,
+				nsLookupTimeoutMs: 60,
+				resolveNs,
+				loadWatches: async () => [
+					sampleWatch(["notchy"], 88n, {
+						cloudflareNsPairs: [CF_PAIR],
+						observedTlds: ["cc"],
+					}),
+				],
+				verifyCandidate: async ({ domain, source }): Promise<VerifyCandidateResult> => {
+					verifiedCalls.push({ domain, source });
+					if (domain === "obs-hit-benign.cc") {
+						return { status: "unmatched", probedUrls: [`https://${domain}/assets/scripts/install.js`] };
+					}
+					return {
+						status: "verified",
+						url: `https://${domain}/`,
+						matchedHashes: ["a".repeat(64)],
+						matchedVia: "direct_asset",
+						probedUrls: [`https://${domain}/assets/scripts/install.js`],
+					};
+				},
+			},
+			{},
+		);
+
+		const summary = await watcher.pollOnce();
+		expect(summary.nrd.status).toBe("ok");
+		expect(summary.nrd.nsLookups).toBe(5);
+		expect(summary.nrd.nsPairMatches).toBe(2);
+		// 1 SLD match (notchy.top) + 2 NS-pair matches (obs-hit-match.cc, obs-hit-benign.cc)
+		expect(summary.nrd.candidatesChecked).toBe(3);
+		// Only notchy.top and obs-hit-match.cc passed kit-hash verification gate
+		expect(summary.nrd.candidatesVerified).toBe(2);
+
+		// Verify lookup prioritization: all 4 observed (.cc) + 1 common abuse (.xyz), none of tier 3 (.example) or SLD-matched (notchy.top).
+		expect(lookedUp).toHaveLength(5);
+		expect(new Set(lookedUp)).toEqual(
+			new Set(["obs-timeout.cc", "obs-nxdomain.cc", "obs-hit-match.cc", "obs-hit-benign.cc", "abuse1.xyz"]),
+		);
+		expect(maxInFlightLookups).toBeLessThanOrEqual(3);
+
+		expect(verifiedCalls).toContainEqual({ domain: "notchy.top", source: "nrd_feed" });
+		expect(verifiedCalls).toContainEqual({ domain: "obs-hit-match.cc", source: "ns_pair_nrd" });
+		expect(verifiedCalls).toContainEqual({ domain: "obs-hit-benign.cc", source: "ns_pair_nrd" });
+	});
+
+	test("respects NRD_NS_PIVOT_ENABLED=false and skips DNS NS lookups", async () => {
+		let dnsCalls = 0;
+		const watcher = new NrdWatcher(
+			{
+				fetch: async () => new Response("fresh-domain.cc\n", { status: 200 }),
+				feedUrls: ["https://nrd.example.test/today.txt"],
+				resolveNs: async () => {
+					dnsCalls += 1;
+					return ["jobs.ns.cloudflare.com", "sima.ns.cloudflare.com"];
+				},
+				loadWatches: async () => [sampleWatch(["notchy"], 91n, { cloudflareNsPairs: [CF_PAIR], observedTlds: ["cc"] })],
+			},
+			{ NRD_NS_PIVOT_ENABLED: "false" },
+		);
+
+		const summary = await watcher.pollOnce();
+		expect(summary.nrd.status).toBe("ok");
+		expect(summary.nrd.nsLookups).toBeUndefined();
+		expect(dnsCalls).toBe(0);
 	});
 });

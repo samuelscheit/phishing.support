@@ -55,6 +55,9 @@ services:
       NRD_WATCHER_ENABLED: ${NRD_WATCHER_ENABLED:-}
       NRD_FEED_URL: ${NRD_FEED_URL:-}
       NRD_POLL_INTERVAL_MS: ${NRD_POLL_INTERVAL_MS:-}
+      # Cloudflare NS-pair delta pivoting on daily NRD feeds (enabled unless "false"; max DNS NS lookups per pass defaults to 5000).
+      NRD_NS_PIVOT_ENABLED: ${NRD_NS_PIVOT_ENABLED:-}
+      NRD_NS_PIVOT_MAX_LOOKUPS: ${NRD_NS_PIVOT_MAX_LOOKUPS:-}
       CZDS_USERNAME: ${CZDS_USERNAME:-}
       CZDS_PASSWORD: ${CZDS_PASSWORD:-}
       # Malware payload lookups and opt-in public submissions (VirusTotal,

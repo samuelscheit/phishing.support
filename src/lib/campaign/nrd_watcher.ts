@@ -1,12 +1,16 @@
+import dns from "node:dns/promises";
 import { Readable } from "node:stream";
 import { createGunzip } from "node:zlib";
+import { parse as parseDomain } from "tldts";
 
 import { normalizeDomain } from "../abuse/security/security";
 import { throwIfAborted } from "../abuse/worker/shared";
 import type { FetchLike } from "../http/fetch";
 import { serviceUserAgent } from "../network/service_identity";
 import { BoundedTtlCache } from "./ct_tailer";
+import { CzdsNsPairDeltaTracker, normalizeCloudflareNsPair } from "./ns_pair";
 import {
+	buildNsPairWatchIndex,
 	buildSldWatchIndex,
 	candidateSldLabel,
 	loadActiveCampaignWatches,
@@ -38,6 +42,24 @@ export const DEFAULT_NRD_FALLBACK_URLS: readonly string[] = [
 export const DEFAULT_CZDS_AUTH_URL = "https://account-api.icann.org/api/authenticate";
 export const DEFAULT_CZDS_BASE_URL = "https://czds-api.icann.org";
 
+export const DEFAULT_NRD_NS_PIVOT_MAX_LOOKUPS = 5_000;
+
+/** Common abuse TLDs prioritized after active campaigns' observed TLDs during NRD NS-pair pivoting. */
+export const COMMON_ABUSE_TLDS: ReadonlySet<string> = new Set([
+	"top",
+	"cc",
+	"fit",
+	"pro",
+	"xyz",
+	"vip",
+	"icu",
+	"site",
+	"online",
+	"shop",
+	"click",
+	"live",
+]);
+
 const DEFAULT_INITIAL_DELAY_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 6 * 60 * 60_000; // 6 hours
 const DEFAULT_VERIFY_CONCURRENCY = 4;
@@ -46,6 +68,12 @@ const DEFAULT_CACHE_MAX_ENTRIES = 50_000;
 const DEFAULT_CACHE_TTL_MS = 24 * 60 * 60_000; // 24 hours
 const DEFAULT_FEED_TIMEOUT_MS = 60_000;
 const DEFAULT_CZDS_API_TIMEOUT_MS = 30_000;
+const DEFAULT_NS_LOOKUP_CONCURRENCY = 20;
+const DEFAULT_NS_LOOKUP_TIMEOUT_MS = 2_500;
+
+export type NrdWatcherDiscoverySource = "nrd_feed" | "czds_zone" | "ns_pair_czds" | "ns_pair_nrd";
+
+export type ResolveNsLike = (domain: string, signal?: AbortSignal) => Promise<string[]>;
 
 export type ZoneDomainNsRecord = {
 	domain: string;
@@ -74,19 +102,31 @@ export type NrdWatcherOptions = {
 	verifyConcurrency?: number;
 	/** Max `verifyAndEnqueueCandidate` calls per pass across NRD/CZDS (default 100). */
 	maxVerificationsPerRun?: number;
+	/** Enable NRD daily feed DNS NS-pair pivoting (default true unless `NRD_NS_PIVOT_ENABLED` is `"false"`/`"0"`). */
+	nsPivotEnabled?: boolean;
+	/** Max DNS NS lookups per NRD feed pass (default 5,000, overridable via `NRD_NS_PIVOT_MAX_LOOKUPS`). */
+	nsPivotMaxLookups?: number;
+	/** Max concurrent DNS NS lookups during NRD NS-pair pivoting (default 20). */
+	nsLookupConcurrency?: number;
+	/** Per-domain DNS NS lookup timeout in ms (default 2,500). */
+	nsLookupTimeoutMs?: number;
+	/** Injectable DNS NS resolver (defaults to `dns.promises.resolveNs`). */
+	resolveNs?: ResolveNsLike;
+	/** Optional bounded CZDS NS-pair delta tracker instance. */
+	czdsDeltaTracker?: CzdsNsPairDeltaTracker;
 	cacheMaxEntries?: number;
 	cacheTtlMs?: number;
 	feedTimeoutMs?: number;
 	czdsApiTimeoutMs?: number;
 	loadWatches?: () => Promise<ActiveCampaignWatch[]>;
 	verifyCandidate?: (
-		params: { domain: string; campaign: ActiveCampaignWatch; source: "nrd_feed" | "czds_zone"; signal?: AbortSignal },
+		params: { domain: string; campaign: ActiveCampaignWatch; source: NrdWatcherDiscoverySource; signal?: AbortSignal },
 		deps?: VerifyCandidateDependencies,
 	) => Promise<VerifyCandidateResult>;
 	verifyDependencies?: VerifyCandidateDependencies;
 	/**
 	 * Optional streaming hook invoked for each apex domain's grouped NS records
-	 * parsed from ICANN CZDS zone files (used by Step 4 without re-downloading).
+	 * parsed from ICANN CZDS zone files.
 	 */
 	onZoneDomainNs?: (record: ZoneDomainNsRecord, context: { zoneUrl: string; signal?: AbortSignal }) => void | Promise<void>;
 	onError?: (context: string, error: unknown) => void;
@@ -98,6 +138,8 @@ export type NrdFeedRunSummary = {
 	domainsScanned: number;
 	candidatesChecked: number;
 	candidatesVerified: number;
+	nsLookups?: number;
+	nsPairMatches?: number;
 };
 
 export type CzdsRunSummary = {
@@ -107,10 +149,12 @@ export type CzdsRunSummary = {
 	domainsScanned: number;
 	candidatesChecked: number;
 	candidatesVerified: number;
+	nsPairDeltas?: number;
 };
 
 export type NrdPollSummary = {
 	watchedLabels: number;
+	watchedNsPairs: number;
 	nrd: NrdFeedRunSummary;
 	czds: CzdsRunSummary;
 };
@@ -119,6 +163,18 @@ export type NrdPollSummary = {
 export function isNrdWatcherEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
 	const raw = env.NRD_WATCHER_ENABLED?.trim().toLowerCase();
 	return raw !== "false" && raw !== "0";
+}
+
+/** Whether NRD DNS NS-pair pivoting is enabled (enabled by default unless `NRD_NS_PIVOT_ENABLED` is `"false"` or `"0"`). */
+export function isNrdNsPivotEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+	const raw = env.NRD_NS_PIVOT_ENABLED?.trim().toLowerCase();
+	return raw !== "false" && raw !== "0";
+}
+
+function configuredNrdNsPivotMaxLookups(env: Readonly<Record<string, string | undefined>> = process.env): number {
+	const parsed = Number.parseInt(env.NRD_NS_PIVOT_MAX_LOOKUPS ?? "", 10);
+	if (!Number.isSafeInteger(parsed) || parsed <= 0) return DEFAULT_NRD_NS_PIVOT_MAX_LOOKUPS;
+	return parsed;
 }
 
 function configuredFeedUrls(env: Readonly<Record<string, string | undefined>> = process.env): string[] {
@@ -444,6 +500,53 @@ async function fetchWithTimeout(
 	}
 }
 
+function extractDomainTld(domain: string): string | undefined {
+	const parsed = parseDomain(domain, { allowPrivateDomains: true });
+	if (parsed.isIp || !parsed.publicSuffix) return undefined;
+	return parsed.publicSuffix.toLowerCase();
+}
+
+async function resolveNsWithTimeout(
+	resolveNs: ResolveNsLike,
+	domain: string,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<string[] | undefined> {
+	throwIfAborted(signal);
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onAbort: (() => void) | undefined;
+
+	const racers: Array<Promise<string[]>> = [
+		resolveNs(domain, signal),
+		new Promise<never>((_resolve, reject) => {
+			timer = setTimeout(() => reject(new Error(`DNS NS lookup for ${domain} timed out after ${timeoutMs}ms.`)), timeoutMs);
+		}),
+	];
+
+	if (signal) {
+		racers.push(
+			new Promise<never>((_resolve, reject) => {
+				if (signal.aborted) {
+					reject(signal.reason ?? new Error("Aborted"));
+					return;
+				}
+				onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+				signal.addEventListener("abort", onAbort, { once: true });
+			}),
+		);
+	}
+
+	try {
+		return await Promise.race(racers);
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		return undefined;
+	} finally {
+		if (timer) clearTimeout(timer);
+		if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Bounded concurrency verification queue
 // ---------------------------------------------------------------------------
@@ -466,7 +569,7 @@ class VerificationPool {
 		return this.checked >= this.maxPerRun;
 	}
 
-	async submit(domain: string, campaign: ActiveCampaignWatch, source: "nrd_feed" | "czds_zone", signal?: AbortSignal): Promise<void> {
+	async submit(domain: string, campaign: ActiveCampaignWatch, source: NrdWatcherDiscoverySource, signal?: AbortSignal): Promise<void> {
 		if (this.isCapped) return;
 		const cacheKey = `${campaign.campaignId.toString()}:${domain}`;
 		if (this.cache.has(cacheKey)) return;
@@ -518,9 +621,16 @@ export class NrdWatcher {
 	private readonly pollIntervalMs: number;
 	private readonly verifyConcurrency: number;
 	private readonly maxVerificationsPerRun: number;
+	private readonly nsPivotEnabled: boolean;
+	private readonly nsPivotMaxLookups: number;
+	private readonly nsLookupConcurrency: number;
+	private readonly nsLookupTimeoutMs: number;
+	private readonly resolveNsImpl: ResolveNsLike;
 	private readonly feedTimeoutMs: number;
 	private readonly czdsApiTimeoutMs: number;
 	private readonly cache: BoundedTtlCache;
+	private readonly nsLookupCache: BoundedTtlCache;
+	private readonly czdsDeltaTracker: CzdsNsPairDeltaTracker;
 	private readonly loadWatches: () => Promise<ActiveCampaignWatch[]>;
 	private readonly verifyCandidate: NonNullable<NrdWatcherOptions["verifyCandidate"]>;
 	private readonly verifyDependencies?: VerifyCandidateDependencies;
@@ -541,13 +651,18 @@ export class NrdWatcher {
 		this.pollIntervalMs = Math.max(100, options.pollIntervalMs ?? configuredPollIntervalMs(env));
 		this.verifyConcurrency = Math.max(1, options.verifyConcurrency ?? DEFAULT_VERIFY_CONCURRENCY);
 		this.maxVerificationsPerRun = Math.max(1, options.maxVerificationsPerRun ?? DEFAULT_MAX_VERIFICATIONS_PER_RUN);
+		this.nsPivotEnabled = options.nsPivotEnabled ?? isNrdNsPivotEnabled(env);
+		this.nsPivotMaxLookups = Math.max(0, options.nsPivotMaxLookups ?? configuredNrdNsPivotMaxLookups(env));
+		this.nsLookupConcurrency = Math.max(1, options.nsLookupConcurrency ?? DEFAULT_NS_LOOKUP_CONCURRENCY);
+		this.nsLookupTimeoutMs = Math.max(50, options.nsLookupTimeoutMs ?? DEFAULT_NS_LOOKUP_TIMEOUT_MS);
+		this.resolveNsImpl = options.resolveNs ?? ((domain) => dns.resolveNs(domain));
 		this.feedTimeoutMs = Math.max(1_000, options.feedTimeoutMs ?? DEFAULT_FEED_TIMEOUT_MS);
 		this.czdsApiTimeoutMs = Math.max(1_000, options.czdsApiTimeoutMs ?? DEFAULT_CZDS_API_TIMEOUT_MS);
-		this.cache = new BoundedTtlCache(
-			options.cacheMaxEntries ?? DEFAULT_CACHE_MAX_ENTRIES,
-			options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS,
-			this.now,
-		);
+		const cacheMaxEntries = options.cacheMaxEntries ?? DEFAULT_CACHE_MAX_ENTRIES;
+		const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+		this.cache = new BoundedTtlCache(cacheMaxEntries, cacheTtlMs, this.now);
+		this.nsLookupCache = new BoundedTtlCache(cacheMaxEntries, cacheTtlMs, this.now);
+		this.czdsDeltaTracker = options.czdsDeltaTracker ?? new CzdsNsPairDeltaTracker();
 		this.loadWatches = options.loadWatches ?? (() => loadActiveCampaignWatches());
 		this.verifyCandidate = options.verifyCandidate ?? verifyAndEnqueueCandidate;
 		this.verifyDependencies = options.verifyDependencies;
@@ -555,10 +670,18 @@ export class NrdWatcher {
 		this.onError = options.onError ?? ((context, error) => console.warn(`[nrd-watcher] ${context}:`, error));
 	}
 
-	/** Run one full NRD feed pass against the provided SLD watch index. */
-	async pollNrdFeed(watchIndex: Map<string, ActiveCampaignWatch[]>, signal?: AbortSignal): Promise<NrdFeedRunSummary> {
+	/** Run one full NRD feed pass against the provided SLD and optional Cloudflare NS-pair watch indexes. */
+	async pollNrdFeed(
+		watchIndex: Map<string, ActiveCampaignWatch[]>,
+		signal?: AbortSignal,
+		pivotOptions: { nsPairIndex?: Map<string, ActiveCampaignWatch[]>; observedTlds?: ReadonlySet<string> } = {},
+	): Promise<NrdFeedRunSummary> {
 		throwIfAborted(signal);
-		if (watchIndex.size === 0) {
+		const nsPairIndex = pivotOptions.nsPairIndex ?? new Map<string, ActiveCampaignWatch[]>();
+		const observedTlds = pivotOptions.observedTlds ?? new Set<string>();
+		const runNsPivot = this.nsPivotEnabled && nsPairIndex.size > 0 && this.nsPivotMaxLookups > 0;
+
+		if (watchIndex.size === 0 && !runNsPivot) {
 			return { status: "skipped_no_watches", domainsScanned: 0, candidatesChecked: 0, candidatesVerified: 0 };
 		}
 
@@ -599,22 +722,90 @@ export class NrdWatcher {
 
 				let domainsScanned = 0;
 
+				// Bounded 3-tier priority collector for NRD DNS NS-pair pivoting:
+				// Tier 1: active campaigns' observed TLDs; Tier 2: common abuse TLDs; Tier 3: remaining TLDs.
+				const tier1: string[] = [];
+				const tier2: string[] = [];
+				const tier3: string[] = [];
+				const tier1Set = new Set<string>();
+				const tier2Set = new Set<string>();
+				const tier3Set = new Set<string>();
+				const maxLookups = this.nsPivotMaxLookups;
+
 				for await (const line of streamResponseLines(response, { signal })) {
 					throwIfAborted(signal);
 					const domain = parseNrdLine(line);
 					if (!domain) continue;
 					domainsScanned += 1;
 
-					if (pool.isCapped) continue;
-					const sld = candidateSldLabel(domain);
-					if (!sld) continue;
-					const matchedCampaigns = watchIndex.get(sld);
-					if (!matchedCampaigns) continue;
-
-					for (const campaign of matchedCampaigns) {
-						if (pool.isCapped) break;
-						await pool.submit(domain, campaign, "nrd_feed", signal);
+					let sldMatched = false;
+					if (watchIndex.size > 0) {
+						const sld = candidateSldLabel(domain);
+						const matchedCampaigns = sld ? watchIndex.get(sld) : undefined;
+						if (matchedCampaigns) {
+							sldMatched = true;
+							if (!pool.isCapped) {
+								for (const campaign of matchedCampaigns) {
+									if (pool.isCapped) break;
+									await pool.submit(domain, campaign, "nrd_feed", signal);
+								}
+							}
+						}
 					}
+
+					if (runNsPivot && !sldMatched && !this.nsLookupCache.has(domain)) {
+						const tld = extractDomainTld(domain);
+						if (tld && observedTlds.has(tld)) {
+							if (tier1.length < maxLookups && !tier1Set.has(domain)) {
+								tier1Set.add(domain);
+								tier1.push(domain);
+							}
+						} else if (tld && COMMON_ABUSE_TLDS.has(tld)) {
+							if (tier1.length + tier2.length < maxLookups && !tier2Set.has(domain)) {
+								tier2Set.add(domain);
+								tier2.push(domain);
+							}
+						} else if (tier1.length + tier2.length + tier3.length < maxLookups && !tier3Set.has(domain)) {
+							tier3Set.add(domain);
+							tier3.push(domain);
+						}
+					}
+				}
+
+				let nsLookups = 0;
+				let nsPairMatches = 0;
+
+				if (runNsPivot && !pool.isCapped) {
+					const lookupQueue = [...tier1, ...tier2, ...tier3].slice(0, maxLookups);
+					let cursor = 0;
+					const workerCount = Math.min(this.nsLookupConcurrency, lookupQueue.length);
+
+					const workers = Array.from({ length: workerCount }, async () => {
+						while (cursor < lookupQueue.length) {
+							throwIfAborted(signal);
+							if (pool.isCapped) break;
+							const domain = lookupQueue[cursor++]!;
+							this.nsLookupCache.add(domain);
+							nsLookups += 1;
+
+							const nameservers = await resolveNsWithTimeout(this.resolveNsImpl, domain, this.nsLookupTimeoutMs, signal);
+							if (!nameservers || nameservers.length === 0) continue;
+
+							const nsPair = normalizeCloudflareNsPair(nameservers);
+							if (!nsPair) continue;
+
+							const matchedCampaigns = nsPairIndex.get(nsPair);
+							if (!matchedCampaigns) continue;
+
+							nsPairMatches += 1;
+							for (const campaign of matchedCampaigns) {
+								if (pool.isCapped) break;
+								await pool.submit(domain, campaign, "ns_pair_nrd", signal);
+							}
+						}
+					});
+
+					await Promise.all(workers);
 				}
 
 				await pool.drain();
@@ -628,6 +819,7 @@ export class NrdWatcher {
 					domainsScanned,
 					candidatesChecked: pool.checked,
 					candidatesVerified: pool.verified,
+					...(runNsPivot ? { nsLookups, nsPairMatches } : {}),
 				};
 			} catch (error) {
 				if (signal?.aborted) throw error;
@@ -697,13 +889,18 @@ export class NrdWatcher {
 		return data.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
 	}
 
-	/** Stream all authorized CZDS zone files, invoking `onZoneDomainNs` and verifying SLD matches. */
-	async pollCzdsZones(watchIndex: Map<string, ActiveCampaignWatch[]>, signal?: AbortSignal): Promise<CzdsRunSummary> {
+	/** Stream all authorized CZDS zone files, invoking `onZoneDomainNs`, verifying SLD matches, and pivoting on Cloudflare NS-pair deltas. */
+	async pollCzdsZones(
+		watchIndex: Map<string, ActiveCampaignWatch[]>,
+		signal?: AbortSignal,
+		pivotOptions: { nsPairIndex?: Map<string, ActiveCampaignWatch[]> } = {},
+	): Promise<CzdsRunSummary> {
 		throwIfAborted(signal);
+		const nsPairIndex = pivotOptions.nsPairIndex ?? new Map<string, ActiveCampaignWatch[]>();
 		if (!this.czds) {
 			return { status: "disabled", zonesProcessed: 0, zonesNotModified: 0, domainsScanned: 0, candidatesChecked: 0, candidatesVerified: 0 };
 		}
-		if (watchIndex.size === 0 && !this.onZoneDomainNs) {
+		if (watchIndex.size === 0 && nsPairIndex.size === 0 && !this.onZoneDomainNs) {
 			return { status: "skipped_no_watches", zonesProcessed: 0, zonesNotModified: 0, domainsScanned: 0, candidatesChecked: 0, candidatesVerified: 0 };
 		}
 
@@ -730,6 +927,7 @@ export class NrdWatcher {
 		let zonesProcessed = 0;
 		let zonesNotModified = 0;
 		let domainsScanned = 0;
+		let nsPairDeltas = 0;
 
 		for (const zoneUrl of zoneUrls) {
 			throwIfAborted(signal);
@@ -771,16 +969,35 @@ export class NrdWatcher {
 						}
 					}
 
-					if (watchIndex.size === 0 || pool.isCapped) continue;
-					const sld = candidateSldLabel(record.domain);
-					if (!sld) continue;
-					const matchedCampaigns = watchIndex.get(sld);
-					if (!matchedCampaigns) continue;
-
-					for (const campaign of matchedCampaigns) {
-						if (pool.isCapped) break;
-						await pool.submit(record.domain, campaign, "czds_zone", signal);
+					if (watchIndex.size > 0 && !pool.isCapped) {
+						const sld = candidateSldLabel(record.domain);
+						const matchedCampaigns = sld ? watchIndex.get(sld) : undefined;
+						if (matchedCampaigns) {
+							for (const campaign of matchedCampaigns) {
+								if (pool.isCapped) break;
+								await pool.submit(record.domain, campaign, "czds_zone", signal);
+							}
+						}
 					}
+
+					if (nsPairIndex.size > 0) {
+						const nsPair = normalizeCloudflareNsPair(record.nameservers);
+						const nsCampaigns = nsPair ? nsPairIndex.get(nsPair) : undefined;
+						if (nsPair && nsCampaigns) {
+							const isFreshDelta = this.czdsDeltaTracker.observe(zoneUrl, nsPair, record.domain);
+							if (isFreshDelta && !pool.isCapped) {
+								nsPairDeltas += 1;
+								for (const campaign of nsCampaigns) {
+									if (pool.isCapped) break;
+									await pool.submit(record.domain, campaign, "ns_pair_czds", signal);
+								}
+							}
+						}
+					}
+				}
+
+				if (nsPairIndex.size > 0) {
+					this.czdsDeltaTracker.completeZonePass(zoneUrl, nsPairIndex.keys());
 				}
 
 				const nextEtag = response.headers.get("etag")?.trim();
@@ -801,26 +1018,36 @@ export class NrdWatcher {
 			domainsScanned,
 			candidatesChecked: pool.checked,
 			candidatesVerified: pool.verified,
+			...(nsPairIndex.size > 0 ? { nsPairDeltas } : {}),
 		};
 	}
 
 	/** Run one full pass: refresh active campaign watches, poll NRD feed, and poll CZDS zones if configured. */
 	async pollOnce(signal?: AbortSignal): Promise<NrdPollSummary> {
 		throwIfAborted(signal);
-		let watchIndex = new Map<string, ActiveCampaignWatch[]>();
+		let watches: ActiveCampaignWatch[] = [];
 		try {
-			const watches = await this.loadWatches();
-			watchIndex = buildSldWatchIndex(watches);
+			watches = await this.loadWatches();
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			this.onError("load active campaign watches", error);
 		}
 
-		const nrd = await this.pollNrdFeed(watchIndex, signal);
-		const czds = await this.pollCzdsZones(watchIndex, signal);
+		const watchIndex = buildSldWatchIndex(watches);
+		const nsPairIndex = buildNsPairWatchIndex(watches);
+		const observedTlds = new Set<string>();
+		for (const watch of watches) {
+			for (const tld of watch.observedTlds) {
+				observedTlds.add(tld);
+			}
+		}
+
+		const nrd = await this.pollNrdFeed(watchIndex, signal, { nsPairIndex, observedTlds });
+		const czds = await this.pollCzdsZones(watchIndex, signal, { nsPairIndex });
 
 		return {
 			watchedLabels: watchIndex.size,
+			watchedNsPairs: nsPairIndex.size,
 			nrd,
 			czds,
 		};

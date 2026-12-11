@@ -9,9 +9,11 @@ import { SubmissionsEntity } from "../db/entities/submissions";
 import { useTemporaryDatabase } from "../db/test_helpers";
 import { browserUserAgent } from "../network/service_identity";
 import { sha256Hex } from "../util/hash";
+import type { WhoISInfo } from "../website/info/info";
 import type { WebsiteKitResource, WebsiteSiteAssessment } from "../website/types";
 import { linkSiteMember, type LinkDependencies } from "./link";
 import {
+	buildNsPairWatchIndex,
 	buildSldWatchIndex,
 	extractCandidateSldLabel,
 	loadActiveCampaignWatches,
@@ -43,11 +45,20 @@ async function createCampaignSite(
 	host: string,
 	kitResources: WebsiteKitResource[],
 	createdAt: Date,
+	whois?: WhoISInfo,
 ) {
 	await SubmissionsEntity.create({
 		id,
 		kind: "website",
-		data: { kind: "website", website: { url: `https://${host}/`, kitResources, routes: [{ hops: [], siteAssessments: PHISHING }] } },
+		data: {
+			kind: "website",
+			website: {
+				url: `https://${host}/`,
+				kitResources,
+				routes: [{ hops: [], siteAssessments: PHISHING }],
+				...(whois ? { whois } : {}),
+			},
+		},
 		dedupeKey: `website-${host}`,
 		status: "reported",
 		source: `https://${host}/`,
@@ -138,6 +149,71 @@ describe("loadActiveCampaignWatches", () => {
 		const index = buildSldWatchIndex(watches);
 		expect(index.get("notchy")?.map((w) => w.campaignId)).toEqual([active.campaignId]);
 	});
+
+	test("populates cloudflareNsPairs (DNS + RDAP fallback) and observedTlds and builds NS-pair index", async () => {
+		const now = new Date("2026-12-10T12:00:00Z");
+		const recent = new Date("2026-12-08T12:00:00Z");
+		const kitResource: WebsiteKitResource = {
+			url: "https://notchy.top/assets/scripts/install.js",
+			mimeType: "application/javascript",
+			size: INSTALL_JS.length,
+			sha256: INSTALL_SHA,
+		};
+
+		const first = await createCampaignSite(
+			111n,
+			"notchy.top",
+			[kitResource],
+			recent,
+			{
+				dns: {
+					A: ["104.21.1.1"],
+					AAAA: [],
+					NS: ["SIMA.NS.CLOUDFLARE.COM.", "jobs.ns.cloudflare.com"],
+					MX: [],
+					CNAME: [],
+					TXT: [],
+				},
+				ip_rdaps: [],
+			},
+		);
+
+		// Second member in same campaign (same kit hash) has empty dns.NS (held domain) but populated rdap.nameservers.
+		await createCampaignSite(
+			112n,
+			"www.notchy.cc",
+			[{ ...kitResource, url: "https://www.notchy.cc/assets/scripts/install.js" }],
+			recent,
+			{
+				dns: { A: [], AAAA: [], NS: [], MX: [], CNAME: [], TXT: [] },
+				rdap: {
+					domain: "notchy.cc",
+					status: ["client hold"],
+					events: {},
+					nameservers: ["ADA.NS.CLOUDFLARE.COM", "BOB.NS.CLOUDFLARE.COM"],
+					registrar: null,
+				},
+				ip_rdaps: [],
+			},
+		);
+
+		const watches = await loadActiveCampaignWatches({
+			now: () => now,
+			loadPopularDomains: async () => new Set(),
+		});
+
+		const watch = watches.find((w) => w.campaignId === first.campaignId);
+		expect(watch).toBeDefined();
+		expect(watch!.cloudflareNsPairs).toEqual([
+			"ada.ns.cloudflare.com,bob.ns.cloudflare.com",
+			"jobs.ns.cloudflare.com,sima.ns.cloudflare.com",
+		]);
+		expect(watch!.observedTlds).toEqual(["cc", "top"]);
+
+		const nsIndex = buildNsPairWatchIndex(watches);
+		expect(nsIndex.get("jobs.ns.cloudflare.com,sima.ns.cloudflare.com")?.map((w) => w.campaignId)).toEqual([first.campaignId]);
+		expect(nsIndex.get("ada.ns.cloudflare.com,bob.ns.cloudflare.com")?.map((w) => w.campaignId)).toEqual([first.campaignId]);
+	});
 });
 
 describe("verifyAndEnqueueCandidate", () => {
@@ -153,6 +229,8 @@ describe("verifyAndEnqueueCandidate", () => {
 			campaignId: created.campaignId,
 			reportId: created.reportId,
 			sldLabels: ["notchy"],
+			cloudflareNsPairs: ["jobs.ns.cloudflare.com,sima.ns.cloudflare.com"],
+			observedTlds: ["top"],
 			knownHosts: new Set(["notchy.top"]),
 			fingerprints: [{ sha256: INSTALL_SHA, pathname: "/assets/scripts/install.js", url: "https://notchy.top/assets/scripts/install.js", size: INSTALL_JS.length }],
 			fingerprintHashes: new Set([INSTALL_SHA]),
@@ -303,5 +381,30 @@ describe("verifyAndEnqueueCandidate", () => {
 		expect(await verifyAndEnqueueCandidate({ domain: "notchy.org", campaign: watch, source: "ct_log" }, deps))
 			.toEqual({ status: "skipped", reason: "existing_submission" });
 		expect(fetchCalled).toBe(false);
+	});
+
+	test("records ns_pair_czds and ns_pair_nrd discovery sources on verified candidates", async () => {
+		const watch = await seedWatch();
+		const fetch = async (input: string | URL) => {
+			if (String(input).endsWith("/assets/scripts/install.js")) {
+				return new Response(INSTALL_JS, { status: 200, headers: { "content-type": "application/javascript" } });
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const czdsRes = await verifyAndEnqueueCandidate(
+			{ domain: "fresh-czds.top", campaign: watch, source: "ns_pair_czds" },
+			{ fetch, loadPopularDomains: async () => new Set() },
+		);
+		const nrdRes = await verifyAndEnqueueCandidate(
+			{ domain: "fresh-nrd.cc", campaign: watch, source: "ns_pair_nrd" },
+			{ fetch, loadPopularDomains: async () => new Set() },
+		);
+
+		expect(czdsRes.status).toBe("verified");
+		expect(nrdRes.status).toBe("verified");
+
+		const events = (await AbuseRepository.listEvents(watch.reportId)).filter((e) => e.eventType === "kit_siblings.discovered");
+		expect(events.map((e) => e.data.discoverySource)).toEqual(["ns_pair_czds", "ns_pair_nrd"]);
 	});
 });

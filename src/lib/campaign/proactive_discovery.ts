@@ -7,6 +7,7 @@ import { AbuseRepository } from "../abuse/repository";
 import { normalizeDomain, normalizePublicHttpUrl } from "../abuse/security/security";
 import { throwIfAborted } from "../abuse/worker/shared";
 import { SubmissionsEntity } from "../db/entities/submissions";
+import type { SubmissionData } from "../db/schema";
 import type { FetchLike } from "../http/fetch";
 import { readResponseBody } from "../network/bounded_fetch";
 import { isMultiTenantHost, isPlatformHost, isSameOwnedSite } from "../network/registered_domain";
@@ -14,6 +15,7 @@ import { browserRequestHeaders, isOwnServiceHost } from "../network/service_iden
 import { websiteSubmissionDedupeKey } from "../submissions/website";
 import { sha256Hex } from "../util/hash";
 import { searchableKitFingerprints } from "./kit_search";
+import { extractSubmissionCloudflareNsPair } from "./ns_pair";
 import { CAMPAIGN_ACTIVE_FOR_MS, CampaignRepository, type CampaignMemberView } from "./repository";
 
 /**
@@ -24,7 +26,16 @@ import { CAMPAIGN_ACTIVE_FOR_MS, CampaignRepository, type CampaignMemberView } f
  * campaign's kit files before recording the find and enqueueing analysis.
  */
 
-export type ProactiveDiscoverySource = "ct_log" | "nrd" | "czds" | "ns_delta" | (string & {});
+export type ProactiveDiscoverySource =
+	| "ct_log"
+	| "nrd"
+	| "nrd_feed"
+	| "czds"
+	| "czds_zone"
+	| "ns_delta"
+	| "ns_pair_czds"
+	| "ns_pair_nrd"
+	| (string & {});
 
 export type KitAssetProbeTarget = {
 	sha256: string;
@@ -39,6 +50,10 @@ export type ActiveCampaignWatch = {
 	reportId: bigint;
 	/** Lowercase registrable SLD labels watched for TLD rotations. */
 	sldLabels: string[];
+	/** Normalized Cloudflare NS pairs (`"ns1,ns2"`) observed on confirmed campaign members. */
+	cloudflareNsPairs: string[];
+	/** Lowercase public suffixes / TLDs observed on confirmed campaign members (e.g. `"top"`, `"cc"`). */
+	observedTlds: string[];
 	/** Normalized hostnames and registrable domains already known for this campaign. */
 	knownHosts: Set<string>;
 	/** Searchable kit fingerprints with their asset pathnames. */
@@ -52,6 +67,7 @@ export type LoadWatchListDependencies = {
 	loadPopularDomains?: () => Promise<PopularDomains>;
 	listCampaignIdsSeenSince?: (since: Date) => Promise<bigint[]>;
 	listMembersOf?: (campaignIds: readonly bigint[]) => Promise<Map<bigint, CampaignMemberView[]>>;
+	getSubmissionsByIds?: (ids: readonly bigint[]) => Promise<Array<{ id: bigint; data: SubmissionData }>>;
 	searchableKitFingerprints?: typeof searchableKitFingerprints;
 	isKitSiblingSeed?: typeof isKitSiblingSeed;
 };
@@ -161,6 +177,30 @@ export function buildSldWatchIndex(watches: readonly ActiveCampaignWatch[]): Map
 	return index;
 }
 
+/** Build an O(1) normalized Cloudflare NS pair (`"ns1,ns2"`) -> active campaigns index. */
+export function buildNsPairWatchIndex(watches: readonly ActiveCampaignWatch[]): Map<string, ActiveCampaignWatch[]> {
+	const index = new Map<string, ActiveCampaignWatch[]>();
+	for (const watch of watches) {
+		for (const pair of watch.cloudflareNsPairs) {
+			let list = index.get(pair);
+			if (!list) {
+				list = [];
+				index.set(pair, list);
+			}
+			list.push(watch);
+		}
+	}
+	return index;
+}
+
+function extractObservedTld(hostname: string): string | undefined {
+	const domain = normalizeDomain(hostname);
+	if (!domain) return undefined;
+	const parsed = parse(domain, { allowPrivateDomains: true });
+	if (parsed.isIp || !parsed.publicSuffix) return undefined;
+	return parsed.publicSuffix.toLowerCase();
+}
+
 function safeHostname(url: string): string | undefined {
 	try {
 		return new URL(url).hostname;
@@ -203,6 +243,8 @@ export async function loadActiveCampaignWatches(dependencies: LoadWatchListDepen
 	const since = new Date(now.getTime() - CAMPAIGN_ACTIVE_FOR_MS);
 	const listCampaignIds = dependencies.listCampaignIdsSeenSince ?? ((d: Date) => CampaignRepository.listCampaignIdsSeenSince(d));
 	const listMembersOf = dependencies.listMembersOf ?? ((ids: readonly bigint[]) => CampaignRepository.listMembersOf(ids));
+	const getSubmissionsByIds = dependencies.getSubmissionsByIds
+		?? ((ids: readonly bigint[]) => (ids.length ? SubmissionsEntity.getMany(ids) : Promise.resolve([])));
 	const getFingerprints = dependencies.searchableKitFingerprints ?? searchableKitFingerprints;
 	const checkSeed = dependencies.isKitSiblingSeed ?? isKitSiblingSeed;
 
@@ -213,6 +255,21 @@ export async function loadActiveCampaignWatches(dependencies: LoadWatchListDepen
 		listMembersOf(campaignIds),
 		(dependencies.loadPopularDomains ?? loadPopularDomains)(),
 	]);
+
+	// Batch-load confirmed member submissions once to extract stored WHOIS DNS/RDAP NS pairs.
+	const confirmedSubmissionIds = new Set<bigint>();
+	for (const campaignId of campaignIds) {
+		const members = membersByCampaign.get(campaignId) ?? [];
+		for (const member of members) {
+			if (CONFIRMED_MEMBER_STATUSES.has(member.status)) {
+				confirmedSubmissionIds.add(member.submissionId);
+			}
+		}
+	}
+	const loadedSubmissions = confirmedSubmissionIds.size > 0
+		? await getSubmissionsByIds([...confirmedSubmissionIds])
+		: [];
+	const submissionsById = new Map(loadedSubmissions.map((sub) => [sub.id, sub]));
 
 	const watches: ActiveCampaignWatch[] = [];
 	for (const campaignId of campaignIds) {
@@ -229,6 +286,8 @@ export async function loadActiveCampaignWatches(dependencies: LoadWatchListDepen
 
 		const knownHosts = new Set<string>();
 		const sldSet = new Set<string>();
+		const nsPairSet = new Set<string>();
+		const tldSet = new Set<string>();
 
 		for (const member of members) {
 			addKnownHost(knownHosts, member.site);
@@ -241,6 +300,13 @@ export async function loadActiveCampaignWatches(dependencies: LoadWatchListDepen
 				if (!host) continue;
 				const label = extractCandidateSldLabel(host, popular);
 				if (label) sldSet.add(label);
+				const tld = extractObservedTld(host);
+				if (tld) tldSet.add(tld);
+			}
+			const submission = submissionsById.get(member.submissionId);
+			if (submission?.data.kind === "website") {
+				const nsPair = extractSubmissionCloudflareNsPair(submission.data.website);
+				if (nsPair) nsPairSet.add(nsPair);
 			}
 		}
 
@@ -256,6 +322,8 @@ export async function loadActiveCampaignWatches(dependencies: LoadWatchListDepen
 			campaignId,
 			reportId,
 			sldLabels: [...sldSet].sort(),
+			cloudflareNsPairs: [...nsPairSet].sort(),
+			observedTlds: [...tldSet].sort(),
 			knownHosts,
 			fingerprints,
 			fingerprintHashes: new Set(fingerprints.map((fp) => fp.sha256)),

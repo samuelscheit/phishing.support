@@ -98,6 +98,8 @@ function sampleWatch(sldLabels: string[]): ActiveCampaignWatch {
 		campaignId: 42n,
 		reportId: 99n,
 		sldLabels,
+		cloudflareNsPairs: [],
+		observedTlds: [],
 		knownHosts: new Set(["notchy.top"]),
 		fingerprints: [{ sha256: "a".repeat(64), pathname: "/assets/scripts/install.js", url: "https://notchy.top/assets/scripts/install.js", size: 2048 }],
 		fingerprintHashes: new Set(["a".repeat(64)]),
