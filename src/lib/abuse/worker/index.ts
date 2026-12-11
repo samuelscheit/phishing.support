@@ -24,6 +24,7 @@ import { startSamplePurgeSchedule } from "../../exfiltration/downloads/sample_pu
 import { startFaviconRefresh } from "../../favicon/refresh";
 import { startMjpWorker } from "../../referral/mjp/worker";
 import { startCtTailer } from "../../campaign/ct_tailer";
+import { startNrdWatcher } from "../../campaign/nrd_watcher";
 import { enqueueRulesSweep } from "../../campaign/sweep";
 import { enqueueBrandReportSweep } from "../../brand_report/job";
 import { ensureLivenessChecks } from "../../liveness/schedule";
@@ -533,18 +534,22 @@ let singletonWorker: AbuseWorker | undefined;
 let stopFaviconRefresh: (() => void) | undefined;
 let stopMjpWorker: (() => void) | undefined;
 let stopCtTailer: (() => void) | undefined;
+let stopNrdWatcher: (() => void) | undefined;
 
-/** The service's worker, and with it the background refresh of provider icons, MJP session/queue maintenance, and CT log tailing. */
+/** The service's worker, and with it the background refresh of provider icons, MJP session/queue maintenance, CT log tailing, and NRD/CZDS watching. */
 export async function startAbuseWorker(): Promise<AbuseWorker> {
 	singletonWorker ??= new AbuseWorker();
 	await singletonWorker.start();
 	stopFaviconRefresh ??= startFaviconRefresh();
 	stopMjpWorker ??= startMjpWorker();
 	stopCtTailer ??= startCtTailer();
+	stopNrdWatcher ??= startNrdWatcher();
 	return singletonWorker;
 }
 
 export async function stopAbuseWorker(): Promise<void> {
+	stopNrdWatcher?.();
+	stopNrdWatcher = undefined;
 	stopCtTailer?.();
 	stopCtTailer = undefined;
 	stopMjpWorker?.();

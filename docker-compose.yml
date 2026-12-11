@@ -51,6 +51,12 @@ services:
       # Direct RFC 6962 Certificate Transparency log tailer for proactive campaign TLD-rotation discovery (enabled unless "false").
       CT_TAILER_ENABLED: ${CT_TAILER_ENABLED:-}
       CT_TAILER_MAX_LOGS: ${CT_TAILER_MAX_LOGS:-}
+      # Daily Newly Registered Domains (NRD) feed + optional ICANN CZDS streaming zone-file matcher (enabled unless "false").
+      NRD_WATCHER_ENABLED: ${NRD_WATCHER_ENABLED:-}
+      NRD_FEED_URL: ${NRD_FEED_URL:-}
+      NRD_POLL_INTERVAL_MS: ${NRD_POLL_INTERVAL_MS:-}
+      CZDS_USERNAME: ${CZDS_USERNAME:-}
+      CZDS_PASSWORD: ${CZDS_PASSWORD:-}
       # Malware payload lookups and opt-in public submissions (VirusTotal,
       # Hatching Triage, MalwareBazaar, URLhaus, ESET) plus protected sample storage.
       VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY:-}
