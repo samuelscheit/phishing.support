@@ -1,5 +1,5 @@
 import { asRecord } from "../../../util/values";
-import type { BrowserFormChoiceSession, BrowserFormField, BrowserFormFile, BrowserFormResponse } from "../kit/browser_form";
+import type { BrowserFormField, BrowserFormFile, BrowserFormResponse, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
@@ -20,15 +20,17 @@ import {
 	type DynadotSubmissionPayload,
 } from "./payload";
 
+export type DynadotSession = BrowserFormSession & BrowserFormScripting;
+
 export type DynadotDependencies = RouteDeps & {
 	/** The browser on the form page with the challenge passed; tests inject a fake. */
-	openForm?: (signal: AbortSignal | undefined) => Promise<BrowserFormChoiceSession>;
+	openForm?: (signal: AbortSignal | undefined) => Promise<DynadotSession>;
 	getArtifact?: EvidenceDependencies["getArtifact"];
 };
 
 /** What the preflight leaves for the one request after the marker. */
 export type DynadotPreflightState = {
-	session: BrowserFormChoiceSession;
+	session: DynadotSession;
 	token: string;
 	/** The screenshot, sent as the form's first upload. */
 	files: BrowserFormFile[];
@@ -49,6 +51,39 @@ export const dynadotDraft = createDraft({
 const REQUIRED_INPUTS = [PROVIDER.fields.name, PROVIDER.fields.email, PROVIDER.fields.emailConfirmation, PROVIDER.fields.phone, PROVIDER.fields.domain, PROVIDER.fields.officialWebsite, PROVIDER.fields.proxyLocations, PROVIDER.fields.domainPath, PROVIDER.fields.comments];
 
 /**
+ * Open Dynadot's custom Vue dropdown (`dyna-selectV2`), click the matching
+ * abuse-type option, and wait for the form to render. Runs inside the page:
+ * no closures, one serializable argument.
+ */
+async function chooseAbuseTypeProbe(argument: {
+	triggerSelector: string;
+	optionSelector: string;
+	label: string;
+	formSelector: string;
+	timeoutMs: number;
+}): Promise<boolean> {
+	const trigger = document.querySelector(argument.triggerSelector) as HTMLElement | null;
+	if (!trigger) return false;
+	trigger.click();
+	const deadline = Date.now() + argument.timeoutMs;
+	let option: HTMLElement | undefined;
+	while (Date.now() < deadline) {
+		option = (Array.from(document.querySelectorAll(argument.optionSelector)) as HTMLElement[])
+			.find((element) => element.textContent?.trim() === argument.label);
+		if (option) break;
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	}
+	if (!option) return false;
+	option.click();
+	const formDeadline = Date.now() + argument.timeoutMs;
+	while (Date.now() < formDeadline) {
+		if (document.querySelector(argument.formSelector) !== null) return true;
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	}
+	return false;
+}
+
+/**
  * Before the marker: open the form past Cloudflare's challenge, choose the
  * phishing type, wait for the Turnstile token and check the rendered inputs.
  * None of it files a report, so every failure is a safe retry (the browser is
@@ -59,7 +94,14 @@ export async function prepareDynadotExternalSubmission(context: ProviderSubmissi
 		? [(await evidenceFileOf(DYNADOT_EVIDENCE_CONTRACT, "Dynadot", payload.evidence, data, dependencies)).file]
 		: [];
 	return withPreflight(() => (dependencies.openForm ?? formOpener(PROVIDER, "dynadot-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.abuseTypeSelector }))(context.signal), async (session): Promise<DynadotPreflightState> => {
-		if (!await session.selectOption(PROVIDER.abuseTypeSelector, PROVIDER.abuseType)) throw new Error(`Dynadot's abuse form no longer offers the phishing type ${PROVIDER.abuseType}.`);
+		const selected = await session.evaluate(chooseAbuseTypeProbe, {
+			triggerSelector: PROVIDER.abuseTypeSelector,
+			optionSelector: PROVIDER.abuseTypeOptionSelector,
+			label: PROVIDER.abuseTypeLabel,
+			formSelector: PROVIDER.formSelector,
+			timeoutMs: 5_000,
+		});
+		if (!selected) throw new Error(`Dynadot's abuse form no longer offers the phishing type ${PROVIDER.abuseTypeLabel}.`);
 		const token = await session.waitForCaptchaToken("turnstile", { widgetSelector: PROVIDER.turnstileWidgetSelector });
 		const rendered = await session.readFormFields(`^(${REQUIRED_INPUTS.join("|")})$`, PROVIDER.formSelector);
 		const missing = REQUIRED_INPUTS.filter((name) => !rendered.some(([field]) => field === name));

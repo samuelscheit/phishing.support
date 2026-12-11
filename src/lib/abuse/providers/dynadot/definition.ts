@@ -10,16 +10,20 @@ import { definePinned, serviceReporter } from "../kit/pin";
 export const DYNADOT_PROVIDER = definePinned({
 	key: "dynadot",
 	displayName: "Dynadot",
-	version: "2026-11-21.1",
+	version: "2026-12-11.1",
 	exactMailboxes: ["abuse@dynadot.com"],
 	registrarIds: [472],
 	supplemental: false,
 	formUrl: "https://www.dynadot.com/report-abuse",
-	/** The abuse type's `<select>`, outside the `<form>`: present once the page has rendered. */
-	abuseTypeSelector: "#id-abuse-type-select",
+	/** The abuse type's custom dropdown trigger, outside the `<form>`: present once the page has rendered. */
+	abuseTypeSelector: ".dyna-selectV2__wrapper",
+	/** The custom dropdown's option items, rendered once the trigger is clicked. */
+	abuseTypeOptionSelector: ".dyna-selectV2-dropdown__item",
+	/** The abuse type option label for phishing. */
+	abuseTypeLabel: "Phishing",
 	/** The phishing form, rendered once the abuse type is chosen. */
 	formSelector: 'form:has([name="domains_2"])',
-	/** The abuse type "Phishing" of the form's select. */
+	/** The abuse type "Phishing" submitted in the `abuse_type` multipart field. */
 	abuseType: "2",
 	/** The one request the form makes; Cloudflare's challenge covers the API path too, so it is posted from inside the page. */
 	submitUrl: "https://www.dynadot.com/dynadot-vue-api/dynadot-service/main-site-api?command=submit_abuse&lang=en",

@@ -498,6 +498,41 @@ describe("drive-by exploit investigation", () => {
 		expect(skipped).toEqual(["api.stripe.com", "analytics.tiktok.com"]);
 	});
 
+	test("skips exploit-loader dataUploads whose host is not a public domain or IP (e.g. unconfigured placeholder domains) instead of failing the investigation", async () => {
+		const submissionId = 520n;
+		await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: PAGE } }, dedupeKey: `investigation:${submissionId.toString()}` });
+		const report = await reportConfirmedWebsiteAbuse({
+			submissionId,
+			urls: [PAGE],
+			analysisText: "The page runs a hidden exploit loader.",
+			reporter: {},
+			finding: { finding: "malware" },
+			screenshots: [{ filename: "website.png", png: SCREENSHOT }],
+			hiddenFrame: {
+				...hiddenFrame(),
+				signals: {
+					...hiddenFrame().signals,
+					stageUrls: [],
+					dataUploads: [
+						{ url: "https://your_panel_domain.com/coruna-loot", data: ["keychain", "wallet"], observed: false },
+						{ url: "http://localhost:8080/loot", data: ["keychain"], observed: false },
+						{ url: LOOT, data: ["keychain"], observed: true },
+					],
+				},
+			},
+		});
+		const { deps } = offline();
+		expect(await workerWith(deps, "investigation-drive-by-skip-non-public").processOne({ jobTypes: ["investigate_report"] })).toBeTrue();
+
+		const released = await AbuseRepository.getReport(report.reportId);
+		expect(released?.status).toBe("accepted");
+		const linked = (await AbuseRepository.listReportsForSubmission(submissionId)).filter((item) => item.id !== report.reportId);
+		expect(linked).toHaveLength(1);
+		expect((await AbuseRepository.listTargets(linked[0]!.id)).map((target) => target.normalizedTarget)).toEqual(["92haoyun.icu"]);
+		const skipped = (await AbuseRepository.listEvents(report.reportId)).filter((event) => event.eventType === "data_drop.skipped").map((event) => (event.data as { url?: string }).url);
+		expect(skipped).toEqual(["https://your_panel_domain.com/coruna-loot", "http://localhost:8080/loot"]);
+	});
+
 	test("a cross-site hidden exploit loader frame is fetched and reported as a linked payload host even with no stage URLs", async () => {
 		const submissionId = 521n;
 		const REMOTE_FRAME = "https://sajrtjcd.xyz/gooll/gooll.html";

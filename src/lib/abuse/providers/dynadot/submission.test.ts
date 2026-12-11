@@ -3,13 +3,13 @@ import { describe, expect, test } from "bun:test";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
 import { contactRoute } from "../../resolver/routes";
 import type { AbuseArtifact } from "../../schema";
-import { BrowserFormError, type BrowserFormChoiceSession, type BrowserFormField, type BrowserFormResponse } from "../kit/browser_form";
+import { BrowserFormError, type BrowserFormField, type BrowserFormResponse } from "../kit/browser_form";
 import { DESCRIPTION as description, formAnswer as answer, pngArtifact as png, PNG, readyDraft, TARGET, verifiedPrepare } from "../kit/testing";
 import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { DYNADOT_PROVIDER as PROVIDER } from "./definition";
 import { dynadotProvider } from "./index";
 import { buildDynadotSubmissionPayload, storedDynadotSubmissionPayload } from "./payload";
-import { prepareDynadotExternalSubmission as rawPrepareDynadotExternalSubmission, dynadotDraft, submissionFields, submitDynadotSubmission, type DynadotDependencies, type DynadotPreflightState } from "./submission";
+import { prepareDynadotExternalSubmission as rawPrepareDynadotExternalSubmission, dynadotDraft, submissionFields, submitDynadotSubmission, type DynadotDependencies, type DynadotPreflightState, type DynadotSession } from "./submission";
 
 const prepareDynadotExternalSubmission = verifiedPrepare(dynadotDraft, rawPrepareDynadotExternalSubmission);
 
@@ -19,13 +19,13 @@ const readyContext = () => readyDraft({ mailbox: "abuse@dynadot.com", providerNa
 
 const INPUTS: BrowserFormField[] = ["full_name_2", "email_2", "email2_2", "phone_2", "domains_2", "official_website_2", "proxy_locations_2", "domain_path_2", "comments_2"].map((name) => [name, ""]);
 
-type Call = { kind: "select"; selector: string; value: string } | { kind: "turnstile"; widgetSelector: string | undefined } | { kind: "fields"; pattern: string; formSelector: string | undefined } | { kind: "post"; url: string; fields: BrowserFormField[]; timeoutMs: number | undefined; headers: Record<string, string> | undefined };
+type Call = { kind: "evaluate"; argument: unknown } | { kind: "turnstile"; widgetSelector: string | undefined } | { kind: "fields"; pattern: string; formSelector: string | undefined } | { kind: "post"; url: string; fields: BrowserFormField[]; timeoutMs: number | undefined; headers: Record<string, string> | undefined };
 
 function fakeSession(options: { post?: () => BrowserFormResponse | Error; fields?: BrowserFormField[]; selected?: boolean; turnstile?: () => Promise<string> } = {}) {
 	const calls: Call[] = [];
 	let closed = 0;
-	const session: BrowserFormChoiceSession = {
-		selectOption: async (selector, value) => { calls.push({ kind: "select", selector, value }); return options.selected ?? true; },
+	const session: DynadotSession = {
+		evaluate: async (_fn, argument) => { calls.push({ kind: "evaluate", argument }); return (options.selected ?? true) as never; },
 		readGlobal: async () => undefined,
 		waitForCaptchaToken: async (_kind: string, turnstile?: { widgetSelector?: string }) => { calls.push({ kind: "turnstile", widgetSelector: turnstile?.widgetSelector }); return options.turnstile ? options.turnstile() : "0.TURNSTILE"; },
 		readFormFields: async (pattern, formSelector) => { calls.push({ kind: "fields", pattern, formSelector }); return options.fields ?? INPUTS; },
@@ -107,7 +107,7 @@ describe("prepareDynadotExternalSubmission", () => {
 		const fake = fakeSession();
 		const preflight = await prepareDynadotExternalSubmission({ routeId: 5n, payload }, { openForm: async () => fake.session, loadRouteContext: route, getArtifact: async () => png(77n) });
 		expect(fake.calls).toEqual([
-			{ kind: "select", selector: "#id-abuse-type-select", value: "2" },
+			{ kind: "evaluate", argument: { triggerSelector: ".dyna-selectV2__wrapper", optionSelector: ".dyna-selectV2-dropdown__item", label: "Phishing", formSelector: 'form:has([name="domains_2"])', timeoutMs: 5_000 } },
 			{ kind: "turnstile", widgetSelector: "#report-abuse-challenge" },
 			{ kind: "fields", pattern: "^(full_name_2|email_2|email2_2|phone_2|domains_2|official_website_2|proxy_locations_2|domain_path_2|comments_2)$", formSelector: 'form:has([name="domains_2"])' },
 		]);
@@ -129,7 +129,7 @@ describe("prepareDynadotExternalSubmission", () => {
 	test("every failure happens before the marker and closes the browser", async () => {
 		const { payload, route } = await draftWith([]);
 		const cases: Array<[string, ReturnType<typeof fakeSession>, string]> = [
-			["type not offered", fakeSession({ selected: false }), "no longer offers the phishing type 2"],
+			["type not offered", fakeSession({ selected: false }), "no longer offers the phishing type Phishing"],
 			["token not issued", fakeSession({ turnstile: async () => { throw new BrowserFormError("captcha", "Dynadot's Cloudflare Turnstile: no token within 240 s (no captcha state)"); } }), "no token within 240 s"],
 			["input renamed", fakeSession({ fields: INPUTS.filter(([name]) => name !== "domain_path_2") }), "no longer renders domain_path_2"],
 			["form empty", fakeSession({ fields: [] }), "no longer renders full_name_2, email_2"],

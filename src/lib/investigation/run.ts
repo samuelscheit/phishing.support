@@ -18,8 +18,9 @@ import { extensionIdFromCrx, isOfficialExtensionStoreCrxUrl } from "../malware/e
 import { payloadEvidence, payloadVerdictSentence, type PayloadEvidence } from "../malware/payload_evidence";
 import { reportDataDrop, reportPayloadHost, type PayloadDelivery } from "../malware/payload_host_report";
 import type { ReporterMetadata } from "../http/reporter_headers";
+import { normalizePublicHttpUrl } from "../abuse/security/security";
 import { defangCommand } from "../malware/defang";
-import { serviceIdentity } from "../network/service_identity";
+import { isOwnServiceUrl, serviceIdentity } from "../network/service_identity";
 import { asRecord } from "../util/values";
 import { isSameWebsite } from "../website/info/site";
 import type { InvestigationJobPayload } from "./payload";
@@ -494,7 +495,7 @@ export async function runReportInvestigation(
 	// A payload or data drop on the page's own site is covered by the page's
 	// report; only another host gets a linked report of its own. Official Chrome/Edge
 	// store CRX update CDNs are never reported as rogue payload hosts.
-	const linkedPayloads = payloads.filter(({ evidence }) => evidence && !isSameWebsite(evidence.url, payload.pageUrl) && !isOfficialExtensionStoreCrxUrl(evidence.url));
+	const linkedPayloads = payloads.filter(({ evidence }) => evidence && !isSameWebsite(evidence.url, payload.pageUrl) && !isOfficialExtensionStoreCrxUrl(evidence.url) && !unreportableDropUrl(evidence.url));
 	const dataDrops = (payload.exploitLoader?.dataUploads ?? []).filter((upload) => !isSameWebsite(upload.url, payload.pageUrl));
 	let screenshot: ReturnType<typeof lurePageScreenshot> | undefined;
 	const lureScreenshot = () => (screenshot ??= lurePageScreenshot(reportId));
@@ -522,7 +523,7 @@ export async function runReportInvestigation(
 		} catch {
 			uploadHost = undefined;
 		}
-		const skipReason = uploadHost ? await unreportedDropHost(uploadHost, getPopular) : undefined;
+		const skipReason = unreportableDropUrl(upload.url) ?? (uploadHost ? await unreportedDropHost(uploadHost, getPopular) : undefined);
 		if (skipReason) {
 			await AbuseRepository.appendEvent({ reportId, eventType: "data_drop.skipped", data: { submissionId: submissionId.toString(), host: uploadHost, url: upload.url, reason: skipReason } });
 			continue;
@@ -605,6 +606,13 @@ export async function runReportInvestigation(
  * A Telegram bot or Discord webhook (`backend.kind !== "domain"`) is routed as
  * its own platform service account and is always reported.
  */
+function unreportableDropUrl(url: string): string | undefined {
+	const normalized = normalizePublicHttpUrl(url);
+	if (!normalized) return "not a public domain or public IP address";
+	if (isOwnServiceUrl(normalized)) return "belongs to Phishing Support";
+	return undefined;
+}
+
 async function unreportedDropHost(hostname: string, getPopular: () => Promise<PopularDomains>): Promise<string | undefined> {
 	const service = thirdPartyServiceOf(hostname);
 	if (service) {
@@ -618,7 +626,7 @@ async function unreportedDropHost(hostname: string, getPopular: () => Promise<Po
 
 async function unreportedDrop(backend: ExfiltrationBackend, getPopular: () => Promise<PopularDomains>): Promise<string | undefined> {
 	if (backend.kind !== "domain") return undefined;
-	return unreportedDropHost(backend.hostname, getPopular);
+	return unreportableDropUrl(backend.endpointUrl) ?? unreportedDropHost(backend.hostname, getPopular);
 }
 
 /**
