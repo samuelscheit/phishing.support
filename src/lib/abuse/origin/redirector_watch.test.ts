@@ -7,11 +7,12 @@ import { ArtifactsEntity } from "../../db/entities/artifacts";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { submissions } from "../../db/schema";
 import { useTemporaryDatabase } from "../../db/test_helpers";
+import { campaignMembers, campaigns } from "../../campaign/schema";
 import type { AnalyzeWebsiteOptions } from "../../website/analysis/ai";
 import type { WebsiteNavigationHop } from "../../website/types";
 import { validateAbuseReportRequest } from "../contracts";
 import { AbuseRepository } from "../repository";
-import { abuseReportCases, jobs, type Job } from "../schema";
+import { abuseReportCases, abuseReports, jobs, type Job } from "../schema";
 import { sha256Hex } from "../../util/hash";
 import {
 	addManualRedirectorWatch,
@@ -23,7 +24,11 @@ import {
 	ensureRedirectorWatches,
 	extractRedirectMechanism,
 	listRedirectorWatches,
+	REDIRECTOR_WATCH_ACTIVE_FOR_MS,
+	REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS,
+	REDIRECTOR_WATCH_BROWSER_INTERVAL_MS,
 	REDIRECTOR_WATCH_INTERVAL_MS,
+	REDIRECTOR_WATCH_MISS_EXPIRY_MS,
 	REDIRECTOR_WATCH_TAKEDOWN_DELAY_MS,
 	REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS,
 	removeRedirectorWatch,
@@ -306,8 +311,8 @@ describe("starting a redirector watch", () => {
 			reportId: report.reportId,
 			status: "queued",
 			dedupeKey: `watch-redirector:${ROTATOR}`,
-			nextAttemptAt: new Date(now.getTime() + REDIRECTOR_WATCH_INTERVAL_MS),
-			payload: { url: ROTATOR, sites: ["x-com.email"], checks: 0, misses: 0, lastNewAt: now.toISOString() },
+			nextAttemptAt: new Date(now.getTime() + REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS),
+			payload: { url: ROTATOR, sites: ["x-com.email"], checks: 0, misses: 0, lastNewAt: now.toISOString(), lastBrowserCheckAt: now.toISOString() },
 		});
 	});
 
@@ -389,7 +394,7 @@ async function lastEvent(reportId: bigint) {
 describe("a daily redirector check", () => {
 	useTemporaryDatabase();
 
-	test("checks cheaply and queues the next day's check while the redirector leads to a known host", async () => {
+	test("checks cheaply and queues the next 30-minute check while the redirector is active and leads to a known host", async () => {
 		const report = await confirmedDestination();
 		const job = await watchJob(report.reportId);
 		const { analyzeWebsite, visits } = browser({});
@@ -399,7 +404,7 @@ describe("a daily redirector check", () => {
 		expect(await successor(job)).toMatchObject({
 			status: "queued",
 			dedupeKey: `watch-redirector:${ROTATOR}`,
-			nextAttemptAt: new Date(CHECKED_AT.getTime() + DAY),
+			nextAttemptAt: new Date(CHECKED_AT.getTime() + REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS),
 			payload: { url: ROTATOR, sites: ["x-com.email"], checks: 1, misses: 0, lastNewAt: "2026-11-11T12:00:00.000Z" },
 		});
 		expect(await lastEvent(report.reportId)).toEqual({ url: ROTATOR, check: { kind: "destination", url: "https://x-com.email/" }, newSites: [], checks: 1 });
@@ -434,30 +439,36 @@ describe("a daily redirector check", () => {
 		expect(await successor(job)).toMatchObject({ payload: { sites: ["x-com.email", "new-kit.example"], checks: 4, lastNewAt: CHECKED_AT.toISOString() } });
 	});
 
-	test("lets the browser look every seventh check even when the plain client sees a known host", async () => {
+	test("runs a periodic browser check once 7 days have passed since lastBrowserCheckAt even when the plain client sees a known host", async () => {
 		const report = await confirmedDestination();
-		const job = await watchJob(report.reportId, { checks: 6 });
+		const sevenDaysAgo = new Date(CHECKED_AT.getTime() - REDIRECTOR_WATCH_BROWSER_INTERVAL_MS).toISOString();
+		const job = await watchJob(report.reportId, { checks: 6, lastBrowserCheckAt: sevenDaysAgo });
 		const { analyzeWebsite, visits } = browser({ reaches: VISIT_DESTINATION });
 		await watch({ job }, { checkRedirector: checkFinds({ kind: "destination", url: "https://x-com.email/", urls: [] }), analyzeWebsite, now: () => CHECKED_AT });
 		expect(visits).toHaveLength(1);
-		expect(await successor(job)).toMatchObject({ payload: { sites: ["x-com.email", "new-kit.example"], checks: 7 } });
+		expect(await successor(job)).toMatchObject({ payload: { sites: ["x-com.email", "new-kit.example"], checks: 7, lastBrowserCheckAt: CHECKED_AT.toISOString() } });
 	});
 
-	test("counts a day on which neither route reached the redirector, and ends the watch after three", async () => {
+	test("counts unreachable checks with firstMissAt and ends the watch after 3 days and at least 3 misses", async () => {
 		const report = await confirmedDestination();
 		const unreachable = checkFinds({ kind: "unreachable", reason: "queryA ENOTFOUND openanonymity.chat", urls: [] });
 		const { analyzeWebsite, visits } = browser({ status: "failed" });
-		const second = await watchJob(report.reportId, { checks: 4, misses: 1 });
+		const firstMissAt = new Date(CHECKED_AT.getTime() - 2 * DAY).toISOString();
+		const second = await watchJob(report.reportId, { checks: 4, misses: 1, firstMissAt });
 		await watch({ job: second }, { checkRedirector: unreachable, analyzeWebsite, now: () => CHECKED_AT });
 		const third = (await successor(second))!;
-		expect(third.payload).toMatchObject({ misses: 2, checks: 5 });
+		expect(third.payload).toMatchObject({ misses: 2, checks: 5, firstMissAt });
 
 		await AbuseRepository.claimNextJob("test", 60_000, { jobTypes: ["watch_redirector"] });
 		await watch({ job: third }, { checkRedirector: unreachable, analyzeWebsite, now: () => new Date(CHECKED_AT.getTime() + DAY) });
 		expect(visits).toHaveLength(2);
-		// The third check queued no fourth.
+		// The third check reached 3 days since firstMissAt and 3 consecutive misses -> queued no fourth.
 		expect((await watchJobs()).map(({ id }) => id).sort()).toEqual([second.id, third.id].sort());
-		expect(await lastEvent(report.reportId)).toMatchObject({ check: { kind: "unreachable" }, visit: { status: "failed" }, ended: "nothing reached the redirector on 3 daily checks in a row" });
+		expect(await lastEvent(report.reportId)).toMatchObject({
+			check: { kind: "unreachable" },
+			visit: { status: "failed" },
+			ended: "nothing reached the redirector for 3 days (3 checks in a row)",
+		});
 	});
 
 	test("does not count a day on which only the browser reached the redirector", async () => {
@@ -576,11 +587,11 @@ describe("a daily redirector check", () => {
 		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, job1!.id)).run();
 		expect(visits).toHaveLength(0);
 
-		// Destination taken down -> wakeRedirectorWatchesForReport pulls the queued watch forward to +1h with forceBrowser + takedownRecheck.
+		// Destination taken down -> wakeRedirectorWatchesForReport adds forceBrowser + takedownRecheck without delaying an active watch already due sooner than +1h.
 		const takedownAt = new Date(CHECKED_AT.getTime() + 60_000);
 		expect(await wakeRedirectorWatchesForReport(report.reportId, takedownAt)).toBe(1);
 		const woken = (await successor(job1!))!;
-		expect(woken.nextAttemptAt).toEqual(new Date(takedownAt.getTime() + REDIRECTOR_WATCH_TAKEDOWN_DELAY_MS));
+		expect(woken.nextAttemptAt).toEqual(new Date(CHECKED_AT.getTime() + REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS));
 		expect(woken.payload).toMatchObject({ forceBrowser: true, takedownRecheck: true });
 
 		// Woken tick runs browser visit even though HTML is still htmlV1; sees no new site yet -> schedules +6h follow-up.
@@ -598,7 +609,7 @@ describe("a daily redirector check", () => {
 		// The woken tick only reached the already-known destination and owned no report -> discarded.
 		expect(await SubmissionsEntity.get(visits[0]!.submissionId)).toBeUndefined();
 
-		// Follow-up tick sees changed HTML (htmlV2) and rotated host -> records new host and returns to 24h cadence.
+		// Follow-up tick sees changed HTML (htmlV2) and rotated host -> records new host and resumes 30-min active cadence.
 		const rotatedBrowser = browser({ reaches: "https://macos-app.org/" });
 		const followUpAt = followUp!.nextAttemptAt;
 		await watch({ job: followUp! }, { checkRedirector: checkFinds({ kind: "stays", urls: [doorwayUrl], page: { url: doorwayUrl, status: 200, html: htmlV2 } }), analyzeWebsite: rotatedBrowser.analyzeWebsite, now: () => followUpAt });
@@ -606,10 +617,10 @@ describe("a daily redirector check", () => {
 		expect(rotatedBrowser.visits).toHaveLength(1);
 		// Confirmed rotation to a new site is kept as a public follow-up submission.
 		expect(await SubmissionsEntity.get(rotatedBrowser.visits[0]!.submissionId)).toMatchObject({ status: "reported" });
-		const [daily] = await nextQueued(followUp!.id);
-		expect(daily).toBeDefined();
-		expect(daily!.nextAttemptAt).toEqual(new Date(followUpAt.getTime() + REDIRECTOR_WATCH_INTERVAL_MS));
-		expect(daily!.payload).toMatchObject({ sites: ["x-com.email", "macos-app.org"], lastPageSha256: sha256Hex(htmlV2) });
+		const [nextActive] = await nextQueued(followUp!.id);
+		expect(nextActive).toBeDefined();
+		expect(nextActive!.nextAttemptAt).toEqual(new Date(followUpAt.getTime() + REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS));
+		expect(nextActive!.payload).toMatchObject({ sites: ["x-com.email", "macos-app.org"], lastPageSha256: sha256Hex(htmlV2) });
 	});
 
 	test("discards failed, invalid, and same-destination watch probe submissions while keeping owned reports and rotations", async () => {
@@ -627,7 +638,14 @@ describe("a daily redirector check", () => {
 		const sameJob = await AbuseRepository.enqueueJob({
 			jobType: "watch_redirector",
 			reportId: report.reportId,
-			payload: { url: ROTATOR, sites: ["x-com.email"], checks: 6, misses: 0, lastNewAt: "2026-11-11T12:00:00.000Z" },
+			payload: {
+				url: ROTATOR,
+				sites: ["x-com.email"],
+				checks: 6,
+				misses: 0,
+				lastNewAt: "2026-11-11T12:00:00.000Z",
+				lastBrowserCheckAt: new Date(CHECKED_AT.getTime() - REDIRECTOR_WATCH_BROWSER_INTERVAL_MS).toISOString(),
+			},
 		});
 		const sameVisits: AnalyzeWebsiteOptions[] = [];
 		await watch(
@@ -781,6 +799,7 @@ describe("a daily redirector check", () => {
 			reportId: null,
 			note: "twitter ad rotator",
 			intervalHours: 12,
+			intervalMinutes: 720,
 			sites: [],
 		});
 
@@ -836,6 +855,173 @@ describe("a daily redirector check", () => {
 		const watches = await listRedirectorWatches();
 		expect(watches).toHaveLength(1);
 		expect(watches[0]).toMatchObject({ status: "queued", url: ROTATOR, checks: 2 });
+	});
+
+	test("steps back to 24h once quiet for 14 days without campaign activity, and uses 30m when campaign has a recent confirmed member", async () => {
+		const report = await confirmedDestination();
+		const quietSince = new Date(CHECKED_AT.getTime() - REDIRECTOR_WATCH_ACTIVE_FOR_MS).toISOString();
+		const knownCheck = checkFinds({ kind: "destination", url: DESTINATION, urls: [ROTATOR, DESTINATION] });
+
+		// 1) Quiet redirector (14 days since lastNewAt) with no campaign -> 24h cadence.
+		const quietJob = await watchJob(report.reportId, { lastNewAt: quietSince, lastBrowserCheckAt: CHECKED_AT.toISOString() });
+		await watch({ job: quietJob }, { checkRedirector: knownCheck, analyzeWebsite: browser({}).analyzeWebsite, now: () => CHECKED_AT });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, quietJob.id)).run();
+		const afterQuiet = (await successor(quietJob))!;
+		expect(afterQuiet.nextAttemptAt).toEqual(new Date(CHECKED_AT.getTime() + REDIRECTOR_WATCH_INTERVAL_MS));
+		expect(await listRedirectorWatches(CHECKED_AT)).toMatchObject([{ id: afterQuiet.id.toString(), intervalHours: 24, intervalMinutes: 1440 }]);
+
+		// 2) Join a campaign whose other confirmed member joined 2 days ago -> 30-min active cadence.
+		const db = await getDb();
+		const campaignId = 700001n;
+		const siblingCaseId = 430000000000000009n;
+		await SubmissionsEntity.create({
+			id: siblingCaseId,
+			kind: "website",
+			data: { kind: "website", website: { url: "https://notchy.fit/" } },
+			dedupeKey: "website-notchy-fit",
+			status: "reported",
+		});
+		const siblingReq = await validateAbuseReportRequest({
+			targets: ["notchy.fit"],
+			allegationCategory: "phishing",
+			description: "Sibling phishing site.",
+			observedUrls: [{ target: "notchy.fit", urls: ["https://notchy.fit/"] }],
+		});
+		const siblingReport = await AbuseRepository.createReport({
+			request: siblingReq,
+			reporter: { reporterCountry: "CH" },
+			submissionId: siblingCaseId,
+			subject: websiteReportSubject("https://notchy.fit/"),
+		});
+		db.insert(campaigns).values({ id: campaignId, createdAt: new Date(quietSince), updatedAt: CHECKED_AT }).run();
+		db.insert(campaignMembers).values([
+			{ submissionId: CASE_ID, reportId: report.reportId, campaignId, joinedAt: new Date(quietSince) },
+			{ submissionId: siblingCaseId, reportId: siblingReport.reportId, campaignId, joinedAt: new Date(CHECKED_AT.getTime() - 2 * DAY) },
+		]).run();
+
+		expect(await listRedirectorWatches(CHECKED_AT)).toMatchObject([{ id: afterQuiet.id.toString(), intervalHours: 0.5, intervalMinutes: 30 }]);
+		await watch({ job: afterQuiet }, { checkRedirector: knownCheck, analyzeWebsite: browser({}).analyzeWebsite, now: () => CHECKED_AT });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, afterQuiet.id)).run();
+		const afterActiveCampaign = (await watchJobs()).find((j) => j.status === "queued")!;
+		expect(afterActiveCampaign.nextAttemptAt).toEqual(new Date(CHECKED_AT.getTime() + REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS));
+
+		// 3) If the recent sibling report is canceled (not confirmed), cadence steps back to 24h.
+		db.update(abuseReports).set({ status: "canceled" }).where(eq(abuseReports.id, siblingReport.reportId)).run();
+		expect(await listRedirectorWatches(CHECKED_AT)).toMatchObject([{ id: afterActiveCampaign.id.toString(), intervalHours: 24, intervalMinutes: 1440 }]);
+		await watch({ job: afterActiveCampaign }, { checkRedirector: knownCheck, analyzeWebsite: browser({}).analyzeWebsite, now: () => CHECKED_AT });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, afterActiveCampaign.id)).run();
+		const afterCanceled = (await watchJobs()).find((j) => j.status === "queued")!;
+		expect(afterCanceled.nextAttemptAt).toEqual(new Date(CHECKED_AT.getTime() + REDIRECTOR_WATCH_INTERVAL_MS));
+	});
+
+	test("protects 30-min polling from premature miss expiry before 3 days and resets firstMissAt on answer", async () => {
+		const report = await confirmedDestination();
+		const unreachable = checkFinds({ kind: "unreachable", reason: "ENOTFOUND", urls: [] });
+		const known = checkFinds({ kind: "destination", url: DESTINATION, urls: [ROTATOR, DESTINATION] });
+		const t0 = CHECKED_AT.getTime();
+
+		let current = await watchJob(report.reportId, { lastNewAt: CHECKED_AT.toISOString(), lastBrowserCheckAt: CHECKED_AT.toISOString() });
+		// 4 consecutive misses across 90 minutes (0m, 30m, 60m, 90m) must NOT kill the watch.
+		for (let i = 0; i < 4; i++) {
+			const at = new Date(t0 + i * REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS);
+			await watch({ job: current }, { checkRedirector: unreachable, analyzeWebsite: browser({ status: "failed" }).analyzeWebsite, now: () => at });
+			(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+			const next = (await watchJobs()).find((j) => j.status === "queued");
+			expect(next).toBeDefined();
+			expect(next!.payload).toMatchObject({ misses: i + 1, firstMissAt: new Date(t0).toISOString() });
+			current = next!;
+		}
+
+		// Just shy of 3 days: still alive.
+		const almostThreeDays = new Date(t0 + REDIRECTOR_WATCH_MISS_EXPIRY_MS - 60_000);
+		await watch({ job: current }, { checkRedirector: unreachable, analyzeWebsite: browser({ status: "failed" }).analyzeWebsite, now: () => almostThreeDays });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+		const stillAlive = (await watchJobs()).find((j) => j.status === "queued");
+		expect(stillAlive).toBeDefined();
+		expect(stillAlive!.payload).toMatchObject({ misses: 5, firstMissAt: new Date(t0).toISOString() });
+
+		// An answered check resets misses to 0 and clears firstMissAt.
+		await watch({ job: stillAlive! }, { checkRedirector: known, analyzeWebsite: browser({}).analyzeWebsite, now: () => new Date(t0 + REDIRECTOR_WATCH_MISS_EXPIRY_MS) });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, stillAlive!.id)).run();
+		const recovered = (await watchJobs()).find((j) => j.status === "queued")!;
+		expect(recovered.payload).toMatchObject({ misses: 0 });
+		expect((recovered.payload as RedirectorWatchState).firstMissAt).toBeUndefined();
+
+		// Now miss again and reach 3 days with >= 3 misses -> watch ends.
+		const t1 = t0 + 4 * DAY;
+		let failing = recovered;
+		for (const offsetMs of [0, REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS, REDIRECTOR_WATCH_MISS_EXPIRY_MS]) {
+			await watch({ job: failing }, { checkRedirector: unreachable, analyzeWebsite: browser({ status: "failed" }).analyzeWebsite, now: () => new Date(t1 + offsetMs) });
+			(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, failing.id)).run();
+			const next = (await watchJobs()).find((j) => j.status === "queued");
+			if (offsetMs < REDIRECTOR_WATCH_MISS_EXPIRY_MS) {
+				expect(next).toBeDefined();
+				failing = next!;
+			} else {
+				expect(next).toBeUndefined();
+			}
+		}
+		expect(await lastEvent(report.reportId)).toMatchObject({
+			ended: "nothing reached the redirector for 3 days (3 checks in a row)",
+		});
+	});
+
+	test("throttles periodic browser checks to 7 days under 30-min polling and defaults gracefully for legacy payloads", async () => {
+		const report = await confirmedDestination();
+		const known = checkFinds({ kind: "destination", url: DESTINATION, urls: [ROTATOR, DESTINATION] });
+		const { analyzeWebsite, visits } = browser({ reaches: DESTINATION });
+		const t0 = CHECKED_AT.getTime();
+
+		// Legacy payload without lastBrowserCheckAt falls back to lastNewAt (CHECKED_AT):
+		// 8 checks over 4 hours (past the old checks % 7 === 0 threshold) must trigger 0 browser visits.
+		let current = await watchJob(report.reportId, { lastNewAt: new Date(t0).toISOString() });
+		for (let i = 1; i <= 8; i++) {
+			const at = new Date(t0 + i * REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS);
+			await watch({ job: current }, { checkRedirector: known, analyzeWebsite, now: () => at });
+			(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+			current = (await watchJobs()).find((j) => j.status === "queued")!;
+		}
+		expect(visits).toHaveLength(0);
+
+		// At +7 days since lastNewAt: periodic browser check runs and records lastBrowserCheckAt.
+		const day7 = new Date(t0 + REDIRECTOR_WATCH_BROWSER_INTERVAL_MS);
+		await watch({ job: current }, { checkRedirector: known, analyzeWebsite, now: () => day7 });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+		expect(visits).toHaveLength(1);
+		const afterWeekly = (await watchJobs()).find((j) => j.status === "queued")!;
+		expect(afterWeekly.payload).toMatchObject({ lastBrowserCheckAt: day7.toISOString() });
+
+		// 30 minutes after the weekly browser check: browser is skipped again.
+		await watch({ job: afterWeekly }, { checkRedirector: known, analyzeWebsite, now: () => new Date(day7.getTime() + REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS) });
+		expect(visits).toHaveLength(1);
+	});
+
+	test("manual watch keeps its explicit intervalHours even when lastNewAt is recent", async () => {
+		const addedAt = CHECKED_AT;
+		const added = await addManualRedirectorWatch({
+			url: "https://notchy.s.gy/manual",
+			intervalHours: 6,
+			now: addedAt,
+		});
+		const job = (await getDb()).select().from(jobs).where(eq(jobs.id, BigInt(added.id))).get()!;
+		const runAt = new Date(addedAt.getTime() + 60_000);
+		await watch(
+			{ job },
+			{
+				checkRedirector: checkFinds({ kind: "destination", url: DESTINATION, urls: ["https://notchy.s.gy/manual", DESTINATION] }),
+				analyzeWebsite: browser({ reaches: DESTINATION }).analyzeWebsite,
+				now: () => runAt,
+			},
+		);
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, job.id)).run();
+		const listed = await listRedirectorWatches(runAt);
+		expect(listed).toHaveLength(1);
+		expect(listed[0]).toMatchObject({
+			manual: true,
+			intervalHours: 6,
+			intervalMinutes: 360,
+			nextAttemptAt: new Date(runAt.getTime() + 6 * 60 * 60_000).toISOString(),
+		});
 	});
 });
 

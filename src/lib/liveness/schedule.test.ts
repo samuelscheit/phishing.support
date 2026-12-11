@@ -332,6 +332,8 @@ describe("running the checks", () => {
 		await resolve(reportId, targetId);
 		const watchUrl = "https://getmacapps.org/?z=182";
 		await enqueueFeederWatch({ reportId, url: watchUrl, destinationUrl: "https://macorax.com/", now: createdAt });
+		// Simulate a quiet watch scheduled 24h out so the takedown wake must pull it forward to +1h.
+		(await getDb()).update(jobs).set({ nextAttemptAt: new Date(createdAt.getTime() + DAY_MS) }).where(eq(jobs.dedupeKey, watchDedupeKey(watchUrl))).run();
 
 		const [livenessJob] = await livenessJobs(targetId);
 		const checkedAt = new Date(createdAt.getTime() + HOUR_MS);

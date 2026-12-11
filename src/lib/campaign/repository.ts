@@ -1,7 +1,8 @@
 import type { CapturePage } from "../website/visit/capture_files";
-import { and, asc, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 
 import { getDb, type DbExecutor, type Transaction } from "../db";
+import { DAY_MS } from "../util/date_time";
 import { generateId } from "../db/ids";
 import { abuseProviderRoutes, abuseReportCases, abuseReports, abuseTargets, submissions, type Submission } from "../db/schema";
 import { mjpSubmissions } from "../referral/mjp/schema";
@@ -163,6 +164,9 @@ function recluster(tx: Transaction): void {
 
 /** Sites outside a report's own campaign that may share a kit file before it counts as everyone's, not the kit's. */
 const MAX_UNRELATED_KIT_FILE_SITES = 2;
+
+/** How long a campaign stays active after a confirmed member joins. */
+export const CAMPAIGN_ACTIVE_FOR_MS = 14 * DAY_MS;
 
 export const CampaignRepository = {
 	/**
@@ -374,6 +378,43 @@ export const CampaignRepository = {
 			.orderBy(desc(campaigns.id))
 			.all()
 			.map((row) => row.id);
+	},
+
+	/**
+	 * Subset of `reportIds` belonging to a campaign that had a confirmed
+	 * member join after `since`.
+	 */
+	async activeCampaignReportIds(reportIds: readonly bigint[], since: Date): Promise<Set<bigint>> {
+		const unique = [...new Set(reportIds)];
+		if (!unique.length) return new Set();
+		const db = await getDb();
+		const memberships = db
+			.select({ reportId: campaignMembers.reportId, campaignId: campaignMembers.campaignId })
+			.from(campaignMembers)
+			.where(inArray(campaignMembers.reportId, unique))
+			.all();
+		if (!memberships.length) return new Set();
+		const campaignIds = [...new Set(memberships.map((row) => row.campaignId))];
+		const activeCampaigns = new Set(
+			db
+				.selectDistinct({ campaignId: campaignMembers.campaignId })
+				.from(campaignMembers)
+				.innerJoin(submissions, eq(submissions.id, campaignMembers.submissionId))
+				.innerJoin(abuseReports, eq(abuseReports.id, campaignMembers.reportId))
+				.where(and(
+					inArray(campaignMembers.campaignId, campaignIds),
+					gt(campaignMembers.joinedAt, since),
+					inArray(submissions.status, ["reported", "collected"]),
+					ne(abuseReports.status, "canceled"),
+				))
+				.all()
+				.map((row) => row.campaignId),
+		);
+		const activeReports = new Set<bigint>();
+		for (const row of memberships) {
+			if (activeCampaigns.has(row.campaignId)) activeReports.add(row.reportId);
+		}
+		return activeReports;
 	},
 
 	/** Every current campaign (not merged away) that has members, newest first. */

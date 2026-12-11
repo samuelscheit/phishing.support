@@ -12,7 +12,7 @@ import { searchKitHashes, type KitFingerprint, type KitFingerprintKind, type Sib
 import { thirdPartyScript } from "../abuse/origin/third_party_code";
 import { websiteSubmissionDedupeKey } from "../submissions/website";
 import { memberKey } from "./members";
-import { CampaignRepository, type CampaignMemberView } from "./repository";
+import { CAMPAIGN_ACTIVE_FOR_MS, CampaignRepository, type CampaignMemberView } from "./repository";
 import { DAY_MS } from "../util/date_time";
 
 /**
@@ -24,7 +24,7 @@ import { DAY_MS } from "../util/date_time";
  */
 
 /** A campaign that found a new site within this long is searched daily, otherwise weekly. */
-const ACTIVE_FOR_MS = 14 * DAY_MS;
+const ACTIVE_FOR_MS = CAMPAIGN_ACTIVE_FOR_MS;
 /** A campaign that found nothing new for this long is no longer searched. */
 const QUIET_END_MS = 60 * DAY_MS;
 /** Files searched per run, largest first: urlscan allows 1,000 searches a day for every campaign together. */

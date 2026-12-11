@@ -17,11 +17,12 @@ import { websiteSite } from "../../website/info/site";
 import type { WebsiteNavigationHop, WebsiteRoute, WebsiteSiteAssessment } from "../../website/types";
 import { reportedSiteRoute, websiteRoutes } from "../../website/routes";
 import { analyzedPage, chainHopBodyFileName, isPageHop, latestArtifactNamed } from "../../website/visit/capture_files";
+import { CAMPAIGN_ACTIVE_FOR_MS, CampaignRepository } from "../../campaign/repository";
 import { AbuseRepository } from "../repository";
 import { abuseReports, jobs, type Job } from "../schema";
 import { normalizePublicHttpUrl } from "../security/security";
 import { throwIfAborted } from "../worker/shared";
-import { DAY_MS, HOUR_MS } from "../../util/date_time";
+import { DAY_MS, HOUR_MS, MINUTE_MS } from "../../util/date_time";
 import { sha256Hex } from "../../util/hash";
 
 /**
@@ -29,25 +30,32 @@ import { sha256Hex } from "../../util/hash";
  * that sends each visitor on to the kit's current host. The operator swaps
  * that host when it is taken down; the link stays. openanonymity.chat/x/ sent
  * visitors to x-com.email, then to assistdeparments-x.com. A watch visits the
- * redirector once a day and reports each new host it leads to.
+ * redirector every 30 minutes while its campaign or rotation is active, then
+ * once a day once quiet, and reports each new host it leads to.
  */
 export const REDIRECTOR_WATCH_INTERVAL_MS = DAY_MS;
+/** Check cadence while the redirector's campaign or destination rotation is active. */
+export const REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS = 30 * MINUTE_MS;
+/** How long recent campaign or redirector activity keeps a watch on the 30-minute active cadence. */
+export const REDIRECTOR_WATCH_ACTIVE_FOR_MS = CAMPAIGN_ACTIVE_FOR_MS;
 /** How soon after a destination goes down its upstream redirector/doorway watches re-check for rotation. */
 export const REDIRECTOR_WATCH_TAKEDOWN_DELAY_MS = HOUR_MS;
 /** One follow-up re-check after a takedown wake in case the operator rotates a few hours later. */
 export const REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS = 6 * HOUR_MS;
-/** Consecutive daily checks on which neither route reached the redirector before the watch ends. */
+/** Minimum consecutive unreachable checks before a watch can expire. */
 const REDIRECTOR_WATCH_MAX_MISSES = 3;
+/** Consecutive unreachable duration required before a watch ends (protects 30-min polling from expiring in 90m). */
+export const REDIRECTOR_WATCH_MISS_EXPIRY_MS = 3 * DAY_MS;
 /** Maximum distinct upstream hops walked backwards from a confirmed destination. */
 const MAX_UPSTREAM_FEEDERS = 5;
 /** A redirector that leads nowhere new for this long has been abandoned. */
 const REDIRECTOR_WATCH_QUIET_MS = 30 * DAY_MS;
 /**
- * Every this many checks the browser visits even when the cheap check saw a
- * known host: a cloaker may show a plain HTTP client a decoy it never
- * changes and send browsers to the new kit.
+ * How often the browser visits even when the cheap check saw a known host
+ * or unchanged doorway: a cloaker may show a plain HTTP client a decoy it
+ * never changes and send browsers to the new kit.
  */
-const REDIRECTOR_WATCH_BROWSER_EVERY = 7;
+export const REDIRECTOR_WATCH_BROWSER_INTERVAL_MS = 7 * DAY_MS;
 
 const HTTP_REDIRECTS_PER_PAGE = 5;
 /** Pages that send the visitor on by markup or script, followed one after another. */
@@ -222,6 +230,10 @@ const watchStateSchema = z.object({
 	misses: z.number().int().nonnegative(),
 	/** When the redirector last led somewhere new, ISO 8601. */
 	lastNewAt: z.string().datetime(),
+	/** ISO timestamp of the first miss in the current consecutive unreachable streak. */
+	firstMissAt: z.string().datetime().optional(),
+	/** ISO timestamp of the most recent browser visit by this watch. */
+	lastBrowserCheckAt: z.string().datetime().optional(),
 	/** True when the watched URL is a visitor-step doorway page (plain HTTP will return `stays`). */
 	doorway: z.boolean().optional(),
 	/** SHA-256 of the doorway page's HTML on the last check; a change triggers a browser visit. */
@@ -364,6 +376,23 @@ export function chainDestination(website: { routes?: WebsiteRoute[]; analyzedRou
 	return (analyzed && away(analyzed) ? analyzed : hops.find((hop) => isPageHop(hop) && away(hop)) ?? hops.filter(away).at(-1))?.url;
 }
 
+const isRecentDestination = (lastNewAt: string, now: Date) =>
+	now.getTime() - Date.parse(lastNewAt) < REDIRECTOR_WATCH_ACTIVE_FOR_MS;
+
+function watchIntervalMs(state: RedirectorWatchState, active: boolean): number {
+	if (state.manual || state.intervalHours) {
+		return (state.intervalHours ?? Math.round(REDIRECTOR_WATCH_INTERVAL_MS / HOUR_MS)) * HOUR_MS;
+	}
+	return active ? REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS : REDIRECTOR_WATCH_INTERVAL_MS;
+}
+
+async function isWatchActive(reportId: bigint | null | undefined, lastNewAt: string, now: Date): Promise<boolean> {
+	if (isRecentDestination(lastNewAt, now)) return true;
+	if (!reportId) return false;
+	const since = new Date(now.getTime() - REDIRECTOR_WATCH_ACTIVE_FOR_MS);
+	return (await CampaignRepository.activeCampaignReportIds([reportId], since)).has(reportId);
+}
+
 /** Enqueue a watch on one redirector or confirmed doorway URL for `reportId`. */
 export async function enqueueFeederWatch(params: {
 	reportId: bigint;
@@ -380,6 +409,7 @@ export async function enqueueFeederWatch(params: {
 		checks: 0,
 		misses: 0,
 		lastNewAt: now.toISOString(),
+		lastBrowserCheckAt: now.toISOString(),
 		...(params.doorway ? { doorway: true } : {}),
 		...(params.pageSha256 ? { lastPageSha256: params.pageSha256 } : {}),
 	};
@@ -388,7 +418,7 @@ export async function enqueueFeederWatch(params: {
 		reportId: params.reportId,
 		payload: state,
 		dedupeKey: watchDedupeKey(params.url),
-		nextAttemptAt: new Date(now.getTime() + REDIRECTOR_WATCH_INTERVAL_MS),
+		nextAttemptAt: new Date(now.getTime() + REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS),
 	});
 }
 
@@ -590,12 +620,13 @@ async function visitRedirector(job: Job, state: RedirectorWatchState): Promise<R
 }
 
 /**
- * One daily check of a watched redirector. The cheap check runs first; the
- * browser visits when it saw a new host, could not follow the redirector, or
- * could not reach it (a cloaker may refuse the server's own address), and on
- * every seventh check regardless. The watch queues its next check, or ends
- * after three days on which nothing reached the redirector, or thirty days
- * without a new host (manual watches keep running until removed).
+ * One check of a watched redirector. The cheap check runs first; the browser
+ * visits when it saw a new host, could not follow the redirector, or could not
+ * reach it (a cloaker may refuse the server's own address), and once every
+ * seven days regardless. The watch queues its next check (30 minutes while its
+ * campaign or rotation is active, 24 hours once quiet), or ends after three
+ * days and at least three checks on which nothing reached the redirector, or
+ * thirty days without a new host (manual watches keep running until removed).
  */
 export async function watchRedirector(
 	params: { job: Job; signal?: AbortSignal },
@@ -618,8 +649,10 @@ export async function watchRedirector(
 		&& pageSha256
 		&& state.lastPageSha256 === pageSha256,
 	);
+	const lastBrowserAnchor = state.lastBrowserCheckAt ?? state.lastNewAt;
+	const periodicBrowserDue = now.getTime() - Date.parse(lastBrowserAnchor) >= REDIRECTOR_WATCH_BROWSER_INTERVAL_MS;
 	const skipBrowser = !state.forceBrowser
-		&& checks % REDIRECTOR_WATCH_BROWSER_EVERY !== 0
+		&& !periodicBrowserDue
 		&& (Boolean(checkedSite && state.sites.includes(checkedSite)) || doorwayUnchanged);
 	// A check that already opened its visit (it waited for it) reads that visit, whatever the cheap check says now.
 	const opened = await SubmissionsEntity.findIdByDedupeKey(redirectorVisitKey(job, state));
@@ -634,6 +667,11 @@ export async function watchRedirector(
 	const found = [...new Set(reached.filter((site) => !state.sites.includes(site)))];
 	// The browser reaching the redirector at all (its own page, a decoy) is an answer; its server's bare not-found or error page is none.
 	const answered = check.kind !== "unreachable" || (visit !== undefined && visit.status !== "failed" && !visit.bareError);
+	const misses = answered ? 0 : state.misses + 1;
+	const firstMissAt = answered
+		? undefined
+		: state.firstMissAt ?? (state.misses === 0 ? now.toISOString() : (state.lastCheckedAt ?? now.toISOString()));
+	const lastBrowserCheckAt = visit !== undefined ? now.toISOString() : state.lastBrowserCheckAt;
 	const scheduleFollowUp = Boolean(state.takedownRecheck && found.length === 0 && answered);
 	const lastDestination = visit?.destination ?? (check.kind === "destination" ? check.url : undefined);
 	const lastOutcome = found.length
@@ -651,8 +689,10 @@ export async function watchRedirector(
 		url: state.url,
 		sites: [...state.sites, ...found],
 		checks,
-		misses: answered ? 0 : state.misses + 1,
+		misses,
 		lastNewAt: found.length ? now.toISOString() : state.lastNewAt,
+		...(firstMissAt ? { firstMissAt } : {}),
+		...(lastBrowserCheckAt ? { lastBrowserCheckAt } : {}),
 		...(state.doorway ? { doorway: true } : {}),
 		...(state.manual ? { manual: true } : {}),
 		...(state.note ? { note: state.note } : {}),
@@ -663,10 +703,12 @@ export async function watchRedirector(
 		...(lastDestination ? { lastDestination } : state.lastDestination ? { lastDestination: state.lastDestination } : {}),
 		lastOutcome,
 	};
+	const missDurationExpired = firstMissAt !== undefined
+		&& now.getTime() - Date.parse(firstMissAt) >= REDIRECTOR_WATCH_MISS_EXPIRY_MS;
 	const ended = state.manual
 		? undefined
-		: next.misses >= REDIRECTOR_WATCH_MAX_MISSES
-			? `nothing reached the redirector on ${next.misses} daily checks in a row`
+		: next.misses >= REDIRECTOR_WATCH_MAX_MISSES && missDurationExpired
+			? `nothing reached the redirector for ${Math.round(REDIRECTOR_WATCH_MISS_EXPIRY_MS / DAY_MS)} days (${next.misses} checks in a row)`
 			: now.getTime() - Date.parse(next.lastNewAt) >= REDIRECTOR_WATCH_QUIET_MS
 				? `the redirector led nowhere new in ${Math.round(REDIRECTOR_WATCH_QUIET_MS / DAY_MS)} days`
 				: undefined;
@@ -687,7 +729,10 @@ export async function watchRedirector(
 		});
 	}
 	if (!ended) {
-		const intervalMs = state.intervalHours ? state.intervalHours * HOUR_MS : REDIRECTOR_WATCH_INTERVAL_MS;
+		const active = state.manual || state.intervalHours
+			? false
+			: await isWatchActive(job.reportId, next.lastNewAt, now);
+		const intervalMs = watchIntervalMs(state, active);
 		const nextDelay = scheduleFollowUp ? REDIRECTOR_WATCH_TAKEDOWN_RECHECK_MS : intervalMs;
 		await AbuseRepository.enqueueJob({
 			jobType: "watch_redirector",
@@ -717,6 +762,7 @@ export type RedirectorWatchListItem = {
 	doorway: boolean;
 	note: string | null;
 	intervalHours: number;
+	intervalMinutes: number;
 	lastNewAt: string;
 	lastCheckedAt: string | null;
 	lastDestination: string | null;
@@ -770,7 +816,7 @@ export async function ensureRedirectorWatches(now = new Date()): Promise<number>
 }
 
 /** List all active (`queued` / `running`) and unrecovered `failed` redirector watches for the operator subpage. */
-export async function listRedirectorWatches(): Promise<RedirectorWatchListItem[]> {
+export async function listRedirectorWatches(now = new Date()): Promise<RedirectorWatchListItem[]> {
 	const db = await getDb();
 	const rows = db.select()
 		.from(jobs)
@@ -781,7 +827,8 @@ export async function listRedirectorWatches(): Promise<RedirectorWatchListItem[]
 		rows.filter((row) => row.status === "queued" || row.status === "running").map((row) => row.dedupeKey).filter((k): k is string => Boolean(k)),
 	);
 	const seenFailed = new Set<string>();
-	const items: RedirectorWatchListItem[] = [];
+	const valid: Array<{ row: typeof rows[number]; state: RedirectorWatchState }> = [];
+	const campaignCheckReportIds: bigint[] = [];
 	for (const row of rows) {
 		if (row.status === "failed") {
 			if (!row.dedupeKey || activeKeys.has(row.dedupeKey) || seenFailed.has(row.dedupeKey)) continue;
@@ -790,6 +837,23 @@ export async function listRedirectorWatches(): Promise<RedirectorWatchListItem[]
 		const parsed = watchStateSchema.safeParse(row.payload);
 		if (!parsed.success) continue;
 		const state = parsed.data;
+		valid.push({ row, state });
+		if (!state.manual && !state.intervalHours && row.reportId && !isRecentDestination(state.lastNewAt, now)) {
+			campaignCheckReportIds.push(row.reportId);
+		}
+	}
+	const activeCampaignReports = campaignCheckReportIds.length
+		? await CampaignRepository.activeCampaignReportIds(
+			campaignCheckReportIds,
+			new Date(now.getTime() - REDIRECTOR_WATCH_ACTIVE_FOR_MS),
+		)
+		: new Set<bigint>();
+	const items: RedirectorWatchListItem[] = [];
+	for (const { row, state } of valid) {
+		const active = !state.manual
+			&& !state.intervalHours
+			&& (isRecentDestination(state.lastNewAt, now) || Boolean(row.reportId && activeCampaignReports.has(row.reportId)));
+		const intervalMs = watchIntervalMs(state, active);
 		items.push({
 			id: row.id.toString(),
 			status: row.status as "queued" | "running" | "failed",
@@ -801,7 +865,8 @@ export async function listRedirectorWatches(): Promise<RedirectorWatchListItem[]
 			manual: Boolean(state.manual),
 			doorway: Boolean(state.doorway),
 			note: state.note ?? null,
-			intervalHours: state.intervalHours ?? Math.round(REDIRECTOR_WATCH_INTERVAL_MS / HOUR_MS),
+			intervalHours: intervalMs / HOUR_MS,
+			intervalMinutes: Math.round(intervalMs / MINUTE_MS),
 			lastNewAt: state.lastNewAt,
 			lastCheckedAt: state.lastCheckedAt ?? null,
 			lastDestination: state.lastDestination ?? null,

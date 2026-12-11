@@ -15,6 +15,12 @@ function formatUtc(iso: string | null): string {
 	return `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
+function formatInterval(minutes: number): string {
+	if (minutes < 60) return `Every ${minutes}m`;
+	if (minutes % 60 === 0) return `Every ${minutes / 60}h`;
+	return `Every ${minutes}m`;
+}
+
 export function WatchesClient({ initialWatches }: { initialWatches: RedirectorWatchListItem[] }) {
 	const [watches, setWatches] = useState<RedirectorWatchListItem[]>(initialWatches);
 	const [url, setUrl] = useState("");
@@ -177,7 +183,7 @@ export function WatchesClient({ initialWatches }: { initialWatches: RedirectorWa
 									</Badge>
 									{watch.manual ? <Badge variant="outline">Manual</Badge> : null}
 									{watch.doorway ? <Badge variant="outline">Doorway</Badge> : null}
-									<Badge variant="outline">Every {watch.intervalHours}h</Badge>
+									<Badge variant="outline">{formatInterval(watch.intervalMinutes)}</Badge>
 									{watch.reportId ? (
 										<span className="text-xs text-muted-foreground">Report #{watch.reportId}</span>
 									) : null}
