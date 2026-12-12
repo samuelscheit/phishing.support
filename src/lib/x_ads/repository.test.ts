@@ -1,0 +1,55 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+
+import { repositoryAdsOf, repositorySearchUrl, serverComponentData } from "./repository";
+
+const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}.html`, import.meta.url), "utf8");
+
+describe("X Ads Repository pages", () => {
+	test("a search lists each ad with its advertiser, payer, status and landing page, and how many pages there are", () => {
+		const page = repositoryAdsOf(fixture("adrepo_list_notchy"));
+		expect(page).toMatchObject({ total: 6, page: 1, pageCount: 1 });
+		expect(page.ads.map((ad) => [ad.adId, ad.status, ad.advertiserScreenName, ad.landingUrl])).toEqual([
+			["2130972106921853002", "ACTIVE", "joshraymond", "https://notchy.s.gy/dev"],
+			["2130972106888204402", "ACTIVE", "joshraymond", "https://notchy.s.gy/dev"],
+			["2130972106879807797", "ACTIVE", "joshraymond", "https://notchy.s.gy/dev"],
+			["2130972106909155800", "ACTIVE", "joshraymond", "https://notchy.s.gy/dev"],
+			["2130972106875678980", "AD_DELETED", "joshraymond", "https://notchy.s.gy/dev"],
+			["2130735016074211706", "INACTIVE", "joshraymond", "https://notchy.s.gy/dev"],
+		]);
+		expect(page.ads[0]).toMatchObject({ advertiserName: "Josh Raymond", payerName: "Josh Raymond", firstImpressionDate: "2026-12-10", lastImpressionDate: "2026-12-11" });
+		expect(page.ads[0]!.text).toStartWith("About to start a refactor with your coding assistant?");
+	});
+
+	test("an ad without a website card has no landing page; a later page of a search says which it is", () => {
+		const page = repositoryAdsOf(fixture("adrepo_list_macbook"));
+		expect(page).toMatchObject({ total: 15, page: 1, pageCount: 2 });
+		expect(page.ads).toHaveLength(12);
+		const textOnly = page.ads.find((ad) => ad.adId === "2131134258341458020")!;
+		expect(textOnly.advertiserScreenName).toBe("cettocdx");
+		expect(textOnly).not.toHaveProperty("landingUrl");
+		expect(page.ads.find((ad) => ad.adId === "2130758631649927443")?.landingUrl).toBe("https://sidepulse.io/pro?ref=x2");
+	});
+
+	test("one ad's own page is read as its single record, a removed ad's too", () => {
+		expect(repositoryAdsOf(fixture("adrepo_ad_notchy")).ads).toEqual([expect.objectContaining({ adId: "2130972106921853002", advertiserScreenName: "joshraymond", landingUrl: "https://notchy.s.gy/dev", reach: 39190 })]);
+		expect(repositoryAdsOf(fixture("adrepo_ad_deleted")).ads).toEqual([expect.objectContaining({ adId: "2121241225483149656", advertiserScreenName: "Momeks", landingUrl: "https://macmorrow.app/" })]);
+	});
+
+	test("a page without records, a challenge page or malformed data yields no ads", () => {
+		expect(repositoryAdsOf("<!DOCTYPE html><title>Just a moment...</title>")).toEqual({ ads: [], total: 0, page: 1, pageCount: 1 });
+		expect(repositoryAdsOf(`<script>self.__next_f.push([1,"0:{\\"result\\":{\\"ads\\":[{\\"adId\\":\\"x\\"}],\\"total\\":1,\\"page\\":1,\\"pageCount\\":1}}"])</script>`).ads).toEqual([]);
+		expect(repositoryAdsOf(`<script>self.__next_f.push([1,"0:{\\"result\\":{\\"ads\\":[{"])</script>`)).toEqual({ ads: [], total: 0, page: 1, pageCount: 1 });
+		expect(serverComponentData(`<script>self.__next_f.push([1,"a\\"b"])</script><script>self.__next_f.push([1,"c"])</script>`)).toBe("a\"bc");
+	});
+
+	test("a search covers every EU member state, by word and page", () => {
+		const url = new URL(repositorySearchUrl("notchy", 2));
+		expect(url.origin + url.pathname).toBe("https://ads.x.com/ads-repository");
+		expect(url.searchParams.get("q")).toBe("notchy");
+		expect(url.searchParams.get("page")).toBe("2");
+		expect(url.searchParams.get("period")).toBe("30d");
+		expect(url.searchParams.get("countries")!.split(",")).toHaveLength(27);
+		expect(new URL(repositorySearchUrl("a b")).searchParams.has("page")).toBe(false);
+	});
+});

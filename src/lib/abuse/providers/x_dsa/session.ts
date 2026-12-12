@@ -2,6 +2,7 @@ import type { Page } from "rebrowser-puppeteer-core";
 
 import { getBrowser } from "../../../browser";
 import { formPage } from "../kit/form_page";
+import { ProviderSubmissionRetryLaterError } from "../submission_contracts";
 import { X_DSA_PROVIDER } from "./definition";
 import type { XDsaReport } from "./payload";
 
@@ -34,6 +35,15 @@ const FIELD = {
  * code so soon ("Something went wrong. Please try again later.").
  */
 const CODE_NOT_SENT = /couldn’t send a code|Something went wrong/;
+
+/**
+ * How long a refused code request waits: X's limit on codes for one address
+ * (production 2026-12-11: about nine requests in two hours, then only
+ * "Something went wrong") lifts after hours; a failed challenge may pass on
+ * the next try sooner.
+ */
+const CODE_LIMIT_WAIT_MS = 2 * 60 * 60_000;
+const CHALLENGE_WAIT_MS = 30 * 60_000;
 
 /** Runs in the page: whether a dropdown's popup lists `option` visibly. No closures. */
 function optionShown(option: string): boolean {
@@ -121,7 +131,9 @@ export async function openXDsaSession(): Promise<XDsaSession> {
 				await page.waitForFunction((notSent) => /Enter the code we sent/.test(document.body.innerText) || new RegExp(notSent).test(document.body.innerText), { timeout: 90_000 }, CODE_NOT_SENT.source)
 					.catch(() => undefined);
 				const refusal = CODE_NOT_SENT.exec(await view.text());
-				if (refusal) throw new Error(`X's report form sent no code ("${refusal[0]}"); nothing was filed.`);
+				if (refusal) {
+					throw new ProviderSubmissionRetryLaterError(`X's report form sent no code ("${refusal[0]}"); nothing was filed.`, refusal[0] === "Something went wrong" ? CODE_LIMIT_WAIT_MS : CHALLENGE_WAIT_MS);
+				}
 				await view.waitForText("Enter the code we sent", "after asking for the email code", 1_000);
 			},
 			fill: async (code, report) => {

@@ -124,6 +124,8 @@ export const jobTypes = [
 	"probe_collected_host",
 	/** Periodically re-check held malware payload hashes/analyses against third-party scanners until malicious. */
 	"check_malware_proof",
+	/** Search X's Ads Repository for new ads of the advertisers and products of confirmed X campaigns (x_ads/sweep). */
+	"sweep_x_ads_repository",
 ] as const;
 export type JobType = (typeof jobTypes)[number];
 

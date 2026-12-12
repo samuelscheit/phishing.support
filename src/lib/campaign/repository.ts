@@ -325,6 +325,26 @@ export const CampaignRepository = {
 	},
 
 	/** Every member of a campaign with what it showed, oldest case first. */
+	/**
+	 * The current campaigns X advertises: those with a site that loads an X
+	 * Ads pixel (`x-pixel:`) or that an X account advertised (`ad_account`).
+	 */
+	async listXCampaignIds(): Promise<bigint[]> {
+		const db = await getDb();
+		const ids = db.selectDistinct({ campaignId: campaignMembers.campaignId })
+			.from(campaignIndicators)
+			.innerJoin(campaignMembers, and(eq(campaignMembers.submissionId, campaignIndicators.submissionId), eq(campaignMembers.reportId, campaignIndicators.reportId)))
+			.where(or(and(eq(campaignIndicators.kind, "ad_pixel"), sql`${campaignIndicators.value} like 'x-pixel:%'`), eq(campaignIndicators.kind, "ad_account")))
+			.all()
+			.map((row) => row.campaignId);
+		const current = new Set<bigint>();
+		for (const id of ids) {
+			const campaignId = await this.currentCampaignId(id);
+			if (campaignId !== undefined) current.add(campaignId);
+		}
+		return [...current];
+	},
+
 	async listMembers(campaignId: bigint): Promise<CampaignMemberView[]> {
 		return (await this.listMembersOf([campaignId])).get(campaignId) ?? [];
 	},

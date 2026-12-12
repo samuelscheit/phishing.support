@@ -1,0 +1,210 @@
+import { describe, expect, test } from "bun:test";
+
+import { CampaignRepository } from "../campaign/repository";
+import { confirmedCase } from "../campaign/test_sites";
+import { SubmissionsEntity } from "../db/entities/submissions";
+import { useTemporaryDatabase } from "../db/test_helpers";
+import { WebsiteSubmissionInputError, type WebsiteSubmissionOptions } from "../submissions/website";
+import type { XPost } from "./post";
+import type { RepositoryAd, RepositoryPage } from "./repository";
+import { isLead, loadXAdsSweepSeeds, productWord, sweepXAdsRepository, type XAdsSweepDependencies } from "./sweep";
+
+useTemporaryDatabase();
+
+const POST: XPost = {
+	url: "https://x.com/joshraymond/status/2131440808431858085",
+	postId: "2131440808431858085",
+	handle: "joshraymond",
+	userId: "643723",
+	name: "Josh Raymond",
+	text: "Notchy brings everyday controls together in one native macOS app.",
+	createdAt: "2026-12-11T17:27:43.000Z",
+	destinationUrl: "https://notchy.s.gy/dev",
+	displayedDomain: "notchy.dev",
+	ad: true,
+	observedAt: "2026-12-11T22:30:00.000Z",
+};
+
+const ad = (overrides: Partial<RepositoryAd>): RepositoryAd => ({
+	adId: "2130972106921853002",
+	status: "ACTIVE",
+	advertiserScreenName: "joshraymond",
+	advertiserName: "Josh Raymond",
+	text: "Swipe the album cover to skip a song in Notchy's floating player for Mac.",
+	landingUrl: "https://notchy.s.gy/dev",
+	lastImpressionDate: "2026-12-11",
+	...overrides,
+});
+
+async function reportedCase(id: bigint, url: string, xPosts?: XPost[]) {
+	await SubmissionsEntity.create({ id, kind: "website", data: { kind: "website", website: { url, ...(xPosts ? { xPosts } : {}) } }, dedupeKey: `website-sweep-${id}`, status: "reported" });
+}
+
+/** A repository whose searches answer from `pages` (word → pages); records each search. */
+function repository(pages: Record<string, RepositoryAd[][]>) {
+	const searches: Array<[string, number]> = [];
+	let closed = 0;
+	return {
+		searches,
+		closed: () => closed,
+		openSession: async () => ({
+			search: async (query: string, page = 1): Promise<RepositoryPage> => {
+				searches.push([query, page]);
+				const result = pages[query] ?? [];
+				return { ads: result[page - 1] ?? [], total: result.flat().length, page, pageCount: Math.max(result.length, 1) };
+			},
+			close: async () => { closed++; },
+		}),
+	};
+}
+
+describe("product words", () => {
+	test("the name a campaign's domains share: a registrable domain's first label, or a platform tenant's", () => {
+		expect(productWord("https://notchy.fit/")).toBe("notchy");
+		expect(productWord("https://www.notchy.cc/")).toBe("notchy");
+		expect(productWord("https://notchy.s.gy/dev")).toBe("notchy");
+		expect(productWord("https://macmorrow.app/")).toBe("macmorrow");
+		expect(productWord("https://dustr.app")).toBe("dustr");
+	});
+
+	test("labels that name no product, or no site, are none", () => {
+		expect(productWord("https://get.app/")).toBeUndefined();
+		expect(productWord("https://abc.io/")).toBeUndefined();
+		expect(productWord("https://203.0.113.9/x")).toBeUndefined();
+		expect(productWord("not a url")).toBeUndefined();
+	});
+});
+
+describe("sweep seeds", () => {
+	test("from reported cases with X posts: their advertisers, and the product words of their sites and their campaigns' sites", async () => {
+		await reportedCase(1n, "https://notchy.s.gy/dev", [POST]);
+		await reportedCase(2n, "https://macmorrow.app/");
+		await SubmissionsEntity.create({ id: 3n, kind: "website", data: { kind: "website", website: { url: "https://pending.example/", xPosts: [{ ...POST, handle: "pending" }] } }, dedupeKey: "website-pending", status: "running" });
+		const seeds = await loadXAdsSweepSeeds({
+			campaignSitesOf: async (id) => (id === 1n ? ["https://notchy.fit/", "https://dustr.app/"] : []),
+			xCampaignSites: async () => ["https://macmorrow.app/", "https://www.notchy.cc/"],
+		});
+		expect(seeds).toEqual({ handles: ["joshraymond"], words: ["dustr", "macmorrow", "notchy"] });
+	});
+});
+
+describe("leads", () => {
+	const seeds = { handles: ["joshraymond"], words: ["notchy", "macmorrow"] };
+
+	test("any ad of a seeded advertiser; another's only when its landing site or its text names the product", () => {
+		expect(isLead(ad({ text: "unrelated", landingUrl: "https://other.example/" }), seeds)).toBe(true);
+		expect(isLead(ad({ advertiserScreenName: "NewHijacked", landingUrl: "https://notchy.pro/" }), seeds)).toBe(true);
+		expect(isLead(ad({ advertiserScreenName: "NewHijacked", text: "Try MacMorrow today", landingUrl: "https://cdn.example/x" }), seeds)).toBe(true);
+		expect(isLead(ad({ advertiserScreenName: "honest", text: "The notchyfication of everything", landingUrl: "https://honest.example/" }), seeds)).toBe(false);
+		expect(isLead(ad({ advertiserScreenName: "honest", text: "MacBook storage tips" }), { handles: [], words: ["dustr"] })).toBe(false);
+	});
+});
+
+describe("a sweep", () => {
+	function deps(overrides: Partial<XAdsSweepDependencies> & { pages: Record<string, RepositoryAd[][]> }) {
+		const repo = repository(overrides.pages);
+		const submitted: WebsiteSubmissionOptions[] = [];
+		const dependencies: XAdsSweepDependencies = {
+			listCasesWithXPosts: async () => [{ id: 1n, data: { kind: "website", website: { url: POST.destinationUrl, xPosts: [POST] } } }] as never,
+			campaignSitesOf: async () => [],
+			xCampaignSites: async () => [],
+			openSession: repo.openSession,
+			hasXPost: async (postId) => postId === POST.postId,
+			loadPopularDomains: async () => new Set(["popular.com"]) as never,
+			log: () => undefined,
+			submit: async (options) => { submitted.push(options); return { id: BigInt(submitted.length), status: "queued" }; },
+			...overrides,
+		};
+		return { repo, submitted, dependencies };
+	}
+
+	test("live ads go to the visit queue through their post, removed ones through their landing page; known posts, popular sites and text-only ads are skipped", async () => {
+		const { repo, submitted, dependencies } = deps({
+			pages: {
+				joshraymond: [
+					[ad({ adId: "2130972106888204402" }), ad({ adId: POST.postId }), ad({ adId: "2130972106875678980", status: "AD_DELETED", lastImpressionDate: "2026-12-10" })],
+					[ad({ adId: "2130000000000000001", landingUrl: "https://popular.com/", lastImpressionDate: "2026-12-01" }), ad({ adId: "2130000000000000002", landingUrl: undefined, lastImpressionDate: "2026-12-01" })],
+				],
+				notchy: [[ad({ adId: "2130972106888204402" }), ad({ adId: "2131000000000000009", advertiserScreenName: "honest", text: "nothing to see", landingUrl: "https://honest.example/" })]],
+			},
+		});
+		// Each submission opens a new case of its own source.
+		dependencies.loadSubmission = (async (id: bigint) => ({ source: submitted[Number(id) - 1]?.source })) as never;
+		{
+			const summary = await sweepXAdsRepository(dependencies);
+			expect(repo.searches).toEqual([["joshraymond", 1], ["joshraymond", 2], ["notchy", 1]]);
+			expect(repo.closed()).toBe(1);
+			expect(submitted.map((options) => [options.url, options.source, options.fairKey])).toEqual([
+				["https://x.com/joshraymond/status/2130972106888204402", "x-ads-repository:2130972106888204402", "source:x-ads-repository"],
+				["https://notchy.s.gy/dev", "x-ads-repository:2130972106875678980", "source:x-ads-repository"],
+			]);
+			expect(summary).toEqual({ queries: 2, leads: 5, posts: 1, landings: 1, skipped: 3, errors: [] });
+		}
+	});
+
+	test("a post gone since the listing falls back to its landing page; a failing search or submission is recorded, the rest goes on", async () => {
+		const submitted: string[] = [];
+		const { dependencies } = deps({
+			pages: { joshraymond: [[ad({ adId: "2130972106888204402" }), ad({ adId: "2130972106888204403", landingUrl: "https://broken.example/" })]] },
+			submit: async (options) => {
+				submitted.push(options.url);
+				if (options.url.startsWith("https://x.com/")) throw new WebsiteSubmissionInputError("X does not show this post (TweetTombstone): it was removed, withheld or is private.");
+				if (options.url.includes("broken")) throw new Error("database is locked");
+				return { id: 99n, status: "reported" };
+			},
+		});
+		const failingSearch = dependencies.openSession!;
+		dependencies.openSession = async () => {
+			const session = await failingSearch();
+			return { ...session, search: async (query, page) => (query === "notchy" ? Promise.reject(new Error("X's Ads Repository answered 403")) : session.search(query, page)) };
+		};
+		dependencies.listCasesWithXPosts = async () => [{ id: 1n, data: { kind: "website", website: { url: POST.destinationUrl, xPosts: [POST] } } }] as never;
+		// The landing site already has its case, opened by someone else.
+		dependencies.loadSubmission = (async () => ({ source: "https://notchy.s.gy/dev" })) as never;
+		{
+			const summary = await sweepXAdsRepository(dependencies);
+			expect(submitted).toEqual([
+				"https://x.com/joshraymond/status/2130972106888204402",
+				"https://notchy.s.gy/dev",
+				"https://x.com/joshraymond/status/2130972106888204403",
+				"https://broken.example/",
+			]);
+			// The landing site already had its case: nothing new opened.
+			expect(summary).toMatchObject({ posts: 0, landings: 0, skipped: 1 });
+			expect(summary.errors).toEqual(["notchy: X's Ads Repository answered 403", "2130972106888204403: database is locked"]);
+		}
+	});
+
+	test("without a confirmed X campaign there is nothing to search for, and no browser opens", async () => {
+		let opened = 0;
+		const summary = await sweepXAdsRepository({ listCasesWithXPosts: async () => [], xCampaignSites: async () => [], openSession: async () => { opened++; throw new Error("unexpected"); } });
+		expect(summary.queries).toBe(0);
+		expect(opened).toBe(0);
+	});
+});
+
+describe("X posts in cases", () => {
+	test("a case keeping a post is found by the post's ID; only reported cases seed sweeps", async () => {
+		await reportedCase(10n, "https://notchy.s.gy/dev", [POST]);
+		await SubmissionsEntity.create({ id: 11n, kind: "website", data: { kind: "website", website: { url: "https://queued.example/", xPosts: [{ ...POST, postId: "77" }] } }, dedupeKey: "website-queued", status: "queued" });
+		await reportedCase(12n, "https://plain.example/");
+		expect(await SubmissionsEntity.hasXPost(POST.postId)).toBe(true);
+		expect(await SubmissionsEntity.hasXPost("77")).toBe(true);
+		expect(await SubmissionsEntity.hasXPost("78")).toBe(false);
+		expect((await SubmissionsEntity.listReportedWithXPosts()).map((submission) => submission.id)).toEqual([10n]);
+	});
+});
+
+describe("X campaigns", () => {
+	test("a campaign is X's when a site of it loads an X Ads pixel or an X account advertised it; others' pixels do not count", async () => {
+		const site = async (id: bigint, host: string, indicator: { kind: "ad_pixel" | "ad_account" | "registered_domain"; value: string }) => {
+			const [member] = await confirmedCase(id, { url: `https://${host}/`, routes: [{ hops: [], siteAssessments: [{ hopIndex: 0, finding: "malware" }] }] });
+			return (await CampaignRepository.recordIndicators(member!, [{ ...indicator, links: true, evidence: {} }]))!;
+		};
+		const pixel = await site(20n, "notchy.fit", { kind: "ad_pixel", value: "x-pixel:rlwi9" });
+		const account = await site(21n, "macmorrow.app", { kind: "ad_account", value: "x-account:163487135" });
+		await site(22n, "meta.example.com", { kind: "ad_pixel", value: "meta-pixel:123" });
+		await site(23n, "plain.example.com", { kind: "registered_domain", value: "plain.example.com" });
+		expect((await CampaignRepository.listXCampaignIds()).sort()).toEqual([pixel, account].sort());
+	});
+});

@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, ne, or, sql, type SQL } from "drizzle-orm";
 import type { SQLiteUpdateSetSource } from "drizzle-orm/sqlite-core";
 import { getDb } from "../index";
-import { analysisRuns, submissions, type SubmissionData, type SubmissionKind, type SubmissionStatus } from "../schema";
+import { analysisRuns, submissions, type Submission, type SubmissionData, type SubmissionKind, type SubmissionStatus } from "../schema";
 import { generateId } from "../ids";
 import type { ReporterMetadata } from "../../http/reporter_headers";
 import { caseReportedAs, type ReportedAs } from "../../submissions/finding";
@@ -407,6 +407,28 @@ export class SubmissionsEntity {
 				.run();
 			return posts;
 		}, { behavior: "immediate" });
+	}
+
+	/** Reported website cases that keep X posts: what advertised a confirmed site. */
+	static async listReportedWithXPosts(): Promise<Submission[]> {
+		const db = await getDb();
+		return db.select().from(submissions)
+			.where(and(eq(submissions.kind, "website"), eq(submissions.status, "reported"), sql`json_type(${submissions.data}, '$.website.xPosts') = 'array'`))
+			.orderBy(submissions.createdAt)
+			.all();
+	}
+
+	/** Whether any website case keeps the X post `postId`. */
+	static async hasXPost(postId: string): Promise<boolean> {
+		const db = await getDb();
+		const row = db.select({ id: submissions.id }).from(submissions)
+			.where(and(
+				eq(submissions.kind, "website"),
+				sql`exists (select 1 from json_each(${submissions.data}, '$.website.xPosts') where json_extract(value, '$.postId') = ${postId})`,
+			))
+			.limit(1)
+			.get();
+		return Boolean(row);
 	}
 
 	/** The submission a dedupe key already belongs to, e.g. a website's site. */

@@ -23,6 +23,7 @@ import { followUpProviderDecision, readDecisionFollowUpPayload } from "../follow
 import { describeCampaignIfChanged } from "../../campaign/link";
 import { runBrandDiscoveryJob, runBrandReportsJob } from "../../brand_report/job";
 import { searchCampaignKits } from "../../campaign/kit_search";
+import { runXAdsSweepJob } from "../../x_ads/sweep";
 import { linkSiteToCampaign } from "../../campaign/sweep";
 import { shareCampaignAutomatically } from "../../sharing/certbund";
 import { runLivenessCheck } from "../../liveness/schedule";
@@ -123,6 +124,8 @@ export const JOB_POLICY: Readonly<Record<JobType, JobPolicy>> = {
 	probe_collected_host: { lane: "liveness", supplementary: true },
 	// Read-only scanner hash/analysis polls for held download-based malware reports.
 	check_malware_proof: { lane: "control", supplementary: true },
+	// A browser on X's Ads Repository and a few dozen of its pages; the leads go to the visit queue.
+	sweep_x_ads_repository: { lane: "sweep", supplementary: true, passive: true },
 };
 
 /**
@@ -255,4 +258,5 @@ export const JOB_HANDLERS: Readonly<Record<JobType, JobHandler>> = {
 	visit_website: (job, { signal }) => runWebsiteVisit(job, signal ? { signal } : {}),
 	probe_collected_host: (job, { signal }) => probeCollectedHost(parseJobBigInt(job.payload?.submissionId, "payload.submissionId"), {}, signal),
 	check_malware_proof: (job, { signal }) => checkMalwareProof({ reportId: idFrom(job.reportId, "reportId"), jobId: job.id, payload: job.payload, ...(signal ? { signal } : {}) }),
+	sweep_x_ads_repository: (job) => runXAdsSweepJob(job),
 };
