@@ -301,6 +301,13 @@ export async function extractIndicators(member: CampaignSite, dependencies: Indi
 		}
 	}
 
+	// The X account whose posts (ads) sent readers to the case: a hijacked advertiser account runs one operator's ads across its domains.
+	if (headline) {
+		for (const post of website.xPosts ?? []) {
+			add({ kind: "ad_account", value: `x-account:${post.userId}`, links: true, evidence: { platform: "x", userId: post.userId, handle: post.handle, postUrl: post.url } });
+		}
+	}
+
 	// The page itself: a kit deployed under many domains serves the same body, or one template's structure, on each.
 	const judged = judgedSitePage(website, member.site);
 	const page = judged ? await (dependencies.loadPageFingerprints ?? loadPageFingerprints)(member.submissionId, judged) : {};

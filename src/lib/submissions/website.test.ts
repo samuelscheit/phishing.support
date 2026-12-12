@@ -15,6 +15,7 @@ import { getDb } from "../db";
 import { eq } from "drizzle-orm";
 import { createWebsiteSubmission, SubmissionRetryError, WebsiteSubmissionInputError, retryWebsiteAnalysis, websiteSubmissionUrl } from "./website";
 import { NextRequest } from "next/server";
+import { XPostUnavailableError, type XPost } from "../x_ads/post";
 import { POST as submitWebsiteRoute } from "@/app/api/submissions/website/route";
 
 useTemporaryDatabase();
@@ -371,5 +372,75 @@ describe("createWebsiteSubmission", () => {
 			status: "invalid",
 		});
 		await expect(retryWebsiteAnalysis(historicalId)).rejects.toThrow(SubmissionRetryError);
+	});
+});
+
+describe("an X post submitted as the website", () => {
+	const post = (overrides: Partial<XPost> = {}): XPost => ({
+		url: "https://x.com/joshraymond/status/2131440808431858085",
+		postId: "2131440808431858085",
+		handle: "joshraymond",
+		userId: "643723",
+		name: "Josh Raymond",
+		text: "Notchy brings everyday controls together in one native macOS app.",
+		createdAt: "2026-12-11T17:27:43.000Z",
+		destinationUrl: "https://notchy.s.gy/dev",
+		displayedDomain: "notchy.dev",
+		ad: true,
+		observedAt: "2026-12-11T22:30:00.000Z",
+		...overrides,
+	});
+
+	test("the case visits where the post sends readers and keeps the post, with what the reporter pasted as its source", async () => {
+		const read: string[] = [];
+		const started: AnalyzeWebsiteOptions[] = [];
+		const created = await createWebsiteSubmission({ url: "https://x.com/joshraymond/status/2131440808431858085?s=20", reporterIp: "5.189.203.86" }, { fetchXPost: async (id) => { read.push(id); return post(); } });
+		expect(read).toEqual(["2131440808431858085"]);
+		const stored = await SubmissionsEntity.get(created.id);
+		expect(stored?.source).toBe("https://x.com/joshraymond/status/2131440808431858085?s=20");
+		expect(stored?.dedupeKey).toBe("website-notchy.s.gy");
+		expect(stored?.data).toEqual({ kind: "website", website: { url: "https://notchy.s.gy/dev", xPosts: [post()] } });
+		await runQueuedVisits(async (options) => started.push(options));
+		expect(started.map((options) => options.url)).toEqual(["https://notchy.s.gy/dev"]);
+	});
+
+	test("a visit's writes of the case's data keep its posts", async () => {
+		const { id } = await createWebsiteSubmission({ url: "https://x.com/joshraymond/status/2131440808431858085" }, { fetchXPost: async () => post() });
+		await SubmissionsEntity.update(id, { status: "running", data: { kind: "website", website: { url: "https://notchy.s.gy/dev", archiveUrl: "https://notchy.fit/" } } });
+		expect((await SubmissionsEntity.get(id))?.data).toEqual({ kind: "website", website: { url: "https://notchy.s.gy/dev", archiveUrl: "https://notchy.fit/", xPosts: [post()] } });
+		// A case without posts is written as given.
+		const plain = await createWebsiteSubmission({ url: "https://plain.example/" });
+		await SubmissionsEntity.update(plain.id, { data: { kind: "website", website: { url: "https://plain.example/", archiveUrl: "https://plain.example/a" } } });
+		expect((await SubmissionsEntity.get(plain.id))?.data).toEqual({ kind: "website", website: { url: "https://plain.example/", archiveUrl: "https://plain.example/a" } });
+	});
+
+	test("a post of a site that has a case joins it once, and is reported at once when the case already is", async () => {
+		const reported: bigint[] = [];
+		const reportXPosts = async (submissionId: bigint) => { reported.push(submissionId); return []; };
+		const site = await createWebsiteSubmission({ url: "https://notchy.s.gy/dev" });
+		const second = post({ postId: "2131440808431858999", url: "https://x.com/joshraymond/status/2131440808431858999" });
+		expect(await createWebsiteSubmission({ url: second.url }, { fetchXPost: async () => second, reportXPosts })).toEqual({ id: site.id, status: "queued" });
+		expect(await createWebsiteSubmission({ url: post().url }, { fetchXPost: async () => post(), reportXPosts })).toEqual({ id: site.id, status: "queued" });
+		// The same post again replaces what X showed of it.
+		const reread = post({ text: "edited", observedAt: "2026-12-12T08:00:00.000Z" });
+		await createWebsiteSubmission({ url: post().url }, { fetchXPost: async () => reread, reportXPosts });
+		const website = (await SubmissionsEntity.get(site.id))?.data;
+		expect(website?.kind === "website" && website.website.xPosts).toEqual([second, reread]);
+		expect(reported).toEqual([site.id, site.id, site.id]);
+		expect(await queuedVisits()).toHaveLength(1);
+	});
+
+	test("a post X no longer shows or that links nowhere opens no case and tells the reporter why; a failing report of a joined post does not fail the submission", async () => {
+		await expect(createWebsiteSubmission({ url: post().url }, { fetchXPost: async () => { throw new XPostUnavailableError("This X post links to no website to analyze."); } }))
+			.rejects.toThrow(new WebsiteSubmissionInputError("This X post links to no website to analyze."));
+		await expect(createWebsiteSubmission({ url: post().url }, { fetchXPost: async () => { throw new Error("socket hang up"); } })).rejects.toThrow("socket hang up");
+		expect(await queuedVisits()).toEqual([]);
+
+		const site = await createWebsiteSubmission({ url: "https://notchy.s.gy/dev" });
+		await expect(createWebsiteSubmission({ url: post().url }, { fetchXPost: async () => post(), reportXPosts: async () => { throw new Error("database is locked"); } })).resolves.toEqual({ id: site.id, status: "queued" });
+	});
+
+	test("a post linking to Phishing Support itself is refused like the address itself", async () => {
+		await expect(createWebsiteSubmission({ url: post().url }, { fetchXPost: async () => post({ destinationUrl: "https://phishing.support/" }) })).rejects.toThrow("own domain cannot be submitted");
 	});
 });

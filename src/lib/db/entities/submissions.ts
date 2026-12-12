@@ -5,6 +5,7 @@ import { analysisRuns, submissions, type SubmissionData, type SubmissionKind, ty
 import { generateId } from "../ids";
 import type { ReporterMetadata } from "../../http/reporter_headers";
 import { caseReportedAs, type ReportedAs } from "../../submissions/finding";
+import type { XPost } from "../../x_ads/post";
 
 /** The URL of a website case, the subject of an email; null when it has none. */
 function titleOf(data: SubmissionData): string | null {
@@ -187,6 +188,11 @@ export class SubmissionsEntity {
             derived.title = values.data
                 ? titleOf(values.data) ?? dedupeKey
                 : sql`coalesce(nullif(json_extract(${submissions.data}, '$.website.url'), ''), nullif(json_extract(${submissions.data}, '$.email.subject'), ''), ${dedupeKey})`;
+        }
+        // A case's X posts are reporter input, like its URL: a visit's write of the case's data keeps them.
+        if (values.data?.kind === "website" && !values.data.website.xPosts) {
+            const written = JSON.stringify(values.data);
+            derived.data = sql`CASE WHEN json_type(${submissions.data}, '$.website.xPosts') = 'array' THEN json_set(${written}, '$.website.xPosts', json(json_extract(${submissions.data}, '$.website.xPosts'))) ELSE ${written} END`;
         }
         await db
             .update(submissions)
@@ -382,6 +388,24 @@ export class SubmissionsEntity {
 				.returning({ data: submissions.data })
 				.get();
 			if (row && field.endsWith(".funnel")) tx.update(submissions).set({ reportedAs: submissionReportedAs(row.data) }).where(eq(submissions.id, id)).run();
+		}, { behavior: "immediate" });
+	}
+
+	/**
+	 * Add an X post to a website case's `xPosts`, once per post: what X
+	 * showed when the post was read last is kept. Returns the case's posts.
+	 */
+	static async addWebsiteXPost(id: bigint, post: XPost): Promise<XPost[]> {
+		const db = await getDb();
+		return db.transaction((tx) => {
+			const row = tx.select({ data: submissions.data }).from(submissions).where(eq(submissions.id, id)).get();
+			if (row?.data.kind !== "website") throw new Error(`Submission ${id.toString()} is no website case.`);
+			const posts = [...(row.data.website.xPosts ?? []).filter((known) => known.postId !== post.postId), post];
+			tx.update(submissions)
+				.set({ data: sql`json_set(${submissions.data}, '$.website.xPosts', json(${JSON.stringify(posts)}))`, updatedAt: new Date() })
+				.where(eq(submissions.id, id))
+				.run();
+			return posts;
 		}, { behavior: "immediate" });
 	}
 

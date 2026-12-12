@@ -10,6 +10,7 @@ import {
 	type ProviderSubmissionPreflight,
 	type ProviderSubmissionSuccess,
 } from "../submission_contracts";
+import { dsaReporter } from "../kit/dsa_reporter";
 import { DISCORD_DSA_PROVIDER } from "./definition";
 import { buildDiscordDsaPayload, discordDsaRefusal, storedDiscordDsaPayload, webhookEvidence } from "./payload";
 import { openDiscordDsaSession, type DiscordDsaSession } from "./session";
@@ -31,13 +32,10 @@ export const discordDsaDraft = createDraft({
 	read: storedDiscordDsaPayload,
 	input: ({ report, target, evidenceArtifacts }, _stored, dependencies: DiscordDsaDependencies) => {
 		const evidence = webhookEvidence(evidenceArtifacts);
-		const environment = dependencies.environment ?? process.env;
-		const name = environment.DISCORD_DSA_REPORTER_NAME?.trim();
-		const country = environment.DISCORD_DSA_REPORTER_COUNTRY?.trim();
 		return {
 			evidence,
 			caseUrl: abuseEmailCaseUrl(report.submissionId ?? (evidence?.submissionId ? BigInt(evidence.submissionId) : undefined)),
-			reporter: name && country ? { name, country } : undefined,
+			reporter: dsaReporter(dependencies.environment ?? process.env),
 			target: target.normalizedTarget,
 		};
 	},

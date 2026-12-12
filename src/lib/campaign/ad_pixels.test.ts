@@ -76,3 +76,50 @@ describe("ad_pixel campaign indicator extraction", () => {
 		]);
 	});
 });
+
+describe("ad_account campaign indicator extraction", () => {
+	const post = { url: "https://x.com/joshraymond/status/2131440808431858085", postId: "2131440808431858085", handle: "joshraymond", userId: "643723", name: "Josh Raymond", text: "", createdAt: "2026-12-11T17:27:43.000Z", destinationUrl: "https://notchy.s.gy/dev", ad: true, observedAt: "2026-12-11T22:30:00.000Z" };
+	const dependencies = (submission: Submission) => ({
+		loadSubmission: async () => submission,
+		loadBackends: async () => [],
+		loadPageTexts: async () => [],
+		libraryFor: async () => undefined,
+		isPlatformHost: async () => false,
+		loadPopularDomains: async () => new Set<string>(),
+		loadPageFingerprints: async () => ({}),
+	});
+	const submission = {
+		id: 600n,
+		kind: "website",
+		status: "reported",
+		data: {
+			kind: "website",
+			website: {
+				url: "https://notchy.s.gy/dev",
+				archiveUrl: "https://notchy.fit/",
+				xPosts: [post, { ...post, postId: "2131440808431858999", url: "https://x.com/joshraymond/status/2131440808431858999" }],
+				routes: [{
+					hops: [
+						{ index: 0, url: "https://notchy.s.gy/dev", hostname: "notchy.s.gy", status: 302, redirectTo: "https://notchy.fit/" },
+						{ index: 1, url: "https://notchy.fit/", hostname: "notchy.fit", status: 200, contentCaptured: true },
+					],
+					analyzedHopIndex: 1,
+				}],
+			},
+		},
+		createdAt: new Date("2026-12-11T21:00:00Z"),
+		updatedAt: new Date("2026-12-11T21:00:00Z"),
+	} as Submission;
+
+	test("the case's site is linked to the X account that advertised it, once, by the account's stable ID", async () => {
+		const indicators = await extractIndicators({ submissionId: 600n, reportId: 601n, site: "notchy.fit" }, dependencies(submission));
+		expect(indicators.filter((indicator) => indicator.kind === "ad_account")).toEqual([
+			{ kind: "ad_account", value: "x-account:643723", links: true, evidence: { platform: "x", userId: "643723", handle: "joshraymond", postUrl: "https://x.com/joshraymond/status/2131440808431858085" } },
+		]);
+	});
+
+	test("a site of the chain the verdict does not rest on carries no advertiser", async () => {
+		const indicators = await extractIndicators({ submissionId: 600n, reportId: 602n, site: "notchy.s.gy" }, dependencies(submission));
+		expect(indicators.filter((indicator) => indicator.kind === "ad_account")).toEqual([]);
+	});
+});

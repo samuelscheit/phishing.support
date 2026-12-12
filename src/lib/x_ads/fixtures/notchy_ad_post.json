@@ -1,0 +1,63 @@
+{
+    "__typename": "Tweet",
+    "conversation_control": {
+        "policy": "Verified"
+    },
+    "favorite_count": 4,
+    "lang": "en",
+    "created_at": "2026-12-11T17:27:43.000Z",
+    "display_text_range": [
+        0,
+        177
+    ],
+    "entities": {},
+    "id_str": "2131440808431858085",
+    "text": "Change tracks, check a timer or find something you copied, right from your MacBook notch.\n\nNotchy brings everyday controls together in one native macOS app.\n\nDownload for macOS.",
+    "user": {
+        "id_str": "643723",
+        "name": "Josh Raymond",
+        "screen_name": "joshraymond",
+        "is_blue_verified": true,
+        "profile_image_shape": "Circle",
+        "verified": false,
+        "profile_image_url_https": "https://pbs.twimg.com/profile_images/1674319339665883137/bIzivX16_normal.jpg"
+    },
+    "edit_control": {
+        "edit_tweet_ids": [
+            "2131440808431858085"
+        ],
+        "editable_until_msecs": "1797013663000",
+        "edits_remaining": "5",
+        "is_edit_eligible": false
+    },
+    "conversation_count": 0,
+    "news_action_type": "conversation",
+    "card": {
+        "card_platform": {
+            "platform": {
+                "audience": {
+                    "name": "production"
+                },
+                "device": {
+                    "name": "iPhone",
+                    "version": "13"
+                }
+            }
+        },
+        "name": "unified_card",
+        "url": "card://2131440791255961600",
+        "binding_values": {
+            "unified_card": {
+                "string_value": "{\"type\":\"image_website\",\"component_objects\":{\"details_1\":{\"type\":\"details\",\"data\":{\"title\":{\"content\":\"\\u200B\",\"is_rtl\":false},\"subtitle\":{\"content\":\"notchy.dev\",\"is_rtl\":false},\"destination\":\"browser_1\"}},\"media_1\":{\"type\":\"media\",\"data\":{\"id\":\"3_2130965063087329280\",\"destination\":\"browser_1\"}}},\"destination_objects\":{\"browser_1\":{\"type\":\"browser\",\"data\":{\"url_data\":{\"url\":\"https://notchy.s.gy/dev\",\"vanity\":\"notchy.dev\"}}}},\"components\":[\"media_1\",\"details_1\"],\"media_entities\":{\"3_2130965063087329280\":{\"id\":2130965063087329280,\"id_str\":\"2130965063087329280\",\"indices\":[0,0],\"media_url\":\"\",\"media_url_https\":\"https://pbs.twimg.com/media/HZK1bz4WkAAL-xC.jpg\",\"url\":\"\",\"display_url\":\"\",\"expanded_url\":\"\",\"type\":\"photo\",\"original_info\":{\"width\":1254,\"height\":1254,\"focus_rects\":[{\"x\":0,\"y\":0,\"h\":702,\"w\":1254},{\"x\":0,\"y\":0,\"h\":1254,\"w\":1254},{\"x\":0,\"y\":0,\"h\":1254,\"w\":1100},{\"x\":31,\"y\":0,\"h\":1254,\"w\":627},{\"x\":0,\"y\":0,\"h\":1254,\"w\":1254}]},\"sizes\":{\"medium\":{\"w\":1200,\"h\":1200,\"resize\":\"fit\"},\"large\":{\"w\":1254,\"h\":1254,\"resize\":\"fit\"},\"thumb\":{\"w\":150,\"h\":150,\"resize\":\"crop\"},\"small\":{\"w\":680,\"h\":680,\"resize\":\"fit\"}},\"source_user_id\":643723,\"source_user_id_str\":\"643723\",\"media_key\":\"3_2130965063087329280\",\"ext\":{\"mediaColor\":{\"r\":{\"ok\":{\"palette\":[{\"rgb\":{\"red\":248,\"green\":242,\"blue\":242},\"percentage\":56.92},{\"rgb\":{\"red\":20,\"green\":20,\"blue\":22},\"percentage\":22.61},{\"rgb\":{\"red\":228,\"green\":205,\"blue\":252},\"percentage\":13.49},{\"rgb\":{\"red\":129,\"green\":129,\"blue\":129},\"percentage\":4.97},{\"rgb\":{\"red\":252,\"green\":194,\"blue\":231},\"percentage\":3.22}]}},\"ttl\":-1}}}}}",
+                "type": "STRING"
+            },
+            "card_url": {
+                "scribe_key": "card_url",
+                "string_value": "https://twitter.com",
+                "type": "STRING"
+            }
+        }
+    },
+    "isEdited": false,
+    "isStaleEdit": false
+}

@@ -16,6 +16,7 @@ import type { PopularDomains } from "../../abuse/origin/popular_domains";
 import type { BrandAffiliationCheck } from "./brand_affiliation";
 import type { VerifyLicenseClaimsOptions } from "../../license_verification/verify";
 import type { ReportPaymentOnrampDependencies } from "../../payment_onramps/reporting";
+import type { XPostReportDependencies } from "../../x_ads/reporting";
 
 export type WebsiteCapture = WebsiteArchiveResult & {
 	offeredDownload?: WebsiteOfferedDownload;
@@ -60,4 +61,5 @@ export type WebsiteAnalysisDependencies = {
 	licenseVerification?: VerifyLicenseClaimsOptions;
 	/** Optional overrides for payment-onramp compliance reporting (e.g. injectable createReport in tests). */
 	paymentOnrampReporting?: ReportPaymentOnrampDependencies;
+	xPostReporting?: XPostReportDependencies;
 };

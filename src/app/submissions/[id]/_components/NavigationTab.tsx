@@ -146,6 +146,25 @@ function SiteVerdict({ run, assessment }: { run: SiteRun; assessment: SiteAssess
 	);
 }
 
+/** The X posts the case was submitted with: where the chain began for the readers they were shown to. */
+function XPosts({ posts }: { posts: NonNullable<WebsiteData["xPosts"]> }) {
+	return (
+		<ol className="space-y-2">
+			{posts.map((post) => (
+				<li key={post.postId} className="space-y-1 rounded border bg-background p-3 text-xs">
+					<div className="flex flex-wrap items-center gap-2">
+						<span className="font-medium">{post.ad ? "Promoted post on X" : "Post on X"}</span>
+						<a href={post.url} target="_blank" rel="noreferrer" className="font-mono text-primary hover:underline">@{post.handle}</a>
+						<span className="text-muted-foreground">account {post.userId} · posted <time dateTime={post.createdAt}>{post.createdAt.slice(0, 10)}</time></span>
+					</div>
+					{post.text ? <blockquote className="whitespace-pre-line border-l-2 pl-2 text-muted-foreground">{post.text}</blockquote> : null}
+					<div className="break-all text-muted-foreground">{post.displayedDomain ? <>Shows {post.displayedDomain}, links to </> : <>Links to </>}<span className="font-mono">{post.destinationUrl}</span></div>
+				</li>
+			))}
+		</ol>
+	);
+}
+
 /**
  * One route's whole chain, site by site: every response with its evidence
  * files (named after the route), and each site's verdict. `headline` marks the
@@ -156,6 +175,7 @@ export function NavigationTab({ route, walked, headline, website, artifacts }: {
 	const headlineHopIndex = headline ? walked.analyzedHopIndex : undefined;
 	return (
 		<>
+			{headline && website.xPosts?.length ? <XPosts posts={website.xPosts} /> : null}
 			<p className="text-xs text-muted-foreground">Every response of the visit, across every site it passed. Each site is judged on the pages it showed itself; a site that only redirected is never given the verdict of where it led.</p>
 			<ol className="space-y-3">
 				{siteRuns(walked.hops).map((run) => (

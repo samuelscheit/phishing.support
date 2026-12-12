@@ -86,6 +86,7 @@ export function factsFromDossier(dossier: Dossier, languages: ReadonlyArray<stri
 			...(kinds.has("delivery_command") ? ["same_delivery" as const] : []),
 			...(kinds.has("payment_receiver") ? ["same_payment_account" as const] : []),
 			...(kinds.has("ad_pixel") ? ["same_ad_pixel" as const] : []),
+			...(kinds.has("ad_account") ? ["same_advertiser" as const] : []),
 		],
 		analyses: [],
 	};

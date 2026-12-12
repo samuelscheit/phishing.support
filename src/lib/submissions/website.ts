@@ -11,6 +11,8 @@ import { caseSiteGroup } from "@/lib/website/visit_queue/site_group";
 import { applySiblingDecision, decideSiblingVisit, isWebsiteCase, releaseCollection } from "@/lib/website/visit_queue/collect";
 import { claimRetry, getRetryableSubmission, SubmissionRetryError } from "./retry";
 import type { ReporterInstructions } from "./instructions";
+import { fetchXPost, xPostIdOf, XPostUnavailableError, type XPost } from "@/lib/x_ads/post";
+import { reportReportedCaseXPosts } from "@/lib/x_ads/reporting";
 
 export { SubmissionRetryError } from "./retry";
 
@@ -89,6 +91,40 @@ export function websiteSubmissionDedupeKey(url: string, visit?: string): string 
 	return `website-${websiteSite(url)}${visit ? `#${visit}` : ""}`;
 }
 
+export type WebsiteSubmissionDependencies = {
+	fetchXPost?: (postId: string) => Promise<XPost>;
+	reportXPosts?: typeof reportReportedCaseXPosts;
+};
+
+/**
+ * The X post a submitted URL names, read from X: the case visits where its
+ * link sends readers and keeps the post, which is reported to X once the
+ * site is. A post X no longer shows, or one without a link, opens no case.
+ */
+async function submittedXPost(url: string, dependencies: WebsiteSubmissionDependencies): Promise<XPost | undefined> {
+	const postId = xPostIdOf(url);
+	if (!postId) return undefined;
+	try {
+		return await (dependencies.fetchXPost ?? fetchXPost)(postId);
+	} catch (error) {
+		if (error instanceof XPostUnavailableError) throw new WebsiteSubmissionInputError(error.message);
+		throw error;
+	}
+}
+
+/**
+ * A post of a site that already has a case joins that case; a case already
+ * reported reports the post at once, the others when their report is filed.
+ */
+async function addXPostToCase(submissionId: bigint, post: XPost, reporter: ReporterMetadata, dependencies: WebsiteSubmissionDependencies): Promise<void> {
+	await SubmissionsEntity.addWebsiteXPost(submissionId, post);
+	try {
+		await (dependencies.reportXPosts ?? reportReportedCaseXPosts)(submissionId, reporter);
+	} catch (error) {
+		console.error(`Failed to report X post ${post.url} of case ${submissionId.toString()}:`, error);
+	}
+}
+
 /** A website case as `createWebsiteSubmission` left it: new and queued, or the site's existing case. */
 export type WebsiteSubmission = { id: bigint; status: SubmissionStatus };
 
@@ -98,16 +134,17 @@ export type WebsiteSubmission = { id: bigint; status: SubmissionStatus };
  * never at once: a reporter's flood of URLs waits its share instead of
  * starting a browser per URL.
  */
-export async function createWebsiteSubmission(options: WebsiteSubmissionOptions): Promise<WebsiteSubmission> {
+export async function createWebsiteSubmission(options: WebsiteSubmissionOptions, dependencies: WebsiteSubmissionDependencies = {}): Promise<WebsiteSubmission> {
 	const id = generateId();
-	const url = websiteSubmissionUrl(options.url);
+	const xPost = await submittedXPost(options.url, dependencies);
+	const url = websiteSubmissionUrl(xPost?.destinationUrl ?? options.url);
 	const { source, visit, rereport, fairKey, mhtmlSnapshot, instructions, reporterIp, reporterCountry, reporterHeaders } = options;
 	const caseSource = source?.trim() || options.url.trim();
 	const siteGroup = caseSiteGroup(url) ?? null;
 
 	const existingId = await SubmissionsEntity.create({
 		kind: "website",
-		data: { kind: "website", website: { url, ...(instructions ? { instructions } : {}) } },
+		data: { kind: "website", website: { url, ...(instructions ? { instructions } : {}), ...(xPost ? { xPosts: [xPost] } : {}) } },
 		dedupeKey: websiteSubmissionDedupeKey(url, rereport ? `rereport-${id.toString()}` : visit),
 		status: "queued",
 		source: caseSource,
@@ -118,6 +155,7 @@ export async function createWebsiteSubmission(options: WebsiteSubmissionOptions)
 		id,
 	});
 	if (existingId !== id) {
+		if (xPost) await addXPostToCase(existingId, xPost, { reporterIp, reporterCountry, reporterHeaders }, dependencies);
 		const existing = await SubmissionsEntity.get(existingId);
 		return { id: existingId, status: existing?.status ?? "queued" };
 	}

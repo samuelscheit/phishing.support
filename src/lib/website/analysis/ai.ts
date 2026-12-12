@@ -43,6 +43,7 @@ import type { LicenseVerificationResult } from "../../license_verification/types
 import { normalizeDomainOrUrlHost } from "../../license_verification/domain";
 import type { PaymentOnrampDrop } from "../../payment_onramps/types";
 import { extractRoutePaymentOnramps, reportRoutePaymentOnramps } from "./payment_onramps";
+import { reportCaseXPosts, xPostOutcomeText, type XPostFinding } from "../../x_ads/reporting";
 
 export type AnalyzeWebsiteOptions = {
 	mhtmlSnapshot?: Buffer;
@@ -468,6 +469,7 @@ async function reportRoute(
 	let primarySourceReportId: bigint | undefined;
 	const primaryReasons: string[] = [];
 	let primaryLegalBrandUrl: string | undefined;
+	let xPostSite: { reportId: bigint; finding: XPostFinding; pageUrl: string } | undefined;
 	// Each site's own traffic goes with its report, whose investigation reports each of its data drops once;
 	// for a site another case already reports, this case's own job reports them against that report.
 	for (const [position, site] of walked.confirmed.entries()) {
@@ -509,6 +511,8 @@ async function reportRoute(
 			createdNew = true;
 		}
 		if (primarySourceReportId === undefined) primarySourceReportId = created.reportId;
+		// The X posts that advertise the case's site go with its report; malware outweighs phishing in their notice.
+		if (!xPostSite || (finding.finding === "malware" && xPostSite.finding !== "malware")) xPostSite = { reportId: created.reportId, finding: finding.finding, pageUrl: site.capturedHop.url };
 		const reasonLabel = finding.finding === "malware" ? "malware distribution" : "phishing";
 		if (!primaryReasons.includes(reasonLabel)) primaryReasons.push(reasonLabel);
 		if (!primaryLegalBrandUrl && site.classification.impersonatedBrand?.officialUrl) {
@@ -568,6 +572,10 @@ async function reportRoute(
 			dependencies.paymentOnrampReporting,
 		);
 		outcomes.push(...onrampResult.outcomes);
+	}
+	if (xPostSite) {
+		const xPosts = await reportCaseXPosts({ submissionId, sourceReportId: xPostSite.reportId, finding: xPostSite.finding, pageUrl: xPostSite.pageUrl, reporter }, dependencies.xPostReporting);
+		outcomes.push(...xPosts.map(xPostOutcomeText));
 	}
 	if (walked.deceptive) {
 		const funnelOutcomes = await reportCaseFunnel({ submissionId, chain: walked.funnelChain, funnel: walked.deceptive, reporter }, dependencies);

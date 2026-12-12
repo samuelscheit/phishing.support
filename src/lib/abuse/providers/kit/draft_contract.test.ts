@@ -6,6 +6,9 @@ import { getDb } from "../../../db";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
 import { reportExfiltrationBackend } from "../../../exfiltration/reporting";
 import { reportPaymentOnramp } from "../../../payment_onramps/reporting";
+import notchyAd from "../../../x_ads/fixtures/notchy_ad_post.json";
+import { parseSyndicatedPost } from "../../../x_ads/post";
+import { buildXPostReportRequest } from "../../../x_ads/reporting";
 import { AbuseRepository } from "../../repository";
 import { resolveAbuseTarget } from "../../resolver";
 import { abuseEvents, abuseProviderRoutes, abuseTargets } from "../../schema";
@@ -26,8 +29,8 @@ const ENVIRONMENT: Record<string, string> = {
 	ABUSE_CLOUDFLARE_LOGIN_PASSWORD: "password",
 	ABUSE_ALIBABA_CLOUD_LOGIN_EMAIL: "reporter@example.org",
 	ABUSE_ALIBABA_CLOUD_LOGIN_PASSWORD: "password",
-	DISCORD_DSA_REPORTER_NAME: "Test Reporter",
-	DISCORD_DSA_REPORTER_COUNTRY: "Germany",
+	DSA_REPORTER_NAME: "Test Reporter",
+	DSA_REPORTER_COUNTRY: "Germany",
 	GNAME_REPORTER_EMAIL: "gname-codes@icloud.example",
 	ABUSE_REPORTER_PHONE: "+49 89 1234567",
 	ABUSE_TRACKING_TOKEN_SECRET: "draft-contract-test-secret-of-32-bytes",
@@ -108,6 +111,22 @@ const banxaFixture = () => async () => {
 	return { route, targetId: target!.id };
 };
 
+/** A promoted X post leading to a confirmed malware site, resolved to X's DSA form. */
+const xPostFixture = () => async () => {
+	const submissionId = 389815957935100182n;
+	await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: "https://notchy.s.gy/dev" } }, dedupeKey: "contract-x-dsa" });
+	const post = parseSyndicatedPost(notchyAd, new Date("2026-12-11T22:30:00Z"))!;
+	const report = await AbuseRepository.createReport({
+		request: buildXPostReportRequest({ submissionId, sourceReportId: 1n, post, finding: "malware", pageUrl: "https://notchy.fit/", confirmedAt: new Date("2026-12-11T21:40:00Z"), pixelIds: ["rlwi9"] }),
+		reporter: {},
+		submissionId,
+	});
+	const [target] = await AbuseRepository.listTargets(report.reportId);
+	const resolved = await resolveAbuseTarget(target!);
+	const route = await AbuseRepository.upsertResolvedRoute(target!.id, resolved.routes.find((candidate) => candidate.providerRegistryKey === "x_dsa")!);
+	return { route, targetId: target!.id };
+};
+
 /** A confirmed phishing email, resolved to its Netcraft mail route. */
 /** The email target's route to `key`; APWG's mailbox is resolved only while it is switched on and SMTP is configured. */
 const emailFixture = (key: string) => async () => {
@@ -177,6 +196,7 @@ const ROWS: Row[] = [
 	{ key: "spamhaus", route: { mailbox: { supplemental: "spamhaus" }, providerName: "Spamhaus" }, reasonPrefix: "spamhaus", targetReason: "spamhaus_requires_a_web_or_email_target", refusedTargetType: "service_account", tamper: (p) => ({ ...p, report: { ...p.report, reason: edited(p.report.reason) } }) },
 	{ key: "discord_webhook", route: webhookFixture("discord_webhook"), reasonPrefix: "discord_webhook", targetReason: "discord_webhook_requires_a_webhook_target", tamper: (p) => ({ ...p, webhook: { ...p.webhook, token: "x".repeat(40) } }) },
 	{ key: "discord_dsa", route: webhookFixture("discord_dsa"), reasonPrefix: "discord_dsa", targetReason: "discord_dsa_requires_a_webhook_target", tamper: (p) => ({ ...p, report: { ...p.report, description: `${p.report.description} edited` } }) },
+	{ key: "x_dsa", route: xPostFixture(), reasonPrefix: "x_dsa", targetReason: "x_dsa_requires_an_x_account_target", tamper: (p) => ({ ...p, report: { ...p.report, details: `${p.report.details} edited` } }) },
 	{ key: "banxa", route: banxaFixture(), reasonPrefix: "banxa", targetReason: "banxa_requires_a_banxa_merchant_target", tamper: (p) => ({ ...p, report: { ...p.report, descriptionText: edited(p.report.descriptionText) } }), reference: (p) => p.report.trackingId },
 ];
 

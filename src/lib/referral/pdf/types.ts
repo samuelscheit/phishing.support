@@ -326,6 +326,8 @@ export function indicatorCategoryLabel(kind: DossierIndicator["kind"]): string {
 			return "Identische Seitenvorlage / Code";
 		case "ad_pixel":
 			return "Gemeinsames Werbe-Tracking-Pixel";
+		case "ad_account":
+			return "Gemeinsames Werbekonto (X)";
 		case "origin_ip":
 			return "Gemeinsamer Server (IP-Adresse)";
 		default:

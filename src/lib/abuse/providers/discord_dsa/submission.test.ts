@@ -31,7 +31,7 @@ afterAll(() => {
 const WEBHOOK_ID = "1547121100977344622";
 const GUILD_ID = "1547120658775941120";
 const CHANNEL_ID = "1547120931049316433";
-const REPORTER = { DISCORD_DSA_REPORTER_NAME: "Samuel Scheit", DISCORD_DSA_REPORTER_COUNTRY: "Germany" };
+const REPORTER = { DSA_REPORTER_NAME: "Samuel Scheit", DSA_REPORTER_COUNTRY: "Germany" };
 
 function backend(guildId: string | undefined = GUILD_ID): ExfiltrationBackend {
 	const endpointUrl = `https://discord.com/api/webhooks/${WEBHOOK_ID}/BnQ1iwXK9GR7DUurhT1s7PFYYY2fD02RLsZAjqTHVKyS0JEhf0wihay1k3fKhkzeHFvA`;

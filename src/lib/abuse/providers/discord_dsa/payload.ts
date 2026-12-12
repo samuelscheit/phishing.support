@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import { serviceIdentity } from "../../../network/service_identity";
 import { asRecord, parseJson } from "../../../util/values";
-import { ProviderSubmissionNeedsHumanError } from "../submission_contracts";
+import { dsaReporterMissing, type DsaReporter } from "../kit/dsa_reporter";
 import { payloadEnvelope, storedReader } from "../kit/stored";
 import { DISCORD_DSA_PROVIDER } from "./definition";
 
@@ -65,18 +65,17 @@ export function discordDsaDescription(evidence: WebhookEvidence, caseUrl: string
 }
 
 /** What the notice is built from; `reporter` is undefined while the environment names none. */
-export type DiscordDsaInput = { evidence: WebhookEvidence | undefined; caseUrl: string | undefined; reporter: { name: string; country: string } | undefined; target: string };
+export type DiscordDsaInput = { evidence: WebhookEvidence | undefined; caseUrl: string | undefined; reporter: DsaReporter | undefined; target: string };
 
 /**
  * Why the notice cannot be drafted, or undefined. The DSA requires the notice
- * to name a real person (`DISCORD_DSA_REPORTER_NAME`, and an EU
- * `DISCORD_DSA_REPORTER_COUNTRY` as the form lists it); without one the route
- * waits for a person.
+ * to name a real person (`dsaReporter`); without one the route waits for a
+ * person.
  */
 export function discordDsaRefusal({ evidence, reporter, target }: DiscordDsaInput): string | undefined {
 	if (!evidence || target !== `discord-webhook:${evidence.webhookId}`) return "discord_dsa_requires_the_probe_evidence";
 	if (!evidence.guildId || !SNOWFLAKE.test(evidence.guildId)) return "discord_dsa_requires_the_webhook_server_id";
-	if (!reporter) throw new ProviderSubmissionNeedsHumanError("Discord's DSA form needs the reporter's legal name and EU country: set DISCORD_DSA_REPORTER_NAME and DISCORD_DSA_REPORTER_COUNTRY.");
+	if (!reporter) throw dsaReporterMissing("Discord");
 	return undefined;
 }
 
@@ -85,6 +84,6 @@ export function buildDiscordDsaPayload({ evidence, caseUrl, reporter, target }: 
 	return {
 		...envelope.stamp,
 		target: { normalizedTarget: target },
-		report: { serverId: evidence.guildId, description: discordDsaDescription(evidence, caseUrl), reporter: { ...reporter, email: serviceIdentity.mailbox } },
+		report: { serverId: evidence.guildId, description: discordDsaDescription(evidence, caseUrl), reporter: { name: reporter.name, country: reporter.country, email: serviceIdentity.mailbox } },
 	};
 }

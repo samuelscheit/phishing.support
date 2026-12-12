@@ -7,6 +7,7 @@ import { sqliteBigint, sqliteInteger, sqliteTimestamp } from "./sqlite_types";
 import type { WebsiteAccessGate } from "../website/visit/access_gate";
 import type { ReporterInstructions } from "../submissions/instructions";
 import type { ReportedAs } from "../submissions/finding";
+import type { XPost } from "../x_ads/post";
 import type { WebsiteCloakedDestination, WebsiteCloaking, WebsiteDevice, WebsiteHiddenFrame, WebsiteKitResource, WebsiteLinkedExtension, WebsiteOfferedDownload, WebsiteProviderWarning, WebsiteRotation, WebsiteRoute, WebsiteSiteFinding } from "../website/types";
 
 export const submissionKind = ["email", "website"] as const;
@@ -93,6 +94,8 @@ export type WebsiteSubmissionData = {
 	offeredDownload?: WebsiteOfferedDownload;
 	/** Chrome Web Store / Edge Add-ons extensions referenced by the analyzed page, with MalExt Sentry matches. */
 	linkedExtensions?: WebsiteLinkedExtension[];
+	/** The X posts (ads) the case was submitted with, whose link leads to the site; each is reported to X once the site is (x_ads/reporting.ts). */
+	xPosts?: XPost[];
 	/** Set when a failure another visit can change ended the run; the analysis is re-queued automatically. */
 	autoRetry?: { attempts: number; nextAttemptAt: string; reason: string };
 	/** Set when the case was not visited because of its site group's other hosts (website/visit_queue/collect.ts). */

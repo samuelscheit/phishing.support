@@ -27,6 +27,7 @@ import { publicDomainRegistryProvider } from "./publicdomainregistry";
 import { spamhausProvider } from "./spamhaus";
 import { squarespaceProvider } from "./squarespace";
 import { tucowsProvider } from "./tucows";
+import { xDsaProvider } from "./x_dsa";
 
 /**
  * The one composition root for code-owned direct-submission providers. Generic
@@ -50,6 +51,7 @@ const registry = createProviderSubmissionRegistry([
 	spamhausProvider,
 	discordWebhookProvider,
 	discordDsaProvider,
+	xDsaProvider,
 	tucowsProvider,
 	publicDomainRegistryProvider,
 	newfoldProvider,
