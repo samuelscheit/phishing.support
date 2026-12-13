@@ -353,6 +353,44 @@ describe("verifyAndEnqueueCandidate", () => {
 		expect(await CampaignRepository.listKitSiblingFinds(INSTALL_SHA)).toHaveLength(0);
 	});
 
+	test("falls back to HTML distinctive kit <link rel=stylesheet> probing when direct pathname misses", async () => {
+		const modalCss = ".install-modal { display: flex; } /* " + "x".repeat(1500) + " */";
+		const modalSha = sha256Hex(modalCss);
+		const watch = await seedWatch();
+		watch.fingerprints.push({
+			sha256: modalSha,
+			pathname: "/assets/install-modal.css",
+			url: "https://notchy.top/assets/install-modal.css?v=20261207-6",
+			size: modalCss.length,
+		});
+		watch.fingerprintHashes.add(modalSha);
+
+		const fetch = async (input: string | URL) => {
+			const url = String(input);
+			if (url === "https://notchy.app/") {
+				return new Response(
+					`<html><head><link rel="stylesheet" href="/assets/app.css"><link rel="stylesheet" href="/v2/install-modal.css?v=2"></head></html>`,
+					{ status: 200, headers: { "content-type": "text/html" } },
+				);
+			}
+			if (url === "https://notchy.app/v2/install-modal.css?v=2") {
+				return new Response(modalCss, { status: 200, headers: { "content-type": "text/css" } });
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const result = await verifyAndEnqueueCandidate(
+			{ domain: "notchy.app", campaign: watch, source: "ct_log" },
+			{ fetch, loadPopularDomains: async () => new Set() },
+		);
+
+		expect(result.status).toBe("verified");
+		if (result.status === "verified") {
+			expect(result.matchedVia).toBe("html_script");
+			expect(result.matchedHashes).toEqual([modalSha]);
+		}
+	});
+
 	test("skips own-service, Tranco popular, already-known, and existing-submission domains before probing", async () => {
 		const watch = await seedWatch();
 		await SubmissionsEntity.create({

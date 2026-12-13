@@ -4,6 +4,7 @@ import { SubmissionsEntity } from "../db/entities/submissions";
 import { queueCampaignSharing } from "../sharing/certbund";
 import { errorSummary } from "../util/error_text";
 import { backfillKitResources, type KitBackfillDependencies } from "./kit_backfill";
+import { enqueueHtmlRedirectSiblings, type HtmlSiblingDependencies } from "./html_siblings";
 import { armCampaignKitSearch } from "./kit_search";
 import { linkSiteMember, type LinkDependencies } from "./link";
 import { headlineSite, type CampaignMember } from "./members";
@@ -62,7 +63,7 @@ export async function enqueueRulesSweep(): Promise<number> {
  * own once urlscan may answer again. A report that is no site of the case
  * (a data drop's) links nothing.
  */
-export async function linkSiteToCampaign(params: CampaignMember, dependencies: LinkDependencies & KitBackfillDependencies = {}): Promise<bigint | undefined> {
+export async function linkSiteToCampaign(params: CampaignMember, dependencies: LinkDependencies & KitBackfillDependencies & HtmlSiblingDependencies = {}): Promise<bigint | undefined> {
 	const site = await CampaignRepository.siteOf(params);
 	if (site === undefined) return undefined;
 	const member = { ...params, site };
@@ -97,5 +98,8 @@ export async function linkSiteToCampaign(params: CampaignMember, dependencies: L
 	await queueBrandReports(campaignId, new Date(Date.now() + BRAND_REPORTS_AFTER_MS));
 	await queueCampaignSharing(campaignId);
 	if (await CampaignRepository.searchState(params) !== searchedBefore) await armCampaignKitSearch(campaignId);
+	if (submission.data.kind === "website" && headlineSite(submission.data.website) === site) {
+		await enqueueHtmlRedirectSiblings({ submissionId: params.submissionId, pageUrl: submission.data.website.archiveUrl ?? submission.data.website.url }, dependencies);
+	}
 	return campaignId;
 }

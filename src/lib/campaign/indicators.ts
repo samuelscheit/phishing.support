@@ -1,7 +1,7 @@
 import { getDomain } from "tldts";
 
 import { AbuseRepository } from "../abuse/repository";
-import { isPlatformHost, kitFingerprints } from "../abuse/origin/siblings";
+import { isPlatformHost, isDistinctiveKitStylesheet, kitFingerprints } from "../abuse/origin/siblings";
 import { DAY_MS } from "../util/date_time";
 import { isPopularSite, loadPopularDomains, type PopularDomains } from "../abuse/origin/popular_domains";
 import { SubmissionsEntity } from "../db/entities/submissions";
@@ -250,10 +250,12 @@ export async function extractIndicators(member: CampaignSite, dependencies: Indi
 		}
 	}
 
-	const fingerprints = headline ? kitFingerprints(website).filter((fingerprint) => fingerprint.kind !== "stylesheet") : [];
+	const siteHost = new URL(website.archiveUrl ?? website.url).hostname;
+	const fingerprints = headline
+		? kitFingerprints(website).filter((fingerprint) => fingerprint.kind !== "stylesheet" || isDistinctiveKitStylesheet(fingerprint.url, siteHost))
+		: [];
 	if (fingerprints.length) {
 		const popular = await popularSites();
-		const siteHost = new URL(website.archiveUrl ?? website.url).hostname;
 		for (const fingerprint of fingerprints) {
 			const servedFrom = new URL(fingerprint.url).hostname;
 			if (isPopularSite(servedFrom, popular)) continue;

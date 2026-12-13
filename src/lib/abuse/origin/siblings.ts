@@ -11,6 +11,7 @@ import { MAX_KIT_FINGERPRINTS } from "./snapshot";
 import { isPopularSite, loadPopularDomains, type PopularDomains } from "./popular_domains";
 import { certificateCovers, presentedCertificate, type OriginServer, type PresentedCertificate, type TlsProbe } from "./sweep";
 import { errorSummary } from "../../util/error_text";
+import { isSameOwnedSite } from "../../network/registered_domain";
 import { isWebPage } from "../../network/web_page";
 import { isUrlscanBusy, searchUrlscan, type UrlscanDependencies } from "./urlscan";
 import { sha256Hex } from "../../util/hash";
@@ -105,6 +106,32 @@ export type SiblingDiscoveryDependencies = UrlscanDependencies & {
 };
 
 const isCode = (kind: KitFingerprintKind) => kind !== "stylesheet";
+
+const DISTINCTIVE_KIT_CSS_PATTERNS: ReadonlyArray<RegExp> = [
+	/(?:^|[-_])(?:install|download|verify|captcha|clickfix|terminal|command|dmg|pkg)[-_](?:modal|popup|dialog|overlay|guide|steps|box|card)(?:[-_.][a-z0-9]{4,12})?$/i,
+	/(?:^|[-_])(?:modal|popup|dialog)[-_](?:install|download|verify|captcha|terminal)(?:[-_.][a-z0-9]{4,12})?$/i,
+];
+const EXCLUDED_CSS_PATH = /^\/(?:wp-content|wp-includes|_next|cdn-cgi)\//i;
+
+/**
+ * Whether a stylesheet URL names a distinctive first-party kit/lure UI asset
+ * (e.g. `/assets/install-modal.css?v=20261207-6`) rather than a generic theme,
+ * framework, or bundler CSS file that would drift across unrelated sites.
+ */
+export function isDistinctiveKitStylesheet(url: string, siteHost?: string): boolean {
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return false;
+	}
+	if (siteHost && !isSameOwnedSite(parsed.hostname, siteHost)) return false;
+	if (EXCLUDED_CSS_PATH.test(parsed.pathname)) return false;
+	const fileName = parsed.pathname.split("/").pop()?.toLowerCase() ?? "";
+	if (!fileName.endsWith(".css")) return false;
+	const stem = fileName.replace(/(?:\.min)?\.css$/, "");
+	return DISTINCTIVE_KIT_CSS_PATTERNS.some((pattern) => pattern.test(stem));
+}
 
 /**
  * Whether pages on more domains than one kit file may be on load files from

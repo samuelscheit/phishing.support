@@ -9,6 +9,7 @@ import { AbuseRepository } from "../abuse/repository";
 import { jobs, type Job } from "../abuse/schema";
 import type { WebsiteKitResource, WebsiteSiteAssessment } from "../website/types";
 import { analyzeKitSibling } from "../abuse/origin/kit_job";
+import { isDistinctiveKitStylesheet } from "../abuse/origin/siblings";
 import { websiteSubmissionDedupeKey } from "../submissions/website";
 import { runQueuedVisits } from "../website/visit_queue/test_helpers";
 import { armCampaignKitSearch, searchableKitFingerprints, searchCampaignKits } from "./kit_search";
@@ -230,5 +231,21 @@ describe("a campaign's kit search", () => {
 		const plain = await site(34n, "no-code-test.com", []);
 		expect(await armCampaignKitSearch(plain.campaignId)).toBe(false);
 		expect((await getDb()).select().from(jobs).where(and(eq(jobs.jobType, "search_campaign_kits"), eq(jobs.reportId, plain.reportId))).all()).toEqual([]);
+	});
+
+	test("includes distinctive first-party kit stylesheets (e.g. install-modal.css) while excluding generic CSS", async () => {
+		expect(isDistinctiveKitStylesheet("https://alcovemac.net/assets/install-modal.css?v=20261207-6", "alcovemac.net")).toBe(true);
+		expect(isDistinctiveKitStylesheet("https://alcovemac.net/assets/app-DqfRl58_.css?v=20261207-6", "alcovemac.net")).toBe(false);
+		expect(isDistinctiveKitStylesheet("https://alcovemac.net/assets/HomePage-CeLl0LXe.css", "alcovemac.net")).toBe(false);
+		expect(isDistinctiveKitStylesheet("https://seed-kit-test.com/s.css", "seed-kit-test.com")).toBe(false);
+		expect(isDistinctiveKitStylesheet("https://cdn.other.net/assets/install-modal.css", "alcovemac.net")).toBe(false);
+		expect(isDistinctiveKitStylesheet("https://alcovemac.net/wp-content/plugins/x/install-modal.css", "alcovemac.net")).toBe(false);
+
+		const original = await site(61n, "alcovemac.net", [
+			{ url: "https://alcovemac.net/assets/install-modal.css?v=20261207-6", mimeType: "text/css", size: 4_688, sha256: STYLE },
+			{ url: "https://alcovemac.net/assets/app-DqfRl58_.css?v=20261207-6", mimeType: "text/css", size: 81_265, sha256: SHARED },
+		]);
+		const searched = await searchableKitFingerprints(await CampaignRepository.listMembers(original.campaignId));
+		expect(searched.map(({ sha256, kind }) => ({ sha256, kind }))).toEqual([{ sha256: STYLE, kind: "stylesheet" }]);
 	});
 });

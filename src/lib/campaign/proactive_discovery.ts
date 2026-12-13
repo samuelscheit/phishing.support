@@ -3,6 +3,7 @@ import { getDomain, parse } from "tldts";
 
 import { isKitSiblingSeed } from "../abuse/origin/kit_job";
 import { isPopularSite, loadPopularDomains, type PopularDomains } from "../abuse/origin/popular_domains";
+import { isDistinctiveKitStylesheet } from "../abuse/origin/siblings";
 import { AbuseRepository } from "../abuse/repository";
 import { normalizeDomain, normalizePublicHttpUrl } from "../abuse/security/security";
 import { throwIfAborted } from "../abuse/worker/shared";
@@ -381,7 +382,7 @@ async function fetchBoundedBytes(
 	}
 }
 
-/** Extract up to `limit` unique same-site `<script src>` URLs from an HTML page. */
+/** Extract up to `limit` unique same-site `<script src>` and distinctive kit `<link rel="stylesheet">` URLs from an HTML page. */
 function extractSameSiteScriptUrls(html: string, baseUrl: string, domain: string, alreadyProbed: ReadonlySet<string>, limit: number): string[] {
 	let root: ReturnType<typeof parseHtml>;
 	try {
@@ -391,22 +392,29 @@ function extractSameSiteScriptUrls(html: string, baseUrl: string, domain: string
 	}
 	const urls: string[] = [];
 	const seen = new Set<string>(alreadyProbed);
-	for (const scriptEl of root.querySelectorAll("script[src]")) {
-		if (urls.length >= limit) break;
-		const src = scriptEl.getAttribute("src")?.trim();
-		if (!src) continue;
+	const consider = (rawRef: string | undefined, requireDistinctiveCss: boolean) => {
+		if (urls.length >= limit || !rawRef) return;
+		const trimmed = rawRef.trim();
+		if (!trimmed) return;
 		let resolved: string;
 		try {
-			resolved = new URL(src, baseUrl).toString();
+			resolved = new URL(trimmed, baseUrl).toString();
 		} catch {
-			continue;
+			return;
 		}
 		const publicUrl = normalizePublicHttpUrl(resolved);
-		if (!publicUrl || seen.has(publicUrl)) continue;
+		if (!publicUrl || seen.has(publicUrl)) return;
 		const host = safeHostname(publicUrl);
-		if (!host || !isSameOwnedSite(host, domain) || isOwnServiceHost(host)) continue;
+		if (!host || !isSameOwnedSite(host, domain) || isOwnServiceHost(host)) return;
+		if (requireDistinctiveCss && !isDistinctiveKitStylesheet(publicUrl, domain)) return;
 		seen.add(publicUrl);
 		urls.push(publicUrl);
+	};
+	for (const scriptEl of root.querySelectorAll("script[src]")) {
+		consider(scriptEl.getAttribute("src"), false);
+	}
+	for (const linkEl of root.querySelectorAll('link[rel~="stylesheet"][href]')) {
+		consider(linkEl.getAttribute("href"), true);
 	}
 	return urls;
 }
