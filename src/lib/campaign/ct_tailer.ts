@@ -1,9 +1,15 @@
 import { X509Certificate } from "node:crypto";
 
+import { isPopularSite, loadPopularDomains, type PopularDomains } from "../abuse/origin/popular_domains";
+import { normalizeDomain, normalizePublicHttpUrl } from "../abuse/security/security";
+import { throwIfAborted } from "../abuse/worker/shared";
+import { SubmissionsEntity } from "../db/entities/submissions";
 import type { FetchLike } from "../http/fetch";
 import { fetchJson } from "../network/bounded_fetch";
-import { normalizeDomain } from "../abuse/security/security";
-import { throwIfAborted } from "../abuse/worker/shared";
+import { isSameOwnedSite } from "../network/registered_domain";
+import { browserRequestHeaders, isOwnServiceHost } from "../network/service_identity";
+import { createWebsiteSubmission, websiteSubmissionDedupeKey } from "../submissions/website";
+import { loadConfirmedXRedirectorSuffixes } from "../x_ads/sweep";
 import {
 	buildSldWatchIndex,
 	candidateSldLabel,
@@ -36,6 +42,12 @@ const DEFAULT_CACHE_MAX_ENTRIES = 10_000;
 const DEFAULT_CACHE_TTL_MS = 6 * 60 * 60_000;
 const CT_REQUEST_TIMEOUT_MS = 10_000;
 const CT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+export const CT_REDIRECTOR_SOURCE = "ct-redirector";
+const REDIRECTOR_PROBE_PATHS = ["/", "/mac", "/macos", "/dev", "/app", "/download"] as const;
+const REDIRECTOR_PROBE_TIMEOUT_MS = 6_000;
+const DEFAULT_MAX_REDIRECTOR_PROBES_PER_POLL = 10;
+const SHORTENER_SERVICE_HOSTS = new Set(["short.io", "short.cm"]);
 
 /** OID 2.5.29.17 (id-ce-subjectAltName) DER value bytes. */
 const OID_SAN = new Uint8Array([0x55, 0x1d, 0x11]);
@@ -87,6 +99,19 @@ type CtEntriesResponse = {
 	}>;
 };
 
+export type RedirectorProbeResult =
+	| { status: "skipped"; reason: "existing_submission" }
+	| { status: "unmatched" }
+	| { status: "submitted"; probeUrl: string; targetUrl: string };
+
+export type RedirectorProbeDependencies = {
+	fetch?: FetchLike;
+	loadPopularDomains?: () => Promise<PopularDomains>;
+	findSubmissionIdByDedupeKey?: (dedupeKey: string) => Promise<bigint | undefined>;
+	submit?: typeof createWebsiteSubmission;
+	timeoutMs?: number;
+};
+
 export type CtTailerOptions = {
 	fetch?: FetchLike;
 	now?: () => number;
@@ -98,12 +123,19 @@ export type CtTailerOptions = {
 	chunkSize?: number;
 	cacheMaxEntries?: number;
 	cacheTtlMs?: number;
+	maxRedirectorProbesPerPoll?: number;
 	loadWatches?: () => Promise<ActiveCampaignWatch[]>;
+	loadRedirectorSuffixes?: () => Promise<string[]>;
 	verifyCandidate?: (
 		params: { domain: string; campaign: ActiveCampaignWatch; source: "ct_log"; signal?: AbortSignal },
 		deps?: VerifyCandidateDependencies,
 	) => Promise<VerifyCandidateResult>;
 	verifyDependencies?: VerifyCandidateDependencies;
+	probeRedirector?: (
+		params: { domain: string; signal?: AbortSignal },
+		deps?: RedirectorProbeDependencies,
+	) => Promise<RedirectorProbeResult>;
+	redirectorProbeDependencies?: RedirectorProbeDependencies;
 	onError?: (context: string, error: unknown) => void;
 };
 
@@ -491,6 +523,109 @@ export function selectUsableCtLogs(list: CtLogListResponse, maxLogs: number = DE
 }
 
 // ---------------------------------------------------------------------------
+// Watched Redirector Subdomain Probing (e.g. *.s.gy Short.io certs in CT)
+// ---------------------------------------------------------------------------
+
+/** Return the matching watched redirector suffix if `domain` is a subdomain of one (never the bare apex). */
+export function matchedRedirectorSuffix(domain: string, suffixes: ReadonlySet<string>): string | undefined {
+	const normalized = normalizeDomain(domain);
+	if (!normalized) return undefined;
+	for (const suffix of suffixes) {
+		if (normalized.length > suffix.length + 1 && normalized.endsWith(`.${suffix}`)) return suffix;
+	}
+	return undefined;
+}
+
+function isShortenerServiceHost(hostname: string): boolean {
+	for (const host of SHORTENER_SERVICE_HOSTS) {
+		if (hostname === host || hostname.endsWith(`.${host}`)) return true;
+	}
+	return false;
+}
+
+/**
+ * Probe a newly-minted redirector subdomain (e.g. `alcove.s.gy`) with cheap
+ * non-following GET requests on common campaign paths. On the first external
+ * 3xx redirect to a non-popular target, enqueue the redirector URL for full
+ * visit/classification.
+ */
+export async function probeRedirectorSubdomain(
+	params: { domain: string; signal?: AbortSignal },
+	deps: RedirectorProbeDependencies = {},
+): Promise<RedirectorProbeResult> {
+	const { domain, signal } = params;
+	throwIfAborted(signal);
+	const fetchImpl: FetchLike = deps.fetch ?? (globalThis.fetch as unknown as FetchLike);
+	const timeoutMs = deps.timeoutMs ?? REDIRECTOR_PROBE_TIMEOUT_MS;
+	const popular = await (deps.loadPopularDomains ?? loadPopularDomains)();
+	const findSubmission = deps.findSubmissionIdByDedupeKey ?? ((key: string) => SubmissionsEntity.findIdByDedupeKey(key));
+	const submit = deps.submit ?? createWebsiteSubmission;
+
+	for (const path of REDIRECTOR_PROBE_PATHS) {
+		throwIfAborted(signal);
+		const probeUrl = `https://${domain}${path}`;
+		const controller = new AbortController();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const combinedSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+		let response: Response | undefined;
+		try {
+			timer = setTimeout(() => controller.abort(), timeoutMs);
+			response = await fetchImpl(probeUrl, {
+				method: "GET",
+				headers: browserRequestHeaders,
+				redirect: "manual",
+				signal: combinedSignal,
+			});
+			void response.body?.cancel();
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			continue;
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+
+		if (response.status < 300 || response.status >= 400) continue;
+		const location = response.headers.get("location")?.trim();
+		if (!location) continue;
+
+		let resolved: string;
+		try {
+			resolved = new URL(location, probeUrl).toString();
+		} catch {
+			continue;
+		}
+		const targetUrl = normalizePublicHttpUrl(resolved);
+		if (!targetUrl) continue;
+
+		const targetHost = new URL(targetUrl).hostname.toLowerCase();
+		if (
+			isSameOwnedSite(targetHost, domain)
+			|| isOwnServiceHost(targetHost)
+			|| isShortenerServiceHost(targetHost)
+			|| isPopularSite(targetHost, popular)
+		) {
+			continue;
+		}
+
+		if (
+			await findSubmission(websiteSubmissionDedupeKey(probeUrl)) !== undefined
+			|| await findSubmission(websiteSubmissionDedupeKey(targetUrl)) !== undefined
+		) {
+			return { status: "skipped", reason: "existing_submission" };
+		}
+
+		await submit({
+			url: probeUrl,
+			source: `${CT_REDIRECTOR_SOURCE}:${domain}`,
+			fairKey: `source:${CT_REDIRECTOR_SOURCE}`,
+		});
+		return { status: "submitted", probeUrl, targetUrl };
+	}
+
+	return { status: "unmatched" };
+}
+
+// ---------------------------------------------------------------------------
 // CT Tailer Engine
 // ---------------------------------------------------------------------------
 
@@ -503,14 +638,19 @@ export class CtTailer {
 	private readonly watchRefreshMs: number;
 	private readonly maxEntriesPerPoll: number;
 	private readonly chunkSize: number;
+	private readonly maxRedirectorProbesPerPoll: number;
 	private readonly cache: BoundedTtlCache;
 	private readonly loadWatches: () => Promise<ActiveCampaignWatch[]>;
+	private readonly loadRedirectorSuffixes: () => Promise<string[]>;
 	private readonly verifyCandidate: NonNullable<CtTailerOptions["verifyCandidate"]>;
 	private readonly verifyDependencies?: VerifyCandidateDependencies;
+	private readonly probeRedirector: NonNullable<CtTailerOptions["probeRedirector"]>;
+	private readonly redirectorProbeDependencies?: RedirectorProbeDependencies;
 	private readonly onError: (context: string, error: unknown) => void;
 
 	private cursors: CtLogCursor[] = [];
 	private watchIndex = new Map<string, ActiveCampaignWatch[]>();
+	private redirectorSuffixes = new Set<string>();
 	private lastWatchRefreshAt = 0;
 
 	private controller: AbortController | undefined;
@@ -526,14 +666,19 @@ export class CtTailer {
 		this.watchRefreshMs = Math.max(1_000, options.watchRefreshMs ?? DEFAULT_WATCH_REFRESH_MS);
 		this.maxEntriesPerPoll = Math.max(1, options.maxEntriesPerPoll ?? DEFAULT_MAX_ENTRIES_PER_POLL);
 		this.chunkSize = Math.max(1, Math.min(this.maxEntriesPerPoll, options.chunkSize ?? DEFAULT_CHUNK_SIZE));
+		this.maxRedirectorProbesPerPoll = Math.max(0, options.maxRedirectorProbesPerPoll ?? DEFAULT_MAX_REDIRECTOR_PROBES_PER_POLL);
 		this.cache = new BoundedTtlCache(
 			options.cacheMaxEntries ?? DEFAULT_CACHE_MAX_ENTRIES,
 			options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS,
 			this.now,
 		);
 		this.loadWatches = options.loadWatches ?? (() => loadActiveCampaignWatches());
+		this.loadRedirectorSuffixes = options.loadRedirectorSuffixes
+			?? (options.loadWatches ? (async () => []) : (() => loadConfirmedXRedirectorSuffixes()));
 		this.verifyCandidate = options.verifyCandidate ?? verifyAndEnqueueCandidate;
 		this.verifyDependencies = options.verifyDependencies;
+		this.probeRedirector = options.probeRedirector ?? probeRedirectorSubdomain;
+		this.redirectorProbeDependencies = options.redirectorProbeDependencies;
 		this.onError = options.onError ?? ((context, error) => console.warn(`[ct-tailer] ${context}:`, error));
 	}
 
@@ -547,10 +692,19 @@ export class CtTailer {
 		return this.watchIndex.size;
 	}
 
-	/** Refresh the active campaign SLD watch-list. */
+	/** Current number of watched redirector suffixes (e.g. `s.gy`). */
+	get watchedRedirectorCount(): number {
+		return this.redirectorSuffixes.size;
+	}
+
+	/** Refresh the active campaign SLD watch-list and confirmed redirector suffixes. */
 	async refreshWatches(): Promise<number> {
-		const watches = await this.loadWatches();
+		const [watches, suffixes] = await Promise.all([
+			this.loadWatches(),
+			this.loadRedirectorSuffixes(),
+		]);
 		this.watchIndex = buildSldWatchIndex(watches);
+		this.redirectorSuffixes = new Set(suffixes.map((s) => normalizeDomain(s)).filter((s): s is string => Boolean(s)));
 		this.lastWatchRefreshAt = this.now();
 		return this.watchIndex.size;
 	}
@@ -607,8 +761,8 @@ export class CtTailer {
 			return { entriesProcessed: 0, entriesSkipped: 0, candidatesChecked: 0, candidatesVerified: 0 };
 		}
 
-		// When no active campaigns have watchable SLD labels, stay at tip without downloading entries.
-		if (this.watchIndex.size === 0) {
+		// When no active campaigns or redirector suffixes are watched, stay at tip without downloading entries.
+		if (this.watchIndex.size === 0 && this.redirectorSuffixes.size === 0) {
 			const skipped = sth.tree_size - cursor.nextIndex;
 			cursor.nextIndex = sth.tree_size;
 			return { entriesProcessed: 0, entriesSkipped: skipped, candidatesChecked: 0, candidatesVerified: 0 };
@@ -626,6 +780,7 @@ export class CtTailer {
 		let entriesProcessed = 0;
 		let candidatesChecked = 0;
 		let candidatesVerified = 0;
+		let redirectorProbes = 0;
 
 		while (start < targetEnd && entriesProcessed < this.maxEntriesPerPoll) {
 			throwIfAborted(signal);
@@ -640,6 +795,22 @@ export class CtTailer {
 				if (!entry.leaf_input) continue;
 				const domains = parseMerkleTreeLeafDomains(entry.leaf_input);
 				for (const domain of domains) {
+					if (this.redirectorSuffixes.size > 0 && redirectorProbes < this.maxRedirectorProbesPerPoll && matchedRedirectorSuffix(domain, this.redirectorSuffixes)) {
+						const redirectorCacheKey = `redirector:${domain}`;
+						if (!this.cache.has(redirectorCacheKey)) {
+							this.cache.add(redirectorCacheKey);
+							redirectorProbes += 1;
+							candidatesChecked += 1;
+							try {
+								const result = await this.probeRedirector({ domain, signal }, this.redirectorProbeDependencies);
+								if (result.status === "submitted") candidatesVerified += 1;
+							} catch (error) {
+								if (signal?.aborted) throw error;
+								this.onError(`probe redirector ${domain}`, error);
+							}
+						}
+					}
+
 					const sld = candidateSldLabel(domain);
 					if (!sld) continue;
 					const matchedCampaigns = this.watchIndex.get(sld);

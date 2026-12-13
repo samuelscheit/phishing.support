@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import notchyAd from "./fixtures/notchy_ad_post.json";
-import { fetchXPost, isXPostUrlOf, parseSyndicatedPost, syndicationToken, xAccountTarget, xPostIdOf, XPostUnavailableError } from "./post";
+import { fetchXPost, isSpoofedVanityAd, isXPostUrlOf, parseSyndicatedPost, syndicationToken, xAccountTarget, xPostIdOf, xPostRedirectorApex, XPostUnavailableError } from "./post";
 
 const OBSERVED = new Date("2026-12-11T22:30:00Z");
 
@@ -100,5 +100,14 @@ describe("reading an X post", () => {
 		const outage = fetchXPost("1", { fetch: answering("busy", 503).fetch });
 		await expect(outage).rejects.toThrow();
 		await expect(outage).rejects.not.toBeInstanceOf(XPostUnavailableError);
+	});
+
+	test("spoofed vanity cards expose their redirector apex; matching subdomains and non-ads do not", () => {
+		expect(xPostRedirectorApex({ destinationUrl: "https://alcove.s.gy/mac", displayedDomain: "tryalcove.com" })).toBe("s.gy");
+		expect(isSpoofedVanityAd({ ad: true, destinationUrl: "https://alcove.s.gy/mac", displayedDomain: "tryalcove.com" })).toBe(true);
+		expect(xPostRedirectorApex({ destinationUrl: "https://app.sidepulse.io/pro", displayedDomain: "sidepulse.io" })).toBeUndefined();
+		expect(isSpoofedVanityAd({ ad: true, destinationUrl: "https://app.sidepulse.io/pro", displayedDomain: "sidepulse.io" })).toBe(false);
+		expect(isSpoofedVanityAd({ ad: false, destinationUrl: "https://alcove.s.gy/mac", displayedDomain: "tryalcove.com" })).toBe(false);
+		expect(xPostRedirectorApex({ destinationUrl: "https://alcovemac.net/" })).toBeUndefined();
 	});
 });

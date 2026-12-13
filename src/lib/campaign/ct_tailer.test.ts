@@ -3,10 +3,13 @@ import { createSign, generateKeyPairSync } from "node:crypto";
 
 import {
 	BoundedTtlCache,
+	CT_REDIRECTOR_SOURCE,
 	CtTailer,
 	extractDomainsFromTbsCertificate,
 	isCtTailerEnabled,
+	matchedRedirectorSuffix,
 	parseMerkleTreeLeafDomains,
+	probeRedirectorSubdomain,
 	selectUsableCtLogs,
 } from "./ct_tailer";
 import type { ActiveCampaignWatch } from "./proactive_discovery";
@@ -374,5 +377,109 @@ describe("CtTailer polling & resilience", () => {
 		expect(summary.candidatesVerified).toBe(0);
 		expect(errors.some((e) => e.includes("Oak Broken"))).toBe(true);
 		expect(errors.some((e) => e.includes("verify notchy.fit"))).toBe(true);
+	});
+
+	test("watches confirmed redirector suffixes (e.g. *.s.gy), deduplicates certs, and probes subdomains even with no SLD watches", async () => {
+		let treeSize = 200;
+		const precertAlcove = buildPrecertLeafBase64(buildTbsCertificateDer({ cn: "alcove.s.gy", sanDns: ["alcove.s.gy"] }));
+		const precertBareApex = buildPrecertLeafBase64(buildTbsCertificateDer({ cn: "s.gy", sanDns: ["s.gy"] }));
+
+		const fetch = async (input: string | URL) => {
+			const url = String(input);
+			if (url.endsWith("/log_list.json")) {
+				return new Response(
+					JSON.stringify({ operators: [{ name: "LE", logs: [{ description: "Oak2026", url: "https://oak.test/", state: { usable: {} } }] }] }),
+					{ status: 200 },
+				);
+			}
+			if (url === "https://oak.test/ct/v1/get-sth") return new Response(JSON.stringify({ tree_size: treeSize }), { status: 200 });
+			if (url.startsWith("https://oak.test/ct/v1/get-entries")) {
+				return new Response(JSON.stringify({ entries: [{ leaf_input: precertAlcove }, { leaf_input: precertAlcove }, { leaf_input: precertBareApex }] }), { status: 200 });
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const probed: string[] = [];
+		const tailer = new CtTailer({
+			fetch,
+			logListUrl: "https://ct.test/log_list.json",
+			loadWatches: async () => [],
+			loadRedirectorSuffixes: async () => ["s.gy"],
+			probeRedirector: async ({ domain }) => {
+				probed.push(domain);
+				return { status: "submitted", probeUrl: `https://${domain}/mac`, targetUrl: "https://alcovemac.net/" };
+			},
+		});
+
+		await tailer.pollOnce();
+		expect(tailer.watchedRedirectorCount).toBe(1);
+		treeSize = 203;
+		const summary = await tailer.pollOnce();
+		expect(probed).toEqual(["alcove.s.gy"]);
+		expect(summary).toEqual({ logsPolled: 1, entriesProcessed: 3, entriesSkipped: 0, candidatesChecked: 1, candidatesVerified: 1 });
+	});
+});
+
+describe("watched redirector subdomain probing", () => {
+	test("matchedRedirectorSuffix matches subdomains only, not bare apex or unrelated suffixes", () => {
+		const suffixes = new Set(["s.gy"]);
+		expect(matchedRedirectorSuffix("alcove.s.gy", suffixes)).toBe("s.gy");
+		expect(matchedRedirectorSuffix("s.gy", suffixes)).toBeUndefined();
+		expect(matchedRedirectorSuffix("not-s.gy", suffixes)).toBeUndefined();
+	});
+
+	test("probes common paths with manual redirect and submits the first external non-popular 3xx target", async () => {
+		const requested: string[] = [];
+		const submitted: Array<{ url: string; source?: string; fairKey?: string }> = [];
+		const fetch = async (input: string | URL) => {
+			const url = String(input);
+			requested.push(url);
+			if (url === "https://alcove.s.gy/") return new Response("ok", { status: 200 });
+			if (url === "https://alcove.s.gy/mac") return new Response(null, { status: 302, headers: { location: "https://alcovemac.net/" } });
+			return new Response("not found", { status: 404 });
+		};
+
+		const result = await probeRedirectorSubdomain(
+			{ domain: "alcove.s.gy" },
+			{
+				fetch,
+				loadPopularDomains: async () => new Set(["google.com"]) as never,
+				findSubmissionIdByDedupeKey: async () => undefined,
+				submit: async (opts) => {
+					submitted.push({ url: opts.url, source: opts.source, fairKey: opts.fairKey });
+					return { id: 1n, status: "queued" };
+				},
+			},
+		);
+
+		expect(requested).toEqual(["https://alcove.s.gy/", "https://alcove.s.gy/mac"]);
+		expect(result).toEqual({ status: "submitted", probeUrl: "https://alcove.s.gy/mac", targetUrl: "https://alcovemac.net/" });
+		expect(submitted).toEqual([{ url: "https://alcove.s.gy/mac", source: `${CT_REDIRECTOR_SOURCE}:alcove.s.gy`, fairKey: `source:${CT_REDIRECTOR_SOURCE}` }]);
+	});
+
+	test("skips same-site, shortener-service, popular-site, and already-submitted redirects", async () => {
+		const fetch = async (input: string | URL) => {
+			const url = String(input);
+			if (url === "https://alcove.s.gy/") return new Response(null, { status: 301, headers: { location: "https://alcove.s.gy/home" } });
+			if (url === "https://alcove.s.gy/mac") return new Response(null, { status: 302, headers: { location: "https://short.io/suspended" } });
+			if (url === "https://alcove.s.gy/macos") return new Response(null, { status: 302, headers: { location: "https://popular.com/landing" } });
+			if (url === "https://alcove.s.gy/dev") return new Response(null, { status: 302, headers: { location: "https://already-known.net/" } });
+			return new Response("not found", { status: 404 });
+		};
+		const submitted: string[] = [];
+		const result = await probeRedirectorSubdomain(
+			{ domain: "alcove.s.gy" },
+			{
+				fetch,
+				loadPopularDomains: async () => new Set(["popular.com"]) as never,
+				findSubmissionIdByDedupeKey: async (key) => (key.includes("already-known.net") ? 42n : undefined),
+				submit: async (opts) => {
+					submitted.push(opts.url);
+					return { id: 1n, status: "queued" };
+				},
+			},
+		);
+		expect(result).toEqual({ status: "skipped", reason: "existing_submission" });
+		expect(submitted).toEqual([]);
 	});
 });

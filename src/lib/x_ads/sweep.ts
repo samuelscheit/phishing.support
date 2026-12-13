@@ -6,7 +6,7 @@ import { siteGroupOf } from "../network/registered_domain";
 import { createWebsiteSubmission, WebsiteSubmissionInputError } from "../submissions/website";
 import { DAY_MS } from "../util/date_time";
 import { errorText } from "../util/error_text";
-import { xPostUrl } from "./post";
+import { fetchXPost, isSpoofedVanityAd, xPostRedirectorApex, xPostUrl } from "./post";
 import { openRepositorySession, type RepositoryAd, type RepositorySession } from "./repository";
 
 export const X_ADS_SWEEP_JOB = "sweep_x_ads_repository";
@@ -15,10 +15,20 @@ export const X_ADS_SWEEP_INTERVAL_MS = DAY_MS;
 /** The source a case the sweep opened carries: the ad it came from. */
 export const X_ADS_SWEEP_SOURCE = "x-ads-repository";
 
+/** Low-volume macOS lure queries run when an X-ad campaign is active; hits are gated by redirector or vanity-mismatch signals. */
+export const BROAD_LURE_QUERIES: readonly string[] = [
+	"native macOS app",
+	"Download for Mac",
+	"Download for macOS",
+	"MacBook",
+];
+
 /** The most listing pages read per search word, newest ads first. */
 const MAX_PAGES_PER_QUERY = 5;
 /** The most search words of one sweep. */
 const MAX_QUERIES = 40;
+/** The most broad-query candidates checked via X's public syndication endpoint per sweep. */
+const MAX_SYNDICATION_PROBES = 15;
 /** The most cases one sweep opens or posts it adds: each costs a visit. */
 const MAX_SUBMISSIONS = 25;
 /** Labels too common to name a product. */
@@ -30,6 +40,8 @@ export type XAdsSweepSeeds = {
 	handles: string[];
 	/** Product words: the name the campaign's domains share (notchy from notchy.fit, notchy.s.gy; macmorrow from macmorrow.app). */
 	words: string[];
+	/** Registrable redirector apexes (e.g. `s.gy`) observed behind spoofed vanity domains on confirmed X ads. */
+	redirectors: string[];
 };
 
 /** The product word of a site: the first label of its site group (a registrable domain, or a platform tenant). */
@@ -50,6 +62,10 @@ export type XAdsSweepDependencies = {
 	campaignSitesOf?: (submissionId: bigint) => Promise<string[]>;
 	/** The confirmed sites of the campaigns X advertises by pixel or account (`listXCampaignIds`). */
 	xCampaignSites?: () => Promise<string[]>;
+	/** Low-volume broad lure queries run alongside seeded queries (default `BROAD_LURE_QUERIES`). */
+	broadQueries?: readonly string[];
+	/** Fetch a single post via X's syndication endpoint to check for spoofed vanity cards on broad hits. */
+	fetchPost?: typeof fetchXPost;
 	openSession?: () => Promise<RepositorySession>;
 	hasXPost?: typeof SubmissionsEntity.hasXPost;
 	submit?: typeof createWebsiteSubmission;
@@ -85,10 +101,13 @@ async function campaignSites(submissionId: bigint): Promise<string[]> {
 export async function loadXAdsSweepSeeds(dependencies: XAdsSweepDependencies = {}): Promise<XAdsSweepSeeds> {
 	const handles = new Set<string>();
 	const words = new Set<string>();
+	const redirectors = new Set<string>();
 	for (const submission of await (dependencies.listCasesWithXPosts ?? SubmissionsEntity.listReportedWithXPosts)()) {
 		if (submission.data.kind !== "website") continue;
 		for (const post of submission.data.website.xPosts ?? []) {
 			handles.add(post.handle.toLowerCase());
+			const redirector = xPostRedirectorApex(post);
+			if (redirector) redirectors.add(redirector);
 			for (const url of [post.destinationUrl, ...(post.displayedDomain ? [`https://${post.displayedDomain}/`] : [])]) {
 				const word = productWord(url);
 				if (word) words.add(word);
@@ -103,17 +122,38 @@ export async function loadXAdsSweepSeeds(dependencies: XAdsSweepDependencies = {
 		const word = productWord(url);
 		if (word) words.add(word);
 	}
-	return { handles: [...handles].sort(), words: [...words].sort() };
+	return { handles: [...handles].sort(), words: [...words].sort(), redirectors: [...redirectors].sort() };
+}
+
+/** Registrable redirector apexes (e.g. `s.gy`) observed behind spoofed vanity domains on confirmed X-ad cases. */
+export async function loadConfirmedXRedirectorSuffixes(
+	listCasesWithXPosts: typeof SubmissionsEntity.listReportedWithXPosts = SubmissionsEntity.listReportedWithXPosts,
+): Promise<string[]> {
+	const redirectors = new Set<string>();
+	for (const submission of await listCasesWithXPosts()) {
+		if (submission.data.kind !== "website") continue;
+		for (const post of submission.data.website.xPosts ?? []) {
+			const apex = xPostRedirectorApex(post);
+			if (apex) redirectors.add(apex);
+		}
+	}
+	return [...redirectors].sort();
+}
+
+function matchesRedirector(hostname: string, redirectors: readonly string[]): boolean {
+	return redirectors.some((apex) => hostname === apex || hostname.endsWith(`.${apex}`));
 }
 
 /**
  * Whether an ad a search returned is the lead the search was for: an ad of a
- * seeded advertiser, or one whose landing site or text names the seeded
- * product. The repository also matches words inside unrelated ads.
+ * seeded advertiser, one landing on a confirmed redirector apex (e.g. `*.s.gy`),
+ * or one whose landing site or text names a seeded product. The repository also
+ * matches words inside unrelated ads.
  */
-export function isLead(ad: RepositoryAd, seeds: XAdsSweepSeeds): boolean {
+export function isLead(ad: RepositoryAd, seeds: Pick<XAdsSweepSeeds, "handles" | "words"> & { redirectors?: readonly string[] }): boolean {
 	if (seeds.handles.includes(ad.advertiserScreenName.toLowerCase())) return true;
 	const landing = ad.landingUrl ? new URL(ad.landingUrl).hostname.toLowerCase() : "";
+	if (landing && seeds.redirectors?.length && matchesRedirector(landing, seeds.redirectors)) return true;
 	const text = ad.text.toLowerCase();
 	return seeds.words.some((word) => landing.includes(word) || new RegExp(`\\b${word}\\b`).test(text));
 }
@@ -140,31 +180,97 @@ export async function sweepXAdsRepository(dependencies: XAdsSweepDependencies = 
 	const log = dependencies.log ?? ((message: string) => console.log(`[x-ads-sweep] ${message}`));
 	const seeds = await loadXAdsSweepSeeds(dependencies);
 	const summary: XAdsSweepSummary = { queries: 0, leads: 0, posts: 0, landings: 0, skipped: 0, errors: [] };
-	const queries = [...seeds.handles, ...seeds.words].slice(0, MAX_QUERIES);
-	if (!queries.length) return summary;
+	const seededQueries = [...seeds.handles, ...seeds.words];
+	if (!seededQueries.length) return summary;
+
+	const seenQueries = new Set<string>();
+	const queryPlan: Array<{ query: string; broad: boolean }> = [];
+	for (const query of seededQueries) {
+		const key = query.toLowerCase();
+		if (seenQueries.has(key) || queryPlan.length >= MAX_QUERIES) continue;
+		seenQueries.add(key);
+		queryPlan.push({ query, broad: false });
+	}
+	for (const query of dependencies.broadQueries ?? BROAD_LURE_QUERIES) {
+		const key = query.toLowerCase();
+		if (seenQueries.has(key) || queryPlan.length >= MAX_QUERIES) continue;
+		seenQueries.add(key);
+		queryPlan.push({ query, broad: true });
+	}
 
 	const leads = new Map<string, RepositoryAd>();
+	const broadCandidates = new Map<string, RepositoryAd>();
 	const session = await (dependencies.openSession ?? openRepositorySession)();
 	try {
-		for (const query of queries) {
+		for (const { query, broad } of queryPlan) {
 			summary.queries++;
 			try {
 				for (let page = 1, pageCount = 1; page <= Math.min(pageCount, MAX_PAGES_PER_QUERY); page++) {
 					const result = await session.search(query, page);
 					pageCount = result.pageCount;
-					for (const ad of result.ads) if (isLead(ad, seeds)) leads.set(ad.adId, ad);
+					for (const ad of result.ads) {
+						if (isLead(ad, seeds)) {
+							leads.set(ad.adId, ad);
+						} else if (broad && ad.status !== "AD_DELETED" && ad.landingUrl) {
+							broadCandidates.set(ad.adId, ad);
+						}
+					}
 				}
 			} catch (error) {
 				summary.errors.push(`${query}: ${errorText(error)}`);
 			}
 		}
+
+		// Pivot on billing payer names discovered on confirmed leads to catch other hijacked accounts under the same payer.
+		const discoveredPayers = new Map<string, string>();
+		for (const ad of leads.values()) {
+			const payer = ad.payerName?.trim();
+			if (!payer) continue;
+			const key = payer.toLowerCase();
+			if (!seenQueries.has(key) && !discoveredPayers.has(key)) discoveredPayers.set(key, payer);
+		}
+		for (const [payerKey, payer] of discoveredPayers) {
+			if (summary.queries >= MAX_QUERIES) break;
+			seenQueries.add(payerKey);
+			summary.queries++;
+			try {
+				for (let page = 1, pageCount = 1; page <= Math.min(pageCount, MAX_PAGES_PER_QUERY); page++) {
+					const result = await session.search(payer, page);
+					pageCount = result.pageCount;
+					for (const ad of result.ads) {
+						if (ad.payerName?.trim().toLowerCase() === payerKey) leads.set(ad.adId, ad);
+					}
+				}
+			} catch (error) {
+				summary.errors.push(`${payer}: ${errorText(error)}`);
+			}
+		}
 	} finally {
 		await session.close();
 	}
-	summary.leads = leads.size;
 
 	const popular = await (dependencies.loadPopularDomains ?? loadPopularDomains)();
 	const hasXPost = dependencies.hasXPost ?? SubmissionsEntity.hasXPost;
+	const fetchPost = dependencies.fetchPost ?? fetchXPost;
+
+	// Cheap public syndication check on broad-query hits: promote ads whose card spoofs a different vanity domain.
+	const orderedBroad = [...broadCandidates.values()].sort((a, b) => (b.lastImpressionDate ?? "").localeCompare(a.lastImpressionDate ?? ""));
+	let syndicationProbes = 0;
+	for (const ad of orderedBroad) {
+		if (syndicationProbes >= MAX_SYNDICATION_PROBES) break;
+		if (leads.has(ad.adId) || !ad.landingUrl) continue;
+		if (isPopularSite(new URL(ad.landingUrl).hostname, popular) || await hasXPost(ad.adId)) continue;
+		syndicationProbes++;
+		try {
+			const post = await fetchPost(ad.adId);
+			if (isSpoofedVanityAd(post)) leads.set(ad.adId, ad);
+		} catch {
+			// Broad candidate post unavailable or transient syndication error: skip quietly.
+		}
+	}
+
+	summary.leads = leads.size;
+
 	const submit = dependencies.submit ?? createWebsiteSubmission;
 	const source = (ad: RepositoryAd) => `${X_ADS_SWEEP_SOURCE}:${ad.adId}`;
 	// Newest first: the live ads of a running campaign before last month's.

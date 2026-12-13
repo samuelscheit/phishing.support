@@ -1,3 +1,5 @@
+import { getDomain } from "tldts";
+
 import type { FetchLike } from "../http/fetch";
 import { fetchJson } from "../network/bounded_fetch";
 import { asRecord, parseJson } from "../util/values";
@@ -64,6 +66,30 @@ export function xPostUrl(handle: string, postId: string): string {
 export function isXPostUrlOf(url: string, handle: string): boolean {
 	const match = STATUS_PATH.exec(new URL(url).pathname);
 	return Boolean(match && match[1]!.toLowerCase() === handle.toLowerCase() && xPostIdOf(url));
+}
+
+/**
+ * The registrable redirector domain behind a spoofed vanity card (e.g. `s.gy`
+ * when a card displays `tryalcove.com` but sends readers to `alcove.s.gy/mac`),
+ * or undefined when the card has no displayed domain or matches it.
+ */
+export function xPostRedirectorApex(post: Pick<XPost, "destinationUrl" | "displayedDomain">): string | undefined {
+	if (!post.displayedDomain) return undefined;
+	let destinationHost: string;
+	try {
+		destinationHost = new URL(post.destinationUrl).hostname;
+	} catch {
+		return undefined;
+	}
+	const destinationApex = getDomain(destinationHost, { allowPrivateDomains: false })?.toLowerCase();
+	const displayedApex = getDomain(post.displayedDomain, { allowPrivateDomains: false })?.toLowerCase();
+	if (!destinationApex || !displayedApex || destinationApex === displayedApex) return undefined;
+	return destinationApex;
+}
+
+/** Whether a syndicated X post is an ad whose website card displays a different registrable domain than it links to. */
+export function isSpoofedVanityAd(post: Pick<XPost, "ad" | "destinationUrl" | "displayedDomain">): boolean {
+	return Boolean(post.ad && xPostRedirectorApex(post));
 }
 
 /** The token X's embed script sends with a syndication request (react-tweet's derivation). */

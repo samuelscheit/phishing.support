@@ -84,15 +84,16 @@ describe("sweep seeds", () => {
 			campaignSitesOf: async (id) => (id === 1n ? ["https://notchy.fit/", "https://dustr.app/"] : []),
 			xCampaignSites: async () => ["https://macmorrow.app/", "https://www.notchy.cc/"],
 		});
-		expect(seeds).toEqual({ handles: ["joshraymond"], words: ["dustr", "macmorrow", "notchy"] });
+		expect(seeds).toEqual({ handles: ["joshraymond"], words: ["dustr", "macmorrow", "notchy"], redirectors: ["s.gy"] });
 	});
 });
 
 describe("leads", () => {
-	const seeds = { handles: ["joshraymond"], words: ["notchy", "macmorrow"] };
+	const seeds = { handles: ["joshraymond"], words: ["notchy", "macmorrow"], redirectors: ["s.gy"] };
 
-	test("any ad of a seeded advertiser; another's only when its landing site or its text names the product", () => {
+	test("any ad of a seeded advertiser, or landing on a confirmed redirector; another's only when its landing site or its text names the product", () => {
 		expect(isLead(ad({ text: "unrelated", landingUrl: "https://other.example/" }), seeds)).toBe(true);
+		expect(isLead(ad({ advertiserScreenName: "Ugurturgutx", text: "Give your MacBook a Dynamic Island", landingUrl: "https://alcove.s.gy/mac" }), seeds)).toBe(true);
 		expect(isLead(ad({ advertiserScreenName: "NewHijacked", landingUrl: "https://notchy.pro/" }), seeds)).toBe(true);
 		expect(isLead(ad({ advertiserScreenName: "NewHijacked", text: "Try MacMorrow today", landingUrl: "https://cdn.example/x" }), seeds)).toBe(true);
 		expect(isLead(ad({ advertiserScreenName: "honest", text: "The notchyfication of everything", landingUrl: "https://honest.example/" }), seeds)).toBe(false);
@@ -108,6 +109,7 @@ describe("a sweep", () => {
 			listCasesWithXPosts: async () => [{ id: 1n, data: { kind: "website", website: { url: POST.destinationUrl, xPosts: [POST] } } }] as never,
 			campaignSitesOf: async () => [],
 			xCampaignSites: async () => [],
+			broadQueries: [],
 			openSession: repo.openSession,
 			hasXPost: async (postId) => postId === POST.postId,
 			loadPopularDomains: async () => new Set(["popular.com"]) as never,
@@ -173,6 +175,58 @@ describe("a sweep", () => {
 			expect(summary).toMatchObject({ posts: 0, landings: 0, skipped: 1 });
 			expect(summary.errors).toEqual(["notchy: X's Ads Repository answered 403", "2130972106888204403: database is locked"]);
 		}
+	});
+
+	test("broad lure queries catch a new brand on a confirmed redirector or spoofed vanity card, while skipping honest ads", async () => {
+		const probed: string[] = [];
+		const { submitted, dependencies } = deps({
+			broadQueries: ["MacBook"],
+			pages: {
+				MacBook: [[
+					// New brand on confirmed s.gy redirector -> accepted immediately without syndication probe
+					ad({ adId: "2131662067761344583", advertiserScreenName: "Ugurturgutx", text: "Give your MacBook a Dynamic Island. Download for Mac.", landingUrl: "https://alcove.s.gy/mac", lastImpressionDate: "2026-12-12" }),
+					// New brand on a brand-new redirector -> verified via syndication spoofed vanity mismatch
+					ad({ adId: "2131662067761344999", advertiserScreenName: "OtherHijacked", text: "Give your MacBook a Dynamic Island. Download for Mac.", landingUrl: "https://alcove.rb.gy/mac", lastImpressionDate: "2026-12-12" }),
+					// Honest Mac app -> matching vanity domain, skipped
+					ad({ adId: "2130758631649927443", advertiserScreenName: "pkuhar", text: "SD card slot on the MacBook Pro", landingUrl: "https://sidepulse.io/pro", lastImpressionDate: "2026-12-11" }),
+				]],
+			},
+			fetchPost: async (postId) => {
+				probed.push(postId);
+				if (postId === "2131662067761344999") {
+					return { ...POST, postId, handle: "OtherHijacked", destinationUrl: "https://alcove.rb.gy/mac", displayedDomain: "tryalcove.com", ad: true };
+				}
+				return { ...POST, postId, handle: "pkuhar", destinationUrl: "https://sidepulse.io/pro", displayedDomain: "sidepulse.io", ad: true };
+			},
+		});
+		dependencies.loadSubmission = (async (id: bigint) => ({ source: submitted[Number(id) - 1]?.source })) as never;
+		const summary = await sweepXAdsRepository(dependencies);
+		expect(probed).toEqual(["2131662067761344999", "2130758631649927443"]);
+		expect(submitted.map((o) => o.url)).toEqual([
+			"https://x.com/Ugurturgutx/status/2131662067761344583",
+			"https://x.com/OtherHijacked/status/2131662067761344999",
+		]);
+		expect(summary).toMatchObject({ leads: 2, posts: 2, landings: 0, errors: [] });
+	});
+
+	test("pivots on exact payerName discovered on confirmed leads to catch other hijacked accounts under the same billing entity", async () => {
+		const { repo, submitted, dependencies } = deps({
+			pages: {
+				joshraymond: [[ad({ adId: "2130972106921853002", payerName: "Acme Shell LLC", lastImpressionDate: "2026-12-11" })]],
+				"Acme Shell LLC": [[
+					ad({ adId: "2131662067761344583", advertiserScreenName: "Ugurturgutx", payerName: "Acme Shell LLC", text: "New lure", landingUrl: "https://alcovemac.net/", lastImpressionDate: "2026-12-12" }),
+					ad({ adId: "2131662067761344584", advertiserScreenName: "unrelated", payerName: "Other Payer", text: "Unrelated", landingUrl: "https://other.example/", lastImpressionDate: "2026-12-12" }),
+				]],
+			},
+		});
+		dependencies.loadSubmission = (async (id: bigint) => ({ source: submitted[Number(id) - 1]?.source })) as never;
+		const summary = await sweepXAdsRepository(dependencies);
+		expect(repo.searches.map(([q]) => q)).toContain("Acme Shell LLC");
+		expect(submitted.map((o) => o.url)).toEqual([
+			"https://x.com/Ugurturgutx/status/2131662067761344583",
+			"https://x.com/joshraymond/status/2130972106921853002",
+		]);
+		expect(summary).toMatchObject({ leads: 2, posts: 2, errors: [] });
 	});
 
 	test("without a confirmed X campaign there is nothing to search for, and no browser opens", async () => {
