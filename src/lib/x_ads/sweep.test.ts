@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
+import { eq } from "drizzle-orm";
+
+import { getDb } from "../db";
+import { jobs } from "../abuse/schema";
 import { CampaignRepository } from "../campaign/repository";
 import { confirmedCase } from "../campaign/test_sites";
 import { SubmissionsEntity } from "../db/entities/submissions";
@@ -7,7 +11,18 @@ import { useTemporaryDatabase } from "../db/test_helpers";
 import { WebsiteSubmissionInputError, type WebsiteSubmissionOptions } from "../submissions/website";
 import type { XPost } from "./post";
 import type { RepositoryAd, RepositoryPage } from "./repository";
-import { isLead, loadXAdsSweepSeeds, productWord, sweepXAdsRepository, type XAdsSweepDependencies } from "./sweep";
+import {
+	enqueueXAdsCaseLookup,
+	hasXAdsSignal,
+	isLead,
+	loadXAdsSweepSeeds,
+	lookupXAdsForCase,
+	productWord,
+	sweepXAdsRepository,
+	X_ADS_CASE_LOOKUP_JOB,
+	xAdsCaseLookupQueries,
+	type XAdsSweepDependencies,
+} from "./sweep";
 
 useTemporaryDatabase();
 
@@ -260,5 +275,78 @@ describe("X campaigns", () => {
 		await site(22n, "meta.example.com", { kind: "ad_pixel", value: "meta-pixel:123" });
 		await site(23n, "plain.example.com", { kind: "registered_domain", value: "plain.example.com" });
 		expect((await CampaignRepository.listXCampaignIds()).sort()).toEqual([pixel, account].sort());
+	});
+});
+
+describe("on-demand X Ads lookup for a confirmed case", () => {
+	test("detects twclid, x-pixel, and uwt.js signals only when xPosts is empty", () => {
+		expect(hasXAdsSignal({ url: "https://alcove.s.gy/mac?twclid=2oh8dkpqz6ou98tpk60mfvtxk" })).toBe(true);
+		expect(hasXAdsSignal({ url: "https://alcovemac.net/", kitResources: [{ url: "https://alcovemac.net/assets/analytics.js", mimeType: "application/javascript", size: 1000, sha256: "a".repeat(64), adPixels: ["x-pixel:r1alo"] }] })).toBe(true);
+		expect(hasXAdsSignal({ url: "https://alcovemac.net/", kitResources: [{ url: "https://static.ads-twitter.com/uwt.js", mimeType: "application/javascript", size: 70000, sha256: "b".repeat(64) }] })).toBe(true);
+		expect(hasXAdsSignal({ url: "https://alcove.s.gy/mac?twclid=abc", xPosts: [POST] })).toBe(false);
+		expect(hasXAdsSignal({ url: "https://alcovemac.net/" })).toBe(false);
+	});
+
+	test("extracts product-word queries across submitted URL and final landing page, and enqueues once", async () => {
+		const website = { url: "https://alcove.s.gy/mac?twclid=abc", archiveUrl: "https://alcovemac.net/?twclid=abc" };
+		expect(xAdsCaseLookupQueries(website)).toEqual(["alcove", "alcovemac"]);
+		expect(await enqueueXAdsCaseLookup(390398027598139562n, website)).toBe(true);
+		expect(await enqueueXAdsCaseLookup(390398027598139562n, website)).toBe(true);
+		const queued = (await getDb()).select().from(jobs).where(eq(jobs.jobType, X_ADS_CASE_LOOKUP_JOB)).all();
+		expect(queued).toHaveLength(1);
+		expect(queued[0]!.payload).toEqual({ submissionId: "390398027598139562" });
+		expect(await enqueueXAdsCaseLookup(390398027598139563n, { url: "https://plain.example/" })).toBe(false);
+	});
+
+	test("searches case product words, keeps only exact landing matches, and submits live posts to attach them", async () => {
+		await SubmissionsEntity.create({
+			id: 390398027598139562n,
+			kind: "website",
+			data: {
+				kind: "website",
+				website: {
+					url: "https://alcove.s.gy/mac?twclid=2oh8dkpqz6ou98tpk60mfvtxk",
+					archiveUrl: "https://alcovemac.net/?twclid=2oh8dkpqz6ou98tpk60mfvtxk",
+				},
+			},
+			dedupeKey: "website-alcove.s.gy",
+			status: "reported",
+		});
+
+		const repo = repository({
+			alcove: [[
+				ad({ adId: "2131662067761344583", advertiserScreenName: "Ugurturgutx", text: "Give your MacBook a Dynamic Island", landingUrl: "https://alcove.s.gy/mac", lastImpressionDate: "2026-12-12" }),
+				ad({ adId: "2131662067761344584", advertiserScreenName: "legit", text: "Alcove official", landingUrl: "https://tryalcove.com/", lastImpressionDate: "2026-12-12" }),
+				ad({ adId: "2131662067761344585", advertiserScreenName: "Ugurturgutx", status: "AD_DELETED", landingUrl: "https://alcove.s.gy/mac", lastImpressionDate: "2026-12-11" }),
+			]],
+			alcovemac: [[]],
+		});
+		const submitted: WebsiteSubmissionOptions[] = [];
+		const summary = await lookupXAdsForCase(390398027598139562n, {
+			openSession: repo.openSession,
+			hasXPost: async () => false,
+			log: () => undefined,
+			submit: async (opts) => {
+				submitted.push(opts);
+				return { id: 390398027598139562n, status: "reported" };
+			},
+		});
+
+		expect(repo.searches).toEqual([["alcove", 1], ["alcovemac", 1]]);
+		expect(submitted.map((o) => [o.url, o.source])).toEqual([
+			["https://x.com/Ugurturgutx/status/2131662067761344583", "x-ads-repository:case:390398027598139562"],
+		]);
+		expect(summary).toEqual({ queries: 2, matched: 1, attached: 1, errors: [] });
+	});
+
+	test("opens no browser when the case already has xPosts", async () => {
+		await reportedCase(390398027598139999n, "https://alcove.s.gy/mac?twclid=abc", [POST]);
+		let opened = 0;
+		const summary = await lookupXAdsForCase(390398027598139999n, {
+			openSession: async () => { opened++; throw new Error("unexpected"); },
+			log: () => undefined,
+		});
+		expect(opened).toBe(0);
+		expect(summary).toEqual({ queries: 0, matched: 0, attached: 0, errors: [] });
 	});
 });

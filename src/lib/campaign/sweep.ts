@@ -11,6 +11,7 @@ import { headlineSite, type CampaignMember } from "./members";
 import { linkJob } from "./queue";
 import { CampaignRepository } from "./repository";
 import { queueBrandReports } from "../brand_report/job";
+import { enqueueXAdsCaseLookup } from "../x_ads/sweep";
 
 /**
  * Bump when what a site's indicators are, or where they come from, changes:
@@ -100,6 +101,7 @@ export async function linkSiteToCampaign(params: CampaignMember, dependencies: L
 	if (await CampaignRepository.searchState(params) !== searchedBefore) await armCampaignKitSearch(campaignId);
 	if (submission.data.kind === "website" && headlineSite(submission.data.website) === site) {
 		await enqueueHtmlRedirectSiblings({ submissionId: params.submissionId, pageUrl: submission.data.website.archiveUrl ?? submission.data.website.url }, dependencies);
+		await enqueueXAdsCaseLookup(params.submissionId, submission.data.website);
 	}
 	return campaignId;
 }

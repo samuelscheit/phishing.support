@@ -126,6 +126,8 @@ export const jobTypes = [
 	"check_malware_proof",
 	/** Search X's Ads Repository for new ads of the advertisers and products of confirmed X campaigns (x_ads/sweep). */
 	"sweep_x_ads_repository",
+	/** On-demand X Ads Repository lookup for a confirmed case that arrived with twclid or an X Ads pixel but no xPosts yet. */
+	"lookup_x_ads_for_case",
 ] as const;
 export type JobType = (typeof jobTypes)[number];
 

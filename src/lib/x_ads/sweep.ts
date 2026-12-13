@@ -2,18 +2,24 @@ import { isPopularSite, loadPopularDomains, type PopularDomains } from "../abuse
 import { AbuseRepository } from "../abuse/repository";
 import { CampaignRepository } from "../campaign/repository";
 import { SubmissionsEntity } from "../db/entities/submissions";
+import type { WebsiteSubmissionData } from "../db/schema";
 import { siteGroupOf } from "../network/registered_domain";
 import { createWebsiteSubmission, WebsiteSubmissionInputError } from "../submissions/website";
 import { DAY_MS } from "../util/date_time";
 import { errorText } from "../util/error_text";
+import { websiteSite } from "../website/info/site";
+import { websiteRoutes } from "../website/routes";
 import { fetchXPost, isSpoofedVanityAd, xPostRedirectorApex, xPostUrl } from "./post";
 import { openRepositorySession, type RepositoryAd, type RepositorySession } from "./repository";
 
 export const X_ADS_SWEEP_JOB = "sweep_x_ads_repository";
+export const X_ADS_CASE_LOOKUP_JOB = "lookup_x_ads_for_case";
 const SWEEP_DEDUPE_KEY = "x-ads-repository-sweep";
 export const X_ADS_SWEEP_INTERVAL_MS = DAY_MS;
 /** The source a case the sweep opened carries: the ad it came from. */
 export const X_ADS_SWEEP_SOURCE = "x-ads-repository";
+const MAX_CASE_LOOKUP_PAGES = 3;
+const MAX_CASE_LOOKUP_POSTS = 5;
 
 /** Low-volume macOS lure queries run when an X-ad campaign is active; hits are gated by redirector or vanity-mismatch signals. */
 export const BROAD_LURE_QUERIES: readonly string[] = [
@@ -317,4 +323,163 @@ export async function runXAdsSweepJob(job: { id: bigint }, dependencies: XAdsSwe
 /** On start: a sweep is always queued (the first a few minutes after the worker starts). */
 export async function ensureXAdsSweep(now = new Date()): Promise<void> {
 	await AbuseRepository.enqueueJob({ jobType: X_ADS_SWEEP_JOB, dedupeKey: SWEEP_DEDUPE_KEY, payload: {}, nextAttemptAt: new Date(now.getTime() + 10 * 60_000) });
+}
+
+function caseUrlsOf(website: WebsiteSubmissionData): string[] {
+	const urls = new Set<string>();
+	if (website.url) urls.add(website.url);
+	if (website.archiveUrl) urls.add(website.archiveUrl);
+	for (const walked of websiteRoutes(website)) {
+		for (const hop of walked.hops) {
+			if (hop.url) urls.add(hop.url);
+		}
+	}
+	return [...urls];
+}
+
+/**
+ * Whether a confirmed website case shows an X Ads click/tracking signal
+ * (`?twclid=` in any chain URL, an `x-pixel:*` resource, or `static.ads-twitter.com/uwt.js`)
+ * while still lacking attached `xPosts`.
+ */
+export function hasXAdsSignal(website: WebsiteSubmissionData): boolean {
+	if (website.xPosts?.length) return false;
+	for (const rawUrl of caseUrlsOf(website)) {
+		try {
+			if (new URL(rawUrl).searchParams.get("twclid")?.trim()) return true;
+		} catch {
+			// Ignore malformed URLs.
+		}
+	}
+	for (const resource of website.kitResources ?? []) {
+		if (resource.adPixels?.some((pixel) => pixel.startsWith("x-pixel:"))) return true;
+		try {
+			const parsed = new URL(resource.url);
+			if (parsed.hostname.toLowerCase() === "static.ads-twitter.com" && parsed.pathname === "/uwt.js") return true;
+		} catch {
+			// Ignore malformed resource URLs.
+		}
+	}
+	return false;
+}
+
+/** Distinct product words from a case's submitted URL, redirect hops, and final page. */
+export function xAdsCaseLookupQueries(website: WebsiteSubmissionData): string[] {
+	const words = new Set<string>();
+	for (const rawUrl of caseUrlsOf(website)) {
+		const word = productWord(rawUrl);
+		if (word) words.add(word);
+	}
+	return [...words].sort();
+}
+
+/** Queue an immediate one-shot X Ads Repository lookup for a confirmed case that has an X Ads signal but no `xPosts`. */
+export async function enqueueXAdsCaseLookup(submissionId: bigint, website: WebsiteSubmissionData, now = new Date()): Promise<boolean> {
+	if (!hasXAdsSignal(website) || !xAdsCaseLookupQueries(website).length) return false;
+	await AbuseRepository.enqueueJobOnce({
+		jobType: X_ADS_CASE_LOOKUP_JOB,
+		dedupeKey: `x-ads-case-lookup:${submissionId.toString()}`,
+		payload: { submissionId: submissionId.toString() },
+		nextAttemptAt: now,
+	});
+	return true;
+}
+
+export type XAdsCaseLookupDependencies = {
+	loadSubmission?: typeof SubmissionsEntity.get;
+	openSession?: () => Promise<RepositorySession>;
+	hasXPost?: typeof SubmissionsEntity.hasXPost;
+	submit?: typeof createWebsiteSubmission;
+	log?: (message: string) => void;
+};
+
+export type XAdsCaseLookupSummary = {
+	queries: number;
+	matched: number;
+	attached: number;
+	errors: string[];
+};
+
+/**
+ * Targeted X Ads Repository lookup for one confirmed case: searches its
+ * product words, keeps only ads whose landing host/site matches the case's
+ * chain, and submits each live post so `createWebsiteSubmission` attaches it
+ * to the existing case and files the X DSA report immediately.
+ */
+export async function lookupXAdsForCase(submissionId: bigint, dependencies: XAdsCaseLookupDependencies = {}): Promise<XAdsCaseLookupSummary> {
+	const log = dependencies.log ?? ((message: string) => console.log(`[x-ads-case-lookup] ${message}`));
+	const summary: XAdsCaseLookupSummary = { queries: 0, matched: 0, attached: 0, errors: [] };
+	const submission = await (dependencies.loadSubmission ?? SubmissionsEntity.get)(submissionId);
+	if (submission?.data.kind !== "website" || submission.status !== "reported") return summary;
+	const { website } = submission.data;
+	if (!hasXAdsSignal(website)) return summary;
+
+	const queries = xAdsCaseLookupQueries(website);
+	if (!queries.length) return summary;
+
+	const caseHosts = new Set<string>();
+	const caseSites = new Set<string>();
+	for (const rawUrl of caseUrlsOf(website)) {
+		try {
+			caseHosts.add(new URL(rawUrl).hostname.toLowerCase());
+			caseSites.add(websiteSite(rawUrl));
+		} catch {
+			// Ignore malformed URLs.
+		}
+	}
+
+	const matched = new Map<string, RepositoryAd>();
+	const session = await (dependencies.openSession ?? openRepositorySession)();
+	try {
+		for (const query of queries) {
+			summary.queries++;
+			try {
+				for (let page = 1, pageCount = 1; page <= Math.min(pageCount, MAX_CASE_LOOKUP_PAGES); page++) {
+					const result = await session.search(query, page);
+					pageCount = result.pageCount;
+					for (const ad of result.ads) {
+						if (!ad.landingUrl || ad.status === "AD_DELETED") continue;
+						try {
+							const landingHost = new URL(ad.landingUrl).hostname.toLowerCase();
+							if (caseHosts.has(landingHost) || caseSites.has(websiteSite(ad.landingUrl))) {
+								matched.set(ad.adId, ad);
+							}
+						} catch {
+							// Ignore malformed landing URLs.
+						}
+					}
+				}
+			} catch (error) {
+				summary.errors.push(`${query}: ${errorText(error)}`);
+			}
+		}
+	} finally {
+		await session.close();
+	}
+
+	summary.matched = matched.size;
+	const hasXPost = dependencies.hasXPost ?? SubmissionsEntity.hasXPost;
+	const submit = dependencies.submit ?? createWebsiteSubmission;
+	const ordered = [...matched.values()].sort((a, b) => (b.lastImpressionDate ?? "").localeCompare(a.lastImpressionDate ?? ""));
+	for (const ad of ordered) {
+		if (summary.attached >= MAX_CASE_LOOKUP_POSTS) break;
+		if (await hasXPost(ad.adId)) continue;
+		try {
+			await submit({
+				url: xPostUrl(ad.advertiserScreenName, ad.adId),
+				source: `${X_ADS_SWEEP_SOURCE}:case:${submissionId.toString()}`,
+				fairKey: `source:${X_ADS_SWEEP_SOURCE}`,
+			});
+			summary.attached++;
+		} catch (error) {
+			if (!(error instanceof WebsiteSubmissionInputError)) summary.errors.push(`${ad.adId}: ${errorText(error)}`);
+		}
+	}
+
+	log(`case ${submissionId.toString()}: ${summary.queries} queries, ${summary.matched} matched, ${summary.attached} attached${summary.errors.length ? `, errors: ${summary.errors.join("; ")}` : ""}`);
+	return summary;
+}
+
+export async function runXAdsCaseLookupJob(submissionId: bigint, dependencies: XAdsCaseLookupDependencies = {}): Promise<void> {
+	await lookupXAdsForCase(submissionId, dependencies);
 }
