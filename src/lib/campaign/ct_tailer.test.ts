@@ -42,23 +42,28 @@ const ALG_SHA256_RSA = derSeq(OID_SHA256_RSA, derTlv(0x05, Buffer.alloc(0)));
 const OID_CN = derOid([0x55, 0x04, 0x03]);
 const OID_SAN = derOid([0x55, 0x1d, 0x11]);
 
-function buildTbsCertificateDer(options: { cn: string; sanDns?: string[]; spkiDer?: Buffer }): Buffer {
+/** `cn: undefined` is an empty subject Name (SAN-only certificates, RFC 5280 4.1.2.6); the issuer keeps a CN. */
+function buildTbsCertificateDer(options: { cn: string | undefined; sanDns?: string[]; sanIps?: number[][]; spkiDer?: Buffer }): Buffer {
 	const version = derTlv(0xa0, derInt(2)); // v3
 	const serial = derInt(1);
-	const name = derSeq(derSet(derSeq(OID_CN, derUtf8(options.cn))));
+	const issuer = derSeq(derSet(derSeq(OID_CN, derUtf8(options.cn ?? "Test CA"))));
+	const subject = options.cn === undefined ? derSeq() : issuer;
 	const validity = derSeq(derUtcTime("260101000000Z"), derUtcTime("270101000000Z"));
 	const spki = options.spkiDer ?? derSeq(ALG_SHA256_RSA, derTlv(0x03, Buffer.from([0x00, 0x01])));
 
-	const fields = [version, serial, ALG_SHA256_RSA, name, validity, name, spki];
-	if (options.sanDns && options.sanDns.length > 0) {
-		const generalNames = derSeq(...options.sanDns.map((dns) => derTlv(0x82, Buffer.from(dns, "ascii"))));
+	const fields = [version, serial, ALG_SHA256_RSA, issuer, validity, subject, spki];
+	if (options.sanDns?.length || options.sanIps?.length) {
+		const generalNames = derSeq(
+			...(options.sanDns ?? []).map((dns) => derTlv(0x82, Buffer.from(dns, "ascii"))),
+			...(options.sanIps ?? []).map((ip) => derTlv(0x87, Buffer.from(ip))),
+		);
 		const sanExt = derSeq(OID_SAN, derOctet(generalNames));
 		fields.push(derTlv(0xa3, derSeq(sanExt)));
 	}
 	return derSeq(...fields);
 }
 
-function buildSelfSignedX509Der(options: { cn: string; sanDns?: string[] }): Buffer {
+function buildSelfSignedX509Der(options: { cn: string | undefined; sanDns?: string[]; sanIps?: number[][] }): Buffer {
 	const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 1024 });
 	const spkiDer = publicKey.export({ type: "spki", format: "der" }) as Buffer;
 	const tbs = buildTbsCertificateDer({ ...options, spkiDer });
@@ -124,6 +129,21 @@ describe("RFC 6962 MerkleTreeLeaf parsing", () => {
 		const certDer = buildSelfSignedX509Der({ cn: "*.notchy.cc" });
 		const leafB64 = buildX509LeafBase64(certDer);
 		expect(parseMerkleTreeLeafDomains(leafB64)).toEqual(["notchy.cc"]);
+	});
+
+	test("parses x509_entry with an empty subject: SAN names, or none, never an error", () => {
+		// Production (DigiCert Sphinx/Wyvern 2026h2): IP-address certificates carry an empty subject and
+		// only `IP Address:` SAN entries. With no dNSName the CN fallback read node:crypto's
+		// `X509Certificate.subject`, undefined for an empty Name, and threw for the whole batch.
+		expect(parseMerkleTreeLeafDomains(buildX509LeafBase64(buildSelfSignedX509Der({ cn: undefined, sanIps: [[47, 236, 141, 69]] })))).toEqual([]);
+		expect(parseMerkleTreeLeafDomains(buildX509LeafBase64(buildSelfSignedX509Der({ cn: undefined, sanDns: ["shop.notchy.fit"], sanIps: [[192, 0, 2, 1]] })))).toEqual(["shop.notchy.fit"]);
+		expect(parseMerkleTreeLeafDomains(buildX509LeafBase64(buildSelfSignedX509Der({ cn: undefined })))).toEqual([]);
+	});
+
+	test("an x509_entry that is no certificate yields no names", () => {
+		for (const bytes of [Buffer.alloc(0), Buffer.from([0x30, 0x03, 0x02, 0x01, 0x01]), Buffer.from([0x30, 0x82, 0xff])]) {
+			expect(parseMerkleTreeLeafDomains(buildX509LeafBase64(bytes))).toEqual([]);
+		}
 	});
 
 	test("parses precert_entry TBSCertificate SAN dNSName and strips wildcards", () => {

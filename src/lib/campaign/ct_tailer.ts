@@ -1,4 +1,3 @@
-import { X509Certificate } from "node:crypto";
 
 import { isPopularSite, loadPopularDomains, type PopularDomains } from "../abuse/origin/popular_domains";
 import { normalizeDomain, normalizePublicHttpUrl } from "../abuse/security/security";
@@ -414,35 +413,19 @@ export function extractDomainsFromTbsCertificate(tbsDer: Uint8Array): string[] {
 	return [];
 }
 
-/** Extract normalized domain names from a DER-encoded X.509 certificate (`x509_entry`). */
+/**
+ * Extract normalized domain names from a DER-encoded X.509 certificate
+ * (`x509_entry`): `Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm,
+ * signature }`, so its names are those of its first element, read like a
+ * precert's. Empty subjects (SAN-only certificates) and malformed entries
+ * yield SAN names or none.
+ */
 function extractDomainsFromX509Der(certDer: Uint8Array): string[] {
-	let cert: X509Certificate;
-	try {
-		cert = new X509Certificate(certDer);
-	} catch {
-		return [];
-	}
-
-	const sanRaw = cert.subjectAltName;
-	if (sanRaw) {
-		const dnsNames: string[] = [];
-		for (const part of sanRaw.split(",")) {
-			const trimmed = part.trim();
-			if (trimmed.toUpperCase().startsWith("DNS:")) {
-				dnsNames.push(trimmed.slice(4).trim());
-			}
-		}
-		if (dnsNames.length > 0) return dedupeNormalizedDomains(dnsNames);
-	}
-
-	const cnNames: string[] = [];
-	for (const line of cert.subject.split("\n")) {
-		const trimmed = line.trim();
-		if (trimmed.startsWith("CN=")) {
-			cnNames.push(trimmed.slice(3).trim());
-		}
-	}
-	return dedupeNormalizedDomains(cnNames);
+	const certificate = readDerElement(certDer, 0, certDer.length);
+	if (!certificate || certificate.tag !== 0x30) return [];
+	const tbs = readDerElement(certDer, certificate.contentStart, certificate.contentEnd);
+	if (!tbs || tbs.tag !== 0x30) return [];
+	return extractDomainsFromTbsCertificate(certDer.subarray(certificate.contentStart, tbs.nextOffset));
 }
 
 /**
