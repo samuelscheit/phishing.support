@@ -107,7 +107,7 @@ export function buildGenericProviderFormTask(params: {
 			evidenceInstruction(params.evidence),
 			`Before clicking the final provider report-submit control, verify every required semantic landmark: ${definition.requiredSemanticLandmarks.join("; ")}. Do not click account creation, purchase, payment, login, or unknown irreversible controls. Tick a consent or terms checkbox only when it belongs to this report form and the form requires it.`,
 			"If the form fields, final submit control, or origin drift materially, stop without submitting and finish with form_drift=true, final_submit_clicked=false, final_submit_control=\"none\", irreversible_actions=[] and a concise form_drift_reason.",
-			"If the form can only be sent after something you do not have (a login, an email or phone verification code, a CAPTCHA that stays after waiting), do not submit: call needs_input and say what is required.",
+			"If the form can only be sent after something you do not have (a login, an email or phone verification code, a CAPTCHA the observation reports as failed), do not submit: call needs_input and say what is required. A CAPTCHA that reads solving is not such a case, however long it takes: call wait until it reads solved or failed.",
 			"After submitting, finish with the confirmation the provider shows: submitted_domains is [target] and submitted_urls is the payload's observedUrls exactly as submitted, final_submit_clicked=true, final_submit_control=\"provider_report_submit\", irreversible_actions=[\"provider_report_submit\"].",
 		].join("\n"),
 		maxSteps: params.maxSteps ?? PORTAL_TASK_MAX_STEPS,

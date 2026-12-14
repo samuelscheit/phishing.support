@@ -58,7 +58,7 @@
 		"@xarf/xarf": "1.1.0",
 		"@zip.js/zip.js": "2.24.0",
 		"asn1js": "3.1.0",
-		"browser-fabric": "github:samuelscheit/browser#86c8a04945aa6a98c692aed982f22ad6cfb8f71a",
+		"browser-fabric": "github:samuelscheit/browser#5dfe0978467eb8065915047ceded964a975d1b03",
 		"class-variance-authority": "0.7.1",
 		"clsx": "2.1.1",
 		"date-fns": "4.4.0",
