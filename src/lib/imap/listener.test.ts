@@ -68,11 +68,11 @@ describe("shared mailboxes", () => {
 			IMAP_USER: "owner",
 			IMAP_PASS: "secret",
 			IMAP_MAILBOXES: "phishing.support",
-			IMAP_SHARED_MAILBOXES: "INBOX, phishing.support,INBOX",
+			IMAP_SHARED_MAILBOXES: "INBOX, Junk, phishing.support,INBOX",
 			IMAP_LISTEN_ADDRESS: "report@phishing.support",
 			REPLY_DOMAIN: "phishing.support",
 		});
-		expect(imapConfig()).toMatchObject({ mailboxes: ["phishing.support"], sharedMailboxes: ["INBOX"] });
+		expect(imapConfig()).toMatchObject({ mailboxes: ["phishing.support"], sharedMailboxes: ["INBOX", "Junk"] });
 		delete process.env.IMAP_SHARED_MAILBOXES;
 		expect(imapConfig()).toMatchObject({ sharedMailboxes: [] });
 	});

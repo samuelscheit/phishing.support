@@ -454,7 +454,7 @@ SMTP_RETURN_PATH=bounces@mail.phishing.support  # envelope sender: the relay fil
 RELAY_BOUNCE_MAILDIR=/app/data/relay-bounces    # where the relay files them, read by the app
 IMAP_HOST, IMAP_PORT, IMAP_SECURE, IMAP_USER, IMAP_PASS
 IMAP_MAILBOXES=phishing.report,phishing.support  # every folder that receives intake mail or provider replies
-IMAP_SHARED_MAILBOXES=INBOX             # folders shared with personal mail; only mail addressed to REPLY_DOMAIN or a configured provider reporter alias is read
+IMAP_SHARED_MAILBOXES=INBOX,Junk        # folders shared with personal mail (e.g. Inbox and Spam/Junk); only mail addressed to REPLY_DOMAIN or a configured provider reporter alias is read
 IMAP_LISTEN_ADDRESS=report@phishing.support
 REPLY_DOMAIN=phishing.support           # must equal the IMAP_LISTEN_ADDRESS domain
 GNAME_REPORTER_EMAIL=<optional>         # an @icloud.com alias of the IMAP account: GNAME mails its form's code only to mainstream providers
