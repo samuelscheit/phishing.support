@@ -12,6 +12,7 @@ import { eranetProvider } from "./eranet";
 import { globalDomainGroupProvider } from "./globaldomaingroup";
 import { gnameProvider } from "./gname";
 import { goDaddyProvider } from "./godaddy";
+import { inwxProvider } from "./inwx";
 import { jumingProvider } from "./juming";
 import { googleCloudProvider } from "./google_cloud";
 import { nameSiloProvider } from "./namesilo";
@@ -43,6 +44,7 @@ const registry = createProviderSubmissionRegistry([
 	nameSiloProvider,
 	eranetProvider,
 	gnameProvider,
+	inwxProvider,
 	jumingProvider,
 	googleCloudProvider,
 	netcraftProvider,

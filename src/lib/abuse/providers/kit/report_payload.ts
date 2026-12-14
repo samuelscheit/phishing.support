@@ -95,6 +95,7 @@ export type ProviderReportProfile =
 	| "eranet"
 	| "gname"
 	| "juming"
+	| "inwx"
 	| "name_com"
 	| "alibaba_cloud"
 	| "aws"
@@ -304,6 +305,12 @@ function profileCopy(provider: ProviderReportProfile, target: string, observedUr
 		case "juming":
 			return {
 				lead: `A suspected ${allegation === "phishing" ? "phishing or fraud" : allegation} domain report is being submitted to Juming for ${target}.`,
+				action: "Please investigate the captured evidence and suspend the domain under your registrar abuse policy.",
+				urlContext,
+			};
+		case "inwx":
+			return {
+				lead: `A suspected ${allegation} domain report is being submitted to INWX for ${target}.`,
 				action: "Please investigate the captured evidence and suspend the domain under your registrar abuse policy.",
 				urlContext,
 			};

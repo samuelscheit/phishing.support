@@ -27,6 +27,7 @@ export type CaptchaState = "solving" | "solved" | "failed";
 const CAPTCHA_TOKEN_FIELD = {
 	recaptcha: 'textarea[name="g-recaptcha-response"]',
 	turnstile: 'input[name="cf-turnstile-response"]',
+	mcaptcha: 'input[name="mcaptcha__token"]',
 } as const;
 export type CaptchaKind = keyof typeof CAPTCHA_TOKEN_FIELD;
 

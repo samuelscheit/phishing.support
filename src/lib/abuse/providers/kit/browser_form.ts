@@ -140,8 +140,16 @@ const BROWSER_FORM_DEFAULTS = {
  * click it: Turnstile's container (it renders only once in view) and
  * reCAPTCHA's checkbox frame (its container is often the page's own).
  */
-const CAPTCHA_WIDGET: Record<CaptchaKind, string> = { turnstile: ".cf-turnstile", recaptcha: 'iframe[src*="/recaptcha/"][src*="/anchor"]' };
-const CAPTCHA_NAME: Record<CaptchaKind, string> = { turnstile: "Cloudflare Turnstile", recaptcha: "reCAPTCHA" };
+const CAPTCHA_WIDGET: Record<CaptchaKind, string> = {
+	turnstile: ".cf-turnstile",
+	recaptcha: 'iframe[src*="/recaptcha/"][src*="/anchor"]',
+	mcaptcha: "#mcaptcha-widget__iframe",
+};
+const CAPTCHA_NAME: Record<CaptchaKind, string> = {
+	turnstile: "Cloudflare Turnstile",
+	recaptcha: "reCAPTCHA",
+	mcaptcha: "mCaptcha",
+};
 
 /**
  * `isolatedContext` for a probe that needs the page's own JavaScript state (a
