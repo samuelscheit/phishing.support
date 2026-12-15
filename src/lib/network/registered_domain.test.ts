@@ -97,6 +97,23 @@ describe("siteGroupOf", () => {
 	test("a path tenant of a shared host is its own group", () => {
 		expect(group("https://sites.google.com/view/kit-one/home")).toEqual({ key: "sites.google.com/view/kit-one" });
 		expect(group("https://sites.google.com/view/kit-two")).toEqual({ key: "sites.google.com/view/kit-two" });
+		expect(group("https://uk.trustpilot.com/review/britsino.io")).toEqual({ key: "uk.trustpilot.com/review/britsino.io" });
+		expect(group("https://www.trustpilot.com/review/other.example")).toEqual({ key: "www.trustpilot.com/review/other.example" });
+	});
+
+	test("Google open-redirectors are keyed by their destination rather than collapsing into google.com", () => {
+		expect(group("https://apis.google.com/additnow/l?applicationid=6767777&__ls=ogb&__lu=https://gls-it-glsitaly.onrender.com/")).toEqual({
+			key: "apis.google.com/additnow/l->gls-it-glsitaly.onrender.com",
+		});
+		expect(group("https://www.google.com/url?q=https://phish.example/login")).toEqual({
+			key: "www.google.com/url->phish.example",
+		});
+		expect(group("https://google.com/share.google?q=https://app.trustwalletportal.icu/")).toEqual({
+			key: "google.com/share.google->trustwalletportal.icu",
+		});
+		expect(group("https://google.com/share.google?q=opaqueToken123")).toEqual({
+			key: "google.com/share.google?opaqueToken123",
+		});
 	});
 
 	test("an address is its own group", () => {

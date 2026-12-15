@@ -125,8 +125,40 @@ export function hostRegistration(hostname: string): HostRegistration | undefined
  */
 export type SiteGroup = { key: string; domain?: string };
 
+/**
+ * Open-redirector URLs on major platforms whose destination sits in a query
+ * parameter rather than the path (e.g. `apis.google.com/additnow/l?__lu=…`,
+ * `google.com/url?q=…`, `google.com/share.google?q=…`). Grouping these by
+ * `google.com` would serialize and merge completely unrelated phishing cases.
+ */
+function openRedirectorGroupKey(parsed: URL): string | undefined {
+	const host = canonicalHost(parsed.hostname);
+	const path = parsed.pathname.toLowerCase();
+	let param: string | null = null;
+	if (host === "apis.google.com" && path === "/additnow/l") {
+		param = parsed.searchParams.get("__lu");
+	} else if ((host === "google.com" || host === "www.google.com") && (path === "/url" || path === "/share.google")) {
+		param = parsed.searchParams.get("q") ?? parsed.searchParams.get("url");
+	} else {
+		return undefined;
+	}
+	const trimmed = param?.trim();
+	if (!trimmed) return undefined;
+	try {
+		const target = new URL(trimmed);
+		if (target.protocol === "http:" || target.protocol === "https:") {
+			return `${host}${path}->${siteGroupOf(target).key}`;
+		}
+	} catch {
+		// Fall through to query token key (e.g. google.com/share.google?q=<token>).
+	}
+	return `${host}${path}?${trimmed.slice(0, 120)}`;
+}
+
 export function siteGroupOf(url: string | URL): SiteGroup {
 	const parsed = typeof url === "string" ? new URL(url) : url;
+	const redirectorKey = openRedirectorGroupKey(parsed);
+	if (redirectorKey) return { key: redirectorKey };
 	const registration = hostRegistration(parsed.hostname);
 	if (!registration) return { key: websiteSite(parsed) };
 	if ("domain" in registration) return { key: registration.domain, domain: registration.domain };

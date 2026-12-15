@@ -75,8 +75,19 @@ const PATH_TENANT_HOSTS: Record<string, PathTenantRule> = {
 	"qrco.de": SHORT_LINK,
 };
 
+const TRUSTPILOT_REVIEW_RULE: PathTenantRule = {
+	segments: (path) => (path[0]?.toLowerCase() === "review" && path[1] ? 2 : 0),
+	caseInsensitive: true,
+};
+
+function pathTenantRuleFor(hostname: string): PathTenantRule | undefined {
+	if (Object.hasOwn(PATH_TENANT_HOSTS, hostname)) return PATH_TENANT_HOSTS[hostname];
+	if (hostname === "trustpilot.com" || hostname.endsWith(".trustpilot.com")) return TRUSTPILOT_REVIEW_RULE;
+	return undefined;
+}
+
 export function hasPathTenants(hostname: string): boolean {
-	return Object.hasOwn(PATH_TENANT_HOSTS, hostname);
+	return pathTenantRuleFor(hostname) !== undefined;
 }
 
 /**
@@ -86,10 +97,12 @@ export function hasPathTenants(hostname: string): boolean {
  */
 export function websiteSite(url: string | URL): string {
 	const parsed = typeof url === "string" ? new URL(url) : url;
-	const rule = PATH_TENANT_HOSTS[parsed.hostname];
+	const rule = pathTenantRuleFor(parsed.hostname);
 	if (!rule || rule.platform?.test(parsed.pathname)) return parsed.hostname;
 	const path = parsed.pathname.split("/").filter(Boolean);
-	const tenant = path.slice(0, typeof rule.segments === "number" ? rule.segments : rule.segments(path)).join("/");
+	const count = typeof rule.segments === "number" ? rule.segments : rule.segments(path);
+	if (count <= 0) return parsed.hostname;
+	const tenant = path.slice(0, count).join("/");
 	if (!tenant) return parsed.hostname;
 	return `${parsed.hostname}/${rule.caseInsensitive ? tenant.toLowerCase() : tenant}`;
 }
