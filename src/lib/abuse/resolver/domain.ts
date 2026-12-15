@@ -1,5 +1,6 @@
 import { getProviderSubmissionProviderForRegistrarId, providerRegistrarRoute } from "../providers";
 import type { ResolvedRouteInput } from "../route_contracts";
+import { isOnionHost } from "../security/security";
 import { resolveCctldRegistryFallback } from "./cctld_registries";
 import { finalizeDomainRouteResolution, resolveDomainInfrastructure, type DomainInfrastructureResolution } from "./domain_infrastructure";
 import { safeJsonFetch } from "./http";
@@ -37,6 +38,15 @@ type RegistrarResolution = {
 
 /** A domain is reported to its registrar and, independently, to every network hosting it. */
 export async function resolveDomainTarget(target: ResolverTarget, dependencies: ResolverDependencies): Promise<ResolvedAbuseTarget> {
+	if (isOnionHost(target.normalizedTarget)) {
+		const snapshot: JsonRecord = { target: target.normalizedTarget, reason: "onion_hidden_service" };
+		return {
+			status: "no_route",
+			disposition: "onion_hidden_service",
+			resolverSnapshot: snapshot,
+			routes: [unroutableRoute("onion_hidden_service", snapshot)],
+		};
+	}
 	// Hosting stays reportable when the registry is unavailable, so both run at once.
 	const infrastructurePromise = resolveDomainInfrastructure(target, dependencies).catch((error): DomainInfrastructureResolution => ({
 		routes: [],

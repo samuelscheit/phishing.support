@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { normalizeMailbox } from "../../mail/shared";
-import { normalizePublicHost } from "../../security/security";
+import { isOnionHost, isOnionUrl, normalizePublicHost } from "../../security/security";
 import { field, payloadEnvelope, storedReader } from "../kit/stored";
 import { providerNarrative } from "../kit/text";
 import { normalizeObservedUrlForTarget, reportAccess, type ReportAccess } from "../kit/report_payload";
@@ -61,7 +61,9 @@ export function buildNetcraftSubmissionPayload(params: {
 	reporterEmail: string;
 } & ReportAccess): NetcraftSubmissionPayload | undefined {
 	const normalizedTarget = normalizePublicHost(params.target);
-	const observedUrls = normalizedTarget ? normalizeObservedUrls(params.observedUrls, normalizedTarget) : undefined;
+	if (!normalizedTarget || isOnionHost(normalizedTarget)) return undefined;
+	const observedUrls = normalizeObservedUrls(params.observedUrls, normalizedTarget);
+	if (!observedUrls || observedUrls.some(isOnionUrl)) return undefined;
 	const reporterEmail = normalizeMailbox(params.reporterEmail);
 	const reason = makeNetcraftReason({
 		...(normalizedTarget ? { target: normalizedTarget } : {}),

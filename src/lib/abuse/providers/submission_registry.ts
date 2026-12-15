@@ -1,4 +1,5 @@
 import { abuseTargetTypes, type AbuseTargetType } from "../schema";
+import { isOnionHost, isOnionUrl } from "../security/security";
 import type { ProviderSubmissionProvider } from "./submission_contracts";
 import { providerDefinitionHasValidHash } from "./kit/pin";
 
@@ -85,14 +86,21 @@ export function createProviderSubmissionRegistry(providers: readonly ProviderSub
 		},
 		getForRegistrarId: (registrarId) => registrarId !== undefined && Number.isSafeInteger(registrarId) ? ifAvailable(byRegistrarId.get(registrarId)) : undefined,
 		listSupplemental: () => supplementalProviders,
-		listSupplementalForTarget: (target) => supplementalProviders.filter((provider) =>
-			ifAvailable(provider) && provider.definition.supplementalTargets!.some((rule) =>
-				rule.targetType === target.targetType
-				&& (!rule.requiresObservedUrl || target.observedUrls.length > 0)
-				&& (rule.observedUrlPattern === undefined || target.observedUrls.some((url) => new RegExp(rule.observedUrlPattern!).test(url)))
-				&& (rule.normalizedTargetPattern === undefined || (target.normalizedTarget !== undefined && new RegExp(rule.normalizedTargetPattern).test(target.normalizedTarget)))
-				&& (rule.allegationCategories === undefined || target.allegationCategory === undefined || rule.allegationCategories.includes(target.allegationCategory)),
-			),
-		),
+		listSupplementalForTarget: (target) => {
+			// Tor `.onion` hidden services cannot be scanned or listed by clearnet blocklists;
+			// skip supplemental routes so the site still flows into campaign detection without noise.
+			if (target.targetType === "domain" && target.normalizedTarget !== undefined && isOnionHost(target.normalizedTarget)) {
+				return [];
+			}
+			return supplementalProviders.filter((provider) =>
+				ifAvailable(provider) && provider.definition.supplementalTargets!.some((rule) =>
+					rule.targetType === target.targetType
+					&& (!rule.requiresObservedUrl || target.observedUrls.some((url) => !isOnionUrl(url)))
+					&& (rule.observedUrlPattern === undefined || target.observedUrls.some((url) => !isOnionUrl(url) && new RegExp(rule.observedUrlPattern!).test(url)))
+					&& (rule.normalizedTargetPattern === undefined || (target.normalizedTarget !== undefined && new RegExp(rule.normalizedTargetPattern).test(target.normalizedTarget)))
+					&& (rule.allegationCategories === undefined || target.allegationCategory === undefined || rule.allegationCategories.includes(target.allegationCategory)),
+				),
+			);
+		},
 	};
 }

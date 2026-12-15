@@ -664,4 +664,29 @@ describe("abuse resolver", () => {
 		expect(requestedUrls).toEqual(["https://rdap.test/domain/example.com"]);
 	});
 
+	test("does not report .onion domains to blocklists or query clearnet DNS/RDAP/WHOIS", async () => {
+		const target = "kjdqwdigao4ftd6c27fyxfzylm6xabfdxmp7sjp55w5bhrrvxl3dhjad.onion";
+		let lookups = 0;
+		const result = await resolveAbuseTarget(
+			{
+				normalizedTarget: target,
+				targetType: "domain",
+				observedUrls: [`http://${target}/login`],
+				allegationCategory: "phishing",
+			},
+			{
+				assertPublicHost: async () => undefined,
+				resolveDomainAddresses: async () => { lookups += 1; return []; },
+				rdapLocator: async () => { lookups += 1; return undefined; },
+				queryPort43: async () => { lookups += 1; return ""; },
+				fetch: async () => { lookups += 1; return new Response(null, { status: 404 }); },
+			},
+		);
+
+		expect(result).toMatchObject({ status: "no_route", disposition: "onion_hidden_service" });
+		expect(result.routes).toEqual([expect.objectContaining({ routeType: "manual_unroutable", providerRegistryKey: "manual_unroutable" })]);
+		expect(result.lookupFailures).toBeUndefined();
+		expect(lookups).toBe(0);
+	});
+
 });

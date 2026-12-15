@@ -52,6 +52,21 @@ export function normalizeDomain(value: string): string | undefined {
 	return parsed.isIcann && parsed.domain ? domain : undefined;
 }
 
+/** Whether `host` is a Tor `.onion` hidden-service address (RFC 7686). */
+export function isOnionHost(host: string): boolean {
+	const normalized = host.trim().toLowerCase().replace(/\.+$/, "");
+	return normalized === "onion" || normalized.endsWith(".onion");
+}
+
+/** Whether `value` parses as a URL whose host is a Tor `.onion` hidden service. */
+export function isOnionUrl(value: string): boolean {
+	try {
+		return isOnionHost(new URL(value).hostname);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * A literal IP address as ipaddr.js parses it, or undefined. Node's `isIP`
  * decides what is a literal (strict dotted decimal without leading zeros,

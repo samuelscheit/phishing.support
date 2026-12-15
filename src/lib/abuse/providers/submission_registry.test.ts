@@ -126,6 +126,21 @@ describe("provider submission registry", () => {
 		expect(asked).toBe(before);
 	});
 
+	test("skips supplemental providers for .onion targets and .onion-only observed URLs", () => {
+		const domainWithUrl = testProvider("domain-url", [], true, [{ targetType: "domain", requiresObservedUrl: true }]);
+		const email = testProvider("email-feed", [], true, [{ targetType: "email" }]);
+		const registry = createProviderSubmissionRegistry([domainWithUrl, email]);
+		const onion = "kjdqwdigao4ftd6c27fyxfzylm6xabfdxmp7sjp55w5bhrrvxl3dhjad.onion";
+
+		expect(registry.listSupplementalForTarget({ targetType: "domain", normalizedTarget: onion, observedUrls: [`http://${onion}/login`] })).toEqual([]);
+		expect(registry.listSupplementalForTarget({ targetType: "domain", normalizedTarget: `sub.${onion}.`, observedUrls: [`http://sub.${onion}/login`] })).toEqual([]);
+		expect(registry.listSupplementalForTarget({ targetType: "domain", normalizedTarget: onion.toUpperCase(), observedUrls: [`http://${onion}/`] })).toEqual([]);
+		expect(registry.listSupplementalForTarget({ targetType: "domain", observedUrls: [`http://${onion}/login`] })).toEqual([]);
+		// Clearnet domains containing "onion" and email targets remain eligible.
+		expect(registry.listSupplementalForTarget({ targetType: "domain", normalizedTarget: "onion.example.com", observedUrls: ["https://onion.example.com/login"] })).toEqual([domainWithUrl]);
+		expect(registry.listSupplementalForTarget({ targetType: "email", normalizedTarget: "phishing-email", observedUrls: [] })).toEqual([email]);
+	});
+
 	test("rejects a supplemental provider without explicit target eligibility", () => {
 		expect(() => createProviderSubmissionRegistry([
 			testProvider("missing-rules", [], true, []),

@@ -174,6 +174,19 @@ describe("the stored payload", () => {
 		expect(buildSpamhausSubmissionPayload({ ...base, message: { artifactId: "7", sha256: "a".repeat(64), bytes: 150_001 } })).toBeUndefined();
 		expect(buildSpamhausSubmissionPayload({ ...base, message: undefined })).toBeUndefined();
 	});
+
+	test("refuses .onion targets and URLs", () => {
+		const onion = "kjdqwdigao4ftd6c27fyxfzylm6xabfdxmp7sjp55w5bhrrvxl3dhjad.onion";
+		expect(spamhausWebSource(onion, [`http://${onion}/login`], false)).toBeUndefined();
+		expect(buildSpamhausSubmissionPayload({
+			target: onion,
+			observedUrls: [`http://${onion}/login`],
+			description: DESCRIPTION,
+			allegationCategory: "phishing",
+			source: "page",
+			popular: false,
+		})).toBeUndefined();
+	});
 });
 
 describe("matching a listed submission to what was sent", () => {

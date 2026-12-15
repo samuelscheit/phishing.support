@@ -4,7 +4,7 @@ import { z } from "zod";
 import { namesPerson } from "../../../network/public_url";
 import { hostRegistration } from "../../../network/registered_domain";
 import { hasPathTenants } from "../../../website/info/site";
-import { normalizeDomain, normalizePublicHost, normalizePublicHttpUrl } from "../../security/security";
+import { isOnionHost, isOnionUrl, normalizeDomain, normalizePublicHost, normalizePublicHttpUrl } from "../../security/security";
 import { field, payloadEnvelope, storedReader } from "../kit/stored";
 import { composeFreeText, reportUrls, urlBlock } from "../kit/text";
 import { normalizeObservedUrlForTarget } from "../kit/report_payload";
@@ -80,8 +80,9 @@ function spamhausUrls(host: string, observedUrls: readonly string[]): string[] {
  */
 export function spamhausWebSource(target: string, observedUrls: readonly string[], popular: boolean): SpamhausWebSource | undefined {
 	const host = normalizePublicHost(target);
-	const url = host && spamhausUrls(host, observedUrls).find((value) => value.length <= URL_MAXIMUM_LENGTH);
-	if (!host || !url) return undefined;
+	if (!host || isOnionHost(host)) return undefined;
+	const url = spamhausUrls(host, observedUrls).find((value) => !isOnionUrl(value) && value.length <= URL_MAXIMUM_LENGTH);
+	if (!url) return undefined;
 	// `hostRegistration` names a domain only for an operator's registration: never a platform or its tenant.
 	const registration = isIP(host) || popular ? undefined : hostRegistration(host);
 	return registration && "domain" in registration ? { kind: "domain", object: registration.domain } : { kind: "url", object: url };

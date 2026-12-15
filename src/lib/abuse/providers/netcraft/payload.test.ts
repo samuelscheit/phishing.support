@@ -82,5 +82,11 @@ describe("Netcraft submission payload", () => {
 			description: "Credential theft.",
 			reporterEmail: "not a mailbox",
 		})).toBeUndefined();
+		expect(buildNetcraftSubmissionPayload({
+			target: "kjdqwdigao4ftd6c27fyxfzylm6xabfdxmp7sjp55w5bhrrvxl3dhjad.onion",
+			observedUrls: ["http://kjdqwdigao4ftd6c27fyxfzylm6xabfdxmp7sjp55w5bhrrvxl3dhjad.onion/login"],
+			description: "Credential theft on a Tor hidden service.",
+			reporterEmail: "reports@phishing.support",
+		})).toBeUndefined();
 	});
 });
