@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { accessGateOf, accessGateStatements, bareVisitLeftSite, checkBareVisit } from "./access_gate";
+import { accessGateNotice, accessGateOf, accessGateStatements, bareVisitFailed, bareVisitLeftSite, checkBareVisit } from "./access_gate";
 import { buildWebsiteReportEvidence } from "../analysis/classification";
 import type { WebsiteNavigationHop } from "../types";
 import { navigationHop } from "../test_helpers";
@@ -49,10 +49,16 @@ describe("access gate of a reported page", () => {
 	test("a request without the session follows the site's redirects to its decoy; no answer is no check", async () => {
 		const now = () => new Date("2026-11-19T08:51:00Z");
 		const bareVisit = await checkBareVisit(PAGE, "Mozilla/5.0 Chrome/157", { fetch: decoyingSite, assertPublicHost: async () => {}, now });
-		expect(bareVisit).toEqual({ url: PAGE, reachedUrl: "https://href.li/?https://example.com", checkedAt: "2026-11-19T08:51:00.000Z" });
+		expect(bareVisit).toEqual({ url: PAGE, reachedUrl: "https://href.li/?https://example.com", status: 200, checkedAt: "2026-11-19T08:51:00.000Z" });
 		expect(bareVisitLeftSite({ bareVisit: bareVisit! })).toBe(true);
+		expect(bareVisitFailed({ bareVisit: bareVisit! })).toBe(false);
 		const open = async () => new Response("<html>login</html>", { status: 200 });
 		expect(bareVisitLeftSite({ bareVisit: (await checkBareVisit(PAGE, undefined, { fetch: open as unknown as typeof fetch, assertPublicHost: async () => {}, now }))! })).toBe(false);
+		const notFound = async () => new Response("Not Found", { status: 404 });
+		const failedVisit = await checkBareVisit(PAGE, undefined, { fetch: notFound as unknown as typeof fetch, assertPublicHost: async () => {}, now });
+		expect(failedVisit).toEqual({ url: PAGE, reachedUrl: PAGE, status: 404, checkedAt: "2026-11-19T08:51:00.000Z" });
+		expect(bareVisitLeftSite({ bareVisit: failedVisit! })).toBe(false);
+		expect(bareVisitFailed({ bareVisit: failedVisit! })).toBe(true);
 		const down = async () => { throw new TypeError("fetch failed"); };
 		expect(await checkBareVisit(PAGE, undefined, { fetch: down as unknown as typeof fetch, assertPublicHost: async () => {}, now })).toBeUndefined();
 	});
@@ -84,5 +90,24 @@ describe("access gate of a reported page", () => {
 			"To see the page, follow the link a victim received.",
 		]);
 		expect(accessGateStatements(undefined, PAGE)).toEqual([]);
+
+		// A same-host HTTP 404 on a gated second-stage endpoint warns reviewers to start from the doorway.
+		const gated404 = {
+			entryUrl: "https://jluxecspa.com/invite.html",
+			entryStep: true,
+			bareVisit: { url: "https://gold.bigelephant009.com/e", reachedUrl: "https://gold.bigelephant009.com/e", status: 404, checkedAt: "2026-12-14T07:45:00.000Z" },
+		};
+		expect(accessGateStatements(gated404, "https://gold.bigelephant009.com/e", "https://phishing.support/submissions/390845978531338690")).toEqual([
+			"Victims are sent to https://jluxecspa.com/invite.html, a link on another site, which first has them pass a check page of its own and then forwards each of them to gold.bigelephant009.com.",
+			"Opened directly, https://gold.bigelephant009.com/e returns HTTP 404 (checked 2026-12-14T07:45:00.000Z): that is the kit gating access behind the entry flow, not the page being gone.",
+			"To see the page, follow https://jluxecspa.com/invite.html in a browser and continue straight through; our capture of what victims see, with screenshots, is at https://phishing.support/submissions/390845978531338690.",
+		]);
+		expect(accessGateNotice(gated404, "https://gold.bigelephant009.com/e")).toBe(
+			"Note: Opening https://gold.bigelephant009.com/e directly returns HTTP 404 instead of showing the reported page; follow https://jluxecspa.com/invite.html first.",
+		);
+		expect(accessGateNotice({ entryUrl: "https://jluxecspa.com/invite.html" }, "https://gold.bigelephant009.com/e")).toBe(
+			"Note: https://gold.bigelephant009.com/e is reached via https://jluxecspa.com/invite.html on another site and may not render when opened directly.",
+		);
+		expect(accessGateNotice(undefined, PAGE)).toBeUndefined();
 	});
 });

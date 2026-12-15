@@ -83,6 +83,42 @@ describe("complaint", () => {
 		expect(buildPublicDomainRegistrySubmissionPayload(input({ trackingId: "PS-1" }))).toBeUndefined();
 		expect(buildPublicDomainRegistrySubmissionPayload(input({ description: "" }))).toBeUndefined();
 	});
+
+	test("surfaces a direct-visit gate warning and readable reproduction steps immediately after Reported URLs for doorway-gated endpoints", () => {
+		const payload = buildPublicDomainRegistrySubmissionPayload(input({
+			target: "gold.bigelephant009.com",
+			observedUrls: ["https://gold.bigelephant009.com/e"],
+			accessGate: {
+				entryUrl: "https://jluxecspa.com/invite.html",
+				entryStep: true,
+				bareVisit: { url: "https://gold.bigelephant009.com/e", reachedUrl: "https://gold.bigelephant009.com/e", status: 404, checkedAt: "2026-12-14T07:45:00.000Z" },
+			},
+			accessSteps: [
+				{ pageUrl: "https://jluxecspa.com/invite.html", action: "type", target: "Email or phone", value: "probe.63e8bef0@probe-canary.invalid" },
+				{ pageUrl: "https://jluxecspa.com/invite.html", action: "click", target: "Next" },
+			],
+		}))!;
+		const complaint = payload.report.complaint;
+		expect(complaint.length).toBeLessThanOrEqual(2_000);
+		expect(complaint).toContain(
+			"Reported URLs:\n- https://gold.bigelephant009.com/e\n\nNote: Opening https://gold.bigelephant009.com/e directly returns HTTP 404 instead of showing the reported page; follow https://jluxecspa.com/invite.html first.\nHow to reach the content",
+		);
+		expect(complaint.indexOf("Note: Opening https://gold.bigelephant009.com/e")).toBeLessThan(complaint.indexOf("A suspected phishing domain report"));
+		expect(complaint).toContain("\n1. Open https://jluxecspa.com/invite.html\n2. Enter \"probe.63e8bef0@probe-canary.invalid\"\n3. Click in the page");
+
+		// Even without a stored accessGate, cross-site accessSteps infer the doorway warning.
+		const inferred = buildPublicDomainRegistrySubmissionPayload(input({
+			target: "just.water-wares.com",
+			observedUrls: ["https://just.water-wares.com/e"],
+			accessSteps: [
+				{ pageUrl: "https://saribasambiental.com.br/active/", action: "type", target: "Email or phone", value: "probe.839fb515@probe-canary.invalid" },
+				{ pageUrl: "https://saribasambiental.com.br/active/", action: "click", target: "Next" },
+			],
+		}))!;
+		expect(inferred.report.complaint).toContain(
+			"Note: https://just.water-wares.com/e is reached via https://saribasambiental.com.br/active/ on another site and may not render when opened directly.",
+		);
+	});
 });
 
 describe("screenshot", () => {

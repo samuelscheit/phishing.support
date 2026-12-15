@@ -20,7 +20,7 @@ export type WebsiteAccessGate = {
 	/** The one-time link into the reported site the visit arrived with. */
 	ticket?: { url: string; issuedAt?: string; expiresAt?: string; lifetimeSeconds?: number };
 	/** What a request without the ticket's session got, when the report was filed. */
-	bareVisit?: { url: string; reachedUrl: string; checkedAt: string };
+	bareVisit?: { url: string; reachedUrl: string; status?: number; checkedAt: string };
 };
 
 /**
@@ -101,7 +101,7 @@ export async function checkBareVisit(url: string, userAgent: string | undefined,
 			...(dependencies.assertPublicHost ? { assertPublicHost: dependencies.assertPublicHost } : {}),
 		});
 		await response.body?.cancel().catch(() => undefined);
-		return { url, reachedUrl: urls.at(-1)!, checkedAt };
+		return { url, reachedUrl: urls.at(-1)!, status: response.status, checkedAt };
 	} catch (error) {
 		console.warn(`Bare visit of ${url} got no answer: ${errorSummary(error)}`);
 		return undefined;
@@ -113,10 +113,37 @@ export function bareVisitLeftSite(gate: WebsiteAccessGate): boolean {
 	return Boolean(gate.bareVisit && !isSameWebsite(gate.bareVisit.reachedUrl, gate.bareVisit.url));
 }
 
+/** Whether a bare request without the entry flow got an HTTP error (e.g. 404/403/405 on a gated second-stage endpoint). */
+export function bareVisitFailed(gate: WebsiteAccessGate): boolean {
+	return Boolean(gate.bareVisit && gate.bareVisit.status !== undefined && gate.bareVisit.status >= 400);
+}
+
 const shown = (url: string) => (url.length > 160 ? `${url.slice(0, 157)}...` : url);
 
 function lifetime(seconds: number): string {
 	return seconds < 120 ? `${seconds} seconds` : seconds < 7_200 ? `${Math.round(seconds / 60)} minutes` : `${Math.round(seconds / 3_600)} hours`;
+}
+
+/**
+ * Concise 1-sentence warning for direct provider form fields explaining why
+ * opening the reported URL directly will not show the phishing page.
+ */
+export function accessGateNotice(gate: WebsiteAccessGate | undefined, capturedUrl: string): string | undefined {
+	if (!gate) return undefined;
+	const follow = gate.entryUrl ? `; follow ${shown(gate.entryUrl)} first` : "";
+	if (bareVisitLeftSite(gate) && gate.bareVisit) {
+		return `Note: Opening ${shown(gate.bareVisit.url)} directly redirects to ${shown(gate.bareVisit.reachedUrl)} instead of showing the reported page${follow}.`;
+	}
+	if (bareVisitFailed(gate) && gate.bareVisit) {
+		return `Note: Opening ${shown(gate.bareVisit.url)} directly returns HTTP ${gate.bareVisit.status} instead of showing the reported page${follow}.`;
+	}
+	if (gate.entryUrl) {
+		return `Note: ${shown(capturedUrl)} is reached via ${shown(gate.entryUrl)} on another site and may not render when opened directly.`;
+	}
+	if (gate.ticket) {
+		return `Note: ${shown(capturedUrl)} requires a one-time session link and may not render when opened directly.`;
+	}
+	return undefined;
 }
 
 /**
@@ -128,6 +155,7 @@ export function accessGateStatements(gate: WebsiteAccessGate | undefined, captur
 	if (!gate) return [];
 	const site = websiteSite(capturedUrl);
 	const decoy = bareVisitLeftSite(gate) ? gate.bareVisit : undefined;
+	const failed = !decoy && bareVisitFailed(gate) ? gate.bareVisit : undefined;
 	const statements: string[] = [];
 	if (gate.entryUrl) {
 		statements.push(`Victims are sent to ${gate.entryUrl}, a link on another site, which ${gate.entryStep ? "first has them pass a check page of its own and then " : ""}forwards each of them to ${site}.`);
@@ -138,8 +166,10 @@ export function accessGateStatements(gate: WebsiteAccessGate | undefined, captur
 	}
 	if (decoy) {
 		statements.push(`Opened ${gate.ticket ? "without that session" : "directly"}, ${decoy.url} sends visitors to ${shown(decoy.reachedUrl)} (checked ${decoy.checkedAt}): that is the kit hiding from reviewers and scanners, not the page being gone.`);
+	} else if (failed) {
+		statements.push(`Opened directly, ${failed.url} returns HTTP ${failed.status} (checked ${failed.checkedAt}): that is the kit gating access behind the entry flow, not the page being gone.`);
 	}
-	if (decoy || gate.ticket) {
+	if (decoy || failed || gate.ticket) {
 		const how = gate.entryUrl ? `follow ${gate.entryUrl} in a browser and continue straight through` : "follow the link a victim received";
 		statements.push(`To see the page, ${how}${caseUrl ? `; our capture of what victims see, with screenshots, is at ${caseUrl}` : ""}.`);
 	}

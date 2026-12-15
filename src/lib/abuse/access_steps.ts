@@ -1,7 +1,10 @@
 import { SubmissionsEntity } from "../db/entities/submissions";
 import type { WebsiteSubmissionData } from "../db/schema";
 import { websiteSite } from "../website/info/site";
+import { reportedSiteRoute, websiteRoutes } from "../website/routes";
 import type { WebsiteAccessStep } from "../website/types";
+import { accessGateOf, type WebsiteAccessGate } from "../website/visit/access_gate";
+import { analyzedPage } from "../website/visit/capture_files";
 
 function safeWebsiteSite(url: string): string | undefined {
 	try {
@@ -35,9 +38,32 @@ export function websiteAccessSteps(website: WebsiteSubmissionData, observedUrls:
 	return lastOnSite >= 0 ? steps.slice(0, lastOnSite + 1) : [];
 }
 
+/** The access gate in front of a report's URLs, read from the case's stored chain and bare-visit check. */
+export function websiteAccessGate(website: WebsiteSubmissionData, observedUrls: readonly string[]): WebsiteAccessGate | undefined {
+	const capturedUrl = observedUrls[0] ?? analyzedPage(website)?.hop.url ?? website.url;
+	if (!capturedUrl) return undefined;
+	const site = safeWebsiteSite(capturedUrl);
+	const routes = websiteRoutes(website);
+	const routeIndex = (site ? reportedSiteRoute(website, site)?.route : undefined) ?? website.analyzedRoute ?? 0;
+	const chain = routes[routeIndex]?.hops ?? [];
+	const kept = website.accessGate?.bareVisit?.url === capturedUrl ? website.accessGate : undefined;
+	return kept ?? accessGateOf(chain, capturedUrl);
+}
+
+/** The access steps and gate of a report's case, read once from the case's stored walk. */
+export async function reportAccessContext(
+	submissionId: bigint | null,
+	observedUrls: readonly string[],
+): Promise<{ accessSteps: WebsiteAccessStep[]; accessGate?: WebsiteAccessGate }> {
+	if (submissionId === null) return { accessSteps: [] };
+	const submission = await SubmissionsEntity.get(submissionId);
+	if (submission?.data.kind !== "website") return { accessSteps: [] };
+	const accessSteps = websiteAccessSteps(submission.data.website, observedUrls);
+	const accessGate = websiteAccessGate(submission.data.website, observedUrls);
+	return { accessSteps, ...(accessGate ? { accessGate } : {}) };
+}
+
 /** The access steps of a report's case, read from the case's stored walk. */
 export async function reportAccessSteps(submissionId: bigint | null, observedUrls: readonly string[]): Promise<WebsiteAccessStep[]> {
-	if (submissionId === null) return [];
-	const submission = await SubmissionsEntity.get(submissionId);
-	return submission?.data.kind === "website" ? websiteAccessSteps(submission.data.website, observedUrls) : [];
+	return (await reportAccessContext(submissionId, observedUrls)).accessSteps;
 }

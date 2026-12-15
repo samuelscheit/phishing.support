@@ -6,6 +6,7 @@ import type { ProviderSubmissionContext, ProviderSubmissionDefinition, ProviderS
 import { routeIsOurs } from "./pin";
 import { stableJson } from "../../../util/hash";
 import type { WebsiteAccessStep } from "../../../website/types";
+import type { WebsiteAccessGate } from "../../../website/visit/access_gate";
 import { reportAccess, type ReportAccess } from "./report_payload";
 
 export type RouteData = Awaited<ReturnType<typeof routeContext>>;
@@ -29,15 +30,17 @@ export type ReportInput = {
 	hostingLine?: string;
 	/** What the case's walk did in the site's pages to reach the content: the steps a reviewer repeats. */
 	accessSteps?: readonly WebsiteAccessStep[];
+	/** Cross-site doorway or session gate in front of the reported URL, when direct visits don't render the page. */
+	accessGate?: WebsiteAccessGate;
 };
 
-/** The report's access steps and case page, for a draft whose input is its own. */
-export function reportAccessOf({ report, accessSteps }: Pick<RouteData, "report" | "accessSteps">): ReportAccess {
+/** The report's access steps, gate, and case page, for a draft whose input is its own. */
+export function reportAccessOf({ report, accessSteps, accessGate }: Pick<RouteData, "report" | "accessSteps" | "accessGate">): ReportAccess {
 	const caseUrl = abuseEmailCaseUrl(report.submissionId);
-	return reportAccess({ ...(accessSteps ? { accessSteps } : {}), ...(caseUrl ? { caseUrl } : {}) });
+	return reportAccess({ ...(accessSteps ? { accessSteps } : {}), ...(accessGate ? { accessGate } : {}), ...(caseUrl ? { caseUrl } : {}) });
 }
 
-export function reportInputOf({ route, report, target, accessSteps }: RouteData): ReportInput {
+export function reportInputOf({ route, report, target, accessSteps, accessGate }: RouteData): ReportInput {
 	const hostingLine = hostingAddressLine(route);
 	const caseUrl = abuseEmailCaseUrl(report.submissionId);
 	return {
@@ -50,6 +53,7 @@ export function reportInputOf({ route, report, target, accessSteps }: RouteData)
 		...(caseUrl ? { caseUrl } : {}),
 		...(hostingLine ? { hostingLine } : {}),
 		...(accessSteps ? { accessSteps } : {}),
+		...(accessGate ? { accessGate } : {}),
 	};
 }
 

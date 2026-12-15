@@ -3,6 +3,8 @@ import { bareHost } from "../../../network/url";
 import { squash, truncateAtWord } from "../../../util/text";
 import { PRESERVATION_REQUEST_SHORT } from "../../preservation";
 import { accessStepsNotice, accessStepsText, hasAccessSteps, withoutAccessSteps } from "../../../website/visit/access_steps_text";
+import { accessGateNotice, type WebsiteAccessGate } from "../../../website/visit/access_gate";
+import { isSameWebsite } from "../../../website/info/site";
 import type { WebsiteAccessStep } from "../../../website/types";
 
 export function compactProviderText(value: string): string {
@@ -128,11 +130,15 @@ type ProviderReportNarrativeInput = {
  * visit took in the site's pages (signing in, clicking through), and our
  * case page, which lists them all when a field has no room for them.
  */
-export type ReportAccess = { accessSteps?: readonly WebsiteAccessStep[]; caseUrl?: string };
+export type ReportAccess = { accessSteps?: readonly WebsiteAccessStep[]; accessGate?: WebsiteAccessGate; caseUrl?: string };
 
 /** Only the access fields `source` sets, to spread into a narrative's input. */
 export function reportAccess(source: ReportAccess): ReportAccess {
-	return { ...(source.accessSteps ? { accessSteps: source.accessSteps } : {}), ...(source.caseUrl ? { caseUrl: source.caseUrl } : {}) };
+	return {
+		...(source.accessSteps ? { accessSteps: source.accessSteps } : {}),
+		...(source.accessGate ? { accessGate: source.accessGate } : {}),
+		...(source.caseUrl ? { caseUrl: source.caseUrl } : {}),
+	};
 }
 
 type EvidenceIndicator = {
@@ -406,6 +412,7 @@ function profileCopy(provider: ProviderReportProfile, target: string, observedUr
  * brand reference and the requested action.
  */
 type NarrativeParts = {
+	gateNotice?: string;
 	lead: string;
 	urlContext: string;
 	facts: string;
@@ -426,10 +433,10 @@ function fitNarrative(parts: NarrativeParts, maximumLength: number): string {
 }
 
 /** The access part within `room`: the steps themselves when the field is large enough, else the notice, else nothing. */
-function accessPart(parts: NarrativeParts, maximumLength: number, room: number): string {
+function accessPart(parts: NarrativeParts, maximumLength: number, room: number, inline = true): string {
 	if (!parts.access || room <= 0) return "";
 	const { steps, caseUrl } = parts.access;
-	const full = maximumLength > ACCESS_STEPS_MINIMUM_FIELD ? accessStepsText(steps, { maxLength: room, inline: true, ...(caseUrl ? { caseUrl } : {}) }) : "";
+	const full = maximumLength > ACCESS_STEPS_MINIMUM_FIELD ? accessStepsText(steps, { maxLength: room, inline, ...(caseUrl ? { caseUrl } : {}) }) : "";
 	if (full) return full;
 	const notice = accessStepsNotice(steps, caseUrl);
 	return notice.length <= room ? notice : "";
@@ -437,9 +444,23 @@ function accessPart(parts: NarrativeParts, maximumLength: number, room: number):
 
 function fitNarrativeParts(parts: NarrativeParts, maximumLength: number): string {
 	const join = (sentences: readonly string[]) => sentences.filter(Boolean).join(" ").trim();
-	const others = [parts.lead, parts.urlContext, parts.facts, parts.reference, parts.action];
+	const bodyOthers = [parts.lead, parts.urlContext, parts.facts, parts.reference, parts.action];
+	if (parts.gateNotice) {
+		const multiline = maximumLength > ACCESS_STEPS_MINIMUM_FIELD;
+		const sep = multiline ? "\n\n" : " ";
+		const baseBody = join(bodyOthers);
+		const gateRoom = maximumLength - baseBody.length - sep.length;
+		if (parts.gateNotice.length <= gateRoom) {
+			const accessRoom = gateRoom - parts.gateNotice.length - (multiline ? 1 : 1);
+			const access = accessPart(parts, maximumLength, accessRoom, !multiline);
+			const header = access ? `${parts.gateNotice}${multiline ? "\n" : " "}${access}` : parts.gateNotice;
+			const full = `${header}${sep}${baseBody}`;
+			if (full.length <= maximumLength && (!parts.access || access)) return full;
+		}
+	}
+	const others = [parts.gateNotice ?? "", ...bodyOthers];
 	const access = accessPart(parts, maximumLength, maximumLength - join(others).length - 1);
-	const full = join([parts.lead, parts.urlContext, parts.facts, access, parts.reference, parts.action]);
+	const full = join([parts.gateNotice ?? "", parts.lead, parts.urlContext, parts.facts, access, parts.reference, parts.action]);
 	if (full.length <= maximumLength && (!parts.access || access)) return full;
 
 	// Keep complete sentences only. Truncating the middle of an allegation can
@@ -453,6 +474,7 @@ function fitNarrativeParts(parts: NarrativeParts, maximumLength: number): string
 	const add = (candidate: string) => {
 		if (candidate && join([...selected, candidate, action]).length <= maximumLength) selected.push(candidate);
 	};
+	if (parts.gateNotice && join([parts.gateNotice, ...selected, action]).length <= maximumLength) selected.unshift(parts.gateNotice);
 	add(facts);
 	add(urlContext);
 	add(accessPart(parts, maximumLength, maximumLength - join([...selected, action]).length - 1));
@@ -508,12 +530,21 @@ export function buildProviderReportNarrative(params: ProviderReportNarrativeInpu
 	const source = params.source ?? "page";
 	const copy = profileCopy(provider, target, params.observedUrls?.length ?? 0, allegationLabel(params.allegationCategory), source);
 	const access = hasAccessSteps(params.accessSteps) ? { access: { steps: params.accessSteps, ...(params.caseUrl ? { caseUrl: params.caseUrl } : {}) } } : {};
+	const capturedUrl = params.observedUrls?.[0] ?? (params.target ? `https://${params.target}/` : undefined);
+	const inferredCrossSiteGate: WebsiteAccessGate | undefined = !params.accessGate && capturedUrl && params.accessSteps?.[0]?.pageUrl
+		? (() => {
+			try { return !isSameWebsite(params.accessSteps[0]!.pageUrl, capturedUrl) ? { entryUrl: params.accessSteps[0]!.pageUrl } : undefined; }
+			catch { return undefined; }
+		})()
+		: undefined;
+	const gateNotice = capturedUrl ? accessGateNotice(params.accessGate ?? inferredCrossSiteGate, capturedUrl) : undefined;
+	const gatePart = gateNotice ? { gateNotice } : {};
 	if (params.allegationCategory === "malware") {
 		// A malware report's proof is its facts (the command, payload host, hash,
 		// and verdict), not phishing keywords; it names no impersonated brand.
-		const room = params.maximumLength - copy.lead.length - copy.action.length - 2;
+		const room = params.maximumLength - copy.lead.length - copy.action.length - (gateNotice ? gateNotice.length + 2 : 0) - 2;
 		const facts = boundedEvidence(params.description, room) ?? "";
-		return fitNarrative({ ...copy, facts, ...access, reference: "" }, params.maximumLength);
+		return fitNarrative({ ...copy, ...gatePart, facts, ...access, reference: "" }, params.maximumLength);
 	}
 	const brand = extractedBrandName(extractionDescription);
 	// Small provider fields should never end halfway through an allegation.
@@ -527,5 +558,5 @@ export function buildProviderReportNarrative(params: ProviderReportNarrativeInpu
 	const referenceLabel = compactProviderText(params.legalBrandLabel ?? "Impersonated brand") || "Impersonated brand";
 	const reference = legalBrandUrl ? `${referenceLabel}: ${conciseProviderUrl(legalBrandUrl)}.` : "";
 
-	return fitNarrative({ ...copy, facts, ...access, reference }, params.maximumLength);
+	return fitNarrative({ ...copy, ...gatePart, facts, ...access, reference }, params.maximumLength);
 }
