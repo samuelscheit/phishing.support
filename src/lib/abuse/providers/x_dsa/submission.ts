@@ -15,7 +15,7 @@ import { buildXDsaPayload, storedXDsaPayload, xDsaRefusal, xPostEvidence } from 
 import { openXDsaSession, type XDsaSession } from "./session";
 
 export type XDsaDependencies = RouteDeps & {
-	openSession?: () => Promise<XDsaSession>;
+	openSession?: (signal?: AbortSignal) => Promise<XDsaSession>;
 	readCode?: MailedCodeReader;
 	now?: () => Date;
 	/** Who holds the code mailbox (`codeMailbox`). */
@@ -49,7 +49,7 @@ export const xDsaDraft = createDraft({
  * retry.
  */
 export async function prepareXDsaExternalSubmission(context: ProviderSubmissionContext, { payload }: VerifiedOf<typeof xDsaDraft>, dependencies: XDsaDependencies = {}): Promise<ProviderSubmissionPreflight> {
-	return withExclusive(codeMailbox(X_DSA_PROVIDER.codeMail, payload.report.reporter.email), context, () => withPreflight(() => (dependencies.openSession ?? openXDsaSession)(), async (session) => {
+	return withExclusive(codeMailbox(X_DSA_PROVIDER.codeMail, payload.report.reporter.email), context, () => withPreflight(() => (dependencies.openSession ?? openXDsaSession)(context.signal), async (session) => {
 		const requestedAt = (dependencies.now ?? (() => new Date()))();
 		await session.requestCode(payload.report.reporter.email);
 		const code = await (dependencies.readCode ?? mailedCodeReader(X_DSA_PROVIDER.codeMail))(requestedAt, context.signal);

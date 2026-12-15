@@ -26,6 +26,7 @@ export async function runFabricBrowserTask(params: {
 	egress: FabricEgress;
 	metadata: Record<string, FabricScalar>;
 	timeoutMs: number;
+	captchaPatienceMs?: number;
 	started(sessionId: string): Promise<boolean>;
 	signal?: AbortSignal;
 	onStep?: (step: StepLog) => void;
@@ -51,6 +52,9 @@ export async function runFabricBrowserTask(params: {
 			resultSchema: params.task.resultSchema,
 			maxSteps: params.task.maxSteps,
 			timeoutMs: params.timeoutMs,
+			// Never let CAPTCHA patience exceed the task timeout: otherwise a stuck solver forces
+			// the agent to keep waiting until the hard wall-clock timeout kills the run.
+			captchaPatienceMs: params.captchaPatienceMs ?? Math.min(600_000, Math.max(30_000, Math.floor(params.timeoutMs * 0.75))),
 			model: params.model,
 			...(params.signal ? { signal: params.signal } : {}),
 			...(params.onStep ? { onStep: params.onStep } : {}),

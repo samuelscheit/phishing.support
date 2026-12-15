@@ -1,5 +1,23 @@
 import { domainMatchesOrIsSubdomain, normalizeDomain } from "../security/security";
 
+/**
+ * Code-owned third-party hosted abuse-intake platforms that registrars and
+ * hosting providers legitimately link or embed from their own verified abuse
+ * pages (for example Porkbun and Tonic.to on CleanDNS, or providers using
+ * Zendesk, Freshdesk, ServiceNow, or Jira Service Management).
+ *
+ * A task's `entryUrl` must always stay on the provider's own verified domains;
+ * only the final URL after following the provider's own abuse-form link,
+ * redirect, or embedded iframe may land on one of these hosted platforms.
+ */
+export const HOSTED_ABUSE_PORTAL_DOMAINS = [
+	"abuse.cleandns.space",
+	"zendesk.com",
+	"freshdesk.com",
+	"service-now.com",
+	"atlassian.net",
+] as const;
+
 export function boundedString(value: unknown, maximum: number, minimum = 0): value is string {
 	return typeof value === "string" && value.length >= minimum && value.length <= maximum;
 }

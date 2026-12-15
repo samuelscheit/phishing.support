@@ -1,6 +1,8 @@
 import type { Page } from "rebrowser-puppeteer-core";
 
 import { getBrowser } from "../../../browser";
+import { errorSummary } from "../../../util/error_text";
+import { sleep } from "../../../util/sleep";
 import { formPage } from "../kit/form_page";
 import { ProviderSubmissionRetryLaterError } from "../submission_contracts";
 import { X_DSA_PROVIDER } from "./definition";
@@ -17,6 +19,15 @@ export type XDsaSession = {
 	close(): Promise<void>;
 };
 
+export type XDsaSessionOptions = {
+	reportUrl?: string;
+	signal?: AbortSignal;
+	gotoRetryDelayMs?: number;
+	sendCodeReactionMs?: number;
+	codeResponseTimeoutMs?: number;
+	declarationAttemptTimeoutMs?: number;
+};
+
 const FIELD = {
 	email: 'input[name="f-email@Form_Email__c"]',
 	code: 'input[autocomplete="one-time-code"]',
@@ -26,7 +37,6 @@ const FIELD = {
 	country: 'button[id$="f-countries@DSA_Report_Countries__c"]',
 	reason: 'button[id$="f-reason@DSA_Report_reported_reason__c"]',
 	details: 'textarea[name="f-details@DSA_Report_details__c"]',
-	declaration: "main [role=checkbox]",
 } as const;
 
 /**
@@ -34,16 +44,21 @@ const FIELD = {
  * ("We couldn’t send a code to that email address"), or X refused another
  * code so soon ("Something went wrong. Please try again later.").
  */
-const CODE_NOT_SENT = /couldn’t send a code|Something went wrong/;
+const CODE_NOT_SENT = /couldn['’]t send a code|Something went wrong/i;
+
+/** Transient proxy/tunnel errors from the residential exit before the form even loads. */
+const TUNNEL_ERROR = /\bERR_(?:TUNNEL|PROXY|SOCKS)_CONNECTION_FAILED\b/i;
 
 /**
- * How long a refused code request waits: X's limit on codes for one address
- * (production 2026-12-11: about nine requests in two hours, then only
- * "Something went wrong") lifts after hours; a failed challenge may pass on
- * the next try sooner.
+ * How long a refused code request or unreachable residential tunnel waits: X's
+ * limit on codes for one address (production 2026-12-11: about nine requests
+ * in two hours, then only "Something went wrong") lifts after hours; a failed
+ * challenge or brief tunnel outage may pass sooner.
  */
 const CODE_LIMIT_WAIT_MS = 2 * 60 * 60_000;
 const CHALLENGE_WAIT_MS = 30 * 60_000;
+const TUNNEL_WAIT_MS = 5 * 60_000;
+const GOTO_RETRY_DELAY_MS = 2_000;
 
 /** Runs in the page: whether a dropdown's popup lists `option` visibly. No closures. */
 function optionShown(option: string): boolean {
@@ -59,6 +74,53 @@ function popupClosed(): boolean {
 		const box = element.getBoundingClientRect();
 		return box.width > 0 && box.height > 0;
 	});
+}
+
+/** Runs in the page: whether a visible, enabled button with caption `label` is present. No closures. */
+function enabledButtonShown(label: string): boolean {
+	return [...document.querySelectorAll<HTMLButtonElement>("button")].some((button) => {
+		const box = button.getBoundingClientRect();
+		return box.width > 0
+			&& box.height > 0
+			&& button.innerText.trim() === label
+			&& !button.disabled
+			&& button.getAttribute("aria-disabled") !== "true";
+	});
+}
+
+/** Runs in the page: whether the marked good-faith declaration checkbox is checked. No closures. */
+function declarationChecked(): boolean {
+	const element = document.querySelector<HTMLElement>("[data-ps-declaration]");
+	if (!element) return false;
+	return element.getAttribute("aria-checked") === "true"
+		|| element.hasAttribute("data-checked")
+		|| (element instanceof HTMLInputElement && element.checked)
+		|| Boolean(element.querySelector("input[type=checkbox]:checked"));
+}
+
+/**
+ * Navigate to X's DSA form over the residential egress. A transient tunnel
+ * blip is retried once; if the residential tunnel remains unreachable, defer
+ * cleanly without spending job retries.
+ */
+async function gotoWithTunnelRetry(page: Page, url: string, options: XDsaSessionOptions): Promise<void> {
+	const delayMs = options.gotoRetryDelayMs ?? GOTO_RETRY_DELAY_MS;
+	for (let attempt = 0; attempt < 2; attempt++) {
+		try {
+			await page.goto(url, { waitUntil: "networkidle2", timeout: 60_000 });
+			return;
+		} catch (error) {
+			if (!TUNNEL_ERROR.test(errorSummary(error))) throw error;
+			if (attempt === 0) {
+				await sleep(delayMs, options.signal);
+				continue;
+			}
+			throw new ProviderSubmissionRetryLaterError(
+				`X's report form could not be reached through the residential egress (${errorSummary(error)}); nothing was filed.`,
+				TUNNEL_WAIT_MS,
+			);
+		}
+	}
 }
 
 /**
@@ -110,65 +172,140 @@ async function pick(page: Page, caption: string): Promise<void> {
 }
 
 /**
+ * Check the good-faith declaration checkbox at the bottom of the form. Right
+ * after typing the details textarea the page may still be validating/reflowing,
+ * so filter to visible checkboxes and retry like `pick()` and `choose()`.
+ */
+async function checkDeclaration(page: Page, attemptTimeoutMs = 3_000): Promise<void> {
+	const marked = await page.evaluate(() => {
+		document.querySelector("[data-ps-declaration]")?.removeAttribute("data-ps-declaration");
+		const visible = [...document.querySelectorAll<HTMLElement>("main [role=checkbox], main input[type=checkbox]")].filter((candidate) => {
+			const box = candidate.getBoundingClientRect();
+			return box.width > 0 && box.height > 0;
+		});
+		const preferred = visible.find((candidate) => {
+			let holder = candidate.parentElement;
+			while (holder && !holder.textContent?.trim()) holder = holder.parentElement;
+			return /good faith|accurate|complete/i.test(holder?.textContent ?? "");
+		}) ?? visible.at(-1);
+		preferred?.setAttribute("data-ps-declaration", "");
+		preferred?.scrollIntoView({ block: "center" });
+		return Boolean(preferred);
+	});
+	if (!marked) throw new Error("X's report form has no visible good-faith declaration checkbox.");
+	for (let attempt = 0; attempt < 3; attempt++) {
+		if (await page.evaluate(declarationChecked)) return;
+		if (attempt < 2) {
+			await page.click("[data-ps-declaration]");
+		} else {
+			await page.evaluate(() => {
+				document.querySelector<HTMLElement>("[data-ps-declaration]")?.click();
+			});
+		}
+		const checked = await page.waitForFunction(declarationChecked, { timeout: attemptTimeoutMs }).then(() => true, () => false);
+		if (checked) return;
+	}
+	throw new Error("X's report form did not take the good-faith declaration.");
+}
+
+/** Build an `XDsaSession` over an already-opened page (exported for unit tests). */
+export function createXDsaSession(page: Page, close: () => Promise<void>, options: XDsaSessionOptions = {}): XDsaSession {
+	const view = formPage(page, "X's report form");
+	const { form } = X_DSA_PROVIDER;
+	const reportUrl = options.reportUrl ?? X_DSA_PROVIDER.reportUrl;
+	const sendCodeReactionMs = options.sendCodeReactionMs ?? 8_000;
+	const codeResponseTimeoutMs = options.codeResponseTimeoutMs ?? 90_000;
+	const declarationAttemptTimeoutMs = options.declarationAttemptTimeoutMs ?? 3_000;
+	return {
+		requestCode: async (email) => {
+			await gotoWithTunnelRetry(page, reportUrl, options);
+			await page.waitForSelector(FIELD.email, { visible: true, timeout: 30_000 });
+			await view.typeInto(FIELD.email, email);
+			await page.keyboard.press("Tab");
+			await view.waitForText("Send Code", "after the email address");
+			await page.waitForFunction(enabledButtonShown, { timeout: 30_000 }, "Send Code")
+				.catch(() => undefined);
+			// A click while the form still settles after email blur can be dropped:
+			// wait briefly for the form to react (disable/hide "Send Code" or show the
+			// next step / refusal) and click again if "Send Code" stayed idle.
+			for (let attempt = 0; attempt < 3; attempt++) {
+				await view.clickText("Send Code", "button");
+				const reacted = await page.waitForFunction(
+					(notSent) => {
+						const text = document.body.innerText;
+						if (/Enter the code we sent/.test(text) || new RegExp(notSent, "i").test(text)) return true;
+						const active = [...document.querySelectorAll<HTMLButtonElement>("button")].some((button) => {
+							const box = button.getBoundingClientRect();
+							return box.width > 0
+								&& box.height > 0
+								&& button.innerText.trim() === "Send Code"
+								&& !button.disabled
+								&& button.getAttribute("aria-disabled") !== "true";
+						});
+						return !active;
+					},
+					{ timeout: sendCodeReactionMs },
+					CODE_NOT_SENT.source,
+				).then(() => true, () => false);
+				if (reacted) break;
+			}
+			// The form passes its Turnstile before it sends the code: that takes up to half a minute.
+			await page.waitForFunction(
+				(notSent) => /Enter the code we sent/.test(document.body.innerText) || new RegExp(notSent, "i").test(document.body.innerText),
+				{ timeout: codeResponseTimeoutMs },
+				CODE_NOT_SENT.source,
+			).catch(() => undefined);
+			const refusal = CODE_NOT_SENT.exec(await view.text());
+			if (refusal) {
+				throw new ProviderSubmissionRetryLaterError(
+					`X's report form sent no code ("${refusal[0]}"); nothing was filed.`,
+					/something went wrong/i.test(refusal[0]) ? CODE_LIMIT_WAIT_MS : CHALLENGE_WAIT_MS,
+				);
+			}
+			await view.waitForText("Enter the code we sent", "after asking for the email code", 1_000);
+		},
+		fill: async (code, report) => {
+			await view.typeInto(FIELD.code, code);
+			await view.clickText("Verify", "button");
+			await view.waitForText("Email address verified", "after the email code");
+			await view.typeInto(FIELD.name, report.reporter.name);
+			await pick(page, form.contentType[report.contentType]);
+			await view.typeInto(FIELD.account, `@${report.handle}`);
+			await page.waitForSelector(FIELD.content, { visible: true, timeout: 15_000 });
+			// One URL per line.
+			await view.typeInto(FIELD.content, report.postUrls.join("\n"));
+			await choose(page, view, FIELD.country, report.country);
+			await choose(page, view, FIELD.reason, form.reason);
+			await view.waitForText("Subcategory", "after choosing the legal reason");
+			await pick(page, report.subcategory);
+			await view.typeInto(FIELD.details, report.details);
+			await checkDeclaration(page, declarationAttemptTimeoutMs);
+		},
+		submit: async () => {
+			await view.clickText("Submit", "button");
+			// Filing passes the Turnstile again, then the form shows its answer or the fields it refused.
+			// A refused field is marked invalid; a failed request shows a toast.
+			await page.waitForFunction((success) => document.body.innerText.includes(success) || Boolean(document.querySelector('[aria-invalid="true"], [data-sonner-toast]')), { timeout: 120_000 }, form.success)
+				.catch(() => undefined);
+			const refused = await page.evaluate(() => [...document.querySelectorAll('[aria-invalid="true"]')].map((field) => {
+				const label = field.id ? document.querySelector(`label[for="${CSS.escape(field.id)}"]`)?.textContent?.trim() : undefined;
+				return `${label ?? field.getAttribute("name") ?? "field"} refused`;
+			}));
+			return [await view.text(), ...refused].join(" ");
+		},
+		close,
+	};
+}
+
+/**
  * A Fabric browser on help.x.com's DSA form, over the residential egress:
  * the form's Turnstile fails from the server's address (definition.ts).
  */
-export async function openXDsaSession(): Promise<XDsaSession> {
-	const browser = await getBrowser("residential");
+export async function openXDsaSession(signal?: AbortSignal): Promise<XDsaSession> {
+	const browser = await getBrowser("residential", { signal });
 	try {
 		const page = await browser.defaultBrowserContext().newPage();
-		const view = formPage(page, "X's report form");
-		const { form } = X_DSA_PROVIDER;
-		return {
-			requestCode: async (email) => {
-				await page.goto(X_DSA_PROVIDER.reportUrl, { waitUntil: "networkidle2", timeout: 60_000 });
-				await page.waitForSelector(FIELD.email, { visible: true, timeout: 30_000 });
-				await view.typeInto(FIELD.email, email);
-				await page.keyboard.press("Tab");
-				await view.waitForText("Send Code", "after the email address");
-				await view.clickText("Send Code", "button");
-				// The form passes its Turnstile before it sends the code: that takes up to half a minute.
-				await page.waitForFunction((notSent) => /Enter the code we sent/.test(document.body.innerText) || new RegExp(notSent).test(document.body.innerText), { timeout: 90_000 }, CODE_NOT_SENT.source)
-					.catch(() => undefined);
-				const refusal = CODE_NOT_SENT.exec(await view.text());
-				if (refusal) {
-					throw new ProviderSubmissionRetryLaterError(`X's report form sent no code ("${refusal[0]}"); nothing was filed.`, refusal[0] === "Something went wrong" ? CODE_LIMIT_WAIT_MS : CHALLENGE_WAIT_MS);
-				}
-				await view.waitForText("Enter the code we sent", "after asking for the email code", 1_000);
-			},
-			fill: async (code, report) => {
-				await view.typeInto(FIELD.code, code);
-				await view.clickText("Verify", "button");
-				await view.waitForText("Email address verified", "after the email code");
-				await view.typeInto(FIELD.name, report.reporter.name);
-				await pick(page, form.contentType[report.contentType]);
-				await view.typeInto(FIELD.account, `@${report.handle}`);
-				await page.waitForSelector(FIELD.content, { visible: true, timeout: 15_000 });
-				// One URL per line.
-				await view.typeInto(FIELD.content, report.postUrls.join("\n"));
-				await choose(page, view, FIELD.country, report.country);
-				await choose(page, view, FIELD.reason, form.reason);
-				await view.waitForText("Subcategory", "after choosing the legal reason");
-				await pick(page, report.subcategory);
-				await view.typeInto(FIELD.details, report.details);
-				await view.click(FIELD.declaration);
-				await page.waitForFunction((selector) => document.querySelector(selector)?.getAttribute("aria-checked") === "true", { timeout: 10_000 }, FIELD.declaration)
-					.catch(() => { throw new Error("X's report form did not take the good-faith declaration."); });
-			},
-			submit: async () => {
-				await view.clickText("Submit", "button");
-				// Filing passes the Turnstile again, then the form shows its answer or the fields it refused.
-				// A refused field is marked invalid; a failed request shows a toast.
-				await page.waitForFunction((success) => document.body.innerText.includes(success) || Boolean(document.querySelector('[aria-invalid="true"], [data-sonner-toast]')), { timeout: 120_000 }, form.success)
-					.catch(() => undefined);
-				const refused = await page.evaluate(() => [...document.querySelectorAll('[aria-invalid="true"]')].map((field) => {
-					const label = field.id ? document.querySelector(`label[for="${CSS.escape(field.id)}"]`)?.textContent?.trim() : undefined;
-					return `${label ?? field.getAttribute("name") ?? "field"} refused`;
-				}));
-				return [await view.text(), ...refused].join(" ");
-			},
-			close: () => browser.close().catch(() => undefined),
-		};
+		return createXDsaSession(page, () => browser.close().catch(() => undefined), { signal });
 	} catch (error) {
 		await browser.close().catch(() => undefined);
 		throw error;

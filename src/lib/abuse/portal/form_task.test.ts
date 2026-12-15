@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { validateSchema } from "../../browser/task/agent";
 import { GENERIC_PROVIDER_FORM_ADAPTER, genericProviderFormAdapterHasValidHash } from "../providers/generic_form";
+import { HOSTED_ABUSE_PORTAL_DOMAINS } from "./provider_contract";
 import { validateGenericProviderFormOutput } from "./output_validation";
 import { buildGenericProviderFormPayload, buildGenericProviderFormTask, GENERIC_PROVIDER_FORM_EVIDENCE_CONTRACT, storedGenericProviderFormEvidence, type GenericProviderFormEvidence } from "./form_task";
 import { selectProviderEvidenceImageArtifacts } from "../providers/kit/evidence";
@@ -151,12 +152,18 @@ describe("the generic provider-form task", () => {
 
 	test("refuses an entry URL outside the verified provider, an incomplete payload, and a tampered definition", () => {
 		expect(() => task({ entryUrl: "https://abuse.provider.example.com.evil.test/report" })).toThrow("outside the verified provider domains");
+		expect(() => task({ entryUrl: "https://abuse.cleandns.space/porkbun" })).toThrow("outside the verified provider domains");
 		expect(() => task({ entryUrl: "http://abuse.provider.example.com/report" })).toThrow("outside the verified provider domains");
 		expect(() => task({ entryUrl: "https://abuse.provider.example.com:8443/report" })).toThrow("outside the verified provider domains");
 		expect(() => task({ allowedDomains: ["not a domain"] })).toThrow("allowed domains are invalid");
 		expect(() => task({ description: "   " })).toThrow("incomplete");
 		expect(genericProviderFormAdapterHasValidHash()).toBeTrue();
 		expect(genericProviderFormAdapterHasValidHash({ ...GENERIC_PROVIDER_FORM_ADAPTER, maxDescriptionLength: 50_000 })).toBeFalse();
+	});
+
+	test("permits following the provider's own abuse link or embedded form onto known hosted abuse-intake platforms", () => {
+		const { goal } = task({ entryUrl: "https://porkbun.com/abuse", allowedDomains: ["porkbun.com"] });
+		for (const domain of HOSTED_ABUSE_PORTAL_DOMAINS) expect(goal).toContain(domain);
 	});
 
 	test("its result schema, which the agent enforces, admits a submission and a drift result, and nothing else", () => {
@@ -183,6 +190,47 @@ describe("provider-form output contracts", () => {
 			finalUrl: "https://abuse.provider.example.com/confirmation",
 			submittedTargets: ["example.com"],
 		});
+	});
+
+	test("accepts a final URL on a known hosted abuse-intake platform when entryUrl stays on the verified provider", () => {
+		const porkbunPayload = genericProviderPayload({
+			contract: {
+				entryUrl: "https://porkbun.com/abuse",
+				target: "example.com",
+				observedUrls: ["https://login.example.com/collect"],
+				allowedFinalDomains: ["porkbun.com"],
+			},
+		});
+		expect(validateGenericProviderFormOutput({
+			output: genericOutput({ final_url: "https://abuse.cleandns.space/porkbun/phishing" }),
+			providerPayload: porkbunPayload,
+		})).toMatchObject({ passed: true, finalUrl: "https://abuse.cleandns.space/porkbun/phishing" });
+
+		expect(validateGenericProviderFormOutput({
+			output: genericOutput({ final_url: "https://provider.zendesk.com/hc/en-us/requests/123" }),
+			providerPayload: genericProviderPayload(),
+		})).toMatchObject({ passed: true, finalUrl: "https://provider.zendesk.com/hc/en-us/requests/123" });
+
+		// Hosted platforms are never valid as the entryUrl, nor over HTTP, nor on unrelated sibling subdomains.
+		expect(validateGenericProviderFormOutput({
+			output: genericOutput({ final_url: "https://abuse.cleandns.space/porkbun/phishing" }),
+			providerPayload: genericProviderPayload({
+				contract: {
+					entryUrl: "https://abuse.cleandns.space/porkbun",
+					target: "example.com",
+					observedUrls: ["https://login.example.com/collect"],
+					allowedFinalDomains: ["porkbun.com"],
+				},
+			}),
+		})).toMatchObject({ passed: false, reason: "immutable_entry_url_invalid" });
+		expect(validateGenericProviderFormOutput({
+			output: genericOutput({ final_url: "http://abuse.cleandns.space/porkbun/phishing" }),
+			providerPayload: porkbunPayload,
+		})).toMatchObject({ passed: false, reason: "final_url_origin_drift" });
+		expect(validateGenericProviderFormOutput({
+			output: genericOutput({ final_url: "https://evil.cleandns.space/porkbun/phishing" }),
+			providerPayload: porkbunPayload,
+		})).toMatchObject({ passed: false, reason: "final_url_origin_drift" });
 	});
 
 	test("preserves the generic form adapter's public-IP target support", () => {

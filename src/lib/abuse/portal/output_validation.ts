@@ -3,6 +3,7 @@ import {
 	boundedString,
 	exactAllowedHttpsUrl,
 	exactStringSet,
+	HOSTED_ABUSE_PORTAL_DOMAINS,
 	isExactAllowedFinalUrl,
 	normalizeAllowedDomains,
 } from "./provider_contract";
@@ -120,7 +121,8 @@ function validateProviderFormOutputContract(params: {
 	const allowedDomains = normalizeAllowedDomains(params.policy.allowedFinalDomains);
 	if (!allowedDomains || allowedDomains.length === 0) return contractFailure("allowed_final_domains_invalid");
 	if (!exactAllowedHttpsUrl(params.policy.entryUrl, allowedDomains)) return contractFailure("immutable_entry_url_invalid");
-	if (!isExactAllowedFinalUrl(output.final_url, allowedDomains)) return contractFailure("final_url_origin_drift");
+	const allowedOutputDomains = [...allowedDomains, ...HOSTED_ABUSE_PORTAL_DOMAINS];
+	if (!isExactAllowedFinalUrl(output.final_url, allowedOutputDomains)) return contractFailure("final_url_origin_drift");
 	if (!boundedString(output.confirmation_text, 4_000, 1) || !output.confirmation_text.trim()) {
 		return contractFailure("confirmation_text_missing");
 	}
