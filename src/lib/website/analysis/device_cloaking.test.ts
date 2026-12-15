@@ -92,12 +92,16 @@ function model(answers: Record<Shown, Answer>, prompts: string[]): AnalysisClien
 }
 
 type Scenario = {
-	/** What a desktop and an iPhone are shown. */
+	/** What a desktop (or non-Windows reporter) and an iPhone are shown. */
 	desktop: Shown;
+	/** Optional override for what a Windows desktop (`device: "desktop"` or default) is shown when different from `desktop`. */
+	windows?: Shown;
 	iphone: Shown;
 	answers?: Partial<Record<Shown, Answer>>;
 	reporterUserAgent?: string;
-	/** The desktop walk's script: its agent's report or failure. */
+	/** Submission source (defaults to `PAGE`); pass `email:<id>` to test email-linked submissions. */
+	source?: string;
+	/** The first walk's script: its agent's report or failure. */
 	desktopWalk?: ScriptedVisit;
 	/** The iPhone's browser fails to open the page. */
 	iphoneFails?: boolean;
@@ -109,7 +113,7 @@ async function analyze(scenario: Scenario) {
 	const id = nextId++;
 	const calls: SiteVisitOptions[] = [];
 	const prompts: string[] = [];
-	await SubmissionsEntity.create({ id, kind: "website", data: { kind: "website", website: { url: PAGE } }, dedupeKey: websiteSubmissionDedupeKey(`${PAGE}#${id}`), status: "running", source: PAGE });
+	await SubmissionsEntity.create({ id, kind: "website", data: { kind: "website", website: { url: PAGE } }, dedupeKey: websiteSubmissionDedupeKey(`${PAGE}#${id}`), status: "running", source: scenario.source ?? PAGE });
 	await analyzeWebsite({ submissionId: id, url: PAGE, ...(scenario.reporterUserAgent ? { reporterHeaders: { "user-agent": scenario.reporterUserAgent } } : {}) }, {
 		getInfo: async () => ({ ip_rdaps: [] }),
 		analysisClient: model({ kit: PHISHING, decoy: NOTHING, offsite: BENIGN, ...scenario.answers }, prompts),
@@ -123,7 +127,11 @@ async function analyze(scenario: Scenario) {
 				if (scenario.iphoneFails) throw new Error("The iPhone's browser lease was refused.");
 				return page(scenario.iphone, options);
 			}
-			return page(scenario.desktop, options, scenario.desktopWalk);
+			const isWindows = options.device === "desktop" || !options.visitor || /\bWindows\b/i.test(options.visitor.override.userAgent);
+			if (isWindows && scenario.windows !== undefined) {
+				return page(scenario.windows, options, calls.length === 1 ? scenario.desktopWalk : undefined);
+			}
+			return page(scenario.desktop, options, calls.length === 1 ? scenario.desktopWalk : undefined);
 		}, { calls }),
 	});
 	const submission = await SubmissionsEntity.get(id);
@@ -209,11 +217,12 @@ describe("a site that serves its phishing page only to phones (device cloaking, 
 		expect(hops?.some(({ revisit }) => revisit)).toBe(false);
 	});
 
-	test("the reporter's desktop browser is walked first and the phone after it; the phone presents the iPhone, not the reporter's browser", async () => {
+	test("a macOS reporter's browser is walked first, then Windows Chrome and iPhone; explicit device revisits drop the reporter's browser", async () => {
 		const { calls, submission } = await analyze({ desktop: "decoy", iphone: "kit", reporterUserAgent: MAC_SAFARI });
 		expect(calls.map(({ device, visitor }) => ({ device, screen: visitor?.screen }))).toEqual([
 			{ device: undefined, screen: "desktop" },
-			{ device: "iphone", screen: "desktop" },
+			{ device: "desktop", screen: undefined },
+			{ device: "iphone", screen: undefined },
 		]);
 		expect(submission?.status).toBe("reported");
 		const report = await AbuseRepository.getReportForSubmission(submission!.id);
@@ -221,15 +230,65 @@ describe("a site that serves its phishing page only to phones (device cloaking, 
 		expect(report?.description).not.toContain(MAC_SAFARI);
 	});
 
-	for (const [reporter, userAgent] of [["an iPhone", IPHONE_USER_AGENT], ["an Android phone", ANDROID_CHROME], ["an iPad", IPAD_SAFARI]] as const) {
-		test(`a reporter on ${reporter} was a phone or tablet already: nothing reportable is not walked again`, async () => {
-			const { calls, submission, website } = await analyze({ desktop: "decoy", iphone: "kit", reporterUserAgent: userAgent });
-			expect(devices(calls)).toEqual([undefined]);
+	test("a Windows-only cloaked site reported from macOS is caught on the Windows revisit without an extra iPhone walk", async () => {
+		const { calls, submission, hops } = await analyze({ desktop: "decoy", windows: "kit", iphone: "decoy", reporterUserAgent: MAC_SAFARI });
+		expect(calls.map(({ device, visitor }) => ({ device, hasVisitor: Boolean(visitor) }))).toEqual([
+			{ device: undefined, hasVisitor: true },
+			{ device: "desktop", hasVisitor: false },
+		]);
+		expect(submission?.status).toBe("reported");
+		expect(hops).toEqual([
+			{ index: 0, url: PAGE, status: 200, redirectTo: PAGE, revisit: { reason: "device_cloaked", device: "desktop", shown: PAGE }, contentCaptured: false },
+			{ index: 1, url: PAGE, status: 200, redirectTo: undefined, revisit: undefined, contentCaptured: true },
+		]);
+		const report = await AbuseRepository.getReportForSubmission(submission!.id);
+		expect(report?.description).toContain("The site serves this page only to Windows desktops (device cloaking)");
+		expect(report?.description).not.toContain(MAC_SAFARI);
+	});
+
+	test("a page that says it only works on desktop computers (asksForDesktop) revisits as Windows Chrome and skips iPhone", async () => {
+		const { calls, submission, hops } = await analyze({
+			desktop: "decoy",
+			windows: "decoy",
+			iphone: "kit",
+			reporterUserAgent: MAC_SAFARI,
+			desktopWalk: { agent: { report: { asksForPhone: false, asksForDesktop: true, blockedByChallenge: false, stoppedReason: "Not supported — Only on desktop computers." } } },
+		});
+		expect(devices(calls)).toEqual([undefined, "desktop"]);
+		expect(hops?.[0]?.revisit).toEqual({ reason: "desktop", device: "desktop" });
+		expect(submission?.status).toBe("invalid");
+	});
+
+	test("a reporter on an iPhone falls back to Windows Chrome once (never repeating iPhone)", async () => {
+		const { calls, submission } = await analyze({ desktop: "decoy", windows: "kit", iphone: "decoy", reporterUserAgent: IPHONE_USER_AGENT });
+		expect(devices(calls)).toEqual([undefined, "desktop"]);
+		expect(calls[0]!.visitor?.override.userAgent).toBe(IPHONE_USER_AGENT);
+		expect(calls[1]!.visitor).toBeUndefined();
+		expect(submission?.status).toBe("reported");
+	});
+
+	for (const [reporter, userAgent] of [["an Android phone", ANDROID_CHROME], ["an iPad", IPAD_SAFARI]] as const) {
+		test(`a reporter on ${reporter} falls back to Windows Chrome and then iPhone when benign`, async () => {
+			const { calls, submission } = await analyze({ desktop: "decoy", windows: "decoy", iphone: "decoy", reporterUserAgent: userAgent });
+			expect(devices(calls)).toEqual([undefined, "desktop", "iphone"]);
 			expect(calls[0]!.visitor?.override.userAgent).toBe(userAgent);
 			expect(submission?.status).toBe("invalid");
-			expect(website?.routes?.[0]?.hops?.some(({ revisit }) => revisit)).toBe(false);
 		});
 	}
+
+	test("an email-linked website submission ignores the uploader's macOS browser headers and starts as Windows Chrome", async () => {
+		const { calls, submission } = await analyze({
+			desktop: "decoy",
+			windows: "kit",
+			iphone: "decoy",
+			reporterUserAgent: MAC_SAFARI,
+			source: "email:391116378821627953",
+		});
+		expect(calls.map(({ device, visitor }) => ({ device, hasVisitor: Boolean(visitor) }))).toEqual([
+			{ device: undefined, hasVisitor: false },
+		]);
+		expect(submission?.status).toBe("reported");
+	});
 
 	test("a page that tells desktops to use a phone keeps its own hand-off: one iPhone walk, worded as a hand-off", async () => {
 		const { calls, submission, hops } = await analyze({ desktop: "decoy", iphone: "kit", answers: { decoy: { ...NOTHING, mobileHandoff: true } } });

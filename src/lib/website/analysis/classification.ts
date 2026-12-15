@@ -385,6 +385,12 @@ export function buildWebsiteReportEvidence(
 	const frame = classifiedHiddenFrame(classification, capture.hiddenFrames);
 	const download = finding === "malware" && !frame ? capture.offeredDownload : undefined;
 	const quotedFile = classification.offeredDownload && download && evidenceQuote ? quotedDownloadFile(download, evidenceQuote) : undefined;
+	const reopenedDevice = hops.findLast((hop) => hop.revisit?.reason === "phone" || hop.revisit?.reason === "desktop" || hop.revisit?.reason === "device_cloaked")?.revisit;
+	const capturedDevice = capture.device && capture.device !== "desktop"
+		? capture.device
+		: reopenedDevice && "device" in reopenedDevice && reopenedDevice.device === "desktop"
+			? "desktop"
+			: undefined;
 	return [
 		frame ? DRIVE_BY_STATEMENT : finding === "malware" ? MALWARE_STATEMENT : phishingBasis
 			? classification.impersonatedBrand
@@ -399,8 +405,8 @@ export function buildWebsiteReportEvidence(
 		// The steps themselves, where the visit had to sign in or click through: they say more than the pages it passed.
 		hasAccessSteps(capture.accessSteps) ? accessStepsText(capture.accessSteps, { maxLength: MAX_ACCESS_STEPS_LENGTH, ...(capture.caseUrl ? { caseUrl: capture.caseUrl } : {}) }) : undefined,
 		capture.providerWarning ? `${capture.providerWarning.provider} already shows its "${capture.providerWarning.warning}" warning before the site.` : undefined,
-		capture.device && capture.device !== "desktop" ? phoneCaptureStatement(capture.device, hops) : undefined,
-		capture.reporterUserAgent && (!capture.device || capture.device === "desktop")
+		capturedDevice ? deviceCaptureStatement(capturedDevice, hops) : undefined,
+		capture.reporterUserAgent && !capturedDevice
 			? `It was captured with the browser of the person who reported it, User-Agent "${capture.reporterUserAgent}"; such pages show their content only to the platforms they target, so open it with that User-Agent to see what we saw.`
 			: undefined,
 		steps.length && !hasAccessSteps(capture.accessSteps)
@@ -704,15 +710,22 @@ function impersonatedBrand(result: { impersonatedBrand?: unknown; brandOfficialU
 }
 
 /**
- * Why a page captured as a phone was: it turned desktops away to one, or
- * showed a desktop nothing reportable (device cloaking), which the chain's
- * phone revisit says; else the phone was the browser the case presented.
+ * Why a page captured as a specific device was: it turned other visitors away
+ * to that device, or showed the first browser nothing reportable (device/OS
+ * cloaking), which the chain's revisit says; else the device was the browser
+ * the case presented from the start.
  */
-function phoneCaptureStatement(device: Exclude<WebsiteDevice, "desktop">, hops: readonly WebsiteNavigationHop[]): string {
+function deviceCaptureStatement(device: WebsiteDevice, hops: readonly WebsiteNavigationHop[]): string {
 	const label = WEBSITE_DEVICE_LABEL[device];
-	const reopened = hops.findLast((hop) => hop.revisit?.reason === "phone" || hop.revisit?.reason === "device_cloaked");
+	const reopened = hops.findLast((hop) => hop.revisit?.reason === "phone" || hop.revisit?.reason === "desktop" || hop.revisit?.reason === "device_cloaked");
 	if (reopened?.revisit?.reason === "device_cloaked") {
+		if (device === "desktop") {
+			return `The site serves this page only to Windows desktops (device cloaking): a browser opening ${reopened.redirectTo ?? reopened.url} was shown ${reopened.revisit.shown}, nothing reportable, so it was captured as ${label}; open it with that device's User-Agent to see what we saw.`;
+		}
 		return `The site serves this page only to phones (device cloaking): a desktop browser opening ${reopened.redirectTo ?? reopened.url} was shown ${reopened.revisit.shown}, nothing reportable, so it was captured as ${label}; open it with that device's User-Agent to see what we saw.`;
+	}
+	if (reopened?.revisit?.reason === "desktop") {
+		return `The page turns non-Windows or mobile visitors away to a desktop computer; it was captured as ${label}.`;
 	}
 	return reopened ? `The page turns desktop visitors away to a phone; it was captured as ${label}.` : `It was captured as ${label}.`;
 }

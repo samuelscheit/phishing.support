@@ -463,9 +463,9 @@ describe("a visit through a multi-page kit", () => {
 		const captures: SiteVisitOptions[] = [];
 		// One live visit loads the page and walks on in the same browser (no separate capture first).
 		await analyzeWebsite({ submissionId: await websiteSubmission(380697679325302795n, CONSENT), url: CONSENT, reporterHeaders }, dependencies({ captures, capture: (options) => liveCapture(options.url) }));
-		// The benign desktop walk is walked once more as an iPhone: `device` makes that capture present the iPhone, not the reporter's browser.
-		expect(captures.map(({ device }) => device)).toEqual([undefined, "iphone"]);
-		expect(captures.map(({ visitor }) => visitor)).toEqual([reporterBrowserIdentity(reporterHeaders), reporterBrowserIdentity(reporterHeaders)]);
+		// A benign macOS walk is walked again as Chrome on Windows and then as an iPhone: explicit device revisits drop the reporter's browser.
+		expect(captures.map(({ device }) => device)).toEqual([undefined, "desktop", "iphone"]);
+		expect(captures.map(({ visitor }) => visitor)).toEqual([reporterBrowserIdentity(reporterHeaders), undefined, undefined]);
 		expect(captures[0]!.visitor?.override.platform).toBe("MacIntel");
 
 		const anonymous: SiteVisitOptions[] = [];

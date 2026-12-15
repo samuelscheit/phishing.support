@@ -38,13 +38,15 @@ export type WebsiteNavigationHop = {
 export type WebsiteRevisit =
 	/** The page turned desktop visitors away to a phone (a QR code, a link to copy, "not available on desktop"): opened again as that phone. */
 	| { reason: "phone"; device: WebsiteMobileDevice }
+	/** The page turned non-Windows or mobile visitors away ("only on desktop computers", "Windows required"): opened again as Windows Chrome. */
+	| { reason: "desktop"; device: "desktop" }
 	/**
-	 * A desktop browser was shown nothing reportable: the site's page, or a
-	 * redirect off to another site (`shown`, where the desktop visit ended).
-	 * Kits that cloak by device serve their page only to phones: the visit was
-	 * walked again from its start as that phone.
+	 * A browser opening the link was shown nothing reportable: the site's page,
+	 * or a redirect off to another site (`shown`, where that visit ended).
+	 * Kits that cloak by OS or device serve their page only to another platform
+	 * (Windows desktop or phone): the visit was walked again from its start as `device`.
 	 */
-	| { reason: "device_cloaked"; device: WebsiteMobileDevice; shown: string }
+	| { reason: "device_cloaked"; device: WebsiteDevice; shown: string }
 	/** A CAPTCHA or browser check still blocked the visit after waiting, as it does for the network the visit came from: opened again from `route`. */
 	| { reason: "challenge"; route: string }
 	/** The site the flow led to answered with nothing and sent the visit back, as a traffic filter does for a visitor it turns away: the whole flow is walked again from `route`. */
@@ -128,8 +130,15 @@ export function revisitWording(revisit: WebsiteRevisit): { cause: string; opened
 	switch (revisit.reason) {
 		case "phone":
 			return { cause: "it turns desktop visitors away to a phone", opened: `as ${WEBSITE_DEVICE_LABEL[revisit.device]}` };
+		case "desktop":
+			return { cause: "it turns non-Windows or mobile visitors away to a desktop computer", opened: `as ${WEBSITE_DEVICE_LABEL[revisit.device]}` };
 		case "device_cloaked":
-			return { cause: `a desktop browser opening it was shown nothing reportable (its visit ended on ${revisit.shown}), as sites that serve their page only to phones do`, opened: `as ${WEBSITE_DEVICE_LABEL[revisit.device]}` };
+			return {
+				cause: revisit.device === "desktop"
+					? `the browser opening it was shown nothing reportable (its visit ended on ${revisit.shown}), as sites that serve their page only to Windows desktops do`
+					: `a desktop browser opening it was shown nothing reportable (its visit ended on ${revisit.shown}), as sites that serve their page only to phones do`,
+				opened: `as ${WEBSITE_DEVICE_LABEL[revisit.device]}`,
+			};
 		case "challenge":
 			return { cause: "a CAPTCHA or browser check blocked our visit from the network it first came from", opened: `from the ${revisit.route}` };
 		case "destination_cloaked":
@@ -193,7 +202,7 @@ export type WebsiteVisitRecord = {
 	failure?: string;
 	/** The page had left the site for a document the agent cannot act on: the walk loaded this address again and started there. */
 	reloadedFrom?: string;
-	report?: { asksForPhone: boolean; blockedByChallenge: boolean; stoppedReason: string };
+	report?: { asksForPhone: boolean; asksForDesktop?: boolean; blockedByChallenge: boolean; stoppedReason: string };
 	/** What the agent and a person did or concluded, in order, with when (`at`, absent in records made before it was kept). */
 	actions: Array<{ kind: string; text: string; actor: WebsiteAccessStep["actor"]; at?: string }>;
 	/** Each page the walk recorded after the first, with the document's title and when it was recorded: where the log's pages begin. */

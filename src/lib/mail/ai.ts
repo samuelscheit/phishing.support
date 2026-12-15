@@ -91,10 +91,13 @@ export async function handOffMailLinks(params: {
 	const linked: NonNullable<EmailSubmissionData["linkedWebsites"]> = [];
 	// The email's links count against the share of whoever sent the email in.
 	const fairKey = await fairKeyOfCaseId(params.submissionId);
+	// Keep IP/country for geo-targeting, but drop the uploader's browser headers:
+	// the browser used to submit an email is not the environment a victim opens its links in.
+	const { reporterHeaders: _omittedHeaders, ...emailReporter } = params.reporter;
 	for (const url of getMailWebsiteUrls(params.mail)) {
 		if (isOwnServiceUrl(url)) continue;
 		try {
-			const { id } = await createWebsite({ url, source: `email:${params.submissionId.toString()}`, ...params.reporter, fairKey });
+			const { id } = await createWebsite({ url, source: `email:${params.submissionId.toString()}`, ...emailReporter, fairKey });
 			linked.push({ url, submissionId: id.toString() });
 		} catch (error) {
 			console.error(`Failed to open a website case for ${url} linked from email ${params.submissionId.toString()}:`, error);

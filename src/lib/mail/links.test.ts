@@ -119,3 +119,25 @@ test("links pointing at Phishing Support itself are never handed off as website 
 	expect(handed).toEqual(["https://evil.example/login"]);
 	expect(linked.map((entry) => entry.url)).toEqual(["https://evil.example/login"]);
 });
+
+test("handed-off email links keep reporter country/IP for geo-targeting but drop uploader browser headers", async () => {
+	const received: Array<Parameters<typeof createWebsiteSubmission>[0]> = [];
+	await handOffMailLinks({
+		mail: { text: "", html: '<a href="https://evil.example/invoice">invoice</a>' } as Parameters<typeof handOffMailLinks>[0]["mail"],
+		submissionId: 3n,
+		reporter: {
+			reporterIp: "198.51.100.10",
+			reporterCountry: "PL",
+			reporterHeaders: { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/141.0.0.0" },
+		},
+		createWebsite: async (options) => {
+			received.push(options);
+			return createWebsiteSubmission(options);
+		},
+	});
+
+	expect(received).toHaveLength(1);
+	expect(received[0]!.reporterIp).toBe("198.51.100.10");
+	expect(received[0]!.reporterCountry).toBe("PL");
+	expect(received[0]!.reporterHeaders).toBeUndefined();
+});

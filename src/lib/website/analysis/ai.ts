@@ -82,14 +82,15 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		dependencies.signal?.throwIfAborted();
 		return emitStep(submissionId, name, progress);
 	};
-	// Every live visit of the case's first walk, revisits included, presents the reporter's own browser.
-	const visitor = reporterBrowserIdentity(reporterHeaders);
 	const backoffMs = dependencies.browserBackoffMs ?? BROWSER_BACKOFF_MS;
 	// The case's live view, from before its first browser starts until its first walk ended.
 	let control: VisitControl | undefined;
 	let whois: (() => Promise<Awaited<ReturnType<typeof getInfo>>>) | undefined;
 	try {
 		const prior = await SubmissionsEntity.get(submissionId);
+		// Email-extracted URLs do not inherit the uploader's browser UA (which is incidental to forwarding an email),
+		// so they default to Chrome on Windows on the first walk instead of triggering Windows-only cloakers.
+		const visitor = prior?.source?.startsWith("email:") ? undefined : reporterBrowserIdentity(reporterHeaders);
 		priorAttempts = (prior?.data.kind === "website" && prior.data.website.autoRetry?.attempts) || 0;
 		// Claim the submission before any network work: while the row still says
 		// `new`, a restart during the first lookup would leave it looking queued
@@ -183,7 +184,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		const geoTorCountry = targetCountryForGeoTor(url, reporterCountry);
 		const firstBrowser = firstWalkBrowser(visitor);
 		const firstRoute = await walkRoute(0, firstBrowser, {
-			browser: (wanted) => ({ ...wanted, ...(visitor ? { visitor } : {}), ...(geoTorCountry ? { egressCountry: geoTorCountry } : {}), backoffMs }),
+			browser: (wanted) => ({ ...wanted, ...(visitor && !wanted.device ? { visitor } : {}), ...(geoTorCountry ? { egressCountry: geoTorCountry } : {}), backoffMs }),
 			...(stored ? { stored } : {}),
 			onInitialPage: recordFirstPage,
 			control,
@@ -214,7 +215,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		if (residentialDecoyed && geoTorCountry) {
 			try {
 				const geoRoute = await walkRoute(walked.length, firstBrowser, {
-					browser: (wanted) => ({ ...wanted, ...(visitor ? { visitor } : {}), egress: "phishing", egressCountry: geoTorCountry }),
+					browser: (wanted) => ({ ...wanted, ...(visitor && !wanted.device ? { visitor } : {}), egress: "phishing", egressCountry: geoTorCountry }),
 					networks: ["phishing"],
 					egress: "phishing",
 					onInitialPage: async (first) => {
