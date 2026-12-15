@@ -26,7 +26,9 @@ import {
 	listRedirectorWatches,
 	REDIRECTOR_WATCH_ACTIVE_FOR_MS,
 	REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS,
+	REDIRECTOR_WATCH_BROWSER_BACKOFF_MS,
 	REDIRECTOR_WATCH_BROWSER_INTERVAL_MS,
+	REDIRECTOR_WATCH_FAIR_KEY,
 	REDIRECTOR_WATCH_INTERVAL_MS,
 	REDIRECTOR_WATCH_MISS_EXPIRY_MS,
 	REDIRECTOR_WATCH_TAKEDOWN_DELAY_MS,
@@ -1022,6 +1024,108 @@ describe("a daily redirector check", () => {
 			intervalMinutes: 360,
 			nextAttemptAt: new Date(runAt.getTime() + 6 * 60 * 60_000).toISOString(),
 		});
+	});
+
+	test("skips unchanged HTML on non-doorway stays checks and backs off unproductive browser visits (6h -> 24h -> 7d)", async () => {
+		const report = await confirmedDestination();
+		const { analyzeWebsite, visits } = browser({ status: "invalid" });
+		const t0 = CHECKED_AT.getTime();
+		const hour = 60 * 60_000;
+
+		// 1) First stays check runs browser immediately and increments unproductiveBrowserChecks to 1.
+		let current = await watchJob(report.reportId, { lastNewAt: new Date(t0).toISOString() });
+		await watch(
+			{ job: current },
+			{ checkRedirector: checkFinds({ kind: "stays", urls: [ROTATOR], page: { url: ROTATOR, status: 200, html: "<html>v1</html>" } }), analyzeWebsite, now: () => new Date(t0) },
+		);
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+		expect(visits).toHaveLength(1);
+		current = (await watchJobs()).find((j) => j.status === "queued")!;
+		expect(current.payload).toMatchObject({ unproductiveBrowserChecks: 1, lastBrowserCheckAt: new Date(t0).toISOString() });
+
+		// 2) 30 min later with dynamic HTML (different hash): still in 6h cooldown -> skips browser.
+		await watch(
+			{ job: current },
+			{ checkRedirector: checkFinds({ kind: "stays", urls: [ROTATOR], page: { url: ROTATOR, status: 200, html: "<html>v2-nonce</html>" } }), analyzeWebsite, now: () => new Date(t0 + REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS) },
+		);
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+		expect(visits).toHaveLength(1);
+		current = (await watchJobs()).find((j) => j.status === "queued")!;
+
+		// 3) At +6h with unchanged HTML (matches v2-nonce): pageUnchanged skips browser even after cooldown!
+		await watch(
+			{ job: current },
+			{ checkRedirector: checkFinds({ kind: "stays", urls: [ROTATOR], page: { url: ROTATOR, status: 200, html: "<html>v2-nonce</html>" } }), analyzeWebsite, now: () => new Date(t0 + REDIRECTOR_WATCH_BROWSER_BACKOFF_MS[0]) },
+		);
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+		expect(visits).toHaveLength(1);
+		current = (await watchJobs()).find((j) => j.status === "queued")!;
+
+		// 4) At +6h with changed HTML: cooldown elapsed -> runs 2nd browser check, increments to 2 (24h cooldown).
+		await watch(
+			{ job: current },
+			{ checkRedirector: checkFinds({ kind: "stays", urls: [ROTATOR], page: { url: ROTATOR, status: 200, html: "<html>v3-nonce</html>" } }), analyzeWebsite, now: () => new Date(t0 + 6 * hour + 1000) },
+		);
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+		expect(visits).toHaveLength(2);
+		current = (await watchJobs()).find((j) => j.status === "queued")!;
+		expect(current.payload).toMatchObject({ unproductiveBrowserChecks: 2 });
+
+		// 5) 12h later (inside 24h cooldown) with changed HTML -> skips browser.
+		await watch(
+			{ job: current },
+			{ checkRedirector: checkFinds({ kind: "stays", urls: [ROTATOR], page: { url: ROTATOR, status: 200, html: "<html>v4-nonce</html>" } }), analyzeWebsite, now: () => new Date(t0 + 18 * hour) },
+		);
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+		expect(visits).toHaveLength(2);
+		current = (await watchJobs()).find((j) => j.status === "queued")!;
+
+		// 6) Plain HTTP sees a NEW destination while in cooldown -> always runs browser and resets unproductiveBrowserChecks!
+		const rotated = browser({ reaches: "https://fresh-kit.example/" });
+		await watch(
+			{ job: current },
+			{ checkRedirector: checkFinds({ kind: "destination", url: "https://fresh-kit.example/", urls: [ROTATOR, "https://fresh-kit.example/"] }), analyzeWebsite: rotated.analyzeWebsite, now: () => new Date(t0 + 19 * hour) },
+		);
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+		expect(rotated.visits).toHaveLength(1);
+		const afterRotation = (await watchJobs()).find((j) => j.status === "queued")!;
+		expect((afterRotation.payload as RedirectorWatchState).unproductiveBrowserChecks).toBeUndefined();
+	});
+
+	test("backs off unreachable browser probes (6h -> 24h) and queues watch visits under the shared watch fairKey", async () => {
+		const report = await confirmedDestination();
+		const unreachable = checkFinds({ kind: "unreachable", reason: "HTTP 522", urls: [] });
+		const { analyzeWebsite, visits } = browser({ status: "failed" });
+		const t0 = CHECKED_AT.getTime();
+		const hour = 60 * 60_000;
+
+		let current = await watchJob(report.reportId, { lastNewAt: new Date(t0).toISOString() });
+		await watch({ job: current }, { checkRedirector: unreachable, analyzeWebsite, now: () => new Date(t0) });
+		// Verify the visit_website job used the dedicated shared watch fairKey.
+		const visitJobs = (await getDb()).select().from(jobs).where(eq(jobs.jobType, "visit_website")).all();
+		expect(visitJobs.at(-1)?.fairKey).toBe(REDIRECTOR_WATCH_FAIR_KEY);
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+		expect(visits).toHaveLength(1);
+		current = (await watchJobs()).find((j) => j.status === "queued")!;
+		expect(current.payload).toMatchObject({ misses: 1, unproductiveBrowserChecks: 1 });
+
+		// 30 min later: still unreachable, but browser is in 6h cooldown -> skips browser while still counting miss.
+		await watch({ job: current }, { checkRedirector: unreachable, analyzeWebsite, now: () => new Date(t0 + REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS) });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+		expect(visits).toHaveLength(1);
+		current = (await watchJobs()).find((j) => j.status === "queued")!;
+		expect(current.payload).toMatchObject({ misses: 2, unproductiveBrowserChecks: 1 });
+
+		// 6h later: cooldown elapsed -> runs 2nd browser check (now caps unreachable backoff at 24h).
+		await watch({ job: current }, { checkRedirector: unreachable, analyzeWebsite, now: () => new Date(t0 + 6 * hour) });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, current.id)).run();
+		expect(visits).toHaveLength(2);
+		current = (await watchJobs()).find((j) => j.status === "queued")!;
+		expect(current.payload).toMatchObject({ misses: 3, unproductiveBrowserChecks: 2 });
+
+		// 12h later (inside 24h cooldown): skips browser.
+		await watch({ job: current }, { checkRedirector: unreachable, analyzeWebsite, now: () => new Date(t0 + 18 * hour) });
+		expect(visits).toHaveLength(2);
 	});
 });
 

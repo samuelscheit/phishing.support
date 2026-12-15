@@ -114,9 +114,13 @@ async function dropAutomaticRetry(submission: WebsiteCase, error: SubmissionRetr
 	await SubmissionsEntity.update(submission.id, { data: { kind: "website", website: { ...submission.data.website, autoRetry: undefined } } });
 }
 
+export const REDIRECTOR_WATCH_VISIT_TIMEOUT_MS = 15 * 60_000;
+
 export type WebsiteVisitDependencies = {
 	/** The job's signal: aborted, the visit ends at its next step and the case waits for the job's recovery. */
 	signal?: AbortSignal;
+	/** Override the redirector-watch probe timeout (primarily for tests). */
+	watchProbeTimeoutMs?: number;
 	analyzeWebsite?: (options: AnalyzeWebsiteOptions, dependencies: { signal?: AbortSignal }) => Promise<unknown>;
 	checkRedirector?: typeof checkRedirector;
 };
@@ -177,7 +181,30 @@ export async function runWebsiteVisit(job: Pick<Job, "payload">, dependencies: W
 		options = trigger === "manual" ? await retryAnalysisOptions(submission, fromStatus, freshVisit) : await initialAnalysisOptions(submission);
 	}
 	const analyze = dependencies.analyzeWebsite ?? analyzeWebsite;
-	await analyze(options, dependencies.signal ? { signal: dependencies.signal } : {});
+	const isWatchProbe = trigger === "initial" && Boolean(submission.source?.startsWith("redirector-watch:"));
+	if (!isWatchProbe) {
+		await analyze(options, dependencies.signal ? { signal: dependencies.signal } : {});
+		return;
+	}
+	const timeoutMs = dependencies.watchProbeTimeoutMs ?? REDIRECTOR_WATCH_VISIT_TIMEOUT_MS;
+	const probeController = new AbortController();
+	const probeTimeoutError = new Error(`Redirector watch probe timed out after ${Math.round(timeoutMs / 60_000)} minutes.`);
+	const timer = setTimeout(() => probeController.abort(probeTimeoutError), timeoutMs);
+	const combinedSignal = dependencies.signal
+		? AbortSignal.any([dependencies.signal, probeController.signal])
+		: probeController.signal;
+	try {
+		await analyze(options, { signal: combinedSignal });
+	} catch (error) {
+		if (probeController.signal.aborted && !dependencies.signal?.aborted) {
+			await SubmissionsEntity.failRunningAnalysisRuns(submission.id, probeTimeoutError.message);
+			await failWebsiteAnalysis(submission.id, { info: probeTimeoutError.message });
+			return;
+		}
+		throw error;
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 /**

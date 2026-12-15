@@ -216,16 +216,16 @@ describe("Cloudflare correspondence polling", () => {
 		expect(statuses[2]!.correlationKey).toMatch(new RegExp(`^provider-api:cloudflare:status:${route.id.toString()}:accepted:\\d+$`));
 	});
 
-	test("reads soon after submitting, then hourly", () => {
+	test("reads soon after submitting, then steps back from 2h to 48h", () => {
 		const minute = 60_000;
 		expect(nextCorrespondencePollDelayMs(0)).toBe(minute);
 		expect(nextCorrespondencePollDelayMs(2_000)).toBe(minute - 2_000);
 		expect(nextCorrespondencePollDelayMs(minute)).toBe(4 * minute);
 		expect(nextCorrespondencePollDelayMs(5 * minute + 1)).toBe(10 * minute - 1);
-		expect(nextCorrespondencePollDelayMs(15 * minute)).toBe(60 * minute);
-		expect(nextCorrespondencePollDelayMs(23 * 60 * minute)).toBe(60 * minute);
-		expect(nextCorrespondencePollDelayMs(3 * 24 * 60 * minute)).toBe(6 * 60 * minute);
-		expect(nextCorrespondencePollDelayMs(10 * 24 * 60 * minute)).toBe(24 * 60 * minute);
+		expect(nextCorrespondencePollDelayMs(15 * minute)).toBe(2 * 60 * minute);
+		expect(nextCorrespondencePollDelayMs(23 * 60 * minute)).toBe(6 * 60 * minute);
+		expect(nextCorrespondencePollDelayMs(3 * 24 * 60 * minute)).toBe(12 * 60 * minute);
+		expect(nextCorrespondencePollDelayMs(10 * 24 * 60 * minute)).toBe(48 * 60 * minute);
 		// A clock that runs behind the run's creation time never schedules in the past or too late.
 		expect(nextCorrespondencePollDelayMs(-5_000)).toBe(minute);
 	});

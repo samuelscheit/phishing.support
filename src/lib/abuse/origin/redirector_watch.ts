@@ -12,7 +12,7 @@ import { readResponseBody } from "../../network/bounded_fetch";
 import { classifyBareErrorPage } from "../../network/error_page";
 import { fetchThroughPublicRedirects, PublicRedirectError, type PublicRedirectDependencies } from "../../network/public_redirects";
 import { createWebsiteSubmission, websiteSubmissionDedupeKey } from "../../submissions/website";
-import { fairKeyOfCaseId, isVisitPending, WebsiteVisitPendingError } from "../../website/visit_queue/queue";
+import { isVisitPending, WebsiteVisitPendingError } from "../../website/visit_queue/queue";
 import { websiteSite } from "../../website/info/site";
 import type { WebsiteNavigationHop, WebsiteRoute, WebsiteSiteAssessment } from "../../website/types";
 import { reportedSiteRoute, websiteRoutes } from "../../website/routes";
@@ -52,10 +52,20 @@ const MAX_UPSTREAM_FEEDERS = 5;
 const REDIRECTOR_WATCH_QUIET_MS = 30 * DAY_MS;
 /**
  * How often the browser visits even when the cheap check saw a known host
- * or unchanged doorway: a cloaker may show a plain HTTP client a decoy it
+ * or unchanged page: a cloaker may show a plain HTTP client a decoy it
  * never changes and send browsers to the new kit.
  */
 export const REDIRECTOR_WATCH_BROWSER_INTERVAL_MS = 7 * DAY_MS;
+/**
+ * Cooldown before running another full browser visit after consecutive
+ * unproductive browser visits (no new destination found) when plain HTTP
+ * returns `stays` or `unreachable`. Keeps the first check immediate, then
+ * backs off 6h -> 24h -> 7d (`unreachable` caps at 24h so cloaked/Tor
+ * redirectors still get a daily browser check within the 3-day miss window).
+ */
+export const REDIRECTOR_WATCH_BROWSER_BACKOFF_MS = [6 * HOUR_MS, DAY_MS, REDIRECTOR_WATCH_BROWSER_INTERVAL_MS] as const;
+/** Shared fair-share bucket for all redirector-watch browser visits so they never fill every visit slot. */
+export const REDIRECTOR_WATCH_FAIR_KEY = "source:redirector-watch";
 
 const HTTP_REDIRECTS_PER_PAGE = 5;
 /** Pages that send the visitor on by markup or script, followed one after another. */
@@ -252,6 +262,8 @@ const watchStateSchema = z.object({
 	lastCheckedAt: z.string().datetime().optional(),
 	/** Destination URL seen on the most recent check, if any. */
 	lastDestination: z.string().optional(),
+	/** Consecutive browser visits that found no new destination; backs off repeated browser probes. */
+	unproductiveBrowserChecks: z.number().int().nonnegative().optional(),
 	/** Short summary of the most recent check outcome. */
 	lastOutcome: z.string().optional(),
 }).refine((state) => Boolean(state.manual) || state.sites.length > 0, {
@@ -602,8 +614,9 @@ async function capturedBareError(submissionId: bigint, website: { routes?: Websi
  * Visit the redirector in the browser as a new case, dated by this check: the
  * site's earlier cases stay as they were. The full analysis runs, cloaking
  * routes and verification gates included; the case follows the redirector's
- * chain to wherever it leads and reports each reportable site of it. Its
- * visit counts against the share of the case the redirector was reported in.
+ * chain to wherever it leads and reports each reportable site of it. All watch
+ * visits share one fair-share bucket (`REDIRECTOR_WATCH_FAIR_KEY`) so they
+ * never starve user-submitted visits.
  */
 async function visitRedirector(job: Job, state: RedirectorWatchState): Promise<RedirectorVisit> {
 	const report = job.reportId ? await AbuseRepository.getReport(job.reportId) : undefined;
@@ -614,9 +627,15 @@ async function visitRedirector(job: Job, state: RedirectorWatchState): Promise<R
 		reporterIp: report?.requesterIp ?? undefined,
 		reporterCountry: report?.requesterCountry ?? undefined,
 		reporterHeaders: report?.requesterHeaders ?? undefined,
-		fairKey: await fairKeyOfCaseId(report?.submissionId),
+		fairKey: REDIRECTOR_WATCH_FAIR_KEY,
 	});
 	return readRedirectorVisit(id, state);
+}
+
+function browserCooldownMs(checkKind: RedirectorCheck["kind"], unproductiveBrowserChecks: number): number {
+	if (unproductiveBrowserChecks <= 0 || checkKind === "destination") return 0;
+	const maxIndex = checkKind === "unreachable" ? 1 : REDIRECTOR_WATCH_BROWSER_BACKOFF_MS.length - 1;
+	return REDIRECTOR_WATCH_BROWSER_BACKOFF_MS[Math.min(unproductiveBrowserChecks - 1, maxIndex)]!;
 }
 
 /**
@@ -643,17 +662,21 @@ export async function watchRedirector(
 	throwIfAborted(signal);
 	const checkedSite = check.kind === "destination" ? websiteSite(check.url) : undefined;
 	const pageSha256 = check.page?.html ? sha256Hex(check.page.html) : undefined;
-	const doorwayUnchanged = Boolean(
-		state.doorway
-		&& check.kind === "stays"
+	const pageUnchanged = Boolean(
+		check.kind === "stays"
 		&& pageSha256
 		&& state.lastPageSha256 === pageSha256,
 	);
 	const lastBrowserAnchor = state.lastBrowserCheckAt ?? state.lastNewAt;
 	const periodicBrowserDue = now.getTime() - Date.parse(lastBrowserAnchor) >= REDIRECTOR_WATCH_BROWSER_INTERVAL_MS;
+	const unproductiveCount = state.unproductiveBrowserChecks ?? 0;
+	const cooldownMs = browserCooldownMs(check.kind, unproductiveCount);
+	const browserInCooldown = cooldownMs > 0
+		&& state.lastBrowserCheckAt !== undefined
+		&& now.getTime() - Date.parse(state.lastBrowserCheckAt) < cooldownMs;
 	const skipBrowser = !state.forceBrowser
 		&& !periodicBrowserDue
-		&& (Boolean(checkedSite && state.sites.includes(checkedSite)) || doorwayUnchanged);
+		&& (Boolean(checkedSite && state.sites.includes(checkedSite)) || pageUnchanged || browserInCooldown);
 	// A check that already opened its visit (it waited for it) reads that visit, whatever the cheap check says now.
 	const opened = await SubmissionsEntity.findIdByDedupeKey(redirectorVisitKey(job, state));
 	const visit = opened !== undefined
@@ -685,6 +708,11 @@ export async function watchRedirector(
 				: visit
 					? `stayed (${visit.status})`
 					: "unchanged";
+	const nextUnproductiveBrowserChecks = found.length > 0
+		? 0
+		: visit !== undefined
+			? unproductiveCount + 1
+			: unproductiveCount;
 	const next: RedirectorWatchState = {
 		url: state.url,
 		sites: [...state.sites, ...found],
@@ -693,6 +721,7 @@ export async function watchRedirector(
 		lastNewAt: found.length ? now.toISOString() : state.lastNewAt,
 		...(firstMissAt ? { firstMissAt } : {}),
 		...(lastBrowserCheckAt ? { lastBrowserCheckAt } : {}),
+		...(nextUnproductiveBrowserChecks > 0 ? { unproductiveBrowserChecks: nextUnproductiveBrowserChecks } : {}),
 		...(state.doorway ? { doorway: true } : {}),
 		...(state.manual ? { manual: true } : {}),
 		...(state.note ? { note: state.note } : {}),

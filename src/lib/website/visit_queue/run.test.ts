@@ -144,6 +144,32 @@ describe("runWebsiteVisit", () => {
 		await runWebsiteVisit({ payload: { submissionId: "1", trigger: "initial" } }, { signal: controller.signal, analyzeWebsite: async (_options, dependencies) => { signals.push(dependencies.signal); } });
 		expect(signals).toEqual([controller.signal]);
 	});
+
+	test("redirector-watch probes fail cleanly without automatic retry when they exceed watchProbeTimeoutMs", async () => {
+		await SubmissionsEntity.create({
+			id: 2n,
+			kind: "website",
+			source: "redirector-watch:123",
+			data: { kind: "website", website: { url: "https://case-2.example/" } },
+			dedupeKey: "website-case-2.example",
+			status: "queued",
+			reporterIp: "198.51.100.7",
+		});
+		await runWebsiteVisit(
+			{ payload: { submissionId: "2", trigger: "initial" } },
+			{
+				watchProbeTimeoutMs: 25,
+				analyzeWebsite: async (_options, { signal }) =>
+					new Promise((_resolve, reject) => {
+						signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+					}),
+			},
+		);
+		const updated = await SubmissionsEntity.get(2n);
+		expect(updated?.status).toBe("failed");
+		expect(updated?.info).toContain("Redirector watch probe timed out");
+		expect(updated?.data.kind === "website" ? updated.data.website.autoRetry : undefined).toBeUndefined();
+	});
 });
 
 test("fair keys: the reporter's address, else the kind of source", () => {
