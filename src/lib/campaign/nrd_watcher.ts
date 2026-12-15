@@ -225,65 +225,91 @@ export async function* streamResponseLines(
 
 	const reader = response.body.getReader();
 	let firstChunk: Uint8Array | undefined;
+	const onAbort = () => {
+		void reader.cancel().catch(() => undefined);
+	};
+	options.signal?.addEventListener("abort", onAbort, { once: true });
+
+	let source: Readable | undefined;
+	let gunzip: ReturnType<typeof createGunzip> | undefined;
 
 	try {
-		// Buffer only enough initial bytes (at least 2) to sniff gzip magic header.
-		const headChunks: Uint8Array[] = [];
-		let headBytes = 0;
-		while (headBytes < 2) {
-			throwIfAborted(options.signal);
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (value && value.byteLength > 0) {
-				headChunks.push(value);
-				headBytes += value.byteLength;
-			}
-		}
-		if (headBytes === 0) return;
-		firstChunk = headChunks.length === 1 ? headChunks[0]! : Buffer.concat(headChunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
-	} catch (error) {
-		await reader.cancel().catch(() => undefined);
-		throw error;
-	}
-
-	const gzipped = options.forceGzip || isGzipMagic(firstChunk);
-
-	async function* rawByteChunks(): AsyncIterable<Uint8Array> {
 		try {
-			yield firstChunk!;
-			while (true) {
+			// Buffer only enough initial bytes (at least 2) to sniff gzip magic header.
+			const headChunks: Uint8Array[] = [];
+			let headBytes = 0;
+			while (headBytes < 2) {
 				throwIfAborted(options.signal);
 				const { done, value } = await reader.read();
 				if (done) break;
-				if (value && value.byteLength > 0) yield value;
+				if (value && value.byteLength > 0) {
+					headChunks.push(value);
+					headBytes += value.byteLength;
+				}
 			}
-		} finally {
+			if (headBytes === 0) return;
+			firstChunk = headChunks.length === 1 ? headChunks[0]! : Buffer.concat(headChunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+		} catch (error) {
 			await reader.cancel().catch(() => undefined);
+			throw error;
 		}
-	}
 
-	const byteStream: AsyncIterable<Uint8Array> = gzipped
-		? Readable.from(rawByteChunks()).pipe(createGunzip())
-		: rawByteChunks();
+		const gzipped = options.forceGzip || isGzipMagic(firstChunk);
 
-	const decoder = new TextDecoder("utf-8");
-	let carry = "";
-
-	for await (const chunk of byteStream) {
-		throwIfAborted(options.signal);
-		carry += decoder.decode(chunk, { stream: true });
-		let newlineIndex = carry.indexOf("\n");
-		while (newlineIndex !== -1) {
-			const line = carry.slice(0, newlineIndex).replace(/\r$/, "");
-			carry = carry.slice(newlineIndex + 1);
-			yield line;
-			newlineIndex = carry.indexOf("\n");
+		async function* rawByteChunks(): AsyncIterable<Uint8Array> {
+			try {
+				yield firstChunk!;
+				while (true) {
+					throwIfAborted(options.signal);
+					const { done, value } = await reader.read();
+					if (done) break;
+					if (value && value.byteLength > 0) yield value;
+				}
+			} finally {
+				await reader.cancel().catch(() => undefined);
+			}
 		}
-	}
 
-	carry += decoder.decode();
-	if (carry.length > 0) {
-		yield carry.replace(/\r$/, "");
+		let byteStream: AsyncIterable<Uint8Array>;
+		if (gzipped) {
+			source = Readable.from(rawByteChunks());
+			gunzip = createGunzip();
+			// `.pipe()` does not forward source errors; forward them to `gunzip`
+			// so aborting mid-stream rejects `for await` instead of emitting an
+			// unhandled `'error'` event (`uncaughtException`).
+			source.on("error", (err) => {
+				if (gunzip && !gunzip.destroyed) gunzip.destroy(err);
+			});
+			source.pipe(gunzip);
+			byteStream = gunzip;
+		} else {
+			byteStream = rawByteChunks();
+		}
+
+		const decoder = new TextDecoder("utf-8");
+		let carry = "";
+
+		for await (const chunk of byteStream) {
+			throwIfAborted(options.signal);
+			carry += decoder.decode(chunk, { stream: true });
+			let newlineIndex = carry.indexOf("\n");
+			while (newlineIndex !== -1) {
+				const line = carry.slice(0, newlineIndex).replace(/\r$/, "");
+				carry = carry.slice(newlineIndex + 1);
+				yield line;
+				newlineIndex = carry.indexOf("\n");
+			}
+		}
+
+		carry += decoder.decode();
+		if (carry.length > 0) {
+			yield carry.replace(/\r$/, "");
+		}
+	} finally {
+		options.signal?.removeEventListener("abort", onAbort);
+		if (source && !source.destroyed) source.destroy();
+		if (gunzip && !gunzip.destroyed) gunzip.destroy();
+		await reader.cancel().catch(() => undefined);
 	}
 }
 
@@ -578,6 +604,7 @@ class VerificationPool {
 			throwIfAborted(signal);
 			await Promise.race(this.inFlight);
 		}
+		throwIfAborted(signal);
 		if (this.isCapped || this.cache.has(cacheKey)) return;
 
 		this.cache.add(cacheKey);
@@ -592,7 +619,7 @@ class VerificationPool {
 				);
 				if (result.status === "verified") this.verified += 1;
 			} catch (error) {
-				if (signal?.aborted) throw error;
+				if (signal?.aborted) return;
 				this.onError(`verify ${domain} (${source}, campaign ${campaign.campaignId.toString()})`, error);
 			}
 		})().finally(() => {
@@ -702,12 +729,12 @@ export class NrdWatcher {
 				);
 
 				if (response.status === 304) {
-					void response.body?.cancel();
+					void response.body?.cancel().catch(() => undefined);
 					return { feedUrl, status: "not_modified", domainsScanned: 0, candidatesChecked: 0, candidatesVerified: 0 };
 				}
 
 				if (!response.ok) {
-					void response.body?.cancel();
+					void response.body?.cancel().catch(() => undefined);
 					throw new Error(`NRD feed ${feedUrl} returned HTTP ${response.status}.`);
 				}
 
@@ -848,7 +875,7 @@ export class NrdWatcher {
 		);
 
 		if (!response.ok) {
-			void response.body?.cancel();
+			void response.body?.cancel().catch(() => undefined);
 			throw new Error(`CZDS authentication failed with HTTP ${response.status}.`);
 		}
 
@@ -878,7 +905,7 @@ export class NrdWatcher {
 		);
 
 		if (!response.ok) {
-			void response.body?.cancel();
+			void response.body?.cancel().catch(() => undefined);
 			throw new Error(`CZDS zone links listing failed with HTTP ${response.status}.`);
 		}
 
@@ -946,12 +973,12 @@ export class NrdWatcher {
 				);
 
 				if (response.status === 304) {
-					void response.body?.cancel();
+					void response.body?.cancel().catch(() => undefined);
 					zonesNotModified += 1;
 					continue;
 				}
 				if (!response.ok) {
-					void response.body?.cancel();
+					void response.body?.cancel().catch(() => undefined);
 					throw new Error(`CZDS zone download ${zoneUrl} returned HTTP ${response.status}.`);
 				}
 

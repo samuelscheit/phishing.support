@@ -333,4 +333,50 @@ describe("abuse email drafts", () => {
 		expect(draft.body).not.toContain("your downstream customer, whose traffic you carry as its upstream transit provider");
 		expect(draft.body).not.toContain("Please investigate the relevant domain or account");
 	});
+
+	test("readVerifiedEmailDraft accepts approved URLs ending in punctuation or Unicode ellipsis and rejects untrusted or injected truncated URLs", () => {
+		const gaUrl = "https://gpt.electronic-links.com/?_gl=1*1a2b3c4*_ga*MTIzNDU2Nzg5MC4xNzAwMDAwMDAw.";
+		const longAllowedUrl = `https://gpt.electronic-links.com/login?token=${"a".repeat(250)}`;
+		const truncatedAllowed = `${longAllowedUrl.slice(0, 199)}…`;
+		const body = [
+			"Hello Provider Abuse Team,",
+			"",
+			"How to reach the content:",
+			`1. Open ${gaUrl}`,
+			`2. In "Next" enter "${truncatedAllowed}"`,
+			"",
+			"Regards,",
+			"The phishing.support team",
+		].join("\n");
+		const payload = verifiedEmailProviderPayload({
+			target: "gpt.ycelect.com",
+			observedUrls: ["https://gpt.ycelect.com/"],
+			recipient: "abuse@provider.example",
+			email: { subject: "Abuse report for gpt.ycelect.com", body, recipientLabel: "Provider" },
+		});
+		expect(readVerifiedEmailDraft(payload, {
+			recipient: "abuse@provider.example",
+			description: "Short report.",
+			target: "gpt.ycelect.com",
+			observedUrls: ["https://gpt.ycelect.com/"],
+			allowedUrls: ["https://gpt.ycelect.com/", gaUrl, longAllowedUrl],
+		})).toBeDefined();
+
+		// Untrusted URLs — including truncated ones — must still be rejected.
+		for (const injectedUrl of ["https://attacker.example/steal", "https://attacker.example/steal...", "https://attacker.example/steal…"]) {
+			const injectedPayload = verifiedEmailProviderPayload({
+				target: "gpt.ycelect.com",
+				observedUrls: ["https://gpt.ycelect.com/"],
+				recipient: "abuse@provider.example",
+				email: { subject: "Abuse report for gpt.ycelect.com", body: `Hello,\n\nSee ${injectedUrl}\n\nRegards,`, recipientLabel: "Provider" },
+			});
+			expect(readVerifiedEmailDraft(injectedPayload, {
+				recipient: "abuse@provider.example",
+				description: "Short report.",
+				target: "gpt.ycelect.com",
+				observedUrls: ["https://gpt.ycelect.com/"],
+				allowedUrls: ["https://gpt.ycelect.com/", gaUrl, longAllowedUrl],
+			})).toBeUndefined();
+		}
+	});
 });

@@ -465,6 +465,97 @@ describe("NrdWatcher — graceful error handling & lifecycle", () => {
 		stop();
 		expect(calls).toBeGreaterThanOrEqual(1);
 	});
+
+	test("stopping mid-gzip-stream and mid-verification aborts cleanly without uncaughtException or unhandledRejection", async () => {
+		const uncaught: unknown[] = [];
+		const unhandled: unknown[] = [];
+		const onUncaught = (err: unknown) => uncaught.push(err);
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("uncaughtException", onUncaught);
+		process.on("unhandledRejection", onUnhandled);
+
+		try {
+			// Produce a multi-chunk gzipped stream where chunk 1 yields a matching domain
+			// and chunk 2 stays pending until the watcher is stopped.
+			const gzipped = gzipSync(Buffer.from("notchy.fit\nnotchy.cc\n" + "filler-domain.example\n".repeat(500), "utf8"));
+			const splitAt = Math.min(48, Math.floor(gzipped.byteLength / 2));
+			let streamStartedResolve!: () => void;
+			const streamStarted = new Promise<void>((resolve) => {
+				streamStartedResolve = resolve;
+			});
+			let verifyStartedResolve!: () => void;
+			const verifyStarted = new Promise<void>((resolve) => {
+				verifyStartedResolve = resolve;
+			});
+
+			const mockFetch: FetchLike = async (_input, init) => {
+				const signal = init?.signal ?? undefined;
+				let sentFirst = false;
+				const body = new ReadableStream<Uint8Array>({
+					pull(controller) {
+						if (!sentFirst) {
+							sentFirst = true;
+							controller.enqueue(gzipped.subarray(0, splitAt));
+							streamStartedResolve();
+							return;
+						}
+						return new Promise<void>((_resolve, reject) => {
+							if (signal?.aborted) {
+								reject(signal.reason ?? new Error("aborted"));
+								return;
+							}
+							signal?.addEventListener("abort", () => {
+								reject(signal.reason ?? new Error("aborted"));
+							}, { once: true });
+						});
+					},
+				});
+				return new Response(body, { status: 200, headers: { "Content-Type": "application/gzip" } });
+			};
+
+			const errors: string[] = [];
+			const watcher = new NrdWatcher(
+				{
+					fetch: mockFetch,
+					feedUrls: ["https://nrd.example.test/today.txt.gz"],
+					initialDelayMs: 0,
+					pollIntervalMs: 60_000,
+					verifyConcurrency: 4,
+					nsPivotEnabled: false,
+					loadWatches: async () => [sampleWatch(["notchy"])],
+					verifyCandidate: async ({ signal }) => {
+						verifyStartedResolve();
+						return new Promise<VerifyCandidateResult>((_resolve, reject) => {
+							if (signal?.aborted) {
+								reject(signal.reason ?? new Error("aborted"));
+								return;
+							}
+							signal?.addEventListener("abort", () => {
+								reject(signal.reason ?? new Error("aborted"));
+							}, { once: true });
+						});
+					},
+					onError: (ctx) => errors.push(ctx),
+				},
+				{},
+			);
+
+			const stop = watcher.start();
+			await streamStarted;
+			// Give gunzip/VerificationPool a tick to start verifying if a line flushed, or remain mid-stream.
+			await Promise.race([verifyStarted, new Promise((resolve) => setTimeout(resolve, 25))]);
+			stop();
+			// Let any queued microtasks / nextTick stream error events flush.
+			await new Promise((resolve) => setTimeout(resolve, 50));
+
+			expect(uncaught).toEqual([]);
+			expect(unhandled).toEqual([]);
+			expect(errors).toEqual([]);
+		} finally {
+			process.off("uncaughtException", onUncaught);
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
 });
 
 describe("NrdWatcher — Cloudflare NS-pair delta pivoting", () => {

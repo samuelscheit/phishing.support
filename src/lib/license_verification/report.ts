@@ -43,6 +43,8 @@ export function readLicenseVerificationEvidence(buffer: Buffer): LicenseVerifica
 	}
 }
 
+const LICENSE_VERIFICATION_PROOF_HEADING = "Verified regulator / corporate license impersonation:";
+
 /**
  * Formats concrete, reproducible regulator/corporate impersonation proof
  * suitable for case findings, abuse report descriptions, and provider emails.
@@ -52,7 +54,7 @@ export function formatLicenseVerificationProof(result: LicenseVerificationResult
 	if (confirmedFindings.length === 0) return "";
 
 	const lines: string[] = [
-		"Verified regulator / corporate license impersonation:",
+		LICENSE_VERIFICATION_PROOF_HEADING,
 	];
 
 	for (const finding of confirmedFindings) {
@@ -78,7 +80,8 @@ export function formatLicenseVerificationProof(result: LicenseVerificationResult
 			lines.push(`  Reproducible source URL: ${finding.evidence.sourceUrl}`);
 		}
 		if (finding.evidence.excerpt) {
-			lines.push(`  Observed excerpt: "${finding.evidence.excerpt}"`);
+			const safeExcerpt = finding.evidence.excerpt.replace(/\bhttps?:\/\//gi, "");
+			lines.push(`  Observed excerpt: "${safeExcerpt}"`);
 		}
 	}
 
@@ -87,6 +90,28 @@ export function formatLicenseVerificationProof(result: LicenseVerificationResult
 	}
 
 	return lines.join("\n");
+}
+
+/**
+ * The text without its deterministic license-verification proof block: both
+ * `report.description` and drafted emails append the same block, so it is not
+ * a copied passage.
+ */
+export function withoutLicenseVerificationProof(text: string): string {
+	const kept: string[] = [];
+	let inBlock = false;
+	for (const line of text.split("\n")) {
+		if (line.trim() === LICENSE_VERIFICATION_PROOF_HEADING) {
+			inBlock = true;
+			continue;
+		}
+		if (inBlock && (/^(?:- |  )/.test(line) || line.startsWith("Forged validator domains also linked to this impersonation:"))) {
+			continue;
+		}
+		inBlock = false;
+		kept.push(line);
+	}
+	return kept.join("\n");
 }
 
 /** Collects verified URLs from a `LicenseVerificationResult` that are safe to allow in drafted emails. */

@@ -1,4 +1,4 @@
-import { abuseEmailCaseUrl, createAbuseEmailDraft, hostingAddress, readVerifiedEmailDraft, type AbuseEmailDraft, verifiedEmailProviderPayload } from "../mail/draft";
+import { abuseEmailCaseUrl, allowedAbuseEmailDraftUrls, createAbuseEmailDraft, hostingAddress, readVerifiedEmailDraft, type AbuseEmailDraft, verifiedEmailProviderPayload } from "../mail/draft";
 import { isSafeEmailDeliveryFailure, ROUTE_MAIL_ATTACHMENT_KINDS } from "../mail/types";
 import { buildXarfReport, xarfAttachment, xarfMessageOf } from "../mail/xarf";
 import { getProviderSubmissionProviderForMailbox } from "../providers";
@@ -7,13 +7,11 @@ import { unlinkedDraft } from "../mail/content_refusal";
 import { sendAbuseEmailRoute } from "../mail/send";
 import { smtpRelay } from "../../mail/config";
 import { serviceIdentity } from "../../network/service_identity";
-import { approvalDraftOf } from "../persistence/approvals";
 import { AbuseRepository } from "../repository";
 import { boundedErrorText } from "../../util/error_text";
 import { RetryableDeliveryError, routeContext, UnknownExternalStateError, type WorkerServices } from "./shared";
 import { DAY_MS } from "../../util/date_time";
 import { asRecord } from "../../util/values";
-import { accessStepUrls } from "../../website/visit/access_steps_text";
 import { isDown } from "../../liveness/layer";
 import { listSiteChecksForTargets } from "../../liveness/repository";
 import type { AbuseProviderRoute } from "../schema";
@@ -97,15 +95,6 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 	if (!["verified", "delivery_failed"].includes(route.status)) return;
 	const correlationKey = `email-run:${route.id.toString()}`;
 	const caseUrl = abuseEmailCaseUrl(report.submissionId);
-	const allowedDraftUrls = [
-		serviceIdentity.url,
-		...target.observedUrls,
-		...(report.legalBrandUrl ? [report.legalBrandUrl] : []),
-		...(caseUrl ? [caseUrl] : []),
-		// The pages the access steps are done on, and the addresses they open.
-		...accessStepUrls(accessSteps),
-		...(approvalDraftOf(route)?.allowedUrls ?? []),
-	];
 	const existing = route.status === "delivery_failed" ? await AbuseRepository.getProviderRunByCorrelationKey(correlationKey) : undefined;
 	// Once unlinked, a route's report stays so: a plain retry of the resend (a temporary failure, our relay) must not bring the refused links back.
 	const hostsUnlinked = options.hostsUnlinked || asRecord(existing?.providerPayload)?.hostsUnlinked === true;
@@ -115,6 +104,13 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 		.slice(0, 15)
 		.map((artifact) => ({ filename: artifact.name, mimeType: artifact.mimeType, content: artifact.blob }))
 		.filter((file) => !hostsUnlinked || !isFilteredFile(file));
+	const allowedDraftUrls = await allowedAbuseEmailDraftUrls({
+		report,
+		target,
+		route,
+		evidence,
+		...(accessSteps ? { accessSteps } : {}),
+	});
 	const asText = options.attachmentsAsText || refusesAttachedFiles(route.verifiedEmail);
 	const asSent = (files: typeof evidence) => asText ? attachmentsAsText(files) : files;
 	const attachments = asSent(evidence);

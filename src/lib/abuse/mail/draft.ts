@@ -20,13 +20,14 @@ import { approvalDraftOf } from "../persistence/approvals";
 import { asRecord } from "../../util/values";
 import { isRegistrarRoute, routeContact } from "../resolver/contact_chain";
 import { utcDate } from "../../util/date_time";
-import { accessStepsText, withoutAccessSteps } from "../../website/visit/access_steps_text";
+import { accessStepsText, accessStepUrls, withoutAccessSteps } from "../../website/visit/access_steps_text";
 import type { WebsiteAccessStep } from "../../website/types";
 import {
 	formatLicenseVerificationProof,
 	LICENSE_VERIFICATION_EVIDENCE_NAME,
 	licenseVerificationAllowedUrls,
 	readLicenseVerificationEvidence,
+	withoutLicenseVerificationProof,
 } from "../../license_verification/report";
 
 const MAX_DESCRIPTION_INPUT = 12_000;
@@ -351,14 +352,34 @@ function normalizedBodyUrls(observedUrls: readonly string[]): string[] {
 	return result;
 }
 
+function matchesAllowedUrl(match: string, allowed: ReadonlySet<string>): boolean {
+	let current = match;
+	while (current.length > 0) {
+		const candidate = safeBodyUrl(current)?.toLowerCase();
+		if (candidate && allowed.has(candidate)) return true;
+		if (!/[),.;!?]$/.test(current)) break;
+		current = current.slice(0, -1);
+	}
+	return false;
+}
+
+function matchesTruncatedAllowedUrl(match: string, allowed: ReadonlySet<string>): boolean {
+	const rawPrefix = match.endsWith("...") ? match.slice(0, -3) : match.endsWith("…") ? match.slice(0, -1) : undefined;
+	if (!rawPrefix) return false;
+	const lowerRaw = rawPrefix.toLowerCase();
+	const normalizedPrefix = safeBodyUrl(rawPrefix)?.toLowerCase();
+	for (const url of allowed) {
+		if (url.startsWith(lowerRaw) || (normalizedPrefix && url.startsWith(normalizedPrefix))) return true;
+	}
+	return false;
+}
+
 function containsUnapprovedUrl(summary: string, allowedUrls: readonly string[], options: { allowTruncated?: boolean } = {}): boolean {
 	const allowed = new Set(allowedUrls.map(safeBodyUrl).filter((value): value is string => Boolean(value)).map((value) => value.toLowerCase()));
 	if (/\b(?:javascript|data|file|mailto):/i.test(summary)) return true;
 	for (const match of summary.match(/https?:\/\/[^\s<>'"`]+/gi) ?? []) {
-		const truncated = match.endsWith("...");
-		if (options.allowTruncated && truncated) continue;
-		const candidate = safeBodyUrl(match.replace(/[),.;!?]+$/, ""))?.toLowerCase();
-		if (!candidate || !allowed.has(candidate)) return true;
+		if (options.allowTruncated && matchesTruncatedAllowedUrl(match, allowed)) continue;
+		if (!matchesAllowedUrl(match, allowed)) return true;
 	}
 	return false;
 }
@@ -569,8 +590,8 @@ export async function createAbuseEmailDraft(input: DraftInput, dependencies: Abu
 	const category = ALLEGATION_CATEGORIES.has(input.report.allegationCategory) ? input.report.allegationCategory : "abuse";
 	const summaryInput: AbuseEmailSummaryInput = {
 		allegationCategory: category,
-		// The body states the steps itself.
-		description: withoutAccessSteps(input.report.description),
+		// The body states the steps and verified license proof itself.
+		description: withoutLicenseVerificationProof(withoutAccessSteps(input.report.description)),
 		legalBrandUrl,
 		target: input.target.normalizedTarget,
 		observedUrls,
@@ -582,8 +603,7 @@ export async function createAbuseEmailDraft(input: DraftInput, dependencies: Abu
 	// score that and undo it before their blocklist lookup (see malware/defang.ts).
 	// Undone here, a restored URL is then held to the approved list like any other.
 	const summary = plainSummary(refangText(generated ?? ""));
-	const licenseAttachment = input.evidence?.find((item) => item.filename === LICENSE_VERIFICATION_EVIDENCE_NAME && item.mimeType === "application/json");
-	const licenseDoc = licenseAttachment ? readLicenseVerificationEvidence(licenseAttachment.content) : undefined;
+	const licenseDoc = licenseVerificationEvidenceOf(input.evidence);
 	const licenseVerificationProof = licenseDoc?.result.impersonationConfirmed
 		? formatLicenseVerificationProof(licenseDoc.result)
 		: undefined;
@@ -594,7 +614,7 @@ export async function createAbuseEmailDraft(input: DraftInput, dependencies: Abu
 		...(licenseDoc?.result.impersonationConfirmed ? licenseVerificationAllowedUrls(licenseDoc.result) : []),
 	];
 	const safeSummary = summary
-		&& !hasSubstantialCopiedPassage(input.report.description, summary)
+		&& !hasSubstantialCopiedPassage(withoutLicenseVerificationProof(withoutAccessSteps(input.report.description)), summary)
 		&& !containsUnapprovedUrl(summary, allowedSummaryUrls)
 		? summary
 		: fallbackSummary(category, legalBrandUrl, Boolean(observedUrls.length || attachmentNames.length));
@@ -625,18 +645,62 @@ export async function createAbuseEmailDraft(input: DraftInput, dependencies: Abu
 	};
 }
 
+function licenseVerificationEvidenceOf(evidence: readonly AbuseMailAttachment[] | undefined) {
+	const attachment = evidence?.find((item) => item.filename === LICENSE_VERIFICATION_EVIDENCE_NAME && item.mimeType === "application/json");
+	return attachment ? readLicenseVerificationEvidence(attachment.content) : undefined;
+}
+
 /**
  * The other hosts of the target's registrable domain a registrar is told of:
  * one takedown of the domain ends them all, and its registrar gets one report
  * for the domain (website/visit_queue/collect.ts). Hosts, CDNs and networks
  * answer for their own addresses only and are not told.
  */
-async function registrarGroupHosts(input: DraftInput, dependencies: AbuseEmailDraftDependencies): Promise<{ domain: string; urls: string[] } | undefined> {
+async function registrarGroupHosts(
+	input: {
+		report: Pick<AbuseReport, "id">;
+		target: Pick<AbuseTarget, "normalizedTarget">;
+		route: Pick<AbuseProviderRoute, "resolverProvenance">;
+	},
+	dependencies: Pick<AbuseEmailDraftDependencies, "groupHostUrls">,
+): Promise<{ domain: string; urls: string[] } | undefined> {
 	if (!isRegistrarRoute(input.route)) return undefined;
 	const domain = registrableDomain(input.target.normalizedTarget);
 	if (!domain) return undefined;
 	const urls = normalizedBodyUrls(await (dependencies.groupHostUrls ?? listGroupHostUrls)(input.report.id));
 	return urls.length ? { domain, urls } : undefined;
+}
+
+/**
+ * The canonical set of URLs our deterministic email builder may place into a
+ * draft body for this route (and that `readVerifiedEmailDraft` therefore
+ * approves). Untrusted URLs from `report.description` or an LLM summary are
+ * never included.
+ */
+export async function allowedAbuseEmailDraftUrls(
+	params: {
+		report: Pick<AbuseReport, "id" | "legalBrandUrl" | "submissionId">;
+		target: Pick<AbuseTarget, "normalizedTarget" | "observedUrls">;
+		route: Pick<AbuseProviderRoute, "resolverProvenance" | "resolutionSnapshot">;
+		evidence?: readonly AbuseMailAttachment[];
+		accessSteps?: readonly WebsiteAccessStep[];
+	},
+	dependencies: Pick<AbuseEmailDraftDependencies, "groupHostUrls"> = {},
+): Promise<string[]> {
+	const caseUrl = abuseEmailCaseUrl(params.report.submissionId);
+	const groupHosts = await registrarGroupHosts(params, dependencies);
+	const licenseDoc = licenseVerificationEvidenceOf(params.evidence);
+	return [
+		serviceIdentity.url,
+		...params.target.observedUrls,
+		...(groupHosts?.urls ?? []),
+		...(params.report.legalBrandUrl ? [params.report.legalBrandUrl] : []),
+		...(caseUrl ? [caseUrl] : []),
+		// The pages the access steps are done on, and the addresses they open.
+		...accessStepUrls(params.accessSteps),
+		...(licenseDoc?.result.impersonationConfirmed ? licenseVerificationAllowedUrls(licenseDoc.result) : []),
+		...(approvalDraftOf(params.route)?.allowedUrls ?? []),
+	];
 }
 
 export function verifiedEmailProviderPayload(params: {
@@ -680,8 +744,8 @@ export function readVerifiedEmailDraft(payload: unknown, params: {
 		body: z.string().trim().min(1).max(MAX_STORED_BODY_LENGTH),
 		recipientLabel: z.string().trim().min(1).max(160),
 	}).strict().safeParse(record.email);
-	// The body states the access steps as the description does; any other passage of the description is a copy.
-	if (!parsed.success || hasSubstantialCopiedPassage(withoutAccessSteps(params.description), parsed.data.body)) return undefined;
+	// The body states the access steps and verified license proof as the description does; any other passage of the description is a copy.
+	if (!parsed.success || hasSubstantialCopiedPassage(withoutLicenseVerificationProof(withoutAccessSteps(params.description)), parsed.data.body)) return undefined;
 	if ([parsed.data.subject, parsed.data.body, parsed.data.recipientLabel].some((value) => /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value))) return undefined;
 	if (params.allowedUrls && containsUnapprovedUrl(parsed.data.body, params.allowedUrls, { allowTruncated: true })) return undefined;
 	return parsed.data;

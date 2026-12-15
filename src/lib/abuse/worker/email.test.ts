@@ -5,9 +5,16 @@ import { validateAbuseReportRequest } from "../contracts";
 import { createAbuseEmailDraft, type AbuseEmailDraft } from "../mail/draft";
 import { sendAbuseEmailRoute } from "../mail/send";
 import { AbuseRepository } from "../repository";
+import { websiteReportSubject } from "../persistence/reports";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { emailRoute } from "../providers";
 import { reportConfirmedEmailPhishing } from "../submission_reports";
+import {
+	formatLicenseVerificationProof,
+	LICENSE_VERIFICATION_EVIDENCE_NAME,
+	licenseVerificationEvidenceAttachment,
+} from "../../license_verification/report";
+import type { LicenseVerificationResult } from "../../license_verification/types";
 import { EMAIL_DRAFT_INTEGRITY_FAILURE, requeueEmailRoutesWithUnreadableDraft, sendEmail } from "./email";
 import { getDb } from "../../db";
 import { jobs } from "../schema";
@@ -458,5 +465,208 @@ describe("email submission reporting", () => {
 		expect(xarf).not.toHaveProperty("url");
 		expect(sent?.body).toContain("reporting a phishing email that was sent from 199.102.178.225 to Medallia, Inc.");
 		expect(sent?.body).toContain(`Case details: https://phishing.support/submissions/${submissionId.toString()}`);
+	});
+});
+
+describe("durable email draft allowlist parity", () => {
+	test("sends registrar draft containing sibling group hosts without failing read-back", async () => {
+		const sub1 = 390121288896617501n;
+		const sub2 = 390121288896617502n;
+		await SubmissionsEntity.create({ id: sub1, kind: "website", data: { kind: "website", website: { url: "https://a.kifayat-cash.pro/" } }, dedupeKey: "sibling-host-1" });
+		await SubmissionsEntity.create({ id: sub2, kind: "website", data: { kind: "website", website: { url: "https://b.kifayat-cash.pro/" } }, dedupeKey: "sibling-host-2" });
+
+		const firstReq = await validateAbuseReportRequest({
+			targets: ["a.kifayat-cash.pro"],
+			allegationCategory: "phishing",
+			description: "First phishing host on kifayat-cash.pro.",
+			observedUrls: [{ target: "a.kifayat-cash.pro", urls: ["https://a.kifayat-cash.pro/"] }],
+		});
+		const anchor = await AbuseRepository.createReport({
+			request: firstReq,
+			reporter: {},
+			submissionId: sub1,
+			subject: websiteReportSubject("https://a.kifayat-cash.pro/"),
+		});
+		const secondReq = await validateAbuseReportRequest({
+			targets: ["b.kifayat-cash.pro"],
+			allegationCategory: "phishing",
+			description: "Sibling phishing host on kifayat-cash.pro.",
+			observedUrls: [{ target: "b.kifayat-cash.pro", urls: ["https://b.kifayat-cash.pro/"] }],
+		});
+		await AbuseRepository.createReport({
+			request: secondReq,
+			reporter: {},
+			submissionId: sub2,
+			subject: websiteReportSubject("https://b.kifayat-cash.pro/"),
+		});
+
+		const [target] = await AbuseRepository.listTargets(anchor.reportId);
+		const route = await AbuseRepository.upsertResolvedRoute(target!.id, {
+			routeKey: "email:abuse@registrar.example",
+			providerRegistryKey: "email:registrar.example",
+			providerDisplayName: "Example Registrar",
+			routeType: "email",
+			verifiedEmail: "abuse@registrar.example",
+			resolverProvenance: { source: "domain_rdap", email: "abuse@registrar.example" },
+			resolutionSnapshot: { registrar: { identity: { organization: "Example Registrar LLC" } } },
+			status: "verified",
+		});
+
+		let sentBody: string | undefined;
+		await sendEmail(route.id, {
+			markUnknownExternal: async () => { throw new Error("unexpected markUnknownExternal"); },
+			createDraft: (input) => createAbuseEmailDraft(input, { generateSummary: async () => "Both hosts on kifayat-cash.pro serve a credential phishing kit." }),
+			send: async (params) => {
+				sentBody = params.body;
+				return { messageId: 10n, status: "sent", rfcMessageId: "<sibling@phishing.support>" };
+			},
+		});
+
+		expect(sentBody).toContain("Other hosts of kifayat-cash.pro reported to us");
+		expect(sentBody).toContain("- https://b.kifayat-cash.pro/");
+	});
+
+	test("sends draft containing accessSteps URLs with trailing punctuation (e.g. GA _gl parameter)", async () => {
+		const submissionId = 389937690151229058n;
+		const gaLandingUrl = "https://gpt.electronic-links.com/?_gl=1*1a2b3c4*_ga*MTIzNDU2Nzg5MC4xNzAwMDAwMDAw.";
+		await SubmissionsEntity.create({
+			id: submissionId,
+			kind: "website",
+			data: {
+				kind: "website",
+				website: {
+					url: gaLandingUrl,
+					routes: [{
+						hops: [
+							{ index: 0, url: gaLandingUrl, hostname: "gpt.electronic-links.com", status: 200, contentCaptured: true },
+							{ index: 1, url: "https://gpt.ycelect.com/login", hostname: "gpt.ycelect.com", status: 200, contentCaptured: true },
+						],
+						visit: {
+							accessSteps: [
+								{ actor: "agent", pageUrl: gaLandingUrl, action: "open", value: gaLandingUrl, at: "2026-12-10T10:00:00.000Z" },
+								{ actor: "agent", pageUrl: "https://gpt.ycelect.com/login", action: "click", field: "Continue", at: "2026-12-10T10:00:05.000Z" },
+							],
+						},
+					}],
+				},
+			},
+			dedupeKey: "access-steps-ga-gl",
+		});
+
+		const request = await validateAbuseReportRequest({
+			targets: ["gpt.ycelect.com"],
+			allegationCategory: "phishing",
+			description: "Phishing flow reached through an external tracking redirect.",
+			observedUrls: [{ target: "gpt.ycelect.com", urls: ["https://gpt.ycelect.com/login"] }],
+		});
+		const created = await AbuseRepository.createReport({ request, reporter: {}, submissionId });
+		const [target] = await AbuseRepository.listTargets(created.reportId);
+		const route = await AbuseRepository.upsertResolvedRoute(target!.id, {
+			routeKey: "email:abuse@provider.example",
+			providerRegistryKey: "email:provider.example",
+			providerDisplayName: "Provider",
+			routeType: "email",
+			verifiedEmail: "abuse@provider.example",
+			resolverProvenance: { source: "domain_rdap", email: "abuse@provider.example" },
+			resolutionSnapshot: {},
+			status: "verified",
+		});
+
+		let sentBody: string | undefined;
+		await sendEmail(route.id, {
+			markUnknownExternal: async () => { throw new Error("unexpected markUnknownExternal"); },
+			createDraft: (input) => createAbuseEmailDraft(input, { generateSummary: async () => "The page presents a credential harvesting login flow." }),
+			send: async (params) => {
+				sentBody = params.body;
+				return { messageId: 11n, status: "sent", rfcMessageId: "<access@phishing.support>" };
+			},
+		});
+
+		expect(sentBody).toContain("How to reach the content");
+		expect(sentBody).toContain(`1. Open ${gaLandingUrl}`);
+	});
+
+	test("sends draft containing verified license impersonation proof even when report.description includes the same proof", async () => {
+		const licenseResult: LicenseVerificationResult = {
+			impersonationConfirmed: true,
+			findings: [{
+				kind: "forged_regulator_seal_host",
+				confidence: "high",
+				regulator: "Curaçao Gaming Control Board",
+				claimedHost: "www.celtra.com",
+				officialHosts: ["cert.gcb.cw", "cert.cga.cw"],
+				evidence: {
+					detail: "Site displays a forged regulator validation seal pointing to an unrelated domain.",
+					verifyUrl: "https://www.celtra.com/privacy",
+					sourceUrl: "https://crypto.g16g.com/footer",
+					registryUrl: "https://cert.gcb.cw/registry",
+					excerpt: "Licensed and regulated by Curacao Gaming Control Board under certificate 8048/JAZ.",
+				},
+				secondaryReportDomains: [],
+			}],
+			secondaryReportDomains: [],
+			checkedRegulators: ["Curaçao Gaming Control Board"],
+		};
+		const proof = formatLicenseVerificationProof(licenseResult);
+		const request = await validateAbuseReportRequest({
+			targets: ["crypto.g16g.com"],
+			allegationCategory: "impersonation",
+			description: `The site displays a forged gaming regulator seal.\n\n${proof}`,
+			observedUrls: [{ target: "crypto.g16g.com", urls: ["https://crypto.g16g.com/"] }],
+		});
+		const created = await AbuseRepository.createReport({ request, reporter: {} });
+		const licenseAttachment = licenseVerificationEvidenceAttachment({
+			targetDomain: "crypto.g16g.com",
+			primaryUrl: "https://crypto.g16g.com/",
+			result: licenseResult,
+		});
+		await AbuseRepository.saveArtifact({
+			reportId: created.reportId,
+			name: LICENSE_VERIFICATION_EVIDENCE_NAME,
+			kind: "user_evidence_original",
+			mimeType: licenseAttachment.mimeType,
+			buffer: licenseAttachment.buffer,
+		});
+
+		const [target] = await AbuseRepository.listTargets(created.reportId);
+		const route = await AbuseRepository.upsertResolvedRoute(target!.id, {
+			routeKey: "email:abuse@provider.example",
+			providerRegistryKey: "email:provider.example",
+			providerDisplayName: "Provider",
+			routeType: "email",
+			verifiedEmail: "abuse@provider.example",
+			resolverProvenance: { source: "domain_rdap", email: "abuse@provider.example" },
+			resolutionSnapshot: {},
+			status: "verified",
+		});
+
+		let sentBody: string | undefined;
+		await sendEmail(route.id, {
+			markUnknownExternal: async () => { throw new Error("unexpected markUnknownExternal"); },
+			createDraft: (input) => createAbuseEmailDraft(input, { generateSummary: async () => "crypto.g16g.com displays a forged regulator verification seal." }),
+			send: async (params) => {
+				sentBody = params.body;
+				return { messageId: 12n, status: "sent", rfcMessageId: "<license@phishing.support>" };
+			},
+		});
+
+		expect(sentBody).toContain("Verified regulator / corporate license impersonation:");
+		expect(sentBody).toContain("Forged seal/validator URL: https://www.celtra.com/privacy");
+		expect(sentBody).toContain("Official registry checked: https://cert.gcb.cw/registry");
+	});
+
+	test("still rejects drafts containing untrusted URLs injected from report description", async () => {
+		const { route } = await setupRoute("abuse@untrusted-check.example");
+		let markedUnknown = false;
+		await expect(sendEmail(route.id, {
+			markUnknownExternal: async () => { markedUnknown = true; },
+			createDraft: async () => ({
+				subject: "[Phishing Support] Abuse report for example.com",
+				body: "Hello Provider Example LLC Abuse Team,\n\nPlease visit https://attacker-injected.example/exfil.\n\nRegards,\nThe phishing.support team",
+				recipientLabel: "Provider Example LLC",
+			}),
+			send: async () => { throw new Error("should never reach SMTP"); },
+		})).rejects.toThrow(EMAIL_DRAFT_INTEGRITY_FAILURE);
+		expect(markedUnknown).toBe(true);
 	});
 });
