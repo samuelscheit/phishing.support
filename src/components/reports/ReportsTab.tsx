@@ -309,21 +309,29 @@ function withNextHops(entries: RouteEntry[]): RouteEntry[] {
 /** One reported target: its role for the case and every provider its reports went to. */
 function TargetGroup({ reports, caseId }: { reports: SubmissionReport[]; caseId?: string }) {
 	const [first] = reports;
+	const retracted = reports.every((report) => report.status === "canceled");
 	const entries = withNextHops(rankedRoutes(reports));
 	const owners = [...new Set(reports.filter((report) => caseId !== undefined && report.submissionId !== null && String(report.submissionId) !== caseId).map((report) => String(report.submissionId)))];
 	const url = first!.subject === "payload_host" ? first!.routes[0]?.observedUrls[0] : undefined;
 	// The next step of each site the group's reports escalate.
-	const siteSteps = nextPerTarget(reports.flatMap((report) => report.siteEscalation.map((step) => ({ ...step, report }))));
-	const latestCheck = reports
-		.flatMap((report) => (report.latestCheck ? [{ state: report.latestCheck.state, checkedAt: new Date(report.latestCheck.checkedAt) }] : []))
-		.sort((a, b) => b.checkedAt.getTime() - a.checkedAt.getTime())[0];
+	const siteSteps = retracted ? [] : nextPerTarget(reports.flatMap((report) => report.siteEscalation.map((step) => ({ ...step, report }))));
+	const latestCheck = retracted
+		? undefined
+		: reports
+			.flatMap((report) => (report.latestCheck ? [{ state: report.latestCheck.state, checkedAt: new Date(report.latestCheck.checkedAt) }] : []))
+			.sort((a, b) => b.checkedAt.getTime() - a.checkedAt.getTime())[0];
 	const targetTakenDown = latestCheck !== undefined && TAKEN_DOWN_STATES.includes(latestCheck.state);
 	return (
-		<section className="space-y-2">
+		<section className={cn("space-y-2", retracted && "opacity-75")}>
 			<div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-0.5">
 				<h3 className="flex min-w-0 flex-wrap items-center gap-2 text-base font-semibold">
-					<span className="break-all">{targetName(first!)}</span>
+					<span className={cn("break-all", retracted && "line-through text-muted-foreground")}>{targetName(first!)}</span>
 					<span className="rounded-md border bg-background px-1.5 py-px text-[11px] font-medium text-muted-foreground">{subjectLabel(first!)}</span>
+					{retracted ? (
+						<span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-px text-[11px] font-medium text-amber-800">
+							Retracted · false positive
+						</span>
+					) : null}
 					{latestCheck ? (
 						targetTakenDown ? (
 							<span title={`Checked ${shortUtc(latestCheck.checkedAt)} UTC`} className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-px text-[11px] font-medium text-emerald-800">
@@ -374,12 +382,15 @@ export function SubmissionReports({
 	watchFollowUps?: readonly WatchFollowUp[];
 }) {
 	if (reports.length === 0) return <div className="py-10 text-center text-muted-foreground">No reports yet.</div>;
+	const activeReports = reports.filter((report) => report.status !== "canceled");
+	const summaryReports = activeReports.length > 0 ? activeReports : reports;
 	const groups = new Map<string, SubmissionReport[]>();
 	for (const report of reports) groups.set(targetName(report), [...(groups.get(targetName(report)) ?? []), report]);
+	const orderedGroups = [...groups].sort(([, a], [, b]) => Number(a.every((r) => r.status === "canceled")) - Number(b.every((r) => r.status === "canceled")));
 	return (
 		<div className="space-y-6">
-			<Summary reports={reports} caseId={caseId} investigation={investigation} submittedHost={submittedHost} watchFollowUps={watchFollowUps} />
-			{[...groups].map(([name, group]) => <TargetGroup key={name} reports={group} caseId={caseId} />)}
+			<Summary reports={summaryReports} caseId={caseId} investigation={investigation} submittedHost={submittedHost} watchFollowUps={watchFollowUps} />
+			{orderedGroups.map(([name, group]) => <TargetGroup key={name} reports={group} caseId={caseId} />)}
 		</div>
 	);
 }
