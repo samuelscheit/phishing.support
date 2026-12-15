@@ -146,7 +146,7 @@ export async function messageThroughForm(message: RouteMessage & { channel: Extr
  * or a report not delivered yet.
  */
 type NoticeChannel =
-	| { kind: "email"; recipient: string; subject: string; runId: bigint; confirmationId: string; replyAddress?: string; inReplyTo?: string; references?: string[] }
+	| { kind: "email"; recipient: string; subject: string; runId: bigint; confirmationId: string; replyAddress?: string; inReplyTo?: string; references?: string[]; threadToken?: string }
 	| { kind: "form"; recipient: string; channel: Extract<DecisionAnswerChannel, { kind: "form" }>; subject: string; runId: bigint; confirmationId: string; inboundMessages: string[] };
 
 /** Accept an inbound reply address only when it belongs to the same registrable domain as the route's verified mailbox and is not a no-reply address. */
@@ -211,6 +211,47 @@ export function emailReplyThread(
 }
 
 /**
+ * Resolve the inbound email thread for a `provider_submission` route whose
+ * `noticeChannel` replies by email inside the provider's case thread (such as
+ * Salesforce Email-to-Case). Prefers `triggerMessageId`, then the latest
+ * non-bounce human reply (skipping no-reply auto-acks when a reply exists).
+ */
+export function providerInboundEmailThread(
+	routeId: bigint,
+	messages: readonly AbuseMailMessage[],
+	options: { triggerMessageId?: bigint; fallbackSubject: string },
+): { subject: string; inReplyTo?: string; references: string[] } {
+	const inbound = messages.filter((message) =>
+		message.routeId === routeId
+		&& message.direction === "inbound"
+		&& message.kind !== "bounce"
+		&& message.classification !== "bounce"
+		&& message.classification !== "relay_refused");
+	const answer = (options.triggerMessageId !== undefined ? inbound.find((message) => message.id === options.triggerMessageId) : undefined)
+		?? inbound.findLast((message) => {
+			const sender = message.fromAddress?.split(",")[0]?.trim().replace(/^<|>$/g, "").toLowerCase();
+			return Boolean(sender && !NO_REPLY_MAILBOX.test(sender));
+		})
+		?? inbound.at(-1);
+	const rawSubject = answer?.subject?.trim() || options.fallbackSubject.trim();
+	const subject = /^re:/i.test(rawSubject) ? rawSubject : `Re: ${rawSubject}`;
+	const inReplyTo = answer?.messageId?.trim() || undefined;
+	const references = [...new Set([
+		...(answer?.references ?? []),
+		answer?.inReplyTo,
+		answer?.messageId,
+	].map((ref) => ref?.trim()).filter((ref): ref is string => Boolean(ref)))];
+	return { subject, ...(inReplyTo ? { inReplyTo } : {}), references };
+}
+
+/** Append a provider threading marker (e.g. Salesforce `thread::...::`) when not already present in the body. */
+export function withThreadToken(body: string, token: string | undefined): string {
+	const trimmed = token?.trim();
+	if (!trimmed || body.includes(trimmed)) return body;
+	return `${body.trimEnd()}\n\n${trimmed}`;
+}
+
+/**
  * The provider's own channel for more messages on a report it took with a
  * receipt, when it defines one and it takes this message: a form that refuses
  * a message without a file takes none that has none.
@@ -224,10 +265,8 @@ function providerNoticeChannel(
 ): DecisionAnswerChannel | undefined {
 	const channel = route.routeType === "provider_submission" ? providerFor(route.providerRegistryKey)?.noticeChannel : undefined;
 	if (!channel || !receipt) return undefined;
-	if (channel.kind === "form") {
-		if (channel.requiresAttachment && !withAttachments) return undefined;
-		if (channel.available && (!inboundMessages || !channel.available({ inboundMessages }))) return undefined;
-	}
+	if (channel.kind === "form" && channel.requiresAttachment && !withAttachments) return undefined;
+	if (channel.available && (!inboundMessages || !channel.available({ inboundMessages }))) return undefined;
 	return channel;
 }
 
@@ -288,9 +327,23 @@ async function noticeChannelOf(
 	const channel = providerNoticeChannel(route, run.confirmationId, notice.attachments.length > 0, providerFor, inboundMessages);
 	if (!channel) return undefined;
 	const receipt = run.confirmationId!;
-	return channel.kind === "email"
-		? { kind: "email", recipient: channelRecipient(channel), subject: notice.subject?.(receipt) ?? channel.subject(receipt), runId: run.id, confirmationId: receipt }
-		: { kind: "form", recipient: channelRecipient(channel), channel, subject: notice.subject?.(receipt) ?? `Additional evidence for report ${receipt}`, runId: run.id, confirmationId: receipt, inboundMessages };
+	if (channel.kind === "email") {
+		const thread = channel.threadInbound
+			? providerInboundEmailThread(route.id, mail, { fallbackSubject: notice.subject?.(receipt) ?? channel.subject(receipt) })
+			: undefined;
+		const threadToken = channel.threadToken?.(inboundMessages);
+		return {
+			kind: "email",
+			recipient: channelRecipient(channel),
+			subject: notice.subject?.(receipt) ?? thread?.subject ?? channel.subject(receipt),
+			runId: run.id,
+			confirmationId: receipt,
+			...(thread?.inReplyTo ? { inReplyTo: thread.inReplyTo } : {}),
+			...(thread?.references.length ? { references: thread.references } : {}),
+			...(threadToken ? { threadToken } : {}),
+		};
+	}
+	return { kind: "form", recipient: channelRecipient(channel), channel, subject: notice.subject?.(receipt) ?? `Additional evidence for report ${receipt}`, runId: run.id, confirmationId: receipt, inboundMessages };
 }
 
 export type RouteNotice = {
@@ -346,6 +399,7 @@ export async function sendRouteNotice(route: AbuseProviderRoute, notice: RouteNo
 		const messageId = channel.kind === "email"
 			? await messageByMail({
 				...message,
+				body: withThreadToken(message.body, channel.threadToken),
 				recipient: channel.recipient,
 				...(channel.replyAddress ? { replyAddress: channel.replyAddress } : {}),
 				...(channel.inReplyTo ? { inReplyTo: channel.inReplyTo } : {}),

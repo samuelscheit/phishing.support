@@ -273,7 +273,17 @@ export type DecisionAnswer = {
 };
 
 export type DecisionAnswerChannel =
-	| { readonly kind: "email"; readonly replyAddress: string; subject(confirmationId: string): string }
+	| {
+		readonly kind: "email";
+		readonly replyAddress: string;
+		subject(confirmationId: string): string;
+		/** Reply inside the provider's inbound email thread (using its subject and Message-ID/References) instead of opening a fresh subject. */
+		readonly threadInbound?: boolean;
+		/** Optional provider threading marker (e.g. Salesforce `thread::...::`) extracted from inbound mail and appended to the outbound reply body. */
+		threadToken?(inboundMessages: readonly string[]): string | undefined;
+		/** Whether this email channel can accept a message for the route given its inbound correspondence (e.g. a registrar that only accepts replies on an open case thread). */
+		available?(context: { inboundMessages: readonly string[] }): boolean;
+	}
 	| {
 		readonly kind: "form";
 		/** How the case page names where the answer went, e.g. "Eranet's supplement form". */

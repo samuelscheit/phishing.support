@@ -6,7 +6,7 @@ import type { sendAbuseEmailRoute } from "../mail/send";
 import { getProviderSubmissionProvider } from "../providers";
 import { AbuseRepository } from "../repository";
 import { runDecisionAgent, type DecisionAgentModel, type DecisionAgentOutcome, type DecisionAgentStep } from "./agent";
-import { emailReplyThread, messageByMail, messageThroughForm } from "./route_notice";
+import { emailReplyThread, messageByMail, messageThroughForm, providerInboundEmailThread, withThreadToken } from "./route_notice";
 import { checkReportedSites, takedownConfirmed } from "./liveness";
 import { verifyReportedContent, type ContentVerification } from "../../liveness/content";
 import type { SiteCheckResult } from "../../liveness/check";
@@ -76,7 +76,7 @@ export async function followUpProviderDecision(
 		.filter((message) => message.routeId === route.id && message.direction === "inbound")
 		.map((message) => message.textBody ?? "")
 		.filter(Boolean);
-	if (channel?.kind === "form" && channel.available && !channel.available({ inboundMessages })) return "skipped";
+	if (channel?.available && !channel.available({ inboundMessages })) return "skipped";
 
 	const emailThread = genericEmailRoute
 		? emailReplyThread(route, mail, {
@@ -85,12 +85,18 @@ export async function followUpProviderDecision(
 		})
 		: undefined;
 	if (genericEmailRoute && !emailThread) return "skipped";
+	const providerThread = channel?.kind === "email" && channel.threadInbound
+		? providerInboundEmailThread(route.id, mail, {
+			...(params.messageId !== undefined ? { triggerMessageId: params.messageId } : {}),
+			fallbackSubject: channel.subject(run.confirmationId!),
+		})
+		: undefined;
 
 	const addressee = followUp?.addressee ?? route.providerDisplayName;
 	const recipient = channel ? (channel.kind === "email" ? channel.replyAddress : channel.name) : emailThread!.recipient;
 	const confirmationId = run.confirmationId ?? emailThread?.confirmationId ?? run.correlationKey;
 	const subject = channel
-		? (channel.kind === "email" ? channel.subject(run.confirmationId!) : `Additional evidence for ${addressee} report ${run.confirmationId!}`)
+		? (channel.kind === "email" ? (providerThread?.subject ?? channel.subject(run.confirmationId!)) : `Additional evidence for ${addressee} report ${run.confirmationId!}`)
 		: emailThread!.subject;
 
 	// Our own look at the site, before anyone is contradicted: a site the registry or host took down needs no answer.
@@ -210,15 +216,19 @@ export async function followUpProviderDecision(
 		? [...attachable.values()].filter((file) => file.mimeType === "application/json" && /^(?:hidden-frame|offered-download)-/i.test(file.filename) && !chosen.some((existing) => existing.filename === file.filename))
 		: [];
 	const attachments = [...chosen, ...technicalExtras];
-	const answer = { route, runId: run.id, confirmationId, reportedUrls: target.observedUrls, ...(caseUrl ? { caseUrl } : {}), subject, body: outcome.text, attachments, correlationKey, inboundMessages };
+	const threadToken = channel?.kind === "email" ? channel.threadToken?.(inboundMessages) : undefined;
+	const replyBody = channel?.kind === "email" ? withThreadToken(outcome.text, threadToken) : outcome.text;
+	const answer = { route, runId: run.id, confirmationId, reportedUrls: target.observedUrls, ...(caseUrl ? { caseUrl } : {}), subject, body: replyBody, attachments, correlationKey, inboundMessages };
+	const inReplyTo = emailThread?.inReplyTo ?? providerThread?.inReplyTo;
+	const references = emailThread?.references.length ? emailThread.references : (providerThread?.references ?? []);
 	const messageId = channel?.kind === "form"
 		? await messageThroughForm({ ...answer, channel })
 		: await messageByMail({
 			...answer,
 			recipient,
 			...(emailThread?.replyAddress ? { replyAddress: emailThread.replyAddress } : {}),
-			...(emailThread?.inReplyTo ? { inReplyTo: emailThread.inReplyTo } : {}),
-			...(emailThread?.references.length ? { references: emailThread.references } : {}),
+			...(inReplyTo ? { inReplyTo } : {}),
+			...(references.length ? { references } : {}),
 		}, dependencies.send);
 	await AbuseRepository.appendEvent({
 		reportId: route.reportId,

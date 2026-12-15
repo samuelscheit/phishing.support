@@ -311,7 +311,11 @@ export async function findRouteByConfirmationId(params: { providerRegistryKeys: 
  */
 export async function findSubmittedRouteByTarget(params: { providerRegistryKeys: string[]; targets: string[] }): Promise<{ route: AbuseProviderRoute | undefined; matched: boolean }> {
 	if (params.providerRegistryKeys.length === 0 || params.targets.length === 0) return { route: undefined, matched: false };
-	const targets = sql.join(params.targets.map((target) => sql`${target.toLowerCase()}`), sql`, `);
+	const targetMatches = sql.join(params.targets.map((target) => {
+		const normalized = target.toLowerCase();
+		const suffix = `.${normalized}`;
+		return sql`(lower(json_each.value) = ${normalized} or (length(json_each.value) > ${suffix.length} and substr(lower(json_each.value), -${suffix.length}) = ${suffix}))`;
+	}), sql` or `);
 	const db = await getDb();
 	return db.transaction((tx) => {
 		const routeIds = tx
@@ -321,7 +325,7 @@ export async function findSubmittedRouteByTarget(params: { providerRegistryKeys:
 			.where(and(
 				inArray(abuseProviderRoutes.providerRegistryKey, params.providerRegistryKeys),
 				eq(abuseProviderRoutes.status, "submitted"),
-				sql`exists (select 1 from json_each(${abuseProviderRuns.submittedTargets}) where lower(json_each.value) in (${targets}))`,
+				sql`exists (select 1 from json_each(${abuseProviderRuns.submittedTargets}) where ${targetMatches})`,
 			))
 			.all()
 			.map((run) => run.routeId);
@@ -602,7 +606,7 @@ export async function listContestedNotificationsSince(params: {
 				eq(abuseProviderRoutes.status, "submitted"),
 				inArray(abuseProviderRoutes.providerRegistryKey, [...params.providerRegistryKeys]),
 				eq(abuseMailMessages.direction, "inbound"),
-				eq(abuseMailMessages.kind, "notification"),
+				inArray(abuseMailMessages.kind, ["notification", "reply"]),
 				inArray(abuseMailMessages.classification, [...params.classifications]),
 				gte(abuseMailMessages.occurredAt, params.since),
 			),
