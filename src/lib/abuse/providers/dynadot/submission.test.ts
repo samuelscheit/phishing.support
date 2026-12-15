@@ -5,7 +5,7 @@ import { contactRoute } from "../../resolver/routes";
 import type { AbuseArtifact } from "../../schema";
 import { BrowserFormError, type BrowserFormField, type BrowserFormResponse } from "../kit/browser_form";
 import { DESCRIPTION as description, formAnswer as answer, pngArtifact as png, PNG, readyDraft, TARGET, verifiedPrepare } from "../kit/testing";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, ProviderSubmissionRetryLaterError } from "../submission_contracts";
 import { DYNADOT_PROVIDER as PROVIDER } from "./definition";
 import { dynadotProvider } from "./index";
 import { buildDynadotSubmissionPayload, storedDynadotSubmissionPayload } from "./payload";
@@ -224,6 +224,21 @@ describe("submitDynadotSubmission", () => {
 		// Whatever the HTTP status says.
 		const odd = await prepared(undefined, () => answer({ data: { validation_errors: ["x"] } }, 400));
 		await expect(submitDynadotSubmission(odd.context, odd.preflight)).rejects.toBeInstanceOf(ProviderSubmissionRejectedError);
+	});
+
+	test("treats temporary try-again-later validation errors as retryable waits rather than rejections", async () => {
+		for (const [message, expectedMs] of [
+			["Please try again 5 minutes later", 5 * 60_000],
+			["Please try again 30 seconds later", 30_000],
+			["Please try again 1 hour later", 60 * 60_000],
+			["Please try again later", 5 * 60_000],
+		] as const) {
+			const { context, preflight } = await prepared(undefined, () => answer({ data: { validation_errors: [message] } }));
+			const error = await submitDynadotSubmission(context, preflight).catch((caught) => caught);
+			expect(error, message).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+			expect(error, message).not.toBeInstanceOf(ProviderSubmissionRejectedError);
+			expect((error as ProviderSubmissionRetryLaterError).retryAfterMs, message).toBe(expectedMs);
+		}
 	});
 
 	test("a failed Turnstile check is a bot verdict on our session and goes to a person", async () => {

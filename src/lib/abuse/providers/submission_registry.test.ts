@@ -141,6 +141,23 @@ describe("provider submission registry", () => {
 		expect(registry.listSupplementalForTarget({ targetType: "email", normalizedTarget: "phishing-email", observedUrls: [] })).toEqual([email]);
 	});
 
+	test("skips a mailbox or registrar provider when the report allegation category is unsupported", () => {
+		const { contentHash: _hash, ...unhashed } = { ...testProvider("phish-only", ["abuse@phish-only.example"]).definition, registrarIds: [9999] };
+		const phishOnly: ProviderSubmissionProvider = {
+			...testProvider("phish-only", []),
+			definition: { ...unhashed, contentHash: hashStableJson(unhashed) },
+			allegationCategories: ["phishing", "malware"],
+		};
+		const registry = createProviderSubmissionRegistry([phishOnly]);
+
+		expect(registry.getForMailbox("abuse@phish-only.example", "phishing")).toBe(phishOnly);
+		expect(registry.getForMailbox("abuse@phish-only.example", "malware")).toBe(phishOnly);
+		expect(registry.getForMailbox("abuse@phish-only.example", "impersonation")).toBeUndefined();
+		expect(registry.getForMailbox("abuse@phish-only.example")).toBe(phishOnly);
+		expect(registry.getForRegistrarId(9999, "phishing")).toBe(phishOnly);
+		expect(registry.getForRegistrarId(9999, "impersonation")).toBeUndefined();
+	});
+
 	test("rejects a supplemental provider without explicit target eligibility", () => {
 		expect(() => createProviderSubmissionRegistry([
 			testProvider("missing-rules", [], true, []),

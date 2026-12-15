@@ -5,7 +5,7 @@ import { contactRoute } from "../../resolver/routes";
 import type { AbuseArtifact } from "../../schema";
 import { BrowserFormError, type BrowserFormChoiceSession, type BrowserFormField, type BrowserFormResponse } from "../kit/browser_form";
 import { DESCRIPTION as description, formAnswer as answer, pngArtifact as png, PNG, readyDraft, TARGET, verifiedPrepare } from "../kit/testing";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionDuplicateError, ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { GLOBAL_DOMAIN_GROUP_PROVIDER as PROVIDER } from "./definition";
 import { globalDomainGroupProvider } from "./index";
 import { storedGlobalDomainGroupSubmissionPayload } from "./payload";
@@ -164,6 +164,19 @@ describe("submitGlobalDomainGroupSubmission", () => {
 
 		const refused = await prepared([], () => answer({ status: "error", message: "Domain is not registered with Global Domain Group." }));
 		await expect(submitGlobalDomainGroupSubmission(refused.context, refused.preflight)).rejects.toBeInstanceOf(ProviderSubmissionRejectedError);
+	});
+
+	test("treats an existing dispute of this type as a duplicate submission rather than a rejection", async () => {
+		const dup = await prepared([], () => answer({ status: "error", message: "A dispute of this type already exists for this domain." }));
+		const err = await submitGlobalDomainGroupSubmission(dup.context, dup.preflight).catch((e) => e);
+		expect(err).toBeInstanceOf(ProviderSubmissionDuplicateError);
+		expect(err).not.toBeInstanceOf(ProviderSubmissionRejectedError);
+		expect((err as ProviderSubmissionDuplicateError).urls).toEqual([TARGET]);
+		expect((err as ProviderSubmissionDuplicateError).receipt).toMatchObject({
+			finalUrl: PROVIDER.formUrl,
+			submittedTargets: [TARGET],
+		});
+		expect(globalDomainGroupProvider.reportedUrls?.(dup.context.payload)).toEqual([TARGET]);
 	});
 
 	test("treats non-JSON, 5xx, or unrecognized answers as ambiguous Errors", async () => {

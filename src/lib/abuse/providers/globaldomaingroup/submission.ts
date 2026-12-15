@@ -6,6 +6,7 @@ import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "
 import { formOpener, preparedState, withPreflight } from "../kit/session";
 import { providerResponseId } from "../kit/report_reference";
 import {
+	ProviderSubmissionDuplicateError,
 	ProviderSubmissionNeedsHumanError,
 	ProviderSubmissionRejectedError,
 	type ProviderSubmissionContext,
@@ -164,6 +165,13 @@ export async function submitGlobalDomainGroupSubmission(
 	if (status === "error" || status === "failed") {
 		if (/captcha|turnstile/i.test(message)) {
 			throw new ProviderSubmissionNeedsHumanError(`Global Domain Group's Turnstile check failed for the report: ${message}`);
+		}
+		if (/a dispute of this type already exists for this domain/i.test(message)) {
+			throw new ProviderSubmissionDuplicateError([payload.target.domain], {
+				confirmationText: `Global Domain Group already has an open dispute of this type for ${payload.target.domain}: ${message}`,
+				finalUrl: PROVIDER.formUrl,
+				submittedTargets: [payload.target.host],
+			});
 		}
 		throw new ProviderSubmissionRejectedError(`Global Domain Group refused the report: ${message || "no error detail"}`);
 	}

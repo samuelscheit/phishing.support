@@ -8,6 +8,7 @@ import { providerResponseId } from "../kit/report_reference";
 import {
 	ProviderSubmissionNeedsHumanError,
 	ProviderSubmissionRejectedError,
+	ProviderSubmissionRetryLaterError,
 	type ProviderSubmissionContext,
 	type ProviderSubmissionPreflight,
 	type ProviderSubmissionSuccess,
@@ -130,6 +131,28 @@ export function submissionFields(payload: DynadotSubmissionPayload, state: Pick<
 	];
 }
 
+/** Default wait when Dynadot asks to retry later without naming a duration. */
+const DEFAULT_RETRY_LATER_MS = 5 * 60_000;
+
+/**
+ * Dynadot returns temporary rate-limit messages as `validation_errors`, e.g.
+ * `"Please try again 5 minutes later"` (production 2026-12-14). Nothing was
+ * filed, so parse the requested backoff and wait it out.
+ */
+function temporaryRateLimitRetryAfterMs(message: string): number | undefined {
+	if (!/\btry again\b.*\blater\b|\btoo many (?:requests|attempts|reports)\b|\brate limit/i.test(message)) {
+		return undefined;
+	}
+	const duration = /\b(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b/i.exec(message);
+	if (!duration) return DEFAULT_RETRY_LATER_MS;
+	const amount = Number(duration[1]);
+	if (!Number.isFinite(amount) || amount <= 0) return DEFAULT_RETRY_LATER_MS;
+	const unit = duration[2]!.toLowerCase();
+	if (unit.startsWith("h")) return amount * 60 * 60_000;
+	if (unit.startsWith("s")) return amount * 1_000;
+	return amount * 60_000;
+}
+
 function validationErrors(answer: BrowserFormResponse): string[] | undefined {
 	const errors = asRecord(asRecord(answer.json)?.data)?.validation_errors;
 	if (!Array.isArray(errors)) return undefined;
@@ -157,6 +180,10 @@ export async function submitDynadotSubmission(context: ProviderSubmissionContext
 	if (errors && errors.length > 0) {
 		const listed = errors.join("; ");
 		if (/captcha|turnstile/i.test(listed)) throw new ProviderSubmissionNeedsHumanError(`Dynadot's Turnstile check failed for the report: ${listed}`);
+		const retryAfterMs = temporaryRateLimitRetryAfterMs(listed);
+		if (retryAfterMs !== undefined) {
+			throw new ProviderSubmissionRetryLaterError(`Dynadot asked to retry later; nothing was filed: ${listed}`, retryAfterMs);
+		}
 		throw new ProviderSubmissionRejectedError(`Dynadot refused the report: ${listed}`);
 	}
 	const data = asRecord(asRecord(answer.json)?.data);

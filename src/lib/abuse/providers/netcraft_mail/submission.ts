@@ -26,20 +26,33 @@ export type NetcraftMailSubmissionDependencies = { fetch?: FetchLike };
 
 const HEADER_END = /\r?\n\r?\n/;
 
+function ensureAddressHeader(raw: string, headerName: "From" | "To", fallback: string): string {
+	const headerEnd = raw.search(HEADER_END);
+	const headerBlock = headerEnd >= 0 ? raw.slice(0, headerEnd) : raw;
+	const bodyPart = headerEnd >= 0 ? raw.slice(headerEnd) : "";
+	const unfolded = headerBlock.replace(/\r?\n[ \t]+/g, " ");
+	const matchHeader = new RegExp(`^${headerName}\\s*:`, "i");
+	const existing = unfolded.split(/\r?\n/).find((line) => matchHeader.test(line));
+	if (existing && /@/.test(existing)) return raw;
+	const newline = raw.includes("\r\n") ? "\r\n" : "\n";
+	const removeHeader = new RegExp(`^${headerName}\\s*:[^\\r\\n]*(?:\\r?\\n[ \\t][^\\r\\n]*)*(?:\\r?\\n|$)`, "im");
+	const cleanedHeaders = existing ? headerBlock.replace(removeHeader, "").replace(/\r?\n$/, "") : headerBlock;
+	const prefix = `${headerName}: ${fallback}`;
+	const nextHeaders = cleanedHeaders ? `${prefix}${newline}${cleanedHeaders}` : prefix;
+	return `${nextHeaders}${bodyPart}`;
+}
+
 /**
  * Netcraft rejects a message without a parseable sender ("No valid from
- * address found in mail"). Bounce notifications and some forwarded copies
- * carry no From header at all; the evidence is the body, so the sender is
- * declared explicitly as unknown rather than dropping the report.
+ * address found in mail") or recipient ("No valid to address found in mail").
+ * Bounce notifications, BCC-only copies, and recipient-redacted messages can
+ * omit or empty those headers; the evidence is the message itself, so missing
+ * or unparseable From/To headers are declared explicitly using RFC 2606
+ * `.invalid` placeholders rather than dropping the report.
  */
 export function netcraftMailMessage(raw: string): string {
-	const headerEnd = raw.search(HEADER_END);
-	const headers = (headerEnd >= 0 ? raw.slice(0, headerEnd) : raw).replace(/\r?\n[ \t]+/g, " ");
-	const from = headers.split(/\r?\n/).find((line) => /^from\s*:/i.test(line));
-	if (from && /@/.test(from)) return raw;
-	const newline = raw.includes("\r\n") ? "\r\n" : "\n";
-	const withoutFrom = from ? raw.replace(/^from\s*:[^\r\n]*(?:\r?\n[ \t][^\r\n]*)*\r?\n/im, "") : raw;
-	return `From: Unknown sender <unknown-sender@invalid>${newline}${withoutFrom}`;
+	const withTo = ensureAddressHeader(raw, "To", "Redacted recipient <redacted-recipient@invalid>");
+	return ensureAddressHeader(withTo, "From", "Unknown sender <unknown-sender@invalid>");
 }
 
 export const netcraftMailDraft = createDraft({

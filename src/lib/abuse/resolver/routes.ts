@@ -18,8 +18,9 @@ export function contactRoute(params: {
 	providerName: string;
 	provenance: JsonRecord;
 	snapshot: JsonRecord;
+	allegationCategory?: string;
 }): ResolvedRouteInput {
-	const provider = getProviderSubmissionProviderForMailbox(params.email);
+	const provider = getProviderSubmissionProviderForMailbox(params.email, params.allegationCategory);
 	if (provider) {
 		return providerContactRoute({
 			provider,

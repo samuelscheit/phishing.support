@@ -3,7 +3,7 @@ import { useTemporaryDatabase } from "../../../db/test_helpers";
 
 import type { AbuseArtifact } from "../../schema";
 import { CaptchaError } from "../../../browser/captcha_state";
-import { ProviderSubmissionNotSentError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionNotSentError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { selectProviderEvidenceImageArtifact } from "../kit/evidence";
 import { mailedCodeFrom } from "../kit/mailed_code";
 import { ERANET_PROVIDER } from "./definition";
@@ -23,6 +23,9 @@ const artifact = {
 	id: 77n, reportId: 9n, name: "website.png", kind: "user_evidence_original", mimeType: "image/png",
 	sha256: sha256Hex(PNG), size: PNG.byteLength, blob: PNG, metadata: {}, createdAt: new Date(),
 } as unknown as AbuseArtifact;
+
+const PHONE = "+49 89 1234567";
+const ENVIRONMENT = { ABUSE_REPORTER_PHONE: PHONE };
 
 function routeContext(allegationCategory: "phishing" | "malware" = "malware") {
 	return async () => ({
@@ -65,13 +68,14 @@ describe("Eranet abuse form", () => {
 	});
 
 	test("files a malware report: screenshot upload and mailed code before the marker, one CreateComplaint after it", async () => {
-		const prepared = await eranetDraft.prepare({ routeId: 5n, payload: {} }, { loadRouteContext: routeContext() });
+		const prepared = await eranetDraft.prepare({ routeId: 5n, payload: {} }, { loadRouteContext: routeContext(), environment: ENVIRONMENT });
 		expect(prepared.outcome).toBe("ready");
 		const payload = (prepared as { payload: Record<string, unknown> }).payload;
 		expect(storedEranetSubmissionPayload(payload)).toMatchObject({
 			target: { domain: "keychainagent.pro", observedUrl: "https://keychainagent.pro/wksxgj/x" },
 			// Malware impersonates nothing: the required website field carries the case page.
 			report: { subTypes: ["other"], website: "https://phishing.support/submissions/375628583143477248" },
+			reporter: { phone: PHONE },
 		});
 
 		const api = eranetApi({
@@ -86,6 +90,7 @@ describe("Eranet abuse form", () => {
 			getArtifact: async () => artifact,
 			readCode: async (requestedAt) => { codeRequests.push(requestedAt); return "893731"; },
 			now: () => new Date("2026-11-03T00:00:00Z"),
+			environment: ENVIRONMENT,
 		};
 		const preflight = await prepareEranetExternalSubmission({ routeId: 5n, payload }, deps);
 		expect(api.calls.map((call) => call.path)).toEqual(["UploadFile", "GetEmailCode"]);
@@ -105,7 +110,7 @@ describe("Eranet abuse form", () => {
 			SubTypes: "other",
 			Screenshot: ["uploads/abc.png"],
 			ContactType: "E",
-			Phone: "support@phishing.support",
+			Phone: PHONE,
 			Website: "https://phishing.support/submissions/375628583143477248",
 		});
 		expect(String(api.calls[2]!.json?.Description)).toContain("malware distribution domain report is being submitted to Eranet for keychainagent.pro");
@@ -114,8 +119,25 @@ describe("Eranet abuse form", () => {
 		expect(success).toEqual({ confirmationId: "AB20261103001", confirmationText: "Eranet accepted the report (receipt AB20261103001).", finalUrl: ERANET_PROVIDER.reportPageUrl, submittedTargets: ["keychainagent.pro"] });
 	});
 
+	test("refuses to draft without a valid international ABUSE_REPORTER_PHONE", async () => {
+		const message = "Eranet's complaint form requires a contact phone: set ABUSE_REPORTER_PHONE to the service's phone number in international format (+49 …).";
+		for (const phone of [undefined, "", "0891234567", "support@phishing.support"]) {
+			await expect(eranetDraft.prepare({ routeId: 5n, payload: {} }, { loadRouteContext: routeContext(), environment: { ABUSE_REPORTER_PHONE: phone } }))
+				.rejects.toThrow(new ProviderSubmissionNeedsHumanError(message));
+		}
+		expect(buildEranetSubmissionPayload({
+			target: "keychainagent.pro",
+			observedUrl: "https://keychainagent.pro/wksxgj/x",
+			description: "Malware distribution.",
+			allegationCategory: "malware",
+			website: "https://phishing.support/submissions/1",
+			phone: undefined,
+			evidence: selectProviderEvidenceImageArtifact([artifact], ERANET_EVIDENCE_CONTRACT),
+		})).toBeUndefined();
+	});
+
 	test("a named Eranet error is a known rejection, and a code that never arrives stops before the marker", async () => {
-		const prepared = await eranetDraft.prepare({ routeId: 5n, payload: {} }, { loadRouteContext: routeContext() });
+		const prepared = await eranetDraft.prepare({ routeId: 5n, payload: {} }, { loadRouteContext: routeContext(), environment: ENVIRONMENT });
 		const payload = (prepared as { payload: Record<string, unknown> }).payload;
 		const rejecting = eranetApi({ CreateComplaint: () => ({ error: "InvaildAbuseDomain.PhoneEmpty" }) });
 		await expect(submitEranetSubmission({ routeId: 5n, payload }, { state: { session: rejecting.session, code: "123456", screenshots: [] } }))
@@ -133,6 +155,7 @@ describe("Eranet abuse form", () => {
 			loadRouteContext: routeContext(),
 			getArtifact: async () => artifact,
 			readCode: async () => { throw new Error("Eranet's verification code did not arrive in time."); },
+			environment: ENVIRONMENT,
 		})).rejects.toThrow("did not arrive in time");
 		expect(silent.calls.map((call) => call.path)).toEqual(["UploadFile", "GetEmailCode"]);
 		// A failed preflight never leaks its browser.
@@ -146,6 +169,7 @@ describe("Eranet abuse form", () => {
 			loadRouteContext: routeContext(),
 			getArtifact: async () => artifact,
 			readCode: async () => { throw new Error("must not poll inbox when GetEmailCode failed"); },
+			environment: ENVIRONMENT,
 		}).catch((caught: unknown) => caught);
 		expect(refused).toEqual(new Error("Eranet did not send its verification code: InvaildAbuseDomain.VerifyCodeError"));
 		expect(refused).not.toBeInstanceOf(ProviderSubmissionNotSentError);
@@ -155,7 +179,7 @@ describe("Eranet abuse form", () => {
 	test("phishing reports file as phishing sites, and a stored draft from another definition is refused", () => {
 		expect(eranetSubTypes("phishing")).toEqual(["phishing_site"]);
 		expect(eranetSubTypes("malware")).toEqual(["other"]);
-		const payload = buildEranetSubmissionPayload({ target: "keychainagent.pro", observedUrl: "https://keychainagent.pro/x", description: "x".repeat(40), website: "https://brand.example/", evidence: selectProviderEvidenceImageArtifact([artifact], ERANET_EVIDENCE_CONTRACT) ?? null })!;
+		const payload = buildEranetSubmissionPayload({ target: "keychainagent.pro", observedUrl: "https://keychainagent.pro/x", description: "x".repeat(40), website: "https://brand.example/", phone: PHONE, evidence: selectProviderEvidenceImageArtifact([artifact], ERANET_EVIDENCE_CONTRACT) ?? null })!;
 		expect(storedEranetSubmissionPayload({ ...payload, definition: { version: "old", contentHash: "x" } })).toBeUndefined();
 		expect(storedEranetSubmissionPayload({ ...payload, report: { ...payload.report, subTypes: ["porn"] } })).toBeUndefined();
 	});

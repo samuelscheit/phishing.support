@@ -2,6 +2,7 @@ import type { HTTPRequest, HTTPResponse, Page } from "rebrowser-puppeteer-core";
 
 import { getBrowser } from "../../../browser";
 import { waitForCaptchaOutcome, type CaptchaWaitOptions } from "../../../browser/captcha_state";
+import { serviceContactPhone } from "../../../network/service_identity";
 import { abuseEmailCaseUrl } from "../../mail/draft";
 import { createDraft, reportAccessOf, type VerifiedOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
@@ -9,7 +10,7 @@ import { snippet } from "../../../util/text";
 import { preparedState, withPreflight } from "../kit/session";
 import { databaseLeases, withExclusive, type Leases } from "../kit/exclusive";
 import { codeMailbox, codeRefusal, mailedCodeReader, type MailedCodeReader } from "../kit/mailed_code";
-import { ProviderSubmissionRejectedError, type ProviderSubmissionContext, type ProviderSubmissionPreflight, type ProviderSubmissionSuccess } from "../submission_contracts";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, type ProviderSubmissionContext, type ProviderSubmissionPreflight, type ProviderSubmissionSuccess } from "../submission_contracts";
 import { ERANET_PROVIDER } from "./definition";
 import {
 	buildEranetSubmissionPayload,
@@ -43,6 +44,7 @@ export type EranetDependencies = RouteDeps & {
 	now?: () => Date;
 	/** Who holds the code mailbox (`codeMailbox`). */
 	leases?: Leases;
+	environment?: Readonly<Record<string, string | undefined>>;
 };
 
 /** The reporter mailbox Eranet mails its codes to, held by one submission or supplement at a time. */
@@ -200,7 +202,7 @@ export const eranetDraft = createDraft({
 	targetTypes: ["domain"],
 	targetReason: "eranet_requires_a_domain_target",
 	read: storedEranetSubmissionPayload,
-	input: ({ report, target, evidenceArtifacts, accessSteps }, stored: EranetSubmissionPayload | undefined) => ({
+	input: ({ report, target, evidenceArtifacts, accessSteps }, stored: EranetSubmissionPayload | undefined, dependencies: EranetDependencies) => ({
 		target: target.normalizedTarget,
 		observedUrl: stored?.target.observedUrl ?? target.observedUrls[0] ?? "",
 		description: report.description,
@@ -208,9 +210,16 @@ export const eranetDraft = createDraft({
 		allegationCategory: report.allegationCategory,
 		website: report.legalBrandUrl ?? abuseEmailCaseUrl(report.submissionId) ?? "",
 		...(report.legalBrandUrl ? { legalBrandUrl: report.legalBrandUrl } : {}),
+		phone: serviceContactPhone(dependencies.environment),
 		evidence: evidenceReferenceOf(ERANET_EVIDENCE_CONTRACT, evidenceArtifacts, stored),
 	}),
-	admit: (_data, input) => !input.observedUrl ? "eranet_requires_an_observed_url" : !input.website ? "eranet_requires_a_reference_website" : !input.evidence ? "eranet_requires_a_screenshot" : undefined,
+	admit: (_data, input) => {
+		if (!input.observedUrl) return "eranet_requires_an_observed_url";
+		if (!input.website) return "eranet_requires_a_reference_website";
+		if (!input.evidence) return "eranet_requires_a_screenshot";
+		if (!input.phone) throw new ProviderSubmissionNeedsHumanError("Eranet's complaint form requires a contact phone: set ABUSE_REPORTER_PHONE to the service's phone number in international format (+49 …).");
+		return undefined;
+	},
 	build: buildEranetSubmissionPayload,
 	targetOf: (payload) => payload.target.host,
 });
@@ -267,7 +276,7 @@ function complaintBody(payload: EranetSubmissionPayload, state: EranetPreflightS
 		Screenshot: state.screenshots,
 		ContactType: ERANET_PROVIDER.reporter.contactType,
 		Name: "",
-		Phone: ERANET_PROVIDER.reporter.contact,
+		Phone: payload.reporter.phone,
 		Certificate: "",
 		Proof: "",
 		Agent: false,

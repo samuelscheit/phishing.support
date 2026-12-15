@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { serviceContactPhone } from "../../../network/service_identity";
 import { evidenceContract } from "../kit/evidence";
 import { field, payloadEnvelope, registrarTargetOf, storedReader } from "../kit/stored";
 import { storedProviderEvidenceImageReference } from "../kit/evidence";
@@ -16,6 +17,8 @@ const payloadSchema = z.object({
 	target: field.registrarTargetWithUrl,
 	/** The form's report-type checkboxes this service files under. */
 	report: z.object({ subTypes: z.array(z.enum(["phishing_site", "other"])), description: field.text(ERANET_PROVIDER.maximumDescriptionLength), website: z.string().min(1) }),
+	/** The form's required contact phone (`Phone`), as configured when the draft was made. */
+	reporter: z.object({ phone: z.string().refine((phone) => serviceContactPhone({ ABUSE_REPORTER_PHONE: phone }) === phone) }),
 	evidence: field.evidence(ERANET_EVIDENCE_CONTRACT),
 }).refine(({ target }) => normalizeObservedUrlForTarget(target.observedUrl, target.host) === target.observedUrl);
 
@@ -51,6 +54,7 @@ export function buildEranetSubmissionPayload(params: {
 	allegationCategory?: string;
 	website: string;
 	legalBrandUrl?: string;
+	phone: string | undefined;
 	evidence: EranetEvidenceReference | null;
 } & ReportAccess): EranetSubmissionPayload | undefined {
 	const registrar = registrarTargetOf(params.target);
@@ -63,11 +67,12 @@ export function buildEranetSubmissionPayload(params: {
 		...(params.allegationCategory ? { allegationCategory: params.allegationCategory } : {}),
 		...(params.legalBrandUrl ? { legalBrandUrl: params.legalBrandUrl } : {}),
 	});
-	if (!registrar || !observedUrl || !description || !params.website || !params.evidence || !storedProviderEvidenceImageReference(params.evidence, ERANET_EVIDENCE_CONTRACT)) return undefined;
+	if (!registrar || !observedUrl || !description || !params.website || !params.phone || !params.evidence || !storedProviderEvidenceImageReference(params.evidence, ERANET_EVIDENCE_CONTRACT)) return undefined;
 	return {
 		...envelope.stamp,
 		target: { ...registrar, observedUrl },
 		report: { subTypes: eranetSubTypes(params.allegationCategory), description, website: params.website },
+		reporter: { phone: params.phone },
 		evidence: params.evidence,
 	};
 }

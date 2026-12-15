@@ -74,12 +74,12 @@ export function getProviderSubmissionProvider(key: string): ProviderSubmissionPr
 	return registry.get(key);
 }
 
-export function getProviderSubmissionProviderForMailbox(mailbox: string | undefined): ProviderSubmissionProvider | undefined {
-	return registry.getForMailbox(mailbox);
+export function getProviderSubmissionProviderForMailbox(mailbox: string | undefined, allegationCategory?: string): ProviderSubmissionProvider | undefined {
+	return registry.getForMailbox(mailbox, allegationCategory);
 }
 
-export function getProviderSubmissionProviderForRegistrarId(registrarId: number | undefined): ProviderSubmissionProvider | undefined {
-	return registry.getForRegistrarId(registrarId);
+export function getProviderSubmissionProviderForRegistrarId(registrarId: number | undefined, allegationCategory?: string): ProviderSubmissionProvider | undefined {
+	return registry.getForRegistrarId(registrarId, allegationCategory);
 }
 
 /** The deployment's own mailboxes, other than the service's, that providers mail (`reporterMailbox`). */

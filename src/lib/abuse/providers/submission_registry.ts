@@ -6,8 +6,8 @@ import { providerDefinitionHasValidHash } from "./kit/pin";
 export type ProviderSubmissionRegistry = {
 	list(): readonly ProviderSubmissionProvider[];
 	get(key: string): ProviderSubmissionProvider | undefined;
-	getForMailbox(mailbox: string | undefined): ProviderSubmissionProvider | undefined;
-	getForRegistrarId(registrarId: number | undefined): ProviderSubmissionProvider | undefined;
+	getForMailbox(mailbox: string | undefined, allegationCategory?: string): ProviderSubmissionProvider | undefined;
+	getForRegistrarId(registrarId: number | undefined, allegationCategory?: string): ProviderSubmissionProvider | undefined;
 	listSupplemental(): readonly ProviderSubmissionProvider[];
 	listSupplementalForTarget(target: { targetType: AbuseTargetType; normalizedTarget?: string; observedUrls: readonly string[]; allegationCategory?: string }): readonly ProviderSubmissionProvider[];
 };
@@ -76,15 +76,19 @@ export function createProviderSubmissionRegistry(providers: readonly ProviderSub
 
 	const supplementalProviders = registeredProviders.filter((provider) => provider.definition.supplemental);
 	// Resolution picks only a provider that can file now; `get` still finds every one, for routes already pinned to it.
-	const ifAvailable = (provider: ProviderSubmissionProvider | undefined) => provider && (provider.available?.() ?? true) ? provider : undefined;
+	const acceptsCategory = (provider: ProviderSubmissionProvider, allegationCategory?: string) =>
+		provider.allegationCategories === undefined || allegationCategory === undefined || provider.allegationCategories.includes(allegationCategory);
+	const ifAvailable = (provider: ProviderSubmissionProvider | undefined, allegationCategory?: string) =>
+		provider && (provider.available?.() ?? true) && acceptsCategory(provider, allegationCategory) ? provider : undefined;
 	return {
 		list: () => registeredProviders,
 		get: (key) => byKey.get(key),
-		getForMailbox: (mailbox) => {
+		getForMailbox: (mailbox, allegationCategory) => {
 			const normalized = normalizeExactMailbox(mailbox);
-			return normalized ? ifAvailable(byMailbox.get(normalized)) : undefined;
+			return normalized ? ifAvailable(byMailbox.get(normalized), allegationCategory) : undefined;
 		},
-		getForRegistrarId: (registrarId) => registrarId !== undefined && Number.isSafeInteger(registrarId) ? ifAvailable(byRegistrarId.get(registrarId)) : undefined,
+		getForRegistrarId: (registrarId, allegationCategory) =>
+			registrarId !== undefined && Number.isSafeInteger(registrarId) ? ifAvailable(byRegistrarId.get(registrarId), allegationCategory) : undefined,
 		listSupplemental: () => supplementalProviders,
 		listSupplementalForTarget: (target) => {
 			// Tor `.onion` hidden services cannot be scanned or listed by clearnet blocklists;

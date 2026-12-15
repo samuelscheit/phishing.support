@@ -254,6 +254,7 @@ export async function resolveIpTarget(target: ResolverTarget, dependencies: Reso
 			providerName: primary.organization ?? primary.entityName ?? `Abuse contact for ${target.normalizedTarget}`,
 			provenance: contactChainProvenance([primary, ...fallbacks]),
 			snapshot,
+			...(target.allegationCategory ? { allegationCategory: target.allegationCategory } : {}),
 		})],
 	};
 }

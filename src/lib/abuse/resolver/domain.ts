@@ -151,7 +151,7 @@ async function resolveRegistrar(domain: string, dependencies: ResolverDependenci
 		},
 	};
 
-	const registrarForm = getProviderSubmissionProviderForRegistrarId(registrarId);
+	const registrarForm = getProviderSubmissionProviderForRegistrarId(registrarId, allegationCategory);
 	if (registrarForm) {
 		// A registrar that takes abuse reports through its own form gets that
 		// form, whatever its RDAP mailboxes say. The mailboxes stay recorded.
@@ -176,6 +176,7 @@ async function resolveRegistrar(domain: string, dependencies: ResolverDependenci
 			providerName: primary!.entityName ?? `Abuse contact for ${domain}`,
 			provenance: contactChainProvenance([primary!, ...fallbacks]),
 			snapshot: resolutionSnapshot,
+			...(allegationCategory ? { allegationCategory } : {}),
 		}),
 	};
 }
@@ -236,7 +237,7 @@ async function resolveRegistrarWithoutRdap(domain: string, dependencies: Resolve
 
 	let registrarRdap: { url?: string; record?: JsonRecord; error?: string } = {};
 	let registrarRdapContacts: AbuseMailbox[] = [];
-	if (whoisContacts.length === 0 && !getProviderSubmissionProviderForRegistrarId(registrarId) && ianaRegistrar?.rdapBaseUrl) {
+	if (whoisContacts.length === 0 && !getProviderSubmissionProviderForRegistrarId(registrarId, allegationCategory) && ianaRegistrar?.rdapBaseUrl) {
 		const base = ianaRegistrar.rdapBaseUrl.endsWith("/") ? ianaRegistrar.rdapBaseUrl : `${ianaRegistrar.rdapBaseUrl}/`;
 		const url = `${base}domain/${encodeURIComponent(domain)}`;
 		try {
@@ -251,7 +252,7 @@ async function resolveRegistrarWithoutRdap(domain: string, dependencies: Resolve
 	}
 
 	let verifiedRegistrarContacts: AbuseMailbox[] = [];
-	if (whoisContacts.length === 0 && registrarRdapContacts.length === 0 && !getProviderSubmissionProviderForRegistrarId(registrarId) && registrarId !== undefined && dependencies.lookupVerifiedRegistrarMailboxes) {
+	if (whoisContacts.length === 0 && registrarRdapContacts.length === 0 && !getProviderSubmissionProviderForRegistrarId(registrarId, allegationCategory) && registrarId !== undefined && dependencies.lookupVerifiedRegistrarMailboxes) {
 		try {
 			const stored = await dependencies.lookupVerifiedRegistrarMailboxes(registrarId);
 			verifiedRegistrarContacts = dedupeMailboxes(
@@ -291,7 +292,7 @@ async function resolveRegistrarWithoutRdap(domain: string, dependencies: Resolve
 		},
 	};
 
-	const registrarForm = getProviderSubmissionProviderForRegistrarId(registrarId);
+	const registrarForm = getProviderSubmissionProviderForRegistrarId(registrarId, allegationCategory);
 	if (registrarForm) {
 		return {
 			snapshot,
@@ -315,6 +316,7 @@ async function resolveRegistrarWithoutRdap(domain: string, dependencies: Resolve
 					...(registrarId !== undefined ? { registrarId } : {}),
 				},
 				snapshot: resolutionSnapshot,
+				...(allegationCategory ? { allegationCategory } : {}),
 			}),
 		};
 	}
@@ -334,6 +336,7 @@ async function resolveRegistrarWithoutRdap(domain: string, dependencies: Resolve
 				providerName: registryFallback.providerName,
 				provenance: contactChainProvenance([contact]),
 				snapshot: resolutionSnapshot,
+				...(allegationCategory ? { allegationCategory } : {}),
 			}),
 			...(ianaError ? { lookupFailures: [`IANA registrar registry: ${ianaError}`] } : {}),
 		};

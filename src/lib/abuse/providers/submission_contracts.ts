@@ -338,6 +338,13 @@ export type ProviderSubmissionProvider = ProviderSubmissionFiling & {
 	 */
 	readonly available?: () => boolean;
 	/**
+	 * Report allegation categories this contact/registrar provider accepts
+	 * (default: all). A report of another category is skipped during mailbox or
+	 * registrar resolution so it falls back to the generic email route instead
+	 * of pinning a form that will reject it.
+	 */
+	readonly allegationCategories?: readonly string[];
+	/**
 	 * The deployment's own mailbox, other than the service's, that the provider
 	 * mails (GNAME's reporter alias, which its codes and case notices go to).
 	 * The listener reads mail addressed to it from the shared folders, where it

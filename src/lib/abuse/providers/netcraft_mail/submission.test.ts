@@ -40,13 +40,18 @@ async function emailRoute(eml: string, submissionId = 371157972019056816n) {
 }
 
 describe("Netcraft mail provider", () => {
-	test("adds an explicit unknown sender only to a message whose From header carries no address", () => {
-		expect(netcraftMailMessage(bounce)).toBe(`From: Unknown sender <unknown-sender@invalid>\r\n${bounce}`);
-		const empty = "From: \r\nSubject: x\r\n\r\nbody";
-		expect(netcraftMailMessage(empty)).toBe("From: Unknown sender <unknown-sender@invalid>\r\nSubject: x\r\n\r\nbody");
-		const normal = "From: Wallet <notice@example.com>\r\nSubject: x\r\n\r\nbody";
+	test("adds explicit RFC 2606 placeholders only when From or To headers carry no address", () => {
+		const bounceWithoutTo = bounce.replace(/^To: [^\r\n]*\r\n/, "");
+		expect(netcraftMailMessage(bounce)).toBe(`From: Unknown sender <unknown-sender@invalid>\r\nTo: Redacted recipient <redacted-recipient@invalid>\r\n${bounceWithoutTo}`);
+		const emptyBoth = "From: \r\nTo: \r\nSubject: x\r\n\r\nbody";
+		expect(netcraftMailMessage(emptyBoth)).toBe("From: Unknown sender <unknown-sender@invalid>\r\nTo: Redacted recipient <redacted-recipient@invalid>\r\nSubject: x\r\n\r\nbody");
+		const emptyToLastHeader = "From: Wallet <notice@example.com>\r\nTo: \r\n\r\nbody";
+		expect(netcraftMailMessage(emptyToLastHeader)).toBe("To: Redacted recipient <redacted-recipient@invalid>\r\nFrom: Wallet <notice@example.com>\r\n\r\nbody");
+		const missingTo = "From: Wallet <notice@example.com>\r\nSubject: x\r\n\r\nbody";
+		expect(netcraftMailMessage(missingTo)).toBe("To: Redacted recipient <redacted-recipient@invalid>\r\nFrom: Wallet <notice@example.com>\r\nSubject: x\r\n\r\nbody");
+		const normal = "From: Wallet <notice@example.com>\r\nTo: recipient@example.org\r\nSubject: x\r\n\r\nbody";
 		expect(netcraftMailMessage(normal)).toBe(normal);
-		const folded = "From: \"Wallet\"\r\n <notice@example.com>\r\nSubject: x\r\n\r\nbody";
+		const folded = "From: \"Wallet\"\r\n <notice@example.com>\r\nTo: \"Victim\"\r\n <recipient@example.org>\r\nSubject: x\r\n\r\nbody";
 		expect(netcraftMailMessage(folded)).toBe(folded);
 	});
 
@@ -63,7 +68,7 @@ describe("Netcraft mail provider", () => {
 		expect(requests[0]).toEqual({
 			url: NETCRAFT_MAIL_PROVIDER.reportMailUrl,
 			userAgent: serviceUserAgent,
-			body: { email: serviceIdentity.mailbox, message: `From: Unknown sender <unknown-sender@invalid>\r\n${bounce}` },
+			body: { email: serviceIdentity.mailbox, message: netcraftMailMessage(bounce) },
 		});
 		const [run] = await AbuseRepository.listProviderRunsForReport(route.reportId);
 		expect(run).toMatchObject({ executionStatus: "completed", confirmationId: "cccccccccccccccccccccccccccccccc", submittedTargets: ["phishing-email"] });

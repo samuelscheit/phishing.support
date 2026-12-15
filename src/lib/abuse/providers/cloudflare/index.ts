@@ -9,6 +9,8 @@ import { cloudflareDraft, fetchCloudflareCorrespondence, findCloudflareSubmissio
 /** The sole executable owner of Cloudflare's authenticated abuse-report API contract. */
 export const cloudflareProvider = defineProvider({
 	definition: CLOUDFLARE_PROVIDER,
+	// Cloudflare's "Phishing & Malware" dashboard report only accepts phishing or malware allegations.
+	allegationCategories: ["phishing", "malware"],
 	draft: cloudflareDraft,
 	preview: buildCloudflareReportPreview,
 	// The dashboard session lives in the preflight.

@@ -508,6 +508,30 @@ describe("abuse resolver", () => {
 		});
 	}
 
+	test("routes impersonation reports for abuse@cloudflare.com to email instead of Cloudflare's phishing & malware form", async () => {
+		const target = "britsino-play.org.uk";
+		const cloudflareIp = "104.21.10.20";
+		const result = await resolveAbuseTarget(
+			{ normalizedTarget: target, targetType: "domain", observedUrls: [`https://${target}/`], allegationCategory: "impersonation" },
+			resolverWith(
+				{
+					[`https://rdap.test/domain/${target}`]: { entities: [] },
+					[`https://rdap.test/ip/${cloudflareIp}`]: { entities: [abuseEntity("abuse@cloudflare.com")] },
+				},
+				async () => "",
+				async () => [cloudflareIp],
+			),
+		);
+
+		expect(result.status).toBe("resolved");
+		expect(result.routes).toContainEqual(expect.objectContaining({
+			routeType: "email",
+			routeKey: "email:abuse@cloudflare.com",
+			verifiedEmail: "abuse@cloudflare.com",
+		}));
+		expect(result.routes.map((route) => route.providerRegistryKey)).not.toContain("cloudflare");
+	});
+
 	test("keeps a lookalike provider mailbox on the generic email route", async () => {
 		const result = await resolveAbuseTarget(
 			{ normalizedTarget: "example.com", targetType: "domain", observedUrls: [] },

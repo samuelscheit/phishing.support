@@ -182,6 +182,7 @@ export async function resolveDomainInfrastructure(target: ResolverTarget, depend
 				normalizedTarget: ip,
 				targetType: "ip",
 				observedUrls: target.observedUrls,
+				...(target.allegationCategory ? { allegationCategory: target.allegationCategory } : {}),
 			}, dependencies);
 			return {
 				ip,
