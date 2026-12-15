@@ -198,6 +198,7 @@ export interface LookalikeRegulatorMatch {
 	regulator: RegulatorDefinition;
 	matchedOfficialHost: string;
 	reason: "tld_swap" | "sld_typosquat";
+	hasValidatorSubdomain: boolean;
 }
 
 /**
@@ -229,21 +230,29 @@ export function detectLookalikeRegulatorHost(claimedHost: string): LookalikeRegu
 						regulator,
 						matchedOfficialHost: officialHost,
 						reason: "tld_swap",
+						hasValidatorSubdomain: validatorSubMatch,
 					};
 				}
 			}
 
-			// Case 2: SLD typosquat (Levenshtein distance <= 2) on distinctive SLDs,
-			// or distance === 1 on medium SLDs (>= 4 chars) when paired with a validator subdomain.
+			// Case 2: SLD typosquat.
+			// Without a validator subdomain, distance <= 2 is only allowed on very long,
+			// distinctive regulator SLDs (>= 10 chars like antillephone/anjouangaming);
+			// medium SLDs (7-9 chars like certria) allow at most distance === 1 without a
+			// validator subdomain so unrelated brands (e.g. celtra.com) never false-positive.
+			// With a validator subdomain (e.g. validator.certr1a.com), allow distance <= 2
+			// on >= 7 chars or distance === 1 on >= 4 chars.
 			const distance = levenshteinDistance(claimedParts.sld, officialParts.sld);
 			if (distance >= 1) {
-				const maxDistance = officialParts.sld.length >= 7 ? 2 : officialParts.sld.length >= 6 ? 1 : 0;
-				const subdomainBoosted = validatorSubMatch && officialParts.sld.length >= 4 && distance === 1;
-				if ((maxDistance > 0 && distance <= maxDistance) || subdomainBoosted) {
+				const maxDistance = validatorSubMatch
+					? (officialParts.sld.length >= 7 ? 2 : officialParts.sld.length >= 4 ? 1 : 0)
+					: (officialParts.sld.length >= 10 ? 2 : officialParts.sld.length >= 7 ? 1 : 0);
+				if (maxDistance > 0 && distance <= maxDistance) {
 					return {
 						regulator,
 						matchedOfficialHost: officialHost,
 						reason: "sld_typosquat",
+						hasValidatorSubdomain: validatorSubMatch,
 					};
 				}
 			}

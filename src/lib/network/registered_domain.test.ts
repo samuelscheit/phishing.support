@@ -17,6 +17,8 @@ describe("siteOf", () => {
 		expect(siteOf("www.kit.Flazio.online")).toEqual({ site: "kit.flazio.online", platform: "flazio.online" });
 		expect(siteOf("u20055169.ct.sendgrid.net")).toEqual({ site: "u20055169.ct.sendgrid.net", platform: "ct.sendgrid.net" });
 		expect(siteOf("usc1.contabostorage.com")).toEqual({ site: "usc1.contabostorage.com", platform: "contabostorage.com" });
+		expect(siteOf("vmi3845022.contaboserver.net")).toEqual({ site: "vmi3845022.contaboserver.net", platform: "contaboserver.net" });
+		expect(siteOf("wordpress-12345.cloudwaysapps.com")).toEqual({ site: "wordpress-12345.cloudwaysapps.com", platform: "cloudwaysapps.com" });
 		expect(siteOf("notchy.s.gy")).toEqual({ site: "notchy.s.gy", platform: "s.gy" });
 		expect(siteOf("notchy.short.gy")).toEqual({ site: "notchy.short.gy", platform: "short.gy" });
 		// The platform's own hosts are its own site, and a lookalike domain is no tenant.

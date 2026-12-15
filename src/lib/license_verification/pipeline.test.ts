@@ -180,6 +180,53 @@ describe("license verification claim extraction & guards", () => {
 		expect(extracted.claimedRegulators).toEqual([]);
 	});
 
+	test("does not flag Google Funding Choices / IAB TCF CMP vendor privacy link (www.celtra.com) as Certria typosquat", async () => {
+		// Regression test for prod submissions 390819281983510335 (crypto.g16g.com)
+		// and 390480507835520174 (money.coloring-gamess.com).
+		const cmpHtml = `<!doctype html><html lang="en"><head><title>Crypto Blog</title></head><body>
+<main><h1>Daily Crypto News</h1><p>Market commentary and ad-supported articles.</p></main>
+<div class="fc-dialog-container">
+	<a class="fc-vendor-policy-link" aria-label="Celtra Inc, Privacy policy" tabindex="0" data-policy-link="https://www.celtra.com/privacy" href="#">Privacy policy</a>
+	<a class="fc-vendor-policy-link" aria-label="Certia Ads, Privacy policy" tabindex="0" data-policy-link="https://www.certia.com/privacy" href="#">Privacy policy</a>
+</div>
+</body></html>`;
+		const { html, text } = capturedDocumentContent(cmpHtml);
+
+		const signals = extractCandidateLicenseSignals({
+			targetDomain: "crypto.g16g.com",
+			pages: [{ url: "https://crypto.g16g.com/", title: "Crypto Blog", text, html }],
+			requests: [],
+		});
+		expect(signals.candidateUrls).toEqual([]);
+		expect(signals.hasLicenseSignals).toBeFalse();
+
+		const submissionId = await websiteSubmission(1005n, "https://crypto.g16g.com/");
+		let llmCalled = false;
+		const client = createFakeAnalysisClient({
+			onLicenseExtract: () => {
+				llmCalled = true;
+				return { claimedEntities: [], claimedRegulators: [] };
+			},
+		});
+		const extracted = await extractLicenseClaims(
+			{
+				submissionId,
+				targetDomain: "crypto.g16g.com",
+				pages: [{ url: "https://crypto.g16g.com/", title: "Crypto Blog", text, html }],
+				requests: [],
+			},
+			{ client },
+		);
+		expect(llmCalled).toBeFalse();
+		expect(extracted.claimedRegulators).toEqual([]);
+
+		const result = await verifyLicenseClaims(extracted, {
+			verifiers: [createRegulatorSealHostVerifier()],
+		});
+		expect(result.impersonationConfirmed).toBeFalse();
+		expect(result.findings).toEqual([]);
+	});
+
 	test("extractLicenseClaims merges deterministic lookalike URLs even when the LLM call fails", async () => {
 		const submissionId = await websiteSubmission(1002n, "https://whalewins.site/");
 		const failingClient = {

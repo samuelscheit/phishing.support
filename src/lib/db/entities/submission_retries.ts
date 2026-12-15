@@ -27,7 +27,7 @@ export class SubmissionRetriesEntity {
 				.get();
 			if (!before) return false;
 			const now = new Date();
-			tx.update(submissions).set({ status: params.to, updatedAt: now }).where(eq(submissions.id, params.submissionId)).run();
+			tx.update(submissions).set({ status: params.to, info: null, updatedAt: now }).where(eq(submissions.id, params.submissionId)).run();
 			tx.insert(submissionRetries).values({
 				id: generateId(),
 				submissionId: params.submissionId,

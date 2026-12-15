@@ -46,6 +46,14 @@ export interface CandidateLicenseSignals {
 
 const LICENSE_URL_CONTEXT_RE = /(?:licen[cs]e|certif|validator|regulat|anjouan|gaming|gambling|verify[\s_-]*licen[cs]e|xnext|seal[\s_-]*(?:url|img|link)|registry|\b(?:gcb|cga|mga|ukgc|fca|finra|cysec|asic|bafin|esma)\b)/i;
 
+/**
+ * CMP / cookie-consent / privacy-policy attributes and paths (e.g. Google Funding
+ * Choices / IAB TCF vendor lists like `data-policy-link="https://www.celtra.com/privacy"`).
+ * These are third-party privacy disclosures, never regulator/license verification seals.
+ */
+const PRIVACY_CONSENT_CONTEXT_RE = /\b(?:data-policy-link|data-privacy|data-consent|privacy[\s_-]*policy|cookie[\s_-]*policy|legitimate[\s_-]*interest|funding[\s_-]*choices|fc-dialog|fc-preference|tcf|cmp)\b/i;
+const PRIVACY_POLICY_PATH_RE = /\/(?:privacy(?:[-_]?policy)?|cookie[-_]?policy|cookies|opt[-_]?out|gdpr|ccpa|data[-_]?protection)(?:\/|$|\.)/i;
+
 const LICENSE_TEXT_SIGNAL_RE = /\b(?:licen[cs]ed\s+(?:by|under|and\s+regulated)|gaming\s+control\s+board|gaming\s+authority|gambling\s+commission|licen[cs]e\s*(?:no\.?|number|#|:)|ogl\/\d|registration\s*(?:no\.?|number|#|:)|registered\s+(?:in|under|company|address)|regulated\s+by|verify\s+licen[cs]e|cura[cç]ao|anjouan|malta\s+gaming|cert\.gcb|cert\.cga|certria|n\.v\.|b\.v\.|limited\s+liability|financial\s+conduct\s+authority|cysec|asic|bafin)\b/i;
 
 const LEGAL_PAGE_PATH_RE = /\/(?:licen[cs]e|legal|terms|about|imprint|impressum|regulator|compliance|footer|privacy|aml|kyc)/i;
@@ -74,6 +82,17 @@ function isExternalToTarget(host: string, targetDomain: string): boolean {
 	return !isSameOrSubdomain(host, targetDomain);
 }
 
+function isPrivacyOrConsentPolicyLink(url: string, contextHint: string | undefined): boolean {
+	if (contextHint && PRIVACY_CONSENT_CONTEXT_RE.test(contextHint)) return true;
+	try {
+		const pathname = new URL(url).pathname.toLowerCase();
+		if (PRIVACY_POLICY_PATH_RE.test(pathname)) return true;
+	} catch {
+		// ignore malformed URL
+	}
+	return false;
+}
+
 function classifyCandidateUrl(
 	url: string,
 	targetDomain: string,
@@ -87,12 +106,27 @@ function classifyCandidateUrl(
 		return { host, matchKind: "official_regulator", suggestedRegulator: official.canonicalName };
 	}
 
-	const lookalike = detectLookalikeRegulatorHost(host);
-	if (lookalike) {
-		return { host, matchKind: "lookalike_regulator", suggestedRegulator: lookalike.regulator.canonicalName };
+	const hasLicenseContext = Boolean(contextHint && LICENSE_URL_CONTEXT_RE.test(contextHint));
+	const isPrivacyLink = isPrivacyOrConsentPolicyLink(url, contextHint);
+
+	// Privacy/CMP vendor links (such as IAB TCF `data-policy-link="https://www.celtra.com/privacy"`)
+	// are never regulator/license verification seals.
+	if (isPrivacyLink && !hasLicenseContext) {
+		return undefined;
 	}
 
-	if (contextHint && LICENSE_URL_CONTEXT_RE.test(contextHint)) {
+	const lookalike = detectLookalikeRegulatorHost(host);
+	if (lookalike) {
+		// Bare-domain lookalikes without a validator subdomain require explicit
+		// license/regulator context so unrelated third-party domains on the page
+		// are never force-merged as regulator verification claims.
+		if (lookalike.hasValidatorSubdomain || hasLicenseContext || LICENSE_URL_CONTEXT_RE.test(url)) {
+			return { host, matchKind: "lookalike_regulator", suggestedRegulator: lookalike.regulator.canonicalName };
+		}
+		return undefined;
+	}
+
+	if (hasLicenseContext) {
 		return { host, matchKind: "license_context" };
 	}
 

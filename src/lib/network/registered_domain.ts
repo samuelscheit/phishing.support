@@ -31,9 +31,11 @@ const UNLISTED_PLATFORMS = [
 	// Branded subdomain link shorteners (Short.io `*.s.gy`, `*.short.gy`): each subdomain is an independent tenant.
 	"s.gy",
 	"short.gy",
-	// Hosting: Host.it's free development sites (<site>.sviluppo.host), Contabo's object storage endpoints.
+	// Hosting: Host.it's free development sites (<site>.sviluppo.host), Contabo's VPS/object storage endpoints, Cloudways app hosts.
 	"sviluppo.host",
 	"contabostorage.com",
+	"contaboserver.net",
+	"cloudwaysapps.com",
 	// Microsoft 365 tenants' SharePoint and OneDrive.
 	"sharepoint.com",
 	// SendGrid's per-customer click-tracking hosts (u<id>.ct.sendgrid.net).

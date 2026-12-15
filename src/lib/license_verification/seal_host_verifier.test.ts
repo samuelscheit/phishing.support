@@ -43,6 +43,8 @@ describe("Regulator alias & lookalike matching", () => {
 		// Unrelated domains and bare short SLDs without validator subdomains must not false-positive.
 		expect(detectLookalikeRegulatorHost("google.com")).toBeUndefined();
 		expect(detectLookalikeRegulatorHost("ecogra.org")).toBeUndefined();
+		expect(detectLookalikeRegulatorHost("www.celtra.com")).toBeUndefined();
+		expect(detectLookalikeRegulatorHost("celtra.com")).toBeUndefined();
 		expect(detectLookalikeRegulatorHost("gcb.com")).toBeUndefined();
 		expect(detectLookalikeRegulatorHost("mga.net")).toBeUndefined();
 		expect(detectLookalikeRegulatorHost("fca.org")).toBeUndefined();
