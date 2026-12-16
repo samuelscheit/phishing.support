@@ -1,4 +1,5 @@
 import { isBrowserUnavailable } from "../../browser/fabric";
+import { llmRateLimitRetryAfterMs } from "../../openai/rate_limit";
 import { DAY_MS, MINUTE_MS } from "../../util/date_time";
 import type { JobGiveUp } from "../persistence/provider_runs";
 import type { Job } from "../schema";
@@ -54,6 +55,14 @@ export function jobWaitOf(error: unknown, waitedMs: number): JobWait | undefined
 			afterMs: Math.min(MAX_RETRY_AFTER_MS, Math.max(browserWaitDelayMs(waitedMs), error.retryAfterMs)),
 			giveUp: { routeStatus: "needs_human", reason: "provider_limit" },
 			describe: (hours) => `The provider kept refusing the report at its limit for ${hours} h; a person must decide.`,
+		};
+	}
+	const llmRetryAfterMs = llmRateLimitRetryAfterMs(error);
+	if (llmRetryAfterMs !== undefined) {
+		return {
+			afterMs: Math.min(MAX_RETRY_AFTER_MS, Math.max(browserWaitDelayMs(waitedMs), llmRetryAfterMs)),
+			giveUp: { routeStatus: "needs_human", reason: "llm_rate_limited" },
+			describe: (hours) => `The AI service stayed rate-limited for ${hours} h; a person must decide.`,
 		};
 	}
 	return undefined;

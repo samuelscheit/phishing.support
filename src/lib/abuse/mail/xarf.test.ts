@@ -51,6 +51,29 @@ describe("XARF messaging report", () => {
 			"Return-Path: <>\r\nReturn-Path: <>\r\nFrom: Wallet <notice@express.example.com>",
 		))).toEqual({ smtpFrom: "notice@express.example.com", senderName: "Wallet" });
 	});
+
+	test("converts IDN domains in smtp_from to Punycode and skips malformed addresses that fail XARF email validation", async () => {
+		// Issue #68: Cyrillic IDN domain in From failed @xarf/xarf format: "email" validation.
+		const sender = input({ target: "199.102.178.225", observedUrls: [] });
+		const idnMessage = await xarfMessageOf(mail("From: Gls Group IT <support@боевоебратствонурлат.рф>\r\nSubject: Pacco"));
+		expect(idnMessage).toEqual({
+			smtpFrom: "support@xn--80aabaecrb1dtecezemqbgq.xn--p1ai",
+			senderName: "Gls Group IT",
+			subject: "Pacco",
+		});
+		const idnReport = buildXarfReport({ ...sender, message: idnMessage })!;
+		expect(parse(idnReport).errors).toEqual([]);
+		expect(idnReport).toMatchObject({ smtp_from: "support@xn--80aabaecrb1dtecezemqbgq.xn--p1ai" });
+
+		// Malformed Return-Path (consecutive dots / underscore domain) falls back to valid From.
+		expect(await xarfMessageOf(mail(
+			"Return-Path: <bad..addr@mailer.example.net>\r\nReturn-Path: <user@bad_domain.example>\r\nFrom: Wallet <notice@express.example.com>",
+		))).toEqual({ smtpFrom: "notice@express.example.com", senderName: "Wallet" });
+
+		// When no address satisfies XARF email format, messaging report is omitted instead of throwing.
+		expect(await xarfMessageOf(mail("Return-Path: <bad..addr@mailer.example.net>\r\nFrom: user@bad_domain.example"))).toBeUndefined();
+		expect(buildXarfReport({ ...sender, message: { smtpFrom: "bad..addr@mailer.example.net" } })).toBeUndefined();
+	});
 });
 
 describe("xarfAttachment", () => {

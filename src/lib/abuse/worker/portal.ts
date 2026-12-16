@@ -11,7 +11,9 @@ import { loadEvidenceFile, selectProviderEvidenceImageArtifacts } from "../provi
 import { AbuseRepository } from "../repository";
 import { agentGaveUp, type TaskResult } from "../../browser/task/agent";
 import { runFabricBrowserTask } from "../../browser/task/fabric";
+import { LlmRateLimitedError, llmRateLimitRetryAfterMs } from "../../openai/rate_limit";
 import { redactedErrorText } from "../../util/error_text";
+import { couldHaveSubmitted } from "./portal_requeue";
 import { routeContext, storedBrowserTask, throwIfAborted, UnknownExternalStateError, type WorkerServices } from "./shared";
 import { asRecord } from "../../util/values";
 import { reportProductionError } from "../../monitoring";
@@ -246,6 +248,17 @@ export async function runGenericProviderPortal(routeId: bigint, payload: Record<
 		}
 		// An aborted run stopped mid-task: the worker fences it as unknown.
 		throwIfAborted(worker.signal);
+		// If the LLM gateway was rate-limited / in cooldown and no action could have
+		// submitted the form, release the task marker and defer the job via `jobWaitOf`
+		// so it retries automatically once AI capacity returns.
+		const llmRetryAfterMs = result.status === "failed" ? llmRateLimitRetryAfterMs(result.summary) : undefined;
+		const noSubmitAction = !result.steps.some((step) => step.actions.some(couldHaveSubmitted));
+		if (llmRetryAfterMs !== undefined && noSubmitAction) {
+			const reason = redactedErrorText(`${result.status}: ${result.summary}`);
+			if (await AbuseRepository.releaseProviderSubmission(run.id, reason)) {
+				throw new LlmRateLimitedError(reason, llmRetryAfterMs);
+			}
+		}
 		const settled = await AbuseRepository.getProviderRun(run.id);
 		const settledPayload = asRecord(settled?.providerPayload) ?? run.providerPayload;
 		await AbuseRepository.saveArtifact({

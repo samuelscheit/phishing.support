@@ -20,6 +20,8 @@ const MAXIMUM_EVIDENCE_BYTES = 5_242_880;
 const MAXIMUM_TOTAL_EVIDENCE_BYTES = 10_000_000;
 /** content-base's `domain` pattern: lowercase LDH labels without `--`, so IDNs stay out. */
 const XARF_DOMAIN = /^([a-z0-9]+(-[a-z0-9]+)*\.)+[a-z]{2,}$/;
+/** AJV `ajv-formats` full `email` format regex used by `@xarf/xarf` for `smtp_from`. */
+const XARF_EMAIL = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
 
 const reporter = { org: serviceIdentity.name, contact: serviceIdentity.mailbox, domain: new URL(serviceIdentity.url).hostname };
 
@@ -105,15 +107,44 @@ function contentFields(input: XarfReportInput, type: string): Record<string, unk
 	};
 }
 
+/**
+ * Normalize an email address for XARF's `smtp_from` (`format: "email"`):
+ * strips outer angle brackets, converts IDN domains (e.g. `.рф`) to ASCII
+ * Punycode, and returns undefined if the result still does not satisfy AJV's
+ * strict email format.
+ */
+function normalizeXarfEmail(raw: string | undefined): string | undefined {
+	if (!raw) return undefined;
+	const trimmed = raw.trim().replace(/^<+|>+$/g, "").trim();
+	const at = trimmed.lastIndexOf("@");
+	if (at <= 0 || at === trimmed.length - 1) return undefined;
+	const local = trimmed.slice(0, at);
+	const rawDomain = trimmed.slice(at + 1);
+	if (local.length > 64 || !rawDomain) return undefined;
+	let domain = rawDomain;
+	if (/[^\x00-\x7f]/.test(domain)) {
+		try {
+			domain = new URL(`http://${domain}`).hostname;
+		} catch {
+			return undefined;
+		}
+	}
+	const candidate = `${local}@${domain}`;
+	if (candidate.length > 254 || !XARF_EMAIL.test(candidate)) return undefined;
+	return candidate;
+}
+
 /** The phishing mail the reported address sent over SMTP; XARF files unsolicited mail of every kind as spam. */
-function messagingFields(input: XarfReportInput, message: XarfMessage): Record<string, unknown> {
+function messagingFields(input: XarfReportInput, message: XarfMessage): Record<string, unknown> | undefined {
+	const smtpFrom = normalizeXarfEmail(message.smtpFrom);
+	if (!smtpFrom) return undefined;
 	return {
 		source_identifier: input.sourceIp ?? input.target,
 		source_port: 25,
 		category: "messaging",
 		type: "spam",
 		protocol: "smtp",
-		smtp_from: message.smtpFrom,
+		smtp_from: smtpFrom,
 		...(message.senderName ? { sender_name: message.senderName.slice(0, 200) } : {}),
 		...(message.subject ? { subject: message.subject.slice(0, 500) } : {}),
 		...(message.messageId && message.messageId.length <= 200 ? { message_id: message.messageId } : {}),
@@ -147,7 +178,9 @@ export async function xarfMessageOf(attachments: readonly AbuseMailAttachment[])
 	// mailparser omits `return-path` from its single-value header list, so repeated Return-Path headers arrive as an array.
 	const envelopes = returnPathAddresses(mail.headers.get("return-path"));
 	const from = mail.from?.value?.[0];
-	const smtpFrom = [...envelopes, from?.address].find((address): address is string => Boolean(address && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)));
+	const smtpFrom = [...envelopes, from?.address]
+		.map((address) => normalizeXarfEmail(address))
+		.find((address): address is string => Boolean(address));
 	if (!smtpFrom) return undefined;
 	return {
 		smtpFrom,

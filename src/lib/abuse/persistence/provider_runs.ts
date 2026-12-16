@@ -545,13 +545,13 @@ export async function releaseProviderSubmission(runId: bigint, reason: string): 
 	return db.transaction(
 		(tx) => {
 			const run = tx.select().from(abuseProviderRuns).where(eq(abuseProviderRuns.id, runId)).get();
-			if (!run || run.executionStatus !== "submission_started") return false;
+			if (!run || (run.executionStatus !== "submission_started" && run.executionStatus !== "task_started")) return false;
 			const route = tx.select().from(abuseProviderRoutes).where(eq(abuseProviderRoutes.id, run.routeId)).get();
 			if (!route || route.status !== "running") return false;
 			const released = tx
 				.update(abuseProviderRuns)
 				.set({ executionStatus: "starting", updatedAt: now() })
-				.where(and(eq(abuseProviderRuns.id, run.id), eq(abuseProviderRuns.executionStatus, "submission_started")))
+				.where(and(eq(abuseProviderRuns.id, run.id), eq(abuseProviderRuns.executionStatus, run.executionStatus)))
 				.returning({ id: abuseProviderRuns.id })
 				.get();
 			if (!released) return false;
@@ -561,7 +561,7 @@ export async function releaseProviderSubmission(runId: bigint, reason: string): 
 				routeId: route.id,
 				runId: run.id,
 				eventType: "provider_run.provider_submission_released",
-				data: { from: "submission_started", to: "starting", reason },
+				data: { from: run.executionStatus, to: "starting", reason },
 			});
 			return true;
 		},

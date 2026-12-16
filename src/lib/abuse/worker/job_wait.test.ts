@@ -7,6 +7,7 @@ import { BrowserUnavailableError } from "../../browser/fabric";
 import { validateAbuseReportRequest } from "../contracts";
 import { BrowserFormError } from "../providers/kit/browser_form";
 import { ProviderSubmissionRetryLaterError } from "../providers/submission_contracts";
+import { LlmRateLimitedError } from "../../openai/rate_limit";
 import { ProviderLoginError } from "../providers/login_session/session";
 import { AbuseRepository } from "../repository";
 import { replaceQueuedJob } from "../persistence/jobs";
@@ -179,6 +180,24 @@ describe("a job that finds no browser", () => {
 		await setJob(job.id, { waitingSince: new Date(Date.now() - JOB_WAIT_LIMIT_MS - 1_000) });
 		await failOnce(job.id, limit(60_000));
 		expect((await jobRow(job.id)).lastError).toContain("The provider kept refusing the report at its limit for 24 h; a person must decide.");
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "needs_human" });
+	});
+
+	test("an LLM gateway 429 cooldown defers the job without spending retries and hands off after the wait limit", async () => {
+		const { job, route, run } = await routeWithJob("run_portal");
+		const cooldown = () => new LlmRateLimitedError('failed: Error: HTTP 429: {"detail":"all adapters are in cooldown; retry in 120s"}', 120_000);
+		const before = Date.now();
+		await failOnce(job.id, cooldown);
+		const after = await jobRow(job.id);
+		expect(after).toMatchObject({ status: "queued", retryCount: 0 });
+		expect(after.nextAttemptAt.getTime() - before).toBeGreaterThanOrEqual(119_000);
+		expect(after.nextAttemptAt.getTime() - before).toBeLessThanOrEqual(121_000);
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "running" });
+		expect(await AbuseRepository.getProviderRun(run.id)).toMatchObject({ executionStatus: "starting" });
+
+		await setJob(job.id, { waitingSince: new Date(Date.now() - JOB_WAIT_LIMIT_MS - 1_000) });
+		await failOnce(job.id, cooldown);
+		expect((await jobRow(job.id)).lastError).toContain("The AI service stayed rate-limited for 24 h; a person must decide.");
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "needs_human" });
 	});
 

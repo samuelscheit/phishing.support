@@ -6,6 +6,7 @@ import { getDb } from "../../db";
 import { tamperBlob, useTemporaryDatabase } from "../../db/test_helpers";
 import { abuseArtifacts } from "../schema";
 import { browserTaskModel, type ChatModel } from "../../browser/task/agent";
+import { LlmRateLimitedError } from "../../openai/rate_limit";
 import { chromiumAvailable, html, launchTestChromium, refIn, requestTexts, ScriptedModel, selfSignedCertificate, StalledModel, type ScriptedTurn } from "../../browser/task/test_helpers";
 import { validateAbuseReportRequest } from "../contracts";
 import { buildGenericProviderFormPayload, GENERIC_PROVIDER_FORM_EVIDENCE_CONTRACT } from "../portal/form_task";
@@ -405,6 +406,19 @@ describe.skipIf(!chromiumAvailable)("the generic provider-form flow (real Chromi
 		const { worker, lease } = services(() => { throw new Error("OPENAI_API_KEY is required for the browser task model."); });
 		await expect(runGenericProviderPortal(route.id, {}, worker)).rejects.toThrow("OPENAI_API_KEY");
 		expect(lease).toEqual([]);
+		expect(await AbuseRepository.getProviderRun(run.id)).toMatchObject({ executionStatus: "starting" });
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "running" });
+	}, 60_000);
+
+	test("an LLM gateway 429 cooldown before any submit action releases task_started and defers via LlmRateLimitedError", async () => {
+		const { route, run } = await portalRoute();
+		const cooldownError = new Error('HTTP 429: {"detail":"all adapters are in cooldown for alias \'gpt-5.5\'; retry in 90s"}');
+		const model = new ScriptedModel([() => { throw cooldownError; }]);
+		const { worker, lease } = services(model);
+		const caught = await runGenericProviderPortal(route.id, {}, worker).catch((err) => err);
+		expect(caught).toBeInstanceOf(LlmRateLimitedError);
+		expect((caught as LlmRateLimitedError).retryAfterMs).toBe(90_000);
+		expect(lease.at(-1)).toBe("release");
 		expect(await AbuseRepository.getProviderRun(run.id)).toMatchObject({ executionStatus: "starting" });
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "running" });
 	}, 60_000);

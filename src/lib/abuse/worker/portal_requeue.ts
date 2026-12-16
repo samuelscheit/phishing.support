@@ -20,7 +20,7 @@ export type GenericPortalRequeue =
  * control, or typing that ends with Enter. A run without any of them cannot
  * have filed anything.
  */
-function couldHaveSubmitted(action: { tool?: unknown; ok?: unknown; args?: unknown }): boolean {
+export function couldHaveSubmitted(action: { tool?: unknown; ok?: unknown; args?: unknown }): boolean {
 	if (action.ok !== true) return false;
 	if (action.tool === "click" || action.tool === "press") return true;
 	return action.tool === "type" && asRecord(action.args)?.submit === true;

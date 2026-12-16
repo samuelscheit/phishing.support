@@ -1,5 +1,6 @@
 import { reporterBrowserIdentity } from "../../browser/reporter_identity";
 import { isBrowserUnavailable } from "../../browser/fabric";
+import { isLlmRateLimited } from "../../openai/rate_limit";
 import { parseMhtmlSnapshot } from "../archive/mhtml";
 import type { WebsiteVerificationGate } from "../archive/types";
 import { closeVisitControl, type VisitControl } from "../../site_visit/control";
@@ -398,6 +399,11 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		if (isBrowserUnavailable(error)) {
 			console.warn(`Website analysis ${submissionId.toString()} waits for a browser: ${errorText(error)}`);
 			await SubmissionsEntity.update(submissionId, { status: "queued", info: "Waiting for the browser service." });
+			throw error;
+		}
+		if (isLlmRateLimited(error)) {
+			console.warn(`Website analysis ${submissionId.toString()} waits for AI capacity: ${errorText(error)}`);
+			await SubmissionsEntity.update(submissionId, { status: "queued", info: "Waiting for the AI service (rate limit)." });
 			throw error;
 		}
 		if (error instanceof WebsiteTargetRefusedError) {
