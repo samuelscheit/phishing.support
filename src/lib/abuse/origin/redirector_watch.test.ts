@@ -422,7 +422,7 @@ describe("a daily redirector check", () => {
 		expect(visits[0]).toMatchObject({ url: ROTATOR, reporterCountry: "CH" });
 		expect(visits[0]).not.toHaveProperty("visit");
 		const visitCase = await SubmissionsEntity.get(visits[0]!.submissionId);
-		expect(visitCase).toMatchObject({ status: "reported", source: `redirector-watch:${report.reportId.toString()}`, dedupeKey: `website-openanonymity.chat#watch-${job.id.toString()}` });
+		expect(visitCase).toMatchObject({ status: "reported", source: `redirector-watch:${report.reportId.toString()}`, dedupeKey: "website-openanonymity.chat#rotation-assistdeparments-x.com" });
 		expect(await successor(job)).toMatchObject({ payload: { sites: ["x-com.email", "assistdeparments-x.com"], checks: 1, misses: 0, lastNewAt: CHECKED_AT.toISOString() } });
 		expect(await lastEvent(report.reportId)).toEqual({
 			url: ROTATOR,
@@ -520,8 +520,27 @@ describe("a daily redirector check", () => {
 		await watch({ job: { ...job, status: "running" } }, { checkRedirector: check, analyzeWebsite, now: () => CHECKED_AT });
 		expect(visits).toHaveLength(1);
 		expect(await lastEvent(report.reportId)).toMatchObject({ visit: { status: "reported", destination: "https://assistdeparments-x.com/" } });
-		const visitCases = (await getDb()).select().from(submissions).where(eq(submissions.dedupeKey, `website-openanonymity.chat#watch-${job.id.toString()}`)).all();
+		const visitCases = (await getDb()).select().from(submissions).where(eq(submissions.dedupeKey, "website-openanonymity.chat#rotation-assistdeparments-x.com")).all();
 		expect(visitCases).toHaveLength(1);
+	});
+
+	test("a new host a reporter's submission of the redirector already opened a case for is read, not visited again, and kept whatever it found", async () => {
+		const report = await confirmedDestination();
+		const job = await watchJob(report.reportId);
+		const reporterCase = await SubmissionsEntity.create({
+			kind: "website",
+			data: { kind: "website", website: { url: ROTATOR } },
+			dedupeKey: "website-openanonymity.chat#rotation-assistdeparments-x.com",
+			status: "invalid",
+			source: ROTATOR,
+		});
+		const { analyzeWebsite, visits } = browser({ reaches: "https://assistdeparments-x.com/" });
+		await watch({ job }, { checkRedirector: checkFinds({ kind: "destination", url: "https://assistdeparments-x.com/", urls: [] }), analyzeWebsite, now: () => CHECKED_AT });
+		expect(visits).toEqual([]);
+		expect(await lastEvent(report.reportId)).toMatchObject({ visit: { submissionId: reporterCase.toString(), status: "invalid" }, newSites: ["assistdeparments-x.com"] });
+		expect((await SubmissionsEntity.get(reporterCase))?.status).toBe("invalid");
+		expect(await cleanupUnproductiveWatchSubmissions()).toBe(0);
+		expect(await SubmissionsEntity.get(reporterCase)).toBeDefined();
 	});
 
 	test("a report for a host the watch found adds no second watch", async () => {

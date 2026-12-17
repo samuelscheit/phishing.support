@@ -11,7 +11,7 @@ import { errorSummary } from "../../util/error_text";
 import { readResponseBody } from "../../network/bounded_fetch";
 import { classifyBareErrorPage } from "../../network/error_page";
 import { fetchThroughPublicRedirects, PublicRedirectError, type PublicRedirectDependencies } from "../../network/public_redirects";
-import { createWebsiteSubmission, websiteSubmissionDedupeKey } from "../../submissions/website";
+import { createWebsiteSubmission, rotationVisit, websiteSubmissionDedupeKey } from "../../submissions/website";
 import { isVisitPending, WebsiteVisitPendingError } from "../../website/visit_queue/queue";
 import { websiteSite } from "../../website/info/site";
 import type { WebsiteNavigationHop, WebsiteRoute, WebsiteSiteAssessment } from "../../website/types";
@@ -388,6 +388,45 @@ export function chainDestination(website: { routes?: WebsiteRoute[]; analyzedRou
 	return (analyzed && away(analyzed) ? analyzed : hops.find((hop) => isPageHop(hop) && away(hop)) ?? hops.filter(away).at(-1))?.url;
 }
 
+/** Every site the watch of the redirector at `url` has seen it lead to; none when it was never watched. */
+async function watchedSites(url: string): Promise<string[]> {
+	const db = await getDb();
+	const latest = db.select({ payload: jobs.payload }).from(jobs)
+		.where(and(eq(jobs.jobType, "watch_redirector"), eq(jobs.dedupeKey, watchDedupeKey(url))))
+		.orderBy(desc(jobs.createdAt))
+		.limit(1)
+		.get();
+	const parsed = watchStateSchema.safeParse(latest?.payload);
+	return parsed.success ? parsed.data.sites : [];
+}
+
+/**
+ * The site a redirector leads to now when its finished case went elsewhere:
+ * a short link's owner points it at a new host once the old one is reported
+ * (production case 391693791649599531: cleaner.s.gy/pro led to
+ * mac-cleaner.pro, the next day to cleanmymacos.net), and a reporter
+ * submitting the link again means that new host, whose rotation case the
+ * watch may already have opened. Undefined when the case is still visiting,
+ * never left the redirector's site, or the redirector leads where the case
+ * went or to a site its watch saw without keeping a case for it (a decoy).
+ */
+export async function redirectorRotation(
+	existing: Submission,
+	url: string,
+	dependencies: Pick<RedirectorWatchDependencies, "checkRedirector"> = {},
+): Promise<string | undefined> {
+	if (existing.data.kind !== "website" || isVisitPending(existing.status)) return undefined;
+	const { website } = existing.data;
+	if (!chainDestination(website, website.url)) return undefined;
+	const check = await (dependencies.checkRedirector ?? checkRedirector)(url, {});
+	if (check.kind !== "destination") return undefined;
+	const site = websiteSite(check.url);
+	if (websiteRoutes(website).some((route) => route.hops.some((hop) => websiteSite(hop.url) === site))) return undefined;
+	if (await SubmissionsEntity.findIdByDedupeKey(websiteSubmissionDedupeKey(url, rotationVisit(site))) !== undefined) return site;
+	const watched = await Promise.all([...new Set([url, website.url])].map(watchedSites));
+	return watched.flat().includes(site) ? undefined : site;
+}
+
 const isRecentDestination = (lastNewAt: string, now: Date) =>
 	now.getTime() - Date.parse(lastNewAt) < REDIRECTOR_WATCH_ACTIVE_FOR_MS;
 
@@ -479,6 +518,13 @@ const WATCH_DEDUPE_JOB_PATTERN = /#watch-(\d+)$/;
 /** The case this check's browser visit opened: one per check (`visit: watch-<job>`). */
 const redirectorVisitKey = (job: Job, state: RedirectorWatchState) => websiteSubmissionDedupeKey(state.url, `watch-${job.id.toString()}`);
 
+/**
+ * The redirector's case for its rotation to `site`: the one this watch opens
+ * when its cheap check sees the new site, or a reporter's submission of the
+ * redirector already opened (`redirectorRotation`).
+ */
+const rotationVisitKey = (state: RedirectorWatchState, site: string) => websiteSubmissionDedupeKey(state.url, rotationVisit(site));
+
 /** Whether a failed website visit still has an automatic retry scheduled (e.g. browser outage). */
 const hasPendingAutoRetry = (submission: Submission | undefined): boolean =>
 	submission?.status === "failed" && submission.data.kind === "website" && Boolean(submission.data.website.autoRetry);
@@ -493,6 +539,9 @@ const hasPendingAutoRetry = (submission: Submission | undefined): boolean =>
 async function discardUnproductiveWatchSubmission(submissionId: bigint): Promise<boolean> {
 	const db = await getDb();
 	return db.transaction((tx) => {
+		// A rotation case a reporter opened is theirs, whatever it found.
+		const opened = tx.select({ source: submissions.source }).from(submissions).where(eq(submissions.id, submissionId)).get();
+		if (!opened?.source?.startsWith(WATCH_SOURCE_PREFIX)) return false;
 		const ownsReport = tx
 			.select({ id: abuseReports.id })
 			.from(abuseReports)
@@ -618,12 +667,12 @@ async function capturedBareError(submissionId: bigint, website: { routes?: Websi
  * visits share one fair-share bucket (`REDIRECTOR_WATCH_FAIR_KEY`) so they
  * never starve user-submitted visits.
  */
-async function visitRedirector(job: Job, state: RedirectorWatchState): Promise<RedirectorVisit> {
+async function visitRedirector(job: Job, state: RedirectorWatchState, visit: string): Promise<RedirectorVisit> {
 	const report = job.reportId ? await AbuseRepository.getReport(job.reportId) : undefined;
 	const { id } = await createWebsiteSubmission({
 		url: state.url,
 		source: job.reportId ? `redirector-watch:${job.reportId.toString()}` : "redirector-watch:manual",
-		visit: `watch-${job.id.toString()}`,
+		visit,
 		reporterIp: report?.requesterIp ?? undefined,
 		reporterCountry: report?.requesterCountry ?? undefined,
 		reporterHeaders: report?.requesterHeaders ?? undefined,
@@ -677,13 +726,16 @@ export async function watchRedirector(
 	const skipBrowser = !state.forceBrowser
 		&& !periodicBrowserDue
 		&& (Boolean(checkedSite && state.sites.includes(checkedSite)) || pageUnchanged || browserInCooldown);
+	// A new site the cheap check sees has one case, whether this watch or a reporter's submission opens it.
+	const rotation = checkedSite && !state.sites.includes(checkedSite) ? rotationVisit(checkedSite) : undefined;
 	// A check that already opened its visit (it waited for it) reads that visit, whatever the cheap check says now.
-	const opened = await SubmissionsEntity.findIdByDedupeKey(redirectorVisitKey(job, state));
+	const opened = await SubmissionsEntity.findIdByDedupeKey(redirectorVisitKey(job, state))
+		?? (checkedSite && rotation ? await SubmissionsEntity.findIdByDedupeKey(rotationVisitKey(state, checkedSite)) : undefined);
 	const visit = opened !== undefined
 		? await readRedirectorVisit(opened, state)
 		: skipBrowser
 			? undefined
-			: await visitRedirector(job, state);
+			: await visitRedirector(job, state, rotation ?? `watch-${job.id.toString()}`);
 	throwIfAborted(signal);
 
 	const reached = [checkedSite, visit?.destination ? websiteSite(visit.destination) : undefined].filter((site): site is string => Boolean(site));

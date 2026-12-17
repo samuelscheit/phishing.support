@@ -17,6 +17,8 @@ import { createWebsiteSubmission, SubmissionRetryError, WebsiteSubmissionInputEr
 import { NextRequest } from "next/server";
 import { XPostUnavailableError, type XPost } from "../x_ads/post";
 import { POST as submitWebsiteRoute } from "@/app/api/submissions/website/route";
+import { AbuseRepository } from "../abuse/repository";
+import { navigationHop } from "../website/test_helpers";
 
 useTemporaryDatabase();
 
@@ -438,6 +440,69 @@ describe("an X post submitted as the website", () => {
 
 		const site = await createWebsiteSubmission({ url: "https://notchy.s.gy/dev" });
 		await expect(createWebsiteSubmission({ url: post().url }, { fetchXPost: async () => post(), reportXPosts: async () => { throw new Error("database is locked"); } })).resolves.toEqual({ id: site.id, status: "queued" });
+	});
+
+	test("a redirector whose reported case went elsewhere and that now leads to a new site opens that site's rotation case, once", async () => {
+		// Production case 391693791649599531: cleaner.s.gy/pro led to mac-cleaner.pro, the next day to cleanmymacos.net.
+		const ad = post({ postId: "2133274050764189923", url: "https://x.com/moic_digital/status/2133274050764189923", destinationUrl: "https://cleaner.s.gy/pro" });
+		const reported = await SubmissionsEntity.create({
+			kind: "website",
+			data: { kind: "website", website: { url: "https://cleaner.s.gy/pro", archiveUrl: "https://mac-cleaner.pro/", xPosts: [ad], routes: [{ hops: [navigationHop(0, "https://cleaner.s.gy/pro", { status: 302, redirectTo: "https://mac-cleaner.pro/" }), navigationHop(1, "https://mac-cleaner.pro/", { contentCaptured: true })], analyzedHopIndex: 1 }] } },
+			dedupeKey: "website-cleaner.s.gy",
+			status: "reported",
+		});
+		const checked: string[] = [];
+		const leadsTo = (url: string) => async (checkedUrl: string) => { checked.push(checkedUrl); return { kind: "destination" as const, url, urls: [checkedUrl, url] }; };
+		const reportXPosts = async () => [];
+		const submit = (checkRedirector: ReturnType<typeof leadsTo>) => createWebsiteSubmission({ url: `${ad.url}?s=20` }, { fetchXPost: async () => ad, reportXPosts, checkRedirector });
+
+		// Where the case already went is no rotation.
+		expect(await submit(leadsTo("https://mac-cleaner.pro/"))).toEqual({ id: reported, status: "reported" });
+		const rotation = await submit(leadsTo("https://cleanmymacos.net/"));
+		expect(rotation.id).not.toBe(reported);
+		expect(rotation.status).toBe("queued");
+		expect(await SubmissionsEntity.get(rotation.id)).toMatchObject({
+			dedupeKey: "website-cleaner.s.gy#rotation-cleanmymacos.net",
+			source: `${ad.url}?s=20`,
+			data: { kind: "website", website: { url: "https://cleaner.s.gy/pro", xPosts: [ad] } },
+		});
+		// Submitting it again while it still leads there finds the same rotation case.
+		expect((await submit(leadsTo("https://cleanmymacos.net/"))).id).toBe(rotation.id);
+		expect(checked).toEqual(["https://cleaner.s.gy/pro", "https://cleaner.s.gy/pro", "https://cleaner.s.gy/pro"]);
+		expect((await queuedVisits()).map((visit) => (visit.payload as { submissionId?: string }).submissionId)).toEqual([rotation.id.toString()]);
+
+		// A decoy the redirector's watch has already seen it lead to is no rotation either.
+		await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			payload: { url: "https://cleaner.s.gy/pro", sites: ["mac-cleaner.pro", "download.nektony.com"], checks: 3, misses: 0, lastNewAt: "2026-12-16T21:45:00.000Z", manual: true },
+			dedupeKey: "watch-redirector:https://cleaner.s.gy/pro",
+		});
+		expect((await submit(leadsTo("https://download.nektony.com/mac-cleaner-pro.dmg"))).id).toBe(reported);
+		// A new site the watch saw and opened a rotation case for is that case.
+		const watchRotation = await SubmissionsEntity.create({
+			kind: "website",
+			data: { kind: "website", website: { url: "https://cleaner.s.gy/pro" } },
+			dedupeKey: "website-cleaner.s.gy#rotation-macclean.example",
+			status: "reported",
+			source: "redirector-watch:1",
+		});
+		expect(await submit(leadsTo("https://macclean.example/"))).toEqual({ id: watchRotation, status: "reported" });
+		expect(await SubmissionsEntity.get(watchRotation)).toMatchObject({ data: { website: { xPosts: [ad] } } });
+		expect((await submit(leadsTo("https://download.nektony.com/mac-cleaner-pro.dmg"))).id).toBe(reported);
+		// A redirector that cannot be checked keeps its case.
+		expect((await createWebsiteSubmission({ url: ad.url }, { fetchXPost: async () => ad, reportXPosts, checkRedirector: async () => { throw new Error("socket hang up"); } })).id).toBe(reported);
+		expect((await createWebsiteSubmission({ url: ad.url }, { fetchXPost: async () => ad, reportXPosts, checkRedirector: async () => ({ kind: "unreachable", reason: "HTTP 404", urls: [] }) })).id).toBe(reported);
+	});
+
+	test("only a finished case that left its site is checked for a rotation", async () => {
+		const checkRedirector = async (): Promise<never> => { throw new Error("must not check"); };
+		const queued = await createWebsiteSubmission({ url: "https://cleaner.s.gy/pro" });
+		await SubmissionsEntity.update(queued.id, { data: { kind: "website", website: { url: "https://cleaner.s.gy/pro", routes: [{ hops: [navigationHop(0, "https://cleaner.s.gy/pro", { redirectTo: "https://mac-cleaner.pro/" }), navigationHop(1, "https://mac-cleaner.pro/")] }] } } });
+		expect((await createWebsiteSubmission({ url: "https://cleaner.s.gy/pro" }, { checkRedirector })).id).toBe(queued.id);
+
+		const stayed = await createWebsiteSubmission({ url: "https://kit.example/login" });
+		await SubmissionsEntity.update(stayed.id, { status: "reported", data: { kind: "website", website: { url: "https://kit.example/login", routes: [{ hops: [navigationHop(0, "https://kit.example/login", { contentCaptured: true })], analyzedHopIndex: 0 }] } } });
+		expect((await createWebsiteSubmission({ url: "https://kit.example/login" }, { checkRedirector })).id).toBe(stayed.id);
 	});
 
 	test("a post linking to Phishing Support itself is refused like the address itself", async () => {

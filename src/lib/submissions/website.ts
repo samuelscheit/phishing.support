@@ -13,6 +13,7 @@ import { claimRetry, getRetryableSubmission, SubmissionRetryError } from "./retr
 import type { ReporterInstructions } from "./instructions";
 import { fetchXPost, xPostIdOf, XPostUnavailableError, type XPost } from "@/lib/x_ads/post";
 import { reportReportedCaseXPosts } from "@/lib/x_ads/reporting";
+import { redirectorRotation, type RedirectorWatchDependencies } from "@/lib/abuse/origin/redirector_watch";
 
 export { SubmissionRetryError } from "./retry";
 
@@ -91,7 +92,10 @@ export function websiteSubmissionDedupeKey(url: string, visit?: string): string 
 	return `website-${websiteSite(url)}${visit ? `#${visit}` : ""}`;
 }
 
-export type WebsiteSubmissionDependencies = {
+/** The visit of a redirector's site that found it leading to `site`: one case per site it rotates to. */
+export const rotationVisit = (site: string) => `rotation-${site}`;
+
+export type WebsiteSubmissionDependencies = Pick<RedirectorWatchDependencies, "checkRedirector"> & {
 	fetchXPost?: (postId: string) => Promise<XPost>;
 	reportXPosts?: typeof reportReportedCaseXPosts;
 };
@@ -132,7 +136,8 @@ export type WebsiteSubmission = { id: bigint; status: SubmissionStatus };
  * Open a website case and queue its visit, or return the site's existing
  * case. The visit runs when the visit queue gets to it (website/visit_queue),
  * never at once: a reporter's flood of URLs waits its share instead of
- * starting a browser per URL.
+ * starting a browser per URL. A redirector whose finished case went elsewhere
+ * and that now leads to a new site opens that site's rotation case instead.
  */
 export async function createWebsiteSubmission(options: WebsiteSubmissionOptions, dependencies: WebsiteSubmissionDependencies = {}): Promise<WebsiteSubmission> {
 	const id = generateId();
@@ -142,10 +147,10 @@ export async function createWebsiteSubmission(options: WebsiteSubmissionOptions,
 	const caseSource = source?.trim() || options.url.trim();
 	const siteGroup = caseSiteGroup(url) ?? null;
 
-	const existingId = await SubmissionsEntity.create({
+	const open = (caseVisit: string | undefined) => SubmissionsEntity.create({
 		kind: "website",
 		data: { kind: "website", website: { url, ...(instructions ? { instructions } : {}), ...(xPost ? { xPosts: [xPost] } : {}) } },
-		dedupeKey: websiteSubmissionDedupeKey(url, rereport ? `rereport-${id.toString()}` : visit),
+		dedupeKey: websiteSubmissionDedupeKey(url, caseVisit),
 		status: "queued",
 		source: caseSource,
 		reporterIp,
@@ -154,6 +159,15 @@ export async function createWebsiteSubmission(options: WebsiteSubmissionOptions,
 		siteGroup,
 		id,
 	});
+	let existingId = await open(rereport ? `rereport-${id.toString()}` : visit);
+	if (existingId !== id && !rereport && !visit) {
+		const existing = await SubmissionsEntity.get(existingId);
+		const rotated = existing ? await redirectorRotation(existing, url, dependencies).catch((error: unknown) => {
+			console.error(`Failed to check where redirector ${url} leads now:`, error);
+			return undefined;
+		}) : undefined;
+		if (rotated) existingId = await open(rotationVisit(rotated));
+	}
 	if (existingId !== id) {
 		if (xPost) await addXPostToCase(existingId, xPost, { reporterIp, reporterCountry, reporterHeaders }, dependencies);
 		const existing = await SubmissionsEntity.get(existingId);
