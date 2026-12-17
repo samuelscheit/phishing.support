@@ -524,6 +524,22 @@ describe("a daily redirector check", () => {
 		expect(visitCases).toHaveLength(1);
 	});
 
+	test("a new host that sends the plain client on to a decoy the watch already knows is still a rotation, named by the new host", async () => {
+		// Production 2026-12-17: cleaner.s.gy/pro → cleanmymacos.net, which sends plain clients on to the real nektony.com download.
+		const report = await confirmedDestination();
+		const job = await watchJob(report.reportId, { sites: ["x-com.email", "download.nektony.com"] });
+		const { analyzeWebsite, visits } = browser({ reaches: "https://cleanmymacos.net/" });
+		const chain = [ROTATOR, "https://cleanmymacos.net/", "https://nektony.com/mac-cleaner-pro", "https://download.nektony.com/mac-cleaner-pro.dmg"];
+		await watch({ job }, { checkRedirector: checkFinds({ kind: "destination", url: chain.at(-1)!, urls: chain }), analyzeWebsite, now: () => CHECKED_AT });
+		expect(visits).toHaveLength(1);
+		expect(await SubmissionsEntity.get(visits[0]!.submissionId)).toMatchObject({ dedupeKey: "website-openanonymity.chat#rotation-cleanmymacos.net", status: "reported" });
+		expect(await successor(job)).toMatchObject({ payload: { sites: ["x-com.email", "download.nektony.com", "cleanmymacos.net", "nektony.com"] } });
+		// The next check through the same chain knows every site of it and stays cheap.
+		const next = (await successor(job))!;
+		await watch({ job: next }, { checkRedirector: checkFinds({ kind: "destination", url: chain.at(-1)!, urls: chain }), analyzeWebsite, now: () => new Date(CHECKED_AT.getTime() + REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS) });
+		expect(visits).toHaveLength(1);
+	});
+
 	test("a new host a reporter's submission of the redirector already opened a case for is read, not visited again, and kept whatever it found", async () => {
 		const report = await confirmedDestination();
 		const job = await watchJob(report.reportId);

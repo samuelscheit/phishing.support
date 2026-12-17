@@ -418,13 +418,27 @@ export async function redirectorRotation(
 	if (existing.data.kind !== "website" || isVisitPending(existing.status)) return undefined;
 	const { website } = existing.data;
 	if (!chainDestination(website, website.url)) return undefined;
-	const check = await (dependencies.checkRedirector ?? checkRedirector)(url, {});
-	if (check.kind !== "destination") return undefined;
-	const site = websiteSite(check.url);
-	if (websiteRoutes(website).some((route) => route.hops.some((hop) => websiteSite(hop.url) === site))) return undefined;
-	if (await SubmissionsEntity.findIdByDedupeKey(websiteSubmissionDedupeKey(url, rotationVisit(site))) !== undefined) return site;
+	const chain = checkedSites(await (dependencies.checkRedirector ?? checkRedirector)(url, {}), url);
+	for (const site of chain) {
+		if (await SubmissionsEntity.findIdByDedupeKey(websiteSubmissionDedupeKey(url, rotationVisit(site))) !== undefined) return site;
+	}
+	const reached = websiteRoutes(website).flatMap((route) => route.hops.map((hop) => websiteSite(hop.url)));
 	const watched = await Promise.all([...new Set([url, website.url])].map(watchedSites));
-	return watched.flat().includes(site) ? undefined : site;
+	const known = new Set([...reached, ...watched.flat()]);
+	return chain.find((site) => !known.has(site));
+}
+
+/**
+ * The sites a cheap check's chain went through off the redirector's own, in
+ * order: the host the redirector itself sends visitors to first, then where
+ * that host sends a plain client on. A kit sends such clients on to a decoy
+ * (cleanmymacos.net to the real nektony.com download), so the chain's end
+ * alone would hide the new host behind a decoy already seen.
+ */
+export function checkedSites(check: RedirectorCheck, redirectorUrl: string): string[] {
+	if (check.kind !== "destination") return [];
+	const own = websiteSite(redirectorUrl);
+	return [...new Set([...check.urls, check.url].map(websiteSite))].filter((site) => site !== own);
 }
 
 const isRecentDestination = (lastNewAt: string, now: Date) =>
@@ -709,7 +723,10 @@ export async function watchRedirector(
 
 	const check = await (dependencies.checkRedirector ?? checkRedirector)(state.url, { signal });
 	throwIfAborted(signal);
+	const chainSites = checkedSites(check, state.url);
 	const checkedSite = check.kind === "destination" ? websiteSite(check.url) : undefined;
+	// The first site of the chain the watch has not seen: the redirector's new host, ahead of any decoy it sends a plain client on to.
+	const newSite = chainSites.find((site) => !state.sites.includes(site));
 	const pageSha256 = check.page?.html ? sha256Hex(check.page.html) : undefined;
 	const pageUnchanged = Boolean(
 		check.kind === "stays"
@@ -725,12 +742,12 @@ export async function watchRedirector(
 		&& now.getTime() - Date.parse(state.lastBrowserCheckAt) < cooldownMs;
 	const skipBrowser = !state.forceBrowser
 		&& !periodicBrowserDue
-		&& (Boolean(checkedSite && state.sites.includes(checkedSite)) || pageUnchanged || browserInCooldown);
+		&& ((check.kind === "destination" && !newSite) || pageUnchanged || browserInCooldown);
 	// A new site the cheap check sees has one case, whether this watch or a reporter's submission opens it.
-	const rotation = checkedSite && !state.sites.includes(checkedSite) ? rotationVisit(checkedSite) : undefined;
+	const rotation = newSite ? rotationVisit(newSite) : undefined;
 	// A check that already opened its visit (it waited for it) reads that visit, whatever the cheap check says now.
 	const opened = await SubmissionsEntity.findIdByDedupeKey(redirectorVisitKey(job, state))
-		?? (checkedSite && rotation ? await SubmissionsEntity.findIdByDedupeKey(rotationVisitKey(state, checkedSite)) : undefined);
+		?? (newSite ? await SubmissionsEntity.findIdByDedupeKey(rotationVisitKey(state, newSite)) : undefined);
 	const visit = opened !== undefined
 		? await readRedirectorVisit(opened, state)
 		: skipBrowser
@@ -738,7 +755,7 @@ export async function watchRedirector(
 			: await visitRedirector(job, state, rotation ?? `watch-${job.id.toString()}`);
 	throwIfAborted(signal);
 
-	const reached = [checkedSite, visit?.destination ? websiteSite(visit.destination) : undefined].filter((site): site is string => Boolean(site));
+	const reached = [...chainSites, ...(visit?.destination ? [websiteSite(visit.destination)] : [])];
 	const found = [...new Set(reached.filter((site) => !state.sites.includes(site)))];
 	// The browser reaching the redirector at all (its own page, a decoy) is an answer; its server's bare not-found or error page is none.
 	const answered = check.kind !== "unreachable" || (visit !== undefined && visit.status !== "failed" && !visit.bareError);

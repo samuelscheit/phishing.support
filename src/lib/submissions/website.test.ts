@@ -458,8 +458,11 @@ describe("an X post submitted as the website", () => {
 
 		// Where the case already went is no rotation.
 		expect(await submit(leadsTo("https://mac-cleaner.pro/"))).toEqual({ id: reported, status: "reported" });
+		// A new host hiding behind a decoy the case never reached is checked by the host, not by where the chain ended.
+		const decoyed = await createWebsiteSubmission({ url: `${ad.url}?s=20` }, { fetchXPost: async () => ad, reportXPosts, checkRedirector: async (checkedUrl) => ({ kind: "destination", url: "https://mac-cleaner.pro/", urls: [checkedUrl, "https://cleanmymacos.net/", "https://mac-cleaner.pro/"] }) });
+		expect(await SubmissionsEntity.get(decoyed.id)).toMatchObject({ dedupeKey: "website-cleaner.s.gy#rotation-cleanmymacos.net" });
 		const rotation = await submit(leadsTo("https://cleanmymacos.net/"));
-		expect(rotation.id).not.toBe(reported);
+		expect(rotation.id).toBe(decoyed.id);
 		expect(rotation.status).toBe("queued");
 		expect(await SubmissionsEntity.get(rotation.id)).toMatchObject({
 			dedupeKey: "website-cleaner.s.gy#rotation-cleanmymacos.net",
