@@ -63,7 +63,7 @@ export const DECISION_TOOL_DEFINITIONS = [
 			type: "object",
 			properties: {
 				url: { type: "string" },
-				device: { type: "string", enum: ["case", "iphone"], description: "`case`: the browser the case used; `iphone`: Safari on an iPhone, for kits that serve only phones." },
+				device: { type: "string", enum: ["case", "macos", "iphone"], description: "`case`: the browser the case used; `macos`: Chrome on macOS, for macOS-only kits; `iphone`: Safari on an iPhone, for kits that serve only phones." },
 			},
 			required: ["url", "device"],
 			additionalProperties: false,
@@ -78,7 +78,7 @@ export const DECISION_TOOL_DEFINITIONS = [
 			type: "object",
 			properties: {
 				url: { type: "string" },
-				device: { type: "string", enum: ["case", "iphone"], description: "`case`: the browser the case used; `iphone`: Safari on an iPhone." },
+				device: { type: "string", enum: ["case", "macos", "iphone"], description: "`case`: the browser the case used; `macos`: Chrome on macOS; `iphone`: Safari on an iPhone." },
 				instructions: { type: "string", description: "Extra instructions for the visiting agent; empty for a plain walk." },
 			},
 			required: ["url", "device", "instructions"],
@@ -144,8 +144,9 @@ export async function caseCaptureNames(submissionId: bigint | undefined): Promis
 /** Run one tool call; a failure is a result the agent reads, not an exception. */
 export async function runDecisionTool(name: string, args: Record<string, unknown>, context: DecisionToolContext, dependencies: DecisionToolDependencies = {}): Promise<unknown> {
 	try {
-		if (name === "recheck_page") return await recheckPage(String(args.url), args.device === "iphone" ? "iphone" : "case", context, dependencies);
-		if (name === "visit_site") return await walkSite(String(args.url), args.device === "iphone" ? "iphone" : "case", String(args.instructions ?? ""), context, dependencies);
+		const toolDevice = (value: unknown): "case" | "macos" | "iphone" => (value === "iphone" ? "iphone" : value === "macos" ? "macos" : "case");
+		if (name === "recheck_page") return await recheckPage(String(args.url), toolDevice(args.device), context, dependencies);
+		if (name === "visit_site") return await walkSite(String(args.url), toolDevice(args.device), String(args.instructions ?? ""), context, dependencies);
 		if (name === "fetch_url") return await fetchUrl(String(args.url), String(args.userAgent), dependencies);
 		if (name === "read_case_capture") return await readCaseCapture(String(args.name), context);
 		return { error: `There is no tool named ${name}.` };
@@ -155,7 +156,7 @@ export async function runDecisionTool(name: string, args: Record<string, unknown
 }
 
 /** Visit the URL in the case's browser; a site no route reaches is a failure the agent reads. */
-async function visit(url: string, device: "case" | "iphone", context: DecisionToolContext, dependencies: DecisionToolDependencies, walk?: SiteVisitOptions["walk"]): Promise<SiteVisit | { reached: false; failure: string }> {
+async function visit(url: string, device: "case" | "macos" | "iphone", context: DecisionToolContext, dependencies: DecisionToolDependencies, walk?: SiteVisitOptions["walk"]): Promise<SiteVisit | { reached: false; failure: string }> {
 	try {
 		return await (dependencies.visitSite ?? visitSite)({ url, ...captureIdentity(device, context), ...(dependencies.signal ? { signal: dependencies.signal } : {}), ...(walk ? { walk } : {}) });
 	} catch (error) {
@@ -165,7 +166,7 @@ async function visit(url: string, device: "case" | "iphone", context: DecisionTo
 }
 
 /** Load the page and describe its first page; nothing is walked. */
-async function recheckPage(url: string, device: "case" | "iphone", context: DecisionToolContext, dependencies: DecisionToolDependencies) {
+async function recheckPage(url: string, device: "case" | "macos" | "iphone", context: DecisionToolContext, dependencies: DecisionToolDependencies) {
 	const visited = await visit(url, device, context, dependencies);
 	if ("reached" in visited) return visited;
 	return { reached: true, ...await describePage(visited.initial, "recheck", context, dependencies) };
@@ -176,7 +177,7 @@ async function recheckPage(url: string, device: "case" | "iphone", context: Deci
  * that loaded it, as the case's own visit did, and describe every page it
  * reached with what each sent off and made the visitor download.
  */
-async function walkSite(url: string, device: "case" | "iphone", instructions: string, context: DecisionToolContext, dependencies: DecisionToolDependencies) {
+async function walkSite(url: string, device: "case" | "macos" | "iphone", instructions: string, context: DecisionToolContext, dependencies: DecisionToolDependencies) {
 	const canaries = createExfiltrationCanaries();
 	const visited = await visit(url, device, context, dependencies, () => ({
 		canaries,
@@ -210,9 +211,9 @@ async function walkSite(url: string, device: "case" | "iphone", instructions: st
 	};
 }
 
-function captureIdentity(device: "case" | "iphone", context: DecisionToolContext) {
-	return device === "iphone"
-		? { device: "iphone" as const }
+function captureIdentity(device: "case" | "macos" | "iphone", context: DecisionToolContext) {
+	return device === "iphone" || device === "macos"
+		? { device }
 		: { ...(context.device ? { device: context.device } : {}), ...(context.visitor ? { visitor: context.visitor } : {}) };
 }
 

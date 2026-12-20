@@ -40,11 +40,14 @@ export type WebsiteRevisit =
 	| { reason: "phone"; device: WebsiteMobileDevice }
 	/** The page turned non-Windows or mobile visitors away ("only on desktop computers", "Windows required"): opened again as Windows Chrome. */
 	| { reason: "desktop"; device: "desktop" }
+	/** The page turned non-macOS visitors away ("only for Mac", "requires macOS"): opened again as macOS Chrome. */
+	| { reason: "macos"; device: "macos" }
 	/**
 	 * A browser opening the link was shown nothing reportable: the site's page,
 	 * or a redirect off to another site (`shown`, where that visit ended).
 	 * Kits that cloak by OS or device serve their page only to another platform
-	 * (Windows desktop or phone): the visit was walked again from its start as `device`.
+	 * (Windows desktop, macOS desktop, or phone): the visit was walked again
+	 * from its start as `device`.
 	 */
 	| { reason: "device_cloaked"; device: WebsiteDevice; shown: string }
 	/** A CAPTCHA or browser check still blocked the visit after waiting, as it does for the network the visit came from: opened again from `route`. */
@@ -132,11 +135,15 @@ export function revisitWording(revisit: WebsiteRevisit): { cause: string; opened
 			return { cause: "it turns desktop visitors away to a phone", opened: `as ${WEBSITE_DEVICE_LABEL[revisit.device]}` };
 		case "desktop":
 			return { cause: "it turns non-Windows or mobile visitors away to a desktop computer", opened: `as ${WEBSITE_DEVICE_LABEL[revisit.device]}` };
+		case "macos":
+			return { cause: "it turns non-macOS visitors away to a Mac", opened: `as ${WEBSITE_DEVICE_LABEL[revisit.device]}` };
 		case "device_cloaked":
 			return {
 				cause: revisit.device === "desktop"
 					? `the browser opening it was shown nothing reportable (its visit ended on ${revisit.shown}), as sites that serve their page only to Windows desktops do`
-					: `a desktop browser opening it was shown nothing reportable (its visit ended on ${revisit.shown}), as sites that serve their page only to phones do`,
+					: revisit.device === "macos"
+						? `the browser opening it was shown nothing reportable (its visit ended on ${revisit.shown}), as sites that serve their page only to macOS desktops do`
+						: `a desktop browser opening it was shown nothing reportable (its visit ended on ${revisit.shown}), as sites that serve their page only to phones do`,
 				opened: `as ${WEBSITE_DEVICE_LABEL[revisit.device]}`,
 			};
 		case "challenge":
@@ -202,7 +209,7 @@ export type WebsiteVisitRecord = {
 	failure?: string;
 	/** The page had left the site for a document the agent cannot act on: the walk loaded this address again and started there. */
 	reloadedFrom?: string;
-	report?: { asksForPhone: boolean; asksForDesktop?: boolean; blockedByChallenge: boolean; stoppedReason: string };
+	report?: { asksForPhone: boolean; asksForDesktop?: boolean; asksForMac?: boolean; blockedByChallenge: boolean; stoppedReason: string };
 	/** What the agent and a person did or concluded, in order, with when (`at`, absent in records made before it was kept). */
 	actions: Array<{ kind: string; text: string; actor: WebsiteAccessStep["actor"]; at?: string }>;
 	/** Each page the walk recorded after the first, with the document's title and when it was recorded: where the log's pages begin. */
@@ -242,13 +249,14 @@ export function isFlowStepHop(hop: WebsiteNavigationHop): boolean {
 	return Boolean(hop.visitorStep || hop.revisit);
 }
 
-/** The browser a capture presents: a Windows desktop, or a phone a mobile-only kit asks for. */
-export type WebsiteDevice = "desktop" | WebsiteMobileDevice;
+/** The browser a capture presents: a Windows desktop, a macOS desktop, or a phone a mobile-only kit asks for. */
+export type WebsiteDevice = "desktop" | "macos" | WebsiteMobileDevice;
 type WebsiteMobileDevice = "iphone";
 
 /** How a person reads the device a page was opened as. */
 export const WEBSITE_DEVICE_LABEL: Record<WebsiteDevice, string> = {
 	desktop: "Google Chrome on Windows",
+	macos: "Google Chrome on macOS",
 	iphone: "Safari on an iPhone (iOS 18.6.2)",
 };
 

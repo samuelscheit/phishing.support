@@ -37,6 +37,35 @@ function parseChromeProduct(product: string): { major: string; fullVersion: stri
 	return { major: fullVersion.split(".")[0]!, fullVersion };
 }
 
+type DesktopChromeSpec = {
+	uaPlatform: string;
+	navigatorPlatform: string;
+	clientHintPlatform: string;
+	platformVersion: string;
+	architecture: string;
+	bitness: string;
+};
+
+function desktopChromeIdentity(product: string, spec: DesktopChromeSpec): Protocol.Emulation.SetUserAgentOverrideRequest {
+	const { major, fullVersion } = parseChromeProduct(product);
+	return {
+		userAgent: `Mozilla/5.0 (${spec.uaPlatform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
+		platform: spec.navigatorPlatform,
+		userAgentMetadata: {
+			brands: chromeBrands(Number(major), major),
+			fullVersionList: chromeBrands(Number(major), fullVersion),
+			fullVersion,
+			platform: spec.clientHintPlatform,
+			platformVersion: spec.platformVersion,
+			architecture: spec.architecture,
+			bitness: spec.bitness,
+			model: "",
+			mobile: false,
+			wow64: false,
+		},
+	};
+}
+
 /**
  * The browser's own Chrome build, presented as Google Chrome on 64-bit
  * Windows: the User-Agent header, navigator.userAgent/platform and the client
@@ -45,23 +74,31 @@ function parseChromeProduct(product: string): { major: string; fullVersion: stri
  * (device.ledger-access.live → ogenhoallin.com for production case 374589286864916480).
  */
 export function windowsDesktopIdentity(product: string): Protocol.Emulation.SetUserAgentOverrideRequest {
-	const { major, fullVersion } = parseChromeProduct(product);
-	return {
-		userAgent: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
-		platform: "Win32",
-		userAgentMetadata: {
-			brands: chromeBrands(Number(major), major),
-			fullVersionList: chromeBrands(Number(major), fullVersion),
-			fullVersion,
-			platform: "Windows",
-			platformVersion: "19.0.0",
-			architecture: "x86",
-			bitness: "64",
-			model: "",
-			mobile: false,
-			wow64: false,
-		},
-	};
+	return desktopChromeIdentity(product, {
+		uaPlatform: "Windows NT 10.0; Win64; x64",
+		navigatorPlatform: "Win32",
+		clientHintPlatform: "Windows",
+		platformVersion: "19.0.0",
+		architecture: "x86",
+		bitness: "64",
+	});
+}
+
+/**
+ * The browser's own Chrome build, presented as Google Chrome on macOS: macOS-only
+ * kits (e.g. alcovemac.pro, production case 392843986957508554) 302-redirect
+ * Windows and iPhone visitors to the real brand's site and also gate their
+ * client-side install flow on `Macintosh`/`MacIntel` with non-touch input.
+ */
+export function macosDesktopIdentity(product: string): Protocol.Emulation.SetUserAgentOverrideRequest {
+	return desktopChromeIdentity(product, {
+		uaPlatform: "Macintosh; Intel Mac OS X 10_15_7",
+		navigatorPlatform: "MacIntel",
+		clientHintPlatform: "macOS",
+		platformVersion: "15.6.1",
+		architecture: "arm",
+		bitness: "64",
+	});
 }
 
 /** A touch device's screen, which its page fills. */
@@ -267,9 +304,11 @@ export async function getBrowserPage(existingPage?: Page, device: WebsiteDevice 
 	/** The User-Agent every request of the page sends. */
 	const identity = device === "iphone"
 		? IPHONE_IDENTITY
-		: visitor
-			? (visitor.matchBrowserChromeVersion ? resolveBrowserIdentity(visitor, await browser.version()) : visitor)
-			: { override: windowsDesktopIdentity(await browser.version()), screen: "desktop" as const };
+		: device === "macos"
+			? { override: macosDesktopIdentity(await browser.version()), screen: "desktop" as const }
+			: visitor
+				? (visitor.matchBrowserChromeVersion ? resolveBrowserIdentity(visitor, await browser.version()) : visitor)
+				: { override: windowsDesktopIdentity(await browser.version()), screen: "desktop" as const };
 	const userAgent = await presentIdentity(page, identity);
 
 	return { page, context, browser, userAgent, identity };

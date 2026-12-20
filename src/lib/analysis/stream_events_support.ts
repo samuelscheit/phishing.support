@@ -125,6 +125,7 @@ export function humanizeAnalysisStep(value: string): string {
 		site_visit: "Walking the site as its victim would, with made-up data",
 		revisit_as_phone: "Opening the page again as an iPhone, since it turns desktops away",
 		revisit_as_desktop: "Opening the page again as Chrome on Windows, since it says it only works on desktop computers",
+		revisit_as_macos: "Opening the page again as Chrome on macOS, since it says it only works on a Mac",
 		revisit_device_cloaking: "Opening the page again as another device, since the first browser was shown nothing reportable",
 		revisit_from_other_exit: "Opening the page again from another network, since a CAPTCHA or browser check blocked the visit",
 		revisit_cloaked_destination: "Walking the site again from another network, since the site its flow leads to answered with nothing",

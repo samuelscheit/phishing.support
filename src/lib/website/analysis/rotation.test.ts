@@ -65,10 +65,10 @@ describe("a link that rotates offers per click, sampled in one case", () => {
 		const { submission, website } = await websiteOf(id);
 		expect(submission.status).toBe("reported");
 		// Each sampled visit from the residential exit, in a browser the first walk (Chrome on Windows) was not, then that one.
-		expect(link.sampleCalls().map((options) => ({ egress: options.egress, ua: options.visitor?.override.userAgent.match(/Macintosh|iPhone|Windows/)?.[0], device: options.device }))).toEqual([
-			{ egress: "residential", ua: "Macintosh", device: undefined },
-			{ egress: "residential", ua: undefined, device: "iphone" },
-			{ egress: "residential", ua: undefined, device: undefined },
+		expect(link.sampleCalls().map((options) => ({ egress: options.egress, device: options.device }))).toEqual([
+			{ egress: "residential", device: "macos" },
+			{ egress: "residential", device: "iphone" },
+			{ egress: "residential", device: undefined },
 		]);
 
 		// Two routes: the funnel the first walk took, and the cloud-storage renewal the first sampled visit reached.
@@ -198,7 +198,7 @@ describe("a link that rotates offers per click, sampled in one case", () => {
 		const { website } = await websiteOf(id);
 		expect(events.slice(0, 2)).toEqual(["desktop closed", "phone opened"]);
 		// The phone walk stayed on the residential exit, and the route it found is the case's.
-		expect(link.sampleCalls().map(({ device }) => device)).toEqual([undefined, "iphone", "iphone", undefined]);
+		expect(link.sampleCalls().map(({ device }) => device)).toEqual(["macos", "iphone", "iphone", undefined]);
 		expect(website.routes).toHaveLength(2);
 		expect(website.routes?.[1]?.siteAssessments?.some(({ finding }) => finding === "phishing")).toBeTrue();
 	});

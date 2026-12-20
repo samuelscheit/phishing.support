@@ -300,21 +300,24 @@ function hasCapturedContent(archive: WebsiteCapture): boolean {
 }
 
 /** Canonical target profiles the OS/device cloaking fallback ladder covers, in order. */
-const CLOAKING_FALLBACK_DEVICES: readonly WebsiteDevice[] = ["desktop", "iphone"];
+const CLOAKING_FALLBACK_DEVICES: readonly WebsiteDevice[] = ["desktop", "macos", "iphone"];
 
 /**
  * Which canonical target profile a walk presented: Windows desktop (`"desktop"`),
- * iPhone (`"iphone"`), or another reporter OS/form factor (`"other_desktop"` / `"other_mobile"`)
- * that does not cover Windows or iPhone cloaking.
+ * macOS desktop (`"macos"`), iPhone (`"iphone"`), or another reporter OS/form factor
+ * (`"other_desktop"` / `"other_mobile"`) that does not cover those targets.
  */
 function presentedProfile(browser: WalkBrowser, device: WebsiteDevice | undefined): WebsiteDevice | "other_desktop" | "other_mobile" {
 	const presented = browser(device ? { device } : {});
 	if (presented.device === "iphone") return "iphone";
+	if (presented.device === "macos") return "macos";
 	if (presented.device === "desktop" || !presented.visitor) return "desktop";
 	if (presented.visitor.screen !== "desktop") {
 		return /\biPhone\b/i.test(presented.visitor.override.userAgent) ? "iphone" : "other_mobile";
 	}
-	return /\bWindows\b/i.test(presented.visitor.override.userAgent) ? "desktop" : "other_desktop";
+	if (/\bWindows\b/i.test(presented.visitor.override.userAgent)) return "desktop";
+	if (/\bMacintosh\b/i.test(presented.visitor.override.userAgent)) return "macos";
+	return "other_desktop";
 }
 
 /** Judge what one live walk recorded, and walk again (as a phone, from another network) when the site asks for it. */
@@ -526,7 +529,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	}
 	const currentProfile = presentedProfile(params.browser, walkDevice(params));
 	const triedDevices = new Set<WebsiteDevice>(params.triedDevices ?? []);
-	if (currentProfile === "desktop" || currentProfile === "iphone") triedDevices.add(currentProfile);
+	if (currentProfile === "desktop" || currentProfile === "macos" || currentProfile === "iphone") triedDevices.add(currentProfile);
 	// A site that turns desktops away shows the phone something else.
 	if (asksForPhone && !triedDevices.has("iphone")) {
 		await emitStep(submissionId, "revisit_as_phone", 72);
@@ -538,15 +541,29 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		});
 		return judgeWalk(next, (await walkLive(next))!);
 	}
-	// A site that turns non-Windows or mobile visitors away ("only on desktop computers") may serve its payload to Windows.
+	// A site that explicitly turns non-macOS visitors away ("made for Mac", "requires macOS") may serve its payload to macOS.
+	if (recording.agent.report?.asksForMac === true && !triedDevices.has("macos")) {
+		await emitStep(submissionId, "revisit_as_macos", 72);
+		const start = walkStart(params);
+		const next = walkAgain({
+			start,
+			device: "macos",
+			keepsDevice: true,
+			triedDevices: [...triedDevices, "macos"],
+			revisit: again(start, { reason: "macos", device: "macos" }),
+		});
+		const retried = await tryWalkLive(next, `Walking ${start} again as ${WEBSITE_DEVICE_LABEL.macos}`);
+		if (retried) return judgeWalk(next, retried);
+	}
+	// A site that turns non-Windows or mobile visitors away ("only on desktop computers") may serve its payload to Windows (or macOS if opened from mobile); iPhone is pruned.
 	if (recording.agent.report?.asksForDesktop === true && !triedDevices.has("desktop")) {
 		await emitStep(submissionId, "revisit_as_desktop", 72);
 		const start = walkStart(params);
 		const next = walkAgain({
 			start,
 			device: "desktop",
-			keepsDevice: true,
-			triedDevices: [...triedDevices, "desktop"],
+			...(currentProfile === "iphone" || currentProfile === "other_mobile" ? {} : { keepsDevice: true }),
+			triedDevices: [...new Set<WebsiteDevice>([...triedDevices, "desktop", "iphone"])],
 			revisit: again(start, { reason: "desktop", device: "desktop" }),
 		});
 		const retried = await tryWalkLive(next, `Walking ${start} again as ${WEBSITE_DEVICE_LABEL.desktop}`);
@@ -570,7 +587,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		: challenge ? challengeInconclusive(recording.agent.report!.stoppedReason, { retried: params.challengeRetried === true, unreached })
 		: undefined;
 	// A walk that finished the flow and was shown nothing reportable, on the site or off to another one, may have been
-	// cloaked by OS or device: walk again from the start as each uncovered canonical profile (Windows desktop, then iPhone)
+	// cloaked by OS or device: walk again from the start as each uncovered canonical profile (Windows desktop, macOS desktop, then iPhone)
 	// until one finds something reportable or none remain. A failing profile is skipped; if none open, the earlier result stands.
 	// A chain through an affiliate tracking link is judged as one funnel, and its link is sampled again as other
 	// browsers, Windows and iPhone among them: walking it again here would double the funnel it is judged as.

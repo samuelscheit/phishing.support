@@ -470,7 +470,7 @@ describe("a visit through a multi-page kit", () => {
 
 		const anonymous: SiteVisitOptions[] = [];
 		await analyzeWebsite({ submissionId: await websiteSubmission(380697679325302796n, CONSENT), url: CONSENT }, dependencies({ captures: anonymous, capture: (options) => liveCapture(options.url) }));
-		expect(anonymous.map(({ device }) => device)).toEqual([undefined, "iphone"]);
+		expect(anonymous.map(({ device }) => device)).toEqual([undefined, "macos", "iphone"]);
 		expect(anonymous.every((options) => !("visitor" in options))).toBe(true);
 	});
 
@@ -488,7 +488,7 @@ describe("a visit through a multi-page kit", () => {
 		expect(started[0]!.archivedUrl).toBe(RECOVERY);
 		expect(started[0]!.mhtmlSnapshot?.toString("utf8")).toContain(`Snapshot-Content-Location: ${RECOVERY}`);
 		expect(started[0]!.reuseEvidenceArtifacts).toBe(true);
-		expect(started[0]!.navigationHops?.filter((hop) => hop.visitorStep)).toHaveLength(4); // the desktop walk's two moves and the iPhone revisit's two
+		expect(started[0]!.navigationHops?.filter((hop) => hop.visitorStep)).toHaveLength(6); // the Windows, macOS, and iPhone walks' two moves each
 	});
 
 	test("a visit whose flow reaches another site before anything reportable reports that site in the same case", async () => {

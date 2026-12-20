@@ -1,6 +1,5 @@
 import { isBrowserUnavailable, type FabricEgress } from "../../browser/fabric";
 import type { BrowserIdentity } from "../../browser/page";
-import { reporterBrowserIdentity } from "../../browser/reporter_identity";
 import { isAbortError } from "../../util/abort";
 import { errorText } from "../../util/error_text";
 import { isBrowserInfrastructureFailure } from "../archive/errors";
@@ -47,18 +46,7 @@ export function firstWalkBrowser(reporter: BrowserIdentity | undefined): Rotatio
 }
 
 const WINDOWS_CHROME: RotationBrowser = { label: "Chrome on Windows" };
-/**
- * Chrome on a Mac, as a Mac's Chrome sends it. Kits and trackers pick their
- * offer by platform; a fixed recent release is what a Mac in use reports.
- */
-const MACOS_CHROME: RotationBrowser = {
-	label: "Chrome on macOS",
-	visitor: reporterBrowserIdentity({
-		"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
-		"sec-ch-ua": "\"Google Chrome\";v=\"141\", \"Not?A_Brand\";v=\"8\", \"Chromium\";v=\"141\"",
-		"accept-language": "en-US,en;q=0.9",
-	}),
-};
+const MACOS_CHROME: RotationBrowser = { label: "Chrome on macOS", device: "macos" };
 const IPHONE_SAFARI: RotationBrowser = { label: "Safari on iPhone", device: "iphone" };
 
 /**

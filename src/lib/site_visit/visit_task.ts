@@ -35,6 +35,8 @@ export type VisitAgentReport = {
 	asksForPhone: boolean;
 	/** The site turned the visitor away and asked to be opened on a desktop computer or Windows. */
 	asksForDesktop?: boolean;
+	/** The site turned the visitor away and asked to be opened on a Mac or macOS. */
+	asksForMac?: boolean;
 	/** A CAPTCHA or browser check was still in the way after the agent's attempts: the site may let another network through. */
 	blockedByChallenge: boolean;
 	stoppedReason: string;
@@ -100,7 +102,7 @@ export function buildSiteVisitTask(
 			"When a site collects deposits, crypto payments, or KYC/identity details (for example gambling, crypto, investment, or financial sites) and shows footer legal/license links or regulator/trust seals (\"Licenses\", \"Terms\", \"Verify License\"), visit the site's own /licenses or legal/footer page while staying on the same site so footer/license API responses and seal URLs are captured in the recording. Still never follow external social, advertisement, or brand links, and never submit contact or support forms.",
 			"Never visit, interact with, or submit any form on phishing.support. Never fill out or submit abuse-reporting, takedown, complaint, contact, or support-ticket forms: only interact with credential, payment, account-verification, or download/install lures.",
 			`A CAPTCHA the browser is solving (the "Captcha:" line) can take up to ${CHALLENGE_SOLVE_SECONDS} seconds over a slow network: keep waiting that long. A text or arithmetic CAPTCHA the page draws itself gets up to ${CHALLENGE_ATTEMPTS} attempts, each with a fresh image (its refresh button). Do not authenticate to a real service, approve a real login or second factor, grant browser permissions, install extensions, change browser settings, or accept a dialog that installs software.`,
-			`Stop when the flow ends (a confirmation, an error, a page that asks for nothing more, or a redirect to the real brand's site), when it blocks the synthetic data, when a CAPTCHA or browser check is still shown after ${CHALLENGE_SOLVE_SECONDS} seconds of waiting or after ${CHALLENGE_ATTEMPTS} attempts at a text one (set blockedByChallenge), when it asks to be opened on a phone instead (set asksForPhone), when it says it only works on a desktop computer or Windows (set asksForDesktop), when the site is an ordinary site with nothing to submit or download, or after ${MAX_FORM_SUBMISSIONS} submissions. The visit has a time limit of about ${VISIT_BUDGET_MS / 60_000} minutes.`,
+			`Stop when the flow ends (a confirmation, an error, a page that asks for nothing more, or a redirect to the real brand's site), when it blocks the synthetic data, when a CAPTCHA or browser check is still shown after ${CHALLENGE_SOLVE_SECONDS} seconds of waiting or after ${CHALLENGE_ATTEMPTS} attempts at a text one (set blockedByChallenge), when it asks to be opened on a phone instead (set asksForPhone), when it says it only works on a desktop computer or Windows (set asksForDesktop), when it says it only works on a Mac or macOS (set asksForMac), when the site is an ordinary site with nothing to submit or download, or after ${MAX_FORM_SUBMISSIONS} submissions. The visit has a time limit of about ${VISIT_BUDGET_MS / 60_000} minutes.`,
 			...(instructions?.trim() ? [`For this visit, the investigator who asked for it adds: ${instructions.trim()} Follow that as well; every rule above on synthetic values and on never running, installing, or opening anything still applies.`] : []),
 			"Finish with done and a short factual result; the pages, the network traffic, and the downloads are recorded independently. When the flow is blocked or asks for something you cannot give, that is also the end of the visit: finish with done and say so in stoppedReason.",
 		].join("\n"),
@@ -111,10 +113,11 @@ export function buildSiteVisitTask(
 			properties: {
 				asksForPhone: { type: "boolean" },
 				asksForDesktop: { type: "boolean" },
+				asksForMac: { type: "boolean" },
 				blockedByChallenge: { type: "boolean" },
 				stoppedReason: { type: "string", maxLength: 300 },
 			},
-			required: ["asksForPhone", "asksForDesktop", "blockedByChallenge", "stoppedReason"],
+			required: ["asksForPhone", "asksForDesktop", "asksForMac", "blockedByChallenge", "stoppedReason"],
 			additionalProperties: false,
 		},
 	};
@@ -127,6 +130,7 @@ export function visitAgentReport(output: unknown): VisitAgentReport | undefined 
 	return {
 		asksForPhone: report.asksForPhone === true,
 		...(report.asksForDesktop === true ? { asksForDesktop: true } : {}),
+		...(report.asksForMac === true ? { asksForMac: true } : {}),
 		blockedByChallenge: report.blockedByChallenge === true,
 		stoppedReason: report.stoppedReason.slice(0, 300),
 	};

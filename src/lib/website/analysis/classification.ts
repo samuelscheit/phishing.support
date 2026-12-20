@@ -188,9 +188,11 @@ export function capturedDeviceStatement(archive: Pick<WebsiteEvidenceArchive, "d
 		archive.providerWarning
 			? `${archive.providerWarning.provider} showed its own "${archive.providerWarning.warning}" warning page before this site; the capture dismissed it, as a visitor would, and everything below is the site itself. The warning is ${archive.providerWarning.provider}'s judgement, not evidence on this page.\n`
 			: "",
-		archive.device && archive.device !== "desktop"
-			? `The page turned desktop visitors away to a phone, so it was opened again as ${WEBSITE_DEVICE_LABEL[archive.device]}; everything below is what that phone was shown.\n`
-			: "",
+		archive.device === "iphone"
+			? `The page turned desktop visitors away to a phone, so it was opened again as ${WEBSITE_DEVICE_LABEL.iphone}; everything below is what that phone was shown.\n`
+			: archive.device === "macos"
+				? `The page was opened as ${WEBSITE_DEVICE_LABEL.macos}; everything below is what that macOS browser was shown.\n`
+				: "",
 	].join("");
 }
 
@@ -385,7 +387,7 @@ export function buildWebsiteReportEvidence(
 	const frame = classifiedHiddenFrame(classification, capture.hiddenFrames);
 	const download = finding === "malware" && !frame ? capture.offeredDownload : undefined;
 	const quotedFile = classification.offeredDownload && download && evidenceQuote ? quotedDownloadFile(download, evidenceQuote) : undefined;
-	const reopenedDevice = hops.findLast((hop) => hop.revisit?.reason === "phone" || hop.revisit?.reason === "desktop" || hop.revisit?.reason === "device_cloaked")?.revisit;
+	const reopenedDevice = hops.findLast((hop) => hop.revisit?.reason === "phone" || hop.revisit?.reason === "desktop" || hop.revisit?.reason === "macos" || hop.revisit?.reason === "device_cloaked")?.revisit;
 	const capturedDevice = capture.device && capture.device !== "desktop"
 		? capture.device
 		: reopenedDevice && "device" in reopenedDevice && reopenedDevice.device === "desktop"
@@ -717,15 +719,21 @@ function impersonatedBrand(result: { impersonatedBrand?: unknown; brandOfficialU
  */
 function deviceCaptureStatement(device: WebsiteDevice, hops: readonly WebsiteNavigationHop[]): string {
 	const label = WEBSITE_DEVICE_LABEL[device];
-	const reopened = hops.findLast((hop) => hop.revisit?.reason === "phone" || hop.revisit?.reason === "desktop" || hop.revisit?.reason === "device_cloaked");
+	const reopened = hops.findLast((hop) => hop.revisit?.reason === "phone" || hop.revisit?.reason === "desktop" || hop.revisit?.reason === "macos" || hop.revisit?.reason === "device_cloaked");
 	if (reopened?.revisit?.reason === "device_cloaked") {
 		if (device === "desktop") {
 			return `The site serves this page only to Windows desktops (device cloaking): a browser opening ${reopened.redirectTo ?? reopened.url} was shown ${reopened.revisit.shown}, nothing reportable, so it was captured as ${label}; open it with that device's User-Agent to see what we saw.`;
+		}
+		if (device === "macos") {
+			return `The site serves this page only to macOS desktops (device cloaking): a browser opening ${reopened.redirectTo ?? reopened.url} was shown ${reopened.revisit.shown}, nothing reportable, so it was captured as ${label}; open it with that device's User-Agent to see what we saw.`;
 		}
 		return `The site serves this page only to phones (device cloaking): a desktop browser opening ${reopened.redirectTo ?? reopened.url} was shown ${reopened.revisit.shown}, nothing reportable, so it was captured as ${label}; open it with that device's User-Agent to see what we saw.`;
 	}
 	if (reopened?.revisit?.reason === "desktop") {
 		return `The page turns non-Windows or mobile visitors away to a desktop computer; it was captured as ${label}.`;
+	}
+	if (reopened?.revisit?.reason === "macos") {
+		return `The page turns non-macOS visitors away to a Mac; it was captured as ${label}.`;
 	}
 	return reopened ? `The page turns desktop visitors away to a phone; it was captured as ${label}.` : `It was captured as ${label}.`;
 }

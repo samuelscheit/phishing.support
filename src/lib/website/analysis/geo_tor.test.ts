@@ -173,9 +173,10 @@ describe("country-pinned Tor fallback after residential decoy", () => {
 			},
 		});
 
-		// The decoy walk is benign on a desktop, so it is walked once more as an iPhone before the Tor retry.
+		// The decoy walk is benign on Windows, so it falls back through macOS and iPhone before the Tor retry.
 		expect(calls.map(({ egress, egressCountry, device }) => ({ egress, egressCountry, device }))).toEqual([
 			{ egress: undefined, egressCountry: "PL", device: undefined },
+			{ egress: undefined, egressCountry: "PL", device: "macos" },
 			{ egress: undefined, egressCountry: "PL", device: "iphone" },
 			{ egress: "phishing", egressCountry: "PL", device: undefined },
 		]);
@@ -217,9 +218,10 @@ describe("country-pinned Tor fallback after residential decoy", () => {
 			},
 		});
 
-		// The decoy walk is benign on a desktop, so it is walked once more as an iPhone before the Tor retry.
+		// The decoy walk is benign on Windows, so it falls back through macOS and iPhone before the Tor retry.
 		expect(calls.map(({ egress, egressCountry, device }) => ({ egress, egressCountry, device }))).toEqual([
 			{ egress: undefined, egressCountry: "PL", device: undefined },
+			{ egress: undefined, egressCountry: "PL", device: "macos" },
 			{ egress: undefined, egressCountry: "PL", device: "iphone" },
 			{ egress: "phishing", egressCountry: "PL", device: undefined },
 		]);
@@ -248,6 +250,7 @@ describe("country-pinned Tor fallback after residential decoy", () => {
 
 		expect(calls.map(({ egress, egressCountry, device }) => ({ egress, egressCountry, device }))).toEqual([
 			{ egress: undefined, egressCountry: undefined, device: undefined },
+			{ egress: undefined, egressCountry: undefined, device: "macos" },
 			{ egress: undefined, egressCountry: undefined, device: "iphone" },
 		]);
 		expect(submission?.status).toBe("failed");
@@ -279,6 +282,7 @@ describe("country-pinned Tor fallback after residential decoy", () => {
 
 		expect(calls.map(({ egress, device }) => ({ egress, device }))).toEqual([
 			{ egress: undefined, device: undefined },
+			{ egress: undefined, device: "macos" },
 			{ egress: undefined, device: "iphone" },
 			{ egress: "phishing", device: undefined },
 		]);
@@ -303,6 +307,7 @@ describe("country-pinned Tor fallback after residential decoy", () => {
 
 		expect(calls.map(({ egress, device }) => ({ egress, device }))).toEqual([
 			{ egress: undefined, device: undefined },
+			{ egress: undefined, device: "macos" },
 			{ egress: undefined, device: "iphone" },
 		]);
 		expect(submission?.status).toBe("invalid");

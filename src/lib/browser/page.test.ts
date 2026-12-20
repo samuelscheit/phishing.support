@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Browser, BrowserContext, Page } from "rebrowser-puppeteer-core";
 
 import { chromiumAvailable, launchTestChromium } from "./task/test_helpers";
-import { chromeBrands, dismissDialog, getBrowserPage, IPHONE_SCREEN, IPHONE_USER_AGENT, presentIdentityToNewTab, presentIdentityToPage, windowsDesktopIdentity } from "./page";
+import { chromeBrands, dismissDialog, getBrowserPage, IPHONE_SCREEN, IPHONE_USER_AGENT, macosDesktopIdentity, presentIdentityToNewTab, presentIdentityToPage, windowsDesktopIdentity } from "./page";
 import { reporterBrowserIdentity } from "./reporter_identity";
 
 function fakePage() {
@@ -73,6 +73,39 @@ test("a Firefox on macOS reporter gets the running Chromium's Chrome version on 
 	});
 	expect(userAgents).toEqual([{ userAgent, userAgentMetadata: identity.override.userAgentMetadata, platform: "MacIntel" }]);
 	expect(cdpCalls[0]).toEqual({ method: "Emulation.setUserAgentOverride", params: identity.override });
+	expect(documentScripts).toEqual([]);
+});
+
+test("a macOS device request presents Google Chrome on macOS with matching client hints even when a reporter browser is known", async () => {
+	// Production case 392843986957508554: alcovemac.pro 302-redirects Windows/iPhone to tryalcove.com
+	// and gates its client-side install flow on Macintosh + MacIntel with non-touch input.
+	const { page, userAgents, cdpCalls, documentScripts } = fakePage();
+	const visitor = reporterBrowserIdentity({ "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36" })!;
+
+	const { userAgent, identity } = await getBrowserPage(page, "macos", visitor);
+
+	const expected = macosDesktopIdentity("Chrome/156.0.8078.73");
+	expect(userAgent).toBe("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36");
+	expect(expected).toEqual({
+		userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
+		platform: "MacIntel",
+		userAgentMetadata: {
+			brands: [{ brand: "Not:A-Brand", version: "8" }, { brand: "Chromium", version: "156" }, { brand: "Google Chrome", version: "156" }],
+			fullVersionList: [{ brand: "Not:A-Brand", version: "8" }, { brand: "Chromium", version: "156.0.8078.73" }, { brand: "Google Chrome", version: "156.0.8078.73" }],
+			fullVersion: "156.0.8078.73",
+			platform: "macOS",
+			platformVersion: "15.6.1",
+			architecture: "arm",
+			bitness: "64",
+			model: "",
+			mobile: false,
+			wow64: false,
+		},
+	});
+	expect(identity).toEqual({ override: expected, screen: "desktop" });
+	expect(userAgents).toEqual([{ userAgent: expected.userAgent, userAgentMetadata: expected.userAgentMetadata, platform: "MacIntel" }]);
+	expect(cdpCalls[0]).toEqual({ method: "Emulation.setUserAgentOverride", params: expected });
+	expect(cdpCalls.map(({ method }) => method).slice(1)).toEqual(["Browser.getWindowForTarget", "Browser.setWindowBounds", "Emulation.setDeviceMetricsOverride"]);
 	expect(documentScripts).toEqual([]);
 });
 
