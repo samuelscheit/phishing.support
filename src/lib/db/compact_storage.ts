@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
+import { startPeriodicTask } from "../util/async";
 import { blobDirectory } from "./blobs";
 import { stripInputImages } from "./entities/analysis_runs";
 import { databaseFileName, isDiskDatabase } from "./file";
@@ -10,18 +11,25 @@ import { getDb } from "./index";
 const BATCH_SIZE = 50;
 /** A blob younger than this may belong to a row still being written (blobs are stored before their rows). */
 const ORPHAN_MIN_AGE_MS = 60 * 60 * 1000;
+/** How often the worker sweeps orphaned blobs left behind by deleted submissions. */
+const ORPHAN_BLOB_PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
-export type StorageCompaction = {
+export type OrphanBlobPurge = {
+	/** Blob files no artifact names any more, removed. */
+	orphanBlobsRemoved: number;
+	orphanBytesRemoved: number;
+};
+
+export type StorageCompaction = OrphanBlobPurge & {
 	/** Analysis runs whose stored input lost the screenshots it carried. */
 	runsCompacted: number;
 	/** Bytes of run input those screenshots took. */
 	inputBytesFreed: number;
-	/** Blob files no artifact names any more, removed. */
-	orphanBlobsRemoved: number;
-	orphanBytesRemoved: number;
 	databaseBytesBefore: number;
 	databaseBytesAfter: number;
 };
+
+const yieldTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 /** The database file with its WAL; 0 for an in-memory database. */
 function databaseBytes(fileName: string): number {
@@ -63,23 +71,12 @@ function compactRunInputs(client: Database): { runsCompacted: number; inputBytes
 	return { runsCompacted, inputBytesFreed };
 }
 
-/** Every blob file under `directory`, two levels deep as `writeBlob` lays them out; temp files included. */
-function* blobFiles(directory: string): Generator<{ name: string; path: string }> {
-	const entries = (path: string) => {
-		try {
-			return readdirSync(path, { withFileTypes: true });
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-			throw error;
-		}
-	};
-	for (const first of entries(directory)) {
-		if (!first.isDirectory()) continue;
-		for (const second of entries(join(directory, first.name))) {
-			if (!second.isDirectory()) continue;
-			const parent = join(directory, first.name, second.name);
-			for (const file of entries(parent)) if (file.isFile()) yield { name: file.name, path: join(parent, file.name) };
-		}
+function listEntries(path: string) {
+	try {
+		return readdirSync(path, { withFileTypes: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
 	}
 }
 
@@ -87,17 +84,35 @@ function* blobFiles(directory: string): Generator<{ name: string; path: string }
  * Remove blob files (and abandoned temp files) older than `minAgeMs` that no
  * artifact names. The old files are listed before the names are read, and
  * each is checked again before it goes: `writeBlob` touches a blob it finds
- * stored already, so one a new row is about to name is never old.
+ * stored already, so one a new row is about to name is never old. Yields
+ * between top-level fan-out directories so a live worker stays responsive.
  */
-function removeOrphanBlobs(client: Database, directory: string, minAgeMs: number): { orphanBlobsRemoved: number; orphanBytesRemoved: number } {
+async function removeOrphanBlobs(client: Database, directory: string, minAgeMs: number): Promise<OrphanBlobPurge> {
 	const cutoff = Date.now() - minAgeMs;
-	const old = [...blobFiles(directory)].filter((file) => statSync(file.path).mtimeMs <= cutoff);
+	const old: { name: string; path: string }[] = [];
+	for (const first of listEntries(directory)) {
+		if (!first.isDirectory()) continue;
+		for (const second of listEntries(join(directory, first.name))) {
+			if (!second.isDirectory()) continue;
+			const parent = join(directory, first.name, second.name);
+			for (const file of listEntries(parent)) {
+				if (!file.isFile()) continue;
+				const path = join(parent, file.name);
+				const stats = statSync(path, { throwIfNoEntry: false });
+				if (stats && stats.mtimeMs <= cutoff) old.push({ name: file.name, path });
+			}
+		}
+		await yieldTurn();
+	}
+	if (old.length === 0) return { orphanBlobsRemoved: 0, orphanBytesRemoved: 0 };
 	const referenced = new Set(
 		client.query<{ sha256: string }, []>("SELECT sha256 FROM artifacts UNION SELECT sha256 FROM abuse_artifacts").all().map((row) => row.sha256),
 	);
 	let orphanBlobsRemoved = 0;
 	let orphanBytesRemoved = 0;
+	let checked = 0;
 	for (const file of old) {
+		if (++checked % 500 === 0) await yieldTurn();
 		if (referenced.has(file.name)) continue;
 		const stats = statSync(file.path, { throwIfNoEntry: false });
 		if (!stats || stats.mtimeMs > cutoff) continue;
@@ -106,6 +121,41 @@ function removeOrphanBlobs(client: Database, directory: string, minAgeMs: number
 		orphanBytesRemoved += stats.size;
 	}
 	return { orphanBlobsRemoved, orphanBytesRemoved };
+}
+
+/**
+ * Remove blob files on disk older than `minAgeMs` (an hour by default) that no
+ * `artifacts` or `abuse_artifacts` row references. Safe to run while the worker
+ * is live: it never holds a write lock or runs `VACUUM`.
+ */
+export async function pruneOrphanBlobs(options: { minAgeMs?: number } = {}): Promise<OrphanBlobPurge> {
+	const fileName = databaseFileName();
+	const directory = blobDirectory(fileName);
+	if (!directory) return { orphanBlobsRemoved: 0, orphanBytesRemoved: 0 };
+	const client = (await getDb()).$client;
+	const result = await removeOrphanBlobs(client, directory, options.minAgeMs ?? ORPHAN_MIN_AGE_MS);
+	if (result.orphanBlobsRemoved > 0) {
+		console.log(`Orphan blobs pruned: ${result.orphanBlobsRemoved} file(s), ${result.orphanBytesRemoved} bytes, removed.`);
+	}
+	return result;
+}
+
+/**
+ * Start a recurring orphan-blob sweep owned by the caller. A failed pass is
+ * reported through `onError` and never stops the schedule.
+ */
+export function startOrphanBlobPurgeSchedule(options: {
+	intervalMs?: number;
+	run?: () => Promise<OrphanBlobPurge>;
+	onError?: (error: unknown) => void;
+	runImmediately?: boolean;
+} = {}): () => void {
+	return startPeriodicTask({
+		intervalMs: options.intervalMs ?? ORPHAN_BLOB_PURGE_INTERVAL_MS,
+		run: options.run ?? (() => pruneOrphanBlobs()),
+		onError: options.onError ?? ((error) => console.error("Orphan blob purge failed:", error)),
+		runImmediately: options.runImmediately,
+	});
 }
 
 /**
@@ -123,7 +173,7 @@ export async function compactDatabaseStorage(options: { minAgeMs?: number } = {}
 
 	const runs = compactRunInputs(client);
 	const directory = blobDirectory(fileName);
-	const orphans = directory ? removeOrphanBlobs(client, directory, options.minAgeMs ?? ORPHAN_MIN_AGE_MS) : { orphanBlobsRemoved: 0, orphanBytesRemoved: 0 };
+	const orphans = directory ? await removeOrphanBlobs(client, directory, options.minAgeMs ?? ORPHAN_MIN_AGE_MS) : { orphanBlobsRemoved: 0, orphanBytesRemoved: 0 };
 	if (isDiskDatabase(fileName)) {
 		// VACUUM rebuilds the whole database in temp storage; keep that on disk rather than RAM.
 		client.exec("PRAGMA wal_checkpoint(TRUNCATE)");

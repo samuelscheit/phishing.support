@@ -1,3 +1,4 @@
+import { startPeriodicTask } from "../../util/async";
 import { downloadPipelineConfigFromEnvironment } from "./pipeline";
 import { purgeExpiredSamples, type PurgeResult } from "./sample_purge";
 
@@ -25,21 +26,9 @@ export function startSamplePurgeSchedule(options: {
 	run?: () => Promise<PurgeResult>;
 	onError?: (error: unknown) => void;
 } = {}): () => void {
-	const run = options.run ?? (() => runSamplePurge());
-	const onError = options.onError ?? ((error: unknown) => console.error("Sample purge failed:", error));
-	let stopped = false;
-	const tick = async () => {
-		if (stopped) return;
-		try {
-			await run();
-		} catch (error) {
-			onError(error);
-		}
-	};
-	const timer = setInterval(() => { void tick(); }, options.intervalMs ?? SAMPLE_PURGE_INTERVAL_MS);
-	timer.unref?.();
-	return () => {
-		stopped = true;
-		clearInterval(timer);
-	};
+	return startPeriodicTask({
+		intervalMs: options.intervalMs ?? SAMPLE_PURGE_INTERVAL_MS,
+		run: options.run ?? (() => runSamplePurge()),
+		onError: options.onError ?? ((error) => console.error("Sample purge failed:", error)),
+	});
 }

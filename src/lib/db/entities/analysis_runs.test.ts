@@ -3,8 +3,9 @@ import { existsSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import type { ResponseInputItem } from "openai/resources/responses/responses.mjs";
 
 import { blobFilePath, writeBlob } from "../blobs";
-import { compactDatabaseStorage } from "../compact_storage";
+import { compactDatabaseStorage, pruneOrphanBlobs, startOrphanBlobPurgeSchedule } from "../compact_storage";
 import { getDb } from "../index";
+import { abuseArtifacts, abuseReports } from "../../abuse/schema";
 import { useTemporaryDatabase } from "../test_helpers";
 import { AnalysisRunsEntity, stripInputImages } from "./analysis_runs";
 import { ArtifactsEntity } from "./artifacts";
@@ -117,5 +118,58 @@ describe("compactDatabaseStorage", () => {
 		expect(await compactDatabaseStorage({ minAgeMs: 0 })).toMatchObject({ runsCompacted: 0, inputBytesFreed: 0, orphanBlobsRemoved: 1 });
 		expect(existsSync(blobFilePath(fresh.sha256))).toBeFalse();
 		expect(existsSync(blobFilePath(referencedSha))).toBeTrue();
+	});
+
+	test("pruneOrphanBlobs removes stale unreferenced blobs while keeping artifacts and abuse_artifacts", async () => {
+		const submissionId = await caseId();
+		const db = await getDb();
+		const keptArtifactId = await ArtifactsEntity.saveBuffer({ submissionId, kind: "website_png", buffer: Buffer.from("kept-artifact") });
+		const keptArtifactSha = (await ArtifactsEntity.get(keptArtifactId))!.sha256;
+
+		const reportId = 410000000000000001n;
+		db.insert(abuseReports).values({
+			id: reportId,
+			submissionId,
+			trackingTokenHash: "track-hash",
+			requestPayloadHash: "payload-hash",
+			allegationCategory: "phishing",
+			description: "test",
+		}).run();
+		const keptAbuseBlob = writeBlob(Buffer.from("kept-abuse-artifact"));
+		db.insert(abuseArtifacts).values({
+			id: 410000000000000002n,
+			reportId,
+			name: "evidence.png",
+			kind: "user_evidence_original",
+			mimeType: "image/png",
+			...keptAbuseBlob,
+		}).run();
+
+		const staleOrphan = writeBlob(Buffer.from("stale-orphan-bytes"));
+		const freshOrphan = writeBlob(Buffer.from("fresh-orphan-bytes"));
+		const twoHoursAgo = new Date(Date.now() - 2 * 3_600_000);
+		for (const path of [blobFilePath(keptArtifactSha), blobFilePath(keptAbuseBlob.sha256), blobFilePath(staleOrphan.sha256)]) {
+			utimesSync(path, twoHoursAgo, twoHoursAgo);
+		}
+
+		const result = await pruneOrphanBlobs();
+		expect(result).toEqual({ orphanBlobsRemoved: 1, orphanBytesRemoved: staleOrphan.size });
+		expect(existsSync(blobFilePath(keptArtifactSha))).toBeTrue();
+		expect(existsSync(blobFilePath(keptAbuseBlob.sha256))).toBeTrue();
+		expect(existsSync(blobFilePath(freshOrphan.sha256))).toBeTrue();
+		expect(existsSync(blobFilePath(staleOrphan.sha256))).toBeFalse();
+
+		let scheduledRuns = 0;
+		const stop = startOrphanBlobPurgeSchedule({
+			intervalMs: 5,
+			run: async () => {
+				scheduledRuns += 1;
+				return { orphanBlobsRemoved: 0, orphanBytesRemoved: 0 };
+			},
+			onError: () => undefined,
+		});
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		stop();
+		expect(scheduledRuns).toBeGreaterThanOrEqual(1);
 	});
 });

@@ -22,6 +22,7 @@ import { releaseAfterFailedInvestigation, runJoinedCaseInvestigation, runReportI
 import { readInvestigationJobPayload } from "../../investigation/payload";
 import { setInvestigationStatus } from "../../investigation/status";
 import { startSamplePurgeSchedule } from "../../exfiltration/downloads/sample_purge_job";
+import { startOrphanBlobPurgeSchedule } from "../../db/compact_storage";
 import { startFaviconRefresh } from "../../favicon/refresh";
 import { startMjpWorker } from "../../referral/mjp/worker";
 import { startCtTailer } from "../../campaign/ct_tailer";
@@ -162,6 +163,7 @@ export class AbuseWorker {
 	private stopped = true;
 	private loopPromises: Promise<void>[] = [];
 	private stopSamplePurge: (() => void) | undefined;
+	private stopOrphanBlobPurge: (() => void) | undefined;
 	private readonly activeControllers = new Set<AbortController>();
 	private readonly processJobOverride: AbuseWorkerOptions["processJob"];
 	private readonly investigateReport: typeof runReportInvestigation;
@@ -233,12 +235,15 @@ export class AbuseWorker {
 		const slots: Record<JobLane, number> = { control: this.controlConcurrency, external: this.externalConcurrency, followup: 1, sweep: 1, link: 1, discovery: 1, liveness: 1, visit: this.visitConcurrency };
 		this.loopPromises = JOB_LANES.flatMap((lane) => Array.from({ length: slots[lane] }, () => this.runLoop(lane, laneFilter(lane, slots[lane]))));
 		this.stopSamplePurge = startSamplePurgeSchedule();
+		this.stopOrphanBlobPurge = startOrphanBlobPurgeSchedule();
 	}
 
 	async stop(): Promise<void> {
 		this.stopped = true;
 		this.stopSamplePurge?.();
 		this.stopSamplePurge = undefined;
+		this.stopOrphanBlobPurge?.();
+		this.stopOrphanBlobPurge = undefined;
 		for (const controller of this.activeControllers) controller.abort(new WorkerStoppingError());
 		await Promise.all(this.loopPromises);
 		this.loopPromises = [];

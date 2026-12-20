@@ -28,3 +28,37 @@ export function started<T>(promise: Promise<T>): () => Promise<T> {
 		return settled.value;
 	};
 }
+
+/**
+ * Start a recurring background task owned by the caller. Passes never overlap:
+ * a tick that arrives while the previous pass is still running is skipped.
+ * Errors are handed to `onError` so one bad pass never stops the schedule.
+ * The timer is unref'd so it never keeps a CLI or test process alive.
+ */
+export function startPeriodicTask(options: {
+	intervalMs: number;
+	run: () => Promise<unknown>;
+	onError: (error: unknown) => void;
+	runImmediately?: boolean;
+}): () => void {
+	let stopped = false;
+	let inFlight = false;
+	const tick = async () => {
+		if (stopped || inFlight) return;
+		inFlight = true;
+		try {
+			await options.run();
+		} catch (error) {
+			options.onError(error);
+		} finally {
+			inFlight = false;
+		}
+	};
+	if (options.runImmediately) void tick();
+	const timer = setInterval(() => { void tick(); }, options.intervalMs);
+	timer.unref?.();
+	return () => {
+		stopped = true;
+		clearInterval(timer);
+	};
+}
