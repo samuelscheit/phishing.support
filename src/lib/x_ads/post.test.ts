@@ -1,15 +1,15 @@
 import { describe, expect, test } from "bun:test";
 
 import notchyAd from "./fixtures/notchy_ad_post.json";
-import { fetchXPost, isSpoofedVanityAd, isXPostUrlOf, parseSyndicatedPost, syndicationToken, xAccountTarget, xPostIdOf, xPostRedirectorApex, XPostUnavailableError } from "./post";
+import { fetchXPost, isSpoofedVanityAd, isXPostUrlOf, parseSyndicatedPost, SYNDICATION_ORIGIN, syndicationSignature, syndicationToken, syndicationUrl, xAccountTarget, xPostIdOf, xPostRedirectorApex, XPostUnavailableError } from "./post";
 
 const OBSERVED = new Date("2026-12-11T22:30:00Z");
 
 /** A syndication answer as X serves it, for `fetchXPost`'s fetch. */
 function answering(body: unknown, status = 200) {
-	const requests: string[] = [];
-	const fetch = async (input: string | URL) => {
-		requests.push(String(input));
+	const requests: Array<{ url: string; headers: Headers }> = [];
+	const fetch = async (input: string | URL, init?: RequestInit) => {
+		requests.push({ url: String(input), headers: new Headers(init?.headers) });
 		return new Response(typeof body === "string" ? body : JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 	};
 	return { requests, fetch };
@@ -39,10 +39,35 @@ describe("X post URLs", () => {
 		expect(xAccountTarget("JoshRaymond")).toBe("x-account:joshraymond");
 	});
 
-	test("the syndication token is X's embed derivation of the post ID", () => {
+	test("the syndication token and signature are deterministic derivations of the post ID", () => {
 		expect(syndicationToken("2131440808431858085")).toMatch(/^[0-9a-z]+$/);
 		expect(syndicationToken("2131440808431858085")).toBe(syndicationToken("2131440808431858085"));
 		expect(syndicationToken("20")).not.toBe(syndicationToken("2131440808431858085"));
+
+		for (const id of ["20", "2131440808431858085", "2134253636951974341", "9223372036854775807"]) {
+			const signature = syndicationSignature(id);
+			expect(signature).toEqual(syndicationSignature(id));
+			const entries = Object.entries(signature);
+			expect(entries.length).toBeGreaterThanOrEqual(4);
+			expect(entries.length).toBeLessThanOrEqual(10);
+			for (const [name, value] of entries) {
+				expect(name).toMatch(/^[0-9a-z]{1,6}$/);
+				expect(value).toMatch(/^-?[0-9a-z]+$/);
+			}
+		}
+		expect(syndicationSignature("20")).not.toEqual(syndicationSignature("2131440808431858085"));
+		// Pinned against X's live embed bundle (`embed.Tweet.js`) so PRNG step order stays exact.
+		expect(syndicationSignature("2134253636951974341")).toEqual({
+			wygdh7: "lq898ikbr5yf",
+			"1xvbur": "p78x4ofs8twj",
+			tevzlm: "ebm0n81bv1fa",
+			suey8c: "4ut48t95n6uu",
+			p4428w: "169utw4881qn",
+			zgs6kh: "s38lcba8jsyh",
+			nbak6a: "408ih6r6d44x",
+			rdw18x: "ff68t8y8en8n",
+			m3oe5h: "rx0i81460dh",
+		});
 	});
 });
 
@@ -87,16 +112,32 @@ describe("reading an X post", () => {
 		expect(parseSyndicatedPost(null, OBSERVED)).toBeUndefined();
 	});
 
-	test("the post is read from X's embed endpoint with its token", async () => {
+	test("the post is read from X's embed endpoint with its token, signature params, and embed origin", async () => {
 		const x = answering(notchyAd);
 		await expect(fetchXPost("2131440808431858085", { fetch: x.fetch, now: () => OBSERVED })).resolves.toMatchObject({ handle: "joshraymond", destinationUrl: "https://notchy.s.gy/dev" });
-		expect(x.requests).toEqual([`https://cdn.syndication.twimg.com/tweet-result?id=2131440808431858085&token=${syndicationToken("2131440808431858085")}`]);
+		expect(x.requests).toHaveLength(1);
+		expect(x.requests[0]!.url).toBe(syndicationUrl("2131440808431858085"));
+		const parsedUrl = new URL(x.requests[0]!.url);
+		expect(parsedUrl.origin + parsedUrl.pathname).toBe("https://cdn.syndication.twimg.com/tweet-result");
+		expect(parsedUrl.searchParams.get("id")).toBe("2131440808431858085");
+		expect(parsedUrl.searchParams.get("token")).toBe(syndicationToken("2131440808431858085"));
+		for (const [name, value] of Object.entries(syndicationSignature("2131440808431858085"))) {
+			expect(parsedUrl.searchParams.get(name)).toBe(value);
+		}
+		expect(x.requests[0]!.headers.get("origin")).toBe(SYNDICATION_ORIGIN);
 	});
 
-	test("a removed, withheld or linkless post tells the reporter why; an outage is no answer about the post", async () => {
+	test("a removed, invalid, withheld or linkless post tells the reporter why; an outage or block is no answer about the post", async () => {
+		const untouched = answering(notchyAd);
+		await expect(fetchXPost("0", { fetch: untouched.fetch })).rejects.toThrow(new XPostUnavailableError("X has no post with this ID, or it was removed."));
+		expect(untouched.requests).toEqual([]);
 		await expect(fetchXPost("1", { fetch: answering("<html>", 404).fetch })).rejects.toThrow(new XPostUnavailableError("X has no post with this ID, or it was removed."));
+		await expect(fetchXPost("9223372036854775808", { fetch: answering({ error: "Bad request." }, 400).fetch })).rejects.toThrow(new XPostUnavailableError("X has no post with this ID, or it was removed."));
 		await expect(fetchXPost("1", { fetch: answering({ __typename: "TweetTombstone", tombstone: {} }).fetch })).rejects.toThrow("(TweetTombstone): it was removed, withheld or is private");
 		await expect(fetchXPost("20", { fetch: answering({ __typename: "Tweet", id_str: "20", user: { id_str: "12", name: "jack", screen_name: "jack" }, entities: {} }).fetch })).rejects.toThrow("links to no website");
+		const forbidden = fetchXPost("1", { fetch: answering({ error: "Forbidden." }, 403).fetch });
+		await expect(forbidden).rejects.toThrow();
+		await expect(forbidden).rejects.not.toBeInstanceOf(XPostUnavailableError);
 		const outage = fetchXPost("1", { fetch: answering("busy", 503).fetch });
 		await expect(outage).rejects.toThrow();
 		await expect(outage).rejects.not.toBeInstanceOf(XPostUnavailableError);

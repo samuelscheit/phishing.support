@@ -1,7 +1,7 @@
 import { getDomain } from "tldts";
 
 import type { FetchLike } from "../http/fetch";
-import { fetchJson } from "../network/bounded_fetch";
+import { fetchJson, RequestStatusError } from "../network/bounded_fetch";
 import { asRecord, parseJson } from "../util/values";
 
 /**
@@ -98,6 +98,47 @@ export function syndicationToken(postId: string): string {
 }
 
 const SYNDICATION_URL = "https://cdn.syndication.twimg.com/tweet-result";
+export const SYNDICATION_ORIGIN = "https://platform.twitter.com";
+
+/**
+ * Extra query parameters X's embed script derives from the post ID for a
+ * syndication request (matching `vercel/react-tweet#229`). Without these and
+ * the embed's `Origin` header, `cdn.syndication.twimg.com/tweet-result`
+ * answers HTTP 403.
+ */
+export function syndicationSignature(postId: string): Record<string, string> {
+	let seed = 9;
+	for (const char of postId) seed = Math.imul(seed ^ char.charCodeAt(0), 9 ** 9);
+	seed ^= seed >>> 9;
+	const rand = () => {
+		let h = (seed += 0x6d2b79f5);
+		h = Math.imul(h ^ (h >>> 15), h | 1);
+		h ^= h + Math.imul(h ^ (h >>> 7), h | 61);
+		return ((h ^ (h >>> 14)) >>> 0) / 2 ** 32;
+	};
+	const byte = () => Math.floor(rand() * 256);
+	const range = (lo: number, hi: number) => Number(((byte() * (hi - lo)) / 255 + lo).toFixed(2));
+	const params: Record<string, string> = {};
+	// `range(4, 10)` runs on every iteration, advancing the PRNG in lockstep with X's embed script.
+	for (let i = 0; i < range(4, 10); i++) {
+		const name = rand().toString(36).slice(2, 8);
+		const digits = String(Number(postId) * byte()).slice(-range(7, 15)).split("e")[0] || "-1";
+		const reversed = [...digits].reverse().join("").replace(/0/g, "");
+		params[name] = (Number(reversed) * Math.PI).toString(36).replace(".", "8");
+	}
+	return params;
+}
+
+/** The syndication request URL for one post: `id`, `token`, and X's embed signature parameters. */
+export function syndicationUrl(postId: string): string {
+	const url = new URL(SYNDICATION_URL);
+	url.searchParams.set("id", postId);
+	url.searchParams.set("token", syndicationToken(postId));
+	for (const [name, value] of Object.entries(syndicationSignature(postId))) {
+		url.searchParams.set(name, value);
+	}
+	return url.toString();
+}
 
 /** Why a post cannot open a case; the reporter reads it. */
 export class XPostUnavailableError extends Error {
@@ -178,8 +219,22 @@ export type XPostDependencies = { fetch?: FetchLike; now?: () => Date };
  * case: there is no site to visit.
  */
 export async function fetchXPost(postId: string, dependencies: XPostDependencies = {}): Promise<XPost> {
-	const url = `${SYNDICATION_URL}?id=${postId}&token=${syndicationToken(postId)}`;
-	const answer = await fetchJson<unknown>(url, {}, { ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}), timeoutMs: 10_000 });
+	if (!/^\d{1,20}$/.test(postId) || BigInt(postId) <= 0n) {
+		throw new XPostUnavailableError("X has no post with this ID, or it was removed.");
+	}
+	let answer: unknown;
+	try {
+		answer = await fetchJson<unknown>(
+			syndicationUrl(postId),
+			{ headers: { origin: SYNDICATION_ORIGIN } },
+			{ ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}), timeoutMs: 10_000 },
+		);
+	} catch (error) {
+		if (error instanceof RequestStatusError && error.status === 400) {
+			throw new XPostUnavailableError("X has no post with this ID, or it was removed.");
+		}
+		throw error;
+	}
 	if (answer === undefined) throw new XPostUnavailableError("X has no post with this ID, or it was removed.");
 	const typename = asRecord(answer)?.__typename;
 	if (typename !== "Tweet") throw new XPostUnavailableError(`X does not show this post (${typeof typename === "string" ? typename : "no post"}): it was removed, withheld or is private.`);
