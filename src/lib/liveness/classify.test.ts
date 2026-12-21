@@ -242,6 +242,7 @@ describe("the hosting layer", () => {
 			["Weebly site suspension", { body: `<html><head><title>Weebly</title><link rel="stylesheet" href="https://cdn2.editmysite.com/css/weebly.css"></head><body><h2>This site has been suspended for violating Weebly's Terms of Service.</h2></body></html>` }],
 			["Shopify store unavailable", { status: 402, body: `<html><head><title>Store unavailable</title></head><body><h1>Sorry, this shop is currently unavailable.</h1></body></html>` }],
 			["Terms-of-service takedown notice", { body: `<html><body><p>This page has been taken down for viewing because it violates the Terms of Service or Program Policies.</p></body></html>`, url: "https://sites.google.com/view/kit-example/home" }],
+			["Terms-of-service takedown notice", { status: 410, body: `<!DOCTYPE html><html lang="en"><head><title>410 - Website no longer available</title></head><body><main><div class="code">410</div><h1>Website no longer available</h1><p>This website has been permanently removed<br /> due to a violation of Terms of Service.</p></main></body></html>`, url: "https://exvs.flazio.online/" }],
 			["Hosting suspension page", { body: `<html><head><title>Suspended</title></head><body><h1>This website has been suspended.</h1><p>Please contact the server administrator.</p></body></html>` }],
 		];
 		for (const [name, visit] of cases) {

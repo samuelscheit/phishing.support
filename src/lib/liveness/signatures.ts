@@ -94,7 +94,7 @@ export const PAGE_SIGNATURES: readonly PageSignature[] = [
 	{ name: "Wix site disconnected", state: "host_suspended", body: [/Isn(?:'|&#39;|&#x27;|’)t Connected To A Website Yet/i] },
 	{ name: "Weebly site suspension", state: "host_suspended", body: [/weebly/i, SUSPENDED] },
 	{ name: "Shopify store unavailable", state: "host_suspended", body: [/Sorry, this (?:shop|store) is currently unavailable/i] },
-	{ name: "Terms-of-service takedown notice", state: "host_suspended", body: [/(?:taken down|has been removed|has been disabled|has been suspended)[^<]{0,120}(?:violat|terms of service|program policies|acceptable use)/i] },
+	{ name: "Terms-of-service takedown notice", state: "host_suspended", body: [/(?:taken down|has been (?:permanently )?(?:removed|disabled|suspended))(?:[^<]|<br\s*\/?>){0,120}(?:violat|terms of service|program policies|acceptable use)/i] },
 	{ name: "Hosting suspension page", state: "host_suspended", body: [/\b(?:This|The) (?:website|site|web site|hosting account) (?:has been|is|was) (?:suspended|disabled|deactivated)/i] },
 
 	// Platforms answering for a site that no longer exists.
