@@ -271,7 +271,10 @@ export async function probeCollectedHost(submissionId: bigint, dependencies: Col
 	const verify = dependencies.verify ?? verifyReportedContent;
 	const probe = await verify({ reportId, targetId: target.id, url: submission.data.website.url }, options);
 	const redirectedToTarget = Boolean(probe.finalUrl && isWwwEquivalentHost(hostOf(probe.finalUrl), target.normalizedTarget));
-	let verdict: "same" | "gone" | "unknown" = probe.verdict === "served" || redirectedToTarget ? "same" : probe.verdict === "gone" ? "gone" : "unknown";
+	const verdict: "same" | "gone" | "unknown" = probe.verdict === "served" ? "same"
+		: probe.verdict === "gone" ? "gone"
+		: redirectedToTarget ? "same"
+		: "unknown";
 	// An apex/`www.` alias of the already-reported host itself (e.g. `bestdog.cfd` under `www.bestdog.cfd`)
 	// is never un-collected into a separate visit just because its root path differed from the reported path.
 	const sameApexWww = isWwwEquivalentHost(hostOf(submission.data.website.url), target.normalizedTarget);

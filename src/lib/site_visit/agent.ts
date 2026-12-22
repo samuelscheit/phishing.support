@@ -103,17 +103,12 @@ export function stepActions(step: StepLog, at: string): VisitAgentAction[] {
 const TERMINAL_AGENT_TOOLS = new Set(["done", "fail", "needs_input"]);
 
 /**
- * Returns the failure text if the task ended because the browser/CDP session
- * died underneath the agent (either named in the agent's final summary/report
- * or as the last non-terminal browser action with no later recovery).
+ * Returns the failure text if the last non-terminal browser action failed with
+ * an unrecoverable browser/CDP session death (with no later recovery). Inspects
+ * only actual tool failure outputs — never free-form agent summaries describing
+ * page text.
  */
-function browserSessionDeathReason(result: Pick<TaskResult, "result" | "summary" | "question" | "steps">): string | undefined {
-	const stoppedReason = typeof (result.result as { stoppedReason?: unknown } | undefined)?.stoppedReason === "string"
-		? (result.result as { stoppedReason: string }).stoppedReason
-		: undefined;
-	for (const candidate of [result.summary, result.question, stoppedReason]) {
-		if (candidate && isBrowserSessionFailure(candidate)) return candidate;
-	}
+function browserSessionDeathReason(result: Pick<TaskResult, "steps">): string | undefined {
 	const nonTerminal = result.steps.flatMap((step) => step.actions).filter((action) => !TERMINAL_AGENT_TOOLS.has(action.tool));
 	const lastAction = nonTerminal.at(-1);
 	if (lastAction && !lastAction.ok && isBrowserSessionFailure(lastAction.output)) {
@@ -122,13 +117,18 @@ function browserSessionDeathReason(result: Pick<TaskResult, "result" | "summary"
 	return undefined;
 }
 
-/** Translates a browser task-agent result into a `VisitAgentState`. Dead CDP/browser sessions always fail instead of completing. */
+/**
+ * Translates a browser task-agent result into a `VisitAgentState`.
+ * A successful `done` result is always preserved; when the agent gave up or
+ * asked for input after an unrecoverable browser/CDP session death on its last
+ * browser action, treat the walk as `failed` instead of `completed`.
+ */
 export function interpretTaskResult(result: Pick<TaskResult, "status" | "result" | "summary" | "question" | "steps">): VisitAgentState {
+	if (result.status === "done") return { state: "completed", output: result.result };
 	const sessionDeath = browserSessionDeathReason(result);
 	if (sessionDeath) {
 		return { state: "failed", reason: redactedErrorText(sessionDeath).slice(0, 500) };
 	}
-	if (result.status === "done") return { state: "completed", output: result.result };
 	// The agent ending the walk itself (the flow ended, blocked the synthetic data, or asked
 	// for something it could not give) is a finished visit; its reason is its report.
 	if (agentGaveUp(result) || result.status === "needs_input") {

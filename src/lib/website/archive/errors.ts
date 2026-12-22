@@ -16,17 +16,19 @@ export class BrowserInfrastructureError extends Error {
 
 /**
  * Messages indicating the browser/CDP session died or detached underneath an
- * active capture or visiting-agent walk. Shared between capture backoff and
- * the visiting agent so dead CDP sessions are never mistaken for completed walks.
+ * active capture or visiting-agent walk. Excludes recoverable document-replacement
+ * errors (`DOCUMENT_REPLACED`) and free-form page text so dead CDP sessions are
+ * detected accurately without false positives.
  */
-export const BROWSER_SESSION_FAILURE = /CDP connection (?:is )?closed|Target(?: with given id)? (?:not found|closed|detached)|Session(?: with given id)? (?:not found|closed|detached)|Connection closed|Protocol error|browser has disconnected|WebSocket is not open|Navigating frame was detached|Attempted to use detached Frame|Browser Fabric (?:transport request failed|session ended)/i;
+export const BROWSER_SESSION_FAILURE = /CDP connection (?:is )?closed|Target(?: with given id)? (?:not found|closed|detached)|No target with given id|Session with given id not found|Session closed|browser has disconnected|WebSocket is not open|Attempted to use detached Frame|Browser Fabric (?:transport request failed|session ended)|(?:Target|Session)\.[A-Za-z]+.*(?:closed|not found|detached)/i;
 
 export function isBrowserSessionFailure(text: string): boolean {
+	if (DOCUMENT_REPLACED.test(text)) return false;
 	return BROWSER_SESSION_FAILURE.test(text);
 }
 
 const BROWSER_INFRASTRUCTURE_FAILURE = new RegExp(
-	`${BROWSER_SESSION_FAILURE.source}|Expected 101 status code|Unexpected server response: (?:502|503|504)|ECONNREFUSED|ECONNRESET|socket hang up|Execution context was destroyed`,
+	`${BROWSER_SESSION_FAILURE.source}|Connection closed|Protocol error|Navigating frame was detached|Expected 101 status code|Unexpected server response: (?:502|503|504)|ECONNREFUSED|ECONNRESET|socket hang up|Execution context was destroyed`,
 	"i",
 );
 

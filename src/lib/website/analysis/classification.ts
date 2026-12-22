@@ -9,6 +9,7 @@ import { defangCommand } from "../../malware/defang";
 import { hasExploitSignals } from "../../malware/exploit_loader";
 import { normalizePublicHttpUrl } from "../../abuse/security/security";
 import type { DomainRegistration } from "../info/domain_registration";
+import { canonicalCapturedHop } from "../info/report_hops";
 import { accessGateStatements, type WebsiteAccessGate } from "../visit/access_gate";
 import { accessStepsText, hasAccessSteps } from "../visit/access_steps_text";
 import { linkedExtensionsEvidence, linkedExtensionsStatements, offeredDownloadEvidence, offeredDownloadSource, offeredDownloadStatements, quotedDownloadFile, OFFERED_DOWNLOAD_INSTRUCTIONS } from "../visit/offered_download";
@@ -226,9 +227,10 @@ const BRAND_OWN_SITE_INSTRUCTIONS = "A brand's own page is not phishing: its rea
  * Deterministic fingerprint of the evidence a classification call judges for
  * one captured page. Two visit steps (or two OS/device profiles in a revisit
  * chain) showing the same page with identical status, content, fields, links,
- * and signals carry identical evidence, so re-classifying only wastes model
- * calls and invites flip-flops. A textless page includes its screenshot hash
- * so visual-only changes (such as a canvas QR handoff) are still judged.
+ * signals, and screenshot carry identical evidence, so re-classifying only
+ * wastes model calls and invites flip-flops. Always hashes the screenshot bytes
+ * when present so visual differences (logos, responsive CSS cloaking, QR codes)
+ * never collide even when text is identical.
  */
 export function websiteClassificationFingerprint(hop: WebsiteNavigationHop, archive: WebsiteEvidenceArchive): string {
 	const text = normalizedEvidence(pageText(archive));
@@ -245,14 +247,18 @@ export function websiteClassificationFingerprint(hop: WebsiteNavigationHop, arch
 		linkedExtensions: (archive.linkedExtensions ?? []).map((ext) => `${ext.store}:${ext.extensionId}:${ext.malExt?.verdict ?? ext.malExt?.reason ?? ""}`),
 		frames: (archive.hiddenFrames ?? []).map((frame) => frame.sha256),
 		providerWarning: archive.providerWarning?.warning ?? "",
-		// Gaining a screenshot on a previously screenshotless hop changes what the classifier can see.
-		hasScreenshot: Boolean(archive.screenshotPng?.byteLength),
-		...(text ? {} : { screenshot: archive.screenshotPng ? sha256Hex(archive.screenshotPng) : "" }),
+		screenshot: archive.screenshotPng?.byteLength ? sha256Hex(archive.screenshotPng) : "",
 	});
 }
 
+function isBoundArchiveHop(hop: WebsiteNavigationHop, archive: WebsiteEvidenceArchive): boolean {
+	if (hop.contentCaptured && hop.url === archive.url) return true;
+	const canonical = canonicalCapturedHop(archive.navigationHops, archive.url);
+	return Boolean(canonical && canonical.index === hop.index && canonical.url === hop.url);
+}
+
 export function buildWebsiteClassificationInput(hop: WebsiteNavigationHop, archive: WebsiteEvidenceArchive, registration?: DomainRegistration, analysisInstructions?: string) {
-	if (!hop.contentCaptured || hop.url !== archive.url) {
+	if (!isBoundArchiveHop(hop, archive)) {
 		throw new Error("Website classification requires evidence captured from that exact navigation hop.");
 	}
 	const { html_excerpt, ...pageEvidence } = capturedEvidenceForHop({ hop, archive });
@@ -286,7 +292,7 @@ ${pasteCommandEvidence(extractPasteCommands(archive.text.toString("utf-8")))}${c
 }
 
 function capturedEvidenceForHop(params: { hop: WebsiteNavigationHop; archive: WebsiteEvidenceArchive }) {
-	if (!params.hop.contentCaptured || params.hop.url !== params.archive.url) {
+	if (!isBoundArchiveHop(params.hop, params.archive)) {
 		throw new Error("A redirect hop cannot be reported using another URL's captured page content.");
 	}
 	return {

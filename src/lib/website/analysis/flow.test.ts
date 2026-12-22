@@ -488,7 +488,7 @@ describe("a visit through a multi-page kit", () => {
 		expect(started[0]!.archivedUrl).toBe(RECOVERY);
 		expect(started[0]!.mhtmlSnapshot?.toString("utf8")).toContain(`Snapshot-Content-Location: ${RECOVERY}`);
 		expect(started[0]!.reuseEvidenceArtifacts).toBe(true);
-		expect(started[0]!.navigationHops?.filter((hop) => hop.visitorStep)).toHaveLength(2); // the Windows walk's two moves; macOS and iPhone short-circuited the unchanged landing page
+		expect(started[0]!.navigationHops?.filter((hop) => hop.visitorStep)).toHaveLength(6); // the Windows, macOS, and iPhone walks' two moves each (insufficient_evidence / interactive walks are never skipped)
 	});
 
 	test("a visit whose flow reaches another site before anything reportable reports that site in the same case", async () => {
@@ -639,12 +639,14 @@ describe("the raw answers of a chain across the pages of a visit", () => {
 		expect(calls.filter((call) => call.kind === "classification").map((call) => call.url)).toEqual([TARGET]);
 		const submission = await SubmissionsEntity.get(id);
 		const website = websiteData(submission);
-		// Every hop keeps an intact judged page (never the blank hop 1).
+		// Every hop keeps an intact judged page (hop 4 on the iPhone walk, never the blank wiped hops 1, 3, or 5).
 		expect(website?.routes?.[0]?.siteAssessments?.map(({ hopIndex, judgedHopIndex }) => ({ hopIndex, judgedHopIndex }))).toEqual([
-			{ hopIndex: 0, judgedHopIndex: 3 },
-			{ hopIndex: 1, judgedHopIndex: 3 },
-			{ hopIndex: 2, judgedHopIndex: 3 },
-			{ hopIndex: 3, judgedHopIndex: 3 },
+			{ hopIndex: 0, judgedHopIndex: 4 },
+			{ hopIndex: 1, judgedHopIndex: 4 },
+			{ hopIndex: 2, judgedHopIndex: 4 },
+			{ hopIndex: 3, judgedHopIndex: 4 },
+			{ hopIndex: 4, judgedHopIndex: 4 },
+			{ hopIndex: 5, judgedHopIndex: 4 },
 		]);
 		// Step 1's real page text and documentHtml anti-DevTools evasion signal reach the analysis narrative.
 		const analysisPrompt = prompts.find((entry) => entry.kind === "analysis")?.prompt ?? "";

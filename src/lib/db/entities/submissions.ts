@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import type { SQLiteUpdateSetSource } from "drizzle-orm/sqlite-core";
 import { getDb } from "../index";
 import { analysisRuns, submissions, type Submission, type SubmissionData, type SubmissionKind, type SubmissionStatus } from "../schema";
@@ -154,20 +154,44 @@ export class SubmissionsEntity {
     }
 
     /**
-     * Fail the email analyses a restart cut off (running or waiting out an AI
-     * rate limit), with their runs. Website cases are not touched: their visit
-     * jobs resume them (website/visit_queue).
+     * Fail the email analyses a restart cut off (`running` emails, plus `queued`
+     * emails whose wait has gone stale past `staleQueuedMs`), with their runs.
+     * Actively-queued emails waiting out a live cooldown in another process are
+     * left untouched. Website cases are not touched: their visit jobs resume
+     * them (website/visit_queue).
      */
-    static async failRunningEmails(params?: { info?: string }) {
+    static async failRunningEmails(params?: { info?: string; staleQueuedMs?: number }) {
         const db = await getDb();
         const info = params?.info ?? "Marked as failed (previous run did not complete).";
+        const staleQueuedBefore = new Date(Date.now() - (params?.staleQueuedMs ?? 25 * 60 * 60_000));
         const rows = await db
             .update(submissions)
             .set({ status: "failed", info, reportedAs: null, updatedAt: new Date() })
-            .where(and(eq(submissions.kind, "email"), inArray(submissions.status, ["running", "queued"])))
+            .where(and(
+                eq(submissions.kind, "email"),
+                or(
+                    eq(submissions.status, "running"),
+                    and(eq(submissions.status, "queued"), lt(submissions.updatedAt, staleQueuedBefore)),
+                ),
+            ))
             .returning({ id: submissions.id });
         for (const { id } of rows) await SubmissionsEntity.failRunningAnalysisRuns(id, info);
         return rows;
+    }
+
+    /**
+     * Atomically transitions a queued submission back to `running` only if it
+     * still holds `status === "queued"` and the expected waiting `info`.
+     * Returns false if a manual retry, operator action, or restart changed it.
+     */
+    static async claimQueuedResume(id: bigint, expectedInfo: string): Promise<boolean> {
+        const db = await getDb();
+        const rows = await db
+            .update(submissions)
+            .set({ status: "running", info: null, updatedAt: new Date() })
+            .where(and(eq(submissions.id, id), eq(submissions.status, "queued"), eq(submissions.info, expectedInfo)))
+            .returning({ id: submissions.id });
+        return rows.length > 0;
     }
 
     /** Fail a case's analysis runs that are still marked running: their process is gone. */

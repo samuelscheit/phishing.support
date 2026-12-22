@@ -64,4 +64,46 @@ describe("llmRateLimitRetryAfterMs", () => {
 		expect(llmRateLimitRetryAfterMs(new Error("HTTP 429: Cloudflare rejected submission"), NOW)).toBeUndefined();
 		expect(llmRateLimitRetryAfterMs(Object.assign(new Error("Invalid API key"), { status: 401, code: "invalid_api_key" }), NOW)).toBeUndefined();
 	});
+
+	test("never classifies permanent HTTP 4xx errors as rate-limited even when their message mentions usage or rate limits", () => {
+		const permanent400 = Object.assign(new Error("The usage limit has been reached"), { status: 400 });
+		const message400 = new Error("Analysis stream failed: HTTP 400 Invalid input: rate limit");
+		const wrapped400 = new Error("Analysis stream failed: The usage limit has been reached", { cause: permanent400 });
+		const permanent401 = Object.assign(new Error("Rate limit reached"), { status: 401 });
+		const permanent403 = Object.assign(new Error("Our servers are currently overloaded"), { status: 403 });
+		const permanent404 = Object.assign(new Error("all adapters are in cooldown"), { status: 404 });
+		const permanent422 = Object.assign(new Error("usage limit reached"), { status: 422 });
+
+		for (const error of [permanent400, message400, wrapped400, permanent401, permanent403, permanent404, permanent422]) {
+			expect(llmRateLimitRetryAfterMs(error, NOW)).toBeUndefined();
+			expect(isLlmRateLimited(error)).toBeFalse();
+		}
+
+		// Exact transient Codex websocket 401 still enters cooldown even with status 401.
+		const codexWs401 = Object.assign(new Error("Codex websocket rejected the request with HTTP 401"), { status: 401 });
+		expect(llmRateLimitRetryAfterMs(codexWs401, NOW)).toBe(60_000);
+	});
+
+	test("preserves nested error.error cooldown hints when outer { status: 429 } matches and does not inflate shorter explicit hints via cause defaults", () => {
+		const nestedErrorHint = Object.assign(new Error("429 Too Many Requests"), {
+			status: 429,
+			error: {
+				code: "rate_limit_exceeded",
+				message: "All Codex accounts have reached their usage limit; next reset at 2026-12-15T15:46:10.000Z",
+			},
+		});
+		expect(llmRateLimitRetryAfterMs(nestedErrorHint, NOW)).toBe(30 * 60_000);
+
+		const nestedRetryIn = Object.assign(new Error("429 Too Many Requests"), {
+			status: 429,
+			error: { code: "rate_limit_exceeded", message: "retry in 900s" },
+		});
+		expect(llmRateLimitRetryAfterMs(nestedRetryIn, NOW)).toBe(900_000);
+
+		const shortExplicitWithBareCause = Object.assign(new Error("HTTP 429: retry in 10s"), {
+			status: 429,
+			cause: Object.assign(new Error("429"), { status: 429 }),
+		});
+		expect(llmRateLimitRetryAfterMs(shortExplicitWithBareCause, NOW)).toBe(10_000);
+	});
 });

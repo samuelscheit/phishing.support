@@ -129,10 +129,11 @@ test("looks up the SMTP origin only when a Received chain supplies one", async (
 });
 
 describe("email LLM prompt bounding and rate-limit deferral", () => {
-	test("bounds oversized email text, inline base64 HTML, headers, URLs, and WHOIS within MAX_MAIL_PROMPT_CHARS", async () => {
+	test("bounds oversized email text, inline base64 HTML, headers, URLs, and WHOIS within MAX_MAIL_PROMPT_CHARS without deleting HTML between separate small style blocks", async () => {
 		const giantBase64 = "A".repeat(400_000);
 		const hugeText = `Urgent invoice https://phish.example/pay\n${"padding text ".repeat(40_000)}`;
-		const hugeHtml = `<html><head><style>${"body { color: red; }\n".repeat(1_000)}</style></head><body><img src="data:image/png;base64,${giantBase64}"><a href="https://phish.example/pay">Pay Now</a></body></html>`;
+		const interveningPhishBody = `<div class="phish">${"Verify your account immediately. ".repeat(30)}<a href="https://phish.example/verify">Verify Now</a></div>`;
+		const hugeHtml = `<html><head><style>.a { color: red; }</style></head><body>${interveningPhishBody}<style>.b { color: blue; }</style><style>${"body { color: red; }\n".repeat(1_000)}</style><img src="data:image/png;base64,${giantBase64}"><a href="https://phish.example/pay">Pay Now</a></body></html>`;
 		const hugeWhois = {
 			ip_rdaps: Array.from({ length: 100 }, (_, i) => ({
 				handle: `NET-${i}`,
@@ -162,6 +163,9 @@ describe("email LLM prompt bounding and rate-limit deferral", () => {
 		const evidence = buildMailEvidence(mail, "B".repeat(100_000));
 		expect(evidence.length).toBeLessThanOrEqual(MAX_MAIL_PROMPT_CHARS);
 		expect(evidence).toContain("https://phish.example/pay");
+		expect(evidence).toContain("https://phish.example/verify");
+		expect(evidence).toContain("<style>.a { color: red; }</style>");
+		expect(evidence).toContain("<style>.b { color: blue; }</style>");
 		expect(evidence).toContain("data:[base64-omitted]");
 		expect(evidence).toContain("<style>[omitted]</style>");
 		expect(evidence).not.toContain("A".repeat(500));
@@ -249,9 +253,88 @@ describe("email LLM prompt bounding and rate-limit deferral", () => {
 		expect(submission?.status).toBe("queued");
 		expect(submission?.info).toBe(WAITING_FOR_AI_RATE_LIMIT_INFO);
 
-		// Startup cleanup turns queued emails left behind by a restart into retryable failed cases.
-		const cleaned = await SubmissionsEntity.failRunningEmails();
-		expect(cleaned.map((row) => row.id)).toContain(id);
+		// Startup recovery leaves freshly queued emails untouched (another process may be sleeping on them),
+		// and only cleans up queued emails once they pass the stale threshold.
+		expect((await SubmissionsEntity.failRunningEmails()).map((row) => row.id)).not.toContain(id);
+		expect((await SubmissionsEntity.get(id))?.status).toBe("queued");
+
+		const staleCleaned = await SubmissionsEntity.failRunningEmails({ staleQueuedMs: -1_000 });
+		expect(staleCleaned.map((row) => row.id)).toContain(id);
 		expect((await SubmissionsEntity.get(id))?.status).toBe("failed");
+	});
+
+	test("permanent HTTP 400 errors mentioning usage limits fail immediately without sleeping", async () => {
+		const id = 392_345_927_421_005_915n;
+		const eml = ["From: a@example.test", "To: b@example.test", "Subject: Test", "", "Body"].join("\r\n");
+		await SubmissionsEntity.create({ id, kind: "email", data: { kind: "email" }, dedupeKey: `email:400-test-${id}`, status: "running" });
+
+		const sleeps: number[] = [];
+		const analysisClient = {
+			responses: {
+				create: async () => {
+					throw Object.assign(new Error("The usage limit has been reached"), { status: 400 });
+				},
+			},
+		} as unknown as AnalysisClient;
+
+		await analyzeMail(eml, id, {}, {
+			analysisClient,
+			renderMail: async () => { throw new Error("no browser"); },
+			sleep: async (ms) => { sleeps.push(ms); },
+		});
+
+		expect(sleeps).toEqual([]);
+		expect((await SubmissionsEntity.get(id))?.status).toBe("failed");
+	});
+
+	test("aborts cooldown wait cleanly on signal without marking the submission failed", async () => {
+		const abortId = 392_345_927_421_005_916n;
+		const eml = ["From: a@example.test", "To: b@example.test", "Subject: Test", "", "Body"].join("\r\n");
+		await SubmissionsEntity.create({ id: abortId, kind: "email", data: { kind: "email" }, dedupeKey: `email:abort-test-${abortId}`, status: "running" });
+		const controller = new AbortController();
+		let abortCalls = 0;
+		const rateLimitedClient = {
+			responses: {
+				create: async () => {
+					abortCalls++;
+					throw new LlmRateLimitedError("all adapters are in cooldown", 60_000);
+				},
+			},
+		} as unknown as AnalysisClient;
+		await analyzeMail(eml, abortId, {}, {
+			analysisClient: rateLimitedClient,
+			renderMail: async () => { throw new Error("no browser"); },
+			signal: controller.signal,
+			sleep: async () => { controller.abort(); },
+		});
+		expect(abortCalls).toBe(3); // 1 streamed run (3 retries), no post-abort retry.
+		expect((await SubmissionsEntity.get(abortId))?.status).toBe("queued");
+	});
+
+	test("refuses to clobber a queued email row superseded by a manual retry while sleeping", async () => {
+		const raceId = 392_345_927_421_005_917n;
+		const eml = ["From: a@example.test", "To: b@example.test", "Subject: Test", "", "Body"].join("\r\n");
+		await SubmissionsEntity.create({ id: raceId, kind: "email", data: { kind: "email" }, dedupeKey: `email:race-test-${raceId}`, status: "running" });
+		let raceCalls = 0;
+		const raceClient = {
+			responses: {
+				create: async () => {
+					raceCalls++;
+					throw new LlmRateLimitedError("all adapters are in cooldown", 60_000);
+				},
+			},
+		} as unknown as AnalysisClient;
+		await analyzeMail(eml, raceId, {}, {
+			analysisClient: raceClient,
+			renderMail: async () => { throw new Error("no browser"); },
+			sleep: async () => {
+				// Simulate a manual retry claiming and reporting the row while this waiter slept.
+				await SubmissionsEntity.update(raceId, { status: "reported", info: "Reported by manual retry." });
+			},
+		});
+		expect(raceCalls).toBe(3);
+		const afterRace = await SubmissionsEntity.get(raceId);
+		expect(afterRace?.status).toBe("reported");
+		expect(afterRace?.info).toBe("Reported by manual retry.");
 	});
 });

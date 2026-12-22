@@ -32,12 +32,57 @@ const isAiRateLimitDeferred = (submission: Pick<Submission, "status" | "info">) 
 	submission.status === "queued" && submission.info === WAITING_FOR_AI_RATE_LIMIT_INFO;
 
 /**
- * Loads the case's already-saved route-0 capture (MHTML, optional screenshot,
- * hops, and sidecar metadata) when it is safe to reuse without launching a
- * fresh browser. Cloaked decoys, unfinished flows, and non-network error pages
- * (`chrome-error://`) are never reused.
+ * Whether `analyzed`'s route holds a completed walk whose capture can safely
+ * skip re-running the interactive browser agent. Never true for partial
+ * page-0 captures whose agent failed/timed out/hit 429 or moved to further
+ * pages before the full route was persisted.
  */
-async function loadSavedCapture(submission: WebsiteCase) {
+function hasCompletedWalk(websiteData: WebsiteSubmissionData, analyzed: NonNullable<ReturnType<typeof analyzedPage>>): { completed: boolean; assessed: boolean } {
+	const route = websiteData.routes?.[analyzed.page.route];
+	const visit = route?.visit;
+	if (!visit || visit.outcome !== "completed" || visit.report?.blockedByChallenge) {
+		return { completed: false, assessed: false };
+	}
+	const assessed = Boolean(route.siteAssessments?.length);
+	if (visit.pages?.length && !assessed) {
+		return { completed: false, assessed: false };
+	}
+	return { completed: true, assessed };
+}
+
+/**
+ * Selects the screenshot belonging to the exact same capture as `mhtmlArtifact`:
+ * matches `archivedAt` when present (since `saveWebsiteArtifacts` writes MHTML
+ * and PNG with the identical `archive.archivedAt`), else requires the PNG to
+ * have been saved after `mhtmlArtifact` (`id > mhtmlArtifact.id`), never
+ * pairing a newer screenshotless capture's MHTML with an older visit's PNG.
+ */
+function pairedScreenshotArtifact<T extends { id: bigint | string; name: string | null; archivedAt?: Date | null }>(
+	artifacts: readonly T[],
+	mhtmlArtifact: T,
+	screenshotName: string,
+): T | undefined {
+	const screenshots = artifacts.filter((artifact) => artifact.name === screenshotName);
+	if (!screenshots.length) return undefined;
+	const mhtmlArchivedAt = mhtmlArtifact.archivedAt?.getTime();
+	if (mhtmlArchivedAt !== undefined) {
+		const sameCapture = screenshots.filter((candidate) => candidate.archivedAt?.getTime() === mhtmlArchivedAt);
+		return sameCapture.reduce<T | undefined>((latest, artifact) => (!latest || BigInt(artifact.id) > BigInt(latest.id) ? artifact : latest), undefined);
+	}
+	const mhtmlId = BigInt(mhtmlArtifact.id);
+	const afterMhtml = screenshots.filter((candidate) => BigInt(candidate.id) > mhtmlId);
+	return afterMhtml.reduce<T | undefined>((latest, artifact) => (!latest || BigInt(artifact.id) > BigInt(latest.id) ? artifact : latest), undefined);
+}
+
+/**
+ * Loads the case's already-saved route-0 capture (MHTML, same-capture optional
+ * screenshot, hops, and sidecar metadata) when it is safe to reuse. Cloaked
+ * decoys, unfinished flows, and non-network error pages (`chrome-error://`) are
+ * never reused. When `requireCompletedWalk` is true (AI 429 deferral resume),
+ * only a verified completed walk qualifies so an unfinished walk never turns
+ * into a false negative on wakeup.
+ */
+async function loadSavedCapture(submission: WebsiteCase, options: { requireCompletedWalk: boolean }) {
 	const websiteData = submission.data.website;
 	const analyzed = analyzedPage(websiteData);
 	if (
@@ -47,13 +92,15 @@ async function loadSavedCapture(submission: WebsiteCase) {
 		|| websiteData.cloaking?.outcome === "unresolved"
 		|| websiteData.unfinishedFlow
 	) return undefined;
+	const walkState = hasCompletedWalk(websiteData, analyzed);
+	if (options.requireCompletedWalk && !walkState.completed) return undefined;
 	const artifactList = await ArtifactsEntity.listForSubmission(submission.id);
 	const names = websiteCaptureFileNames(analyzed.page);
 	const mhtmlArtifact = latestArtifactNamed(artifactList, names.mhtml);
 	if (!mhtmlArtifact) return undefined;
 	const mhtmlSnapshot = (await ArtifactsEntity.get(mhtmlArtifact.id))?.blob;
 	if (!mhtmlSnapshot?.byteLength) return undefined;
-	const screenshotArtifact = latestArtifactNamed(artifactList, names.screenshot);
+	const screenshotArtifact = pairedScreenshotArtifact(artifactList, mhtmlArtifact, names.screenshot);
 	const screenshotBlob = screenshotArtifact ? (await ArtifactsEntity.get(screenshotArtifact.id))?.blob : undefined;
 	const screenshotSnapshot = screenshotBlob?.byteLength ? screenshotBlob : undefined;
 	return {
@@ -67,18 +114,22 @@ async function loadSavedCapture(submission: WebsiteCase) {
 		device: websiteData.device,
 		screenshotSnapshot,
 		reuseEvidenceArtifacts: true as const,
+		...(walkState.completed ? { reuseStoredCapture: true as const } : {}),
+		...(walkState.completed && walkState.assessed ? { skipDeviceCloakingFallback: true as const } : {}),
 	};
 }
 
 /**
  * A case's first visit: what its reporter submitted (with any uploaded MHTML).
- * When an initial visit already saved its capture before deferring on an AI
- * rate limit, resume from that stored archive instead of re-opening a browser
- * and duplicating artifacts.
+ * Only when explicitly resuming from an AI rate-limit deferral (and never on a
+ * released-host revisit) whose walk already completed does it reuse the saved
+ * capture instead of re-opening a browser and duplicating artifacts.
  */
-async function initialAnalysisOptions(submission: WebsiteCase): Promise<AnalyzeWebsiteOptions> {
+async function initialAnalysisOptions(submission: WebsiteCase, options: { revisit?: boolean } = {}): Promise<AnalyzeWebsiteOptions> {
 	const { url, instructions } = submission.data.website;
-	const saved = submission.data.website.routes?.length ? await loadSavedCapture(submission) : undefined;
+	const saved = !options.revisit && isAiRateLimitDeferred(submission)
+		? await loadSavedCapture(submission, { requireCompletedWalk: true })
+		: undefined;
 	if (saved) {
 		return {
 			submissionId: submission.id,
@@ -101,18 +152,20 @@ async function initialAnalysisOptions(submission: WebsiteCase): Promise<AnalyzeW
 
 /**
  * A retry's visit. A failed case (or a visit deferred on an AI rate limit after
- * saving its capture) whose capture shows the site's first walk keeps it: the
- * retry analyzes the archive it holds instead of a new visit. A cloaked capture
- * holds only the decoy, and an unfinished flow only the page before the step it
- * could not take, often a one-time gate URL that no longer loads; a retry must
- * visit the site again from the submitted URL. A page of a rotating link's
- * later route is not where the link leads a first walk, which a retry starts
- * again as.
+ * completing its walk) whose capture shows the site's first walk keeps it unless
+ * `freshVisit` is requested. A cloaked capture holds only the decoy, and an
+ * unfinished flow only the page before the step it could not take, often a
+ * one-time gate URL that no longer loads; a retry must visit the site again
+ * from the submitted URL. A page of a rotating link's later route is not where
+ * the link leads a first walk, which a retry starts again as.
  */
 export async function retryAnalysisOptions(submission: WebsiteCase, fromStatus: SubmissionStatus | undefined, freshVisit = false): Promise<AnalyzeWebsiteOptions> {
 	const { url, instructions } = submission.data.website;
-	const trusted = (fromStatus === "failed" && !freshVisit) || isAiRateLimitDeferred(submission);
-	const saved = trusted ? await loadSavedCapture(submission) : undefined;
+	const aiDeferred = isAiRateLimitDeferred(submission);
+	const saved = freshVisit ? undefined
+		: aiDeferred ? await loadSavedCapture(submission, { requireCompletedWalk: true })
+		: fromStatus === "failed" ? await loadSavedCapture(submission, { requireCompletedWalk: false })
+		: undefined;
 	return {
 		submissionId: submission.id,
 		url,
@@ -128,6 +181,8 @@ export async function retryAnalysisOptions(submission: WebsiteCase, fromStatus: 
 		screenshotSnapshot: saved?.screenshotSnapshot,
 		...reporterOf(submission),
 		reuseEvidenceArtifacts: Boolean(saved),
+		...(saved?.reuseStoredCapture ? { reuseStoredCapture: true } : {}),
+		...(saved?.skipDeviceCloakingFallback ? { skipDeviceCloakingFallback: true } : {}),
 	};
 }
 
@@ -217,7 +272,9 @@ export async function runWebsiteVisit(job: Pick<Job, "payload">, dependencies: W
 		options = await retryAnalysisOptions(submission, "failed");
 	} else {
 		if (submission.status !== "queued") return;
-		options = trigger === "manual" ? await retryAnalysisOptions(submission, fromStatus, freshVisit) : await initialAnalysisOptions(submission);
+		options = trigger === "manual"
+			? await retryAnalysisOptions(submission, fromStatus, freshVisit)
+			: await initialAnalysisOptions(submission, { revisit });
 	}
 	const analyze = dependencies.analyzeWebsite ?? analyzeWebsite;
 	const isWatchProbe = trigger === "initial" && Boolean(submission.source?.startsWith("redirector-watch:"));

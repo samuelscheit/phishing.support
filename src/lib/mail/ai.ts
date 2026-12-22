@@ -17,7 +17,6 @@ import type { EmailSubmissionData } from "../db/schema";
 import type { ReporterMetadata } from "../http/reporter_headers";
 import { isLlmRateLimited, llmRateLimitRetryAfterMs, WAITING_FOR_AI_RATE_LIMIT_INFO } from "../openai/rate_limit";
 import { DAY_MS } from "../util/date_time";
-import { sleep } from "../util/sleep";
 import { emitStep } from "../website/visit/progress";
 
 const MAX_MAIL_HEADER_FIELD_CHARS = 2_000;
@@ -46,7 +45,7 @@ function truncateText(value: string, maxChars: number): string {
 function compactHtmlForPrompt(html: string): string {
 	return html
 		.replace(/data:[^;\s"'<>]+;base64,[A-Za-z0-9+/=\s]{64,}/gi, "data:[base64-omitted]")
-		.replace(/<style\b[\s\S]{500,}?<\/style>/gi, "<style>[omitted]</style>");
+		.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (match, inner: string) => (inner.length >= 500 ? "<style>[omitted]</style>" : match));
 }
 
 /** Recursively bounds strings, array lengths, and nesting depth of arbitrary header/WHOIS metadata. */
@@ -248,7 +247,9 @@ export type MailAnalysisDependencies = {
 	renderMail?: typeof getMailImage;
 	createWebsite?: typeof createWebsiteSubmission;
 	/** Test/runtime seam for sleeping out LLM rate-limit cooldowns. */
-	sleep?: (ms: number) => Promise<void>;
+	sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+	/** Abort signal that cancels cooldown waiting cleanly on shutdown or request cancellation. */
+	signal?: AbortSignal;
 	/** Clock seam for deterministic wait-budget enforcement. */
 	now?: () => number;
 	/** Maximum cumulative time to wait out LLM rate limits (0 defers by rethrowing immediately). */
@@ -461,12 +462,49 @@ async function notifyReporter(submissionId: bigint, to: string | undefined, { su
 	}
 }
 
+class EmailWaitStoppedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "EmailWaitStoppedError";
+	}
+}
+
+/**
+ * Unreferenced, shutdown-aware sleep for background email cooldown waits:
+ * calls `timer.unref?.()` and listens to `signal` as well as `SIGTERM`/`SIGINT`
+ * so sleeping email analyses never block HTTP server shutdown.
+ */
+function sleepForEmailCooldown(ms: number, signal?: AbortSignal): Promise<{ aborted: boolean }> {
+	return new Promise((resolve) => {
+		if (signal?.aborted) return resolve({ aborted: true });
+		const cleanup = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onStop);
+			process.off("SIGTERM", onStop);
+			process.off("SIGINT", onStop);
+		};
+		const onStop = () => {
+			cleanup();
+			resolve({ aborted: true });
+		};
+		const timer = setTimeout(() => {
+			cleanup();
+			resolve({ aborted: false });
+		}, ms);
+		timer.unref?.();
+		signal?.addEventListener("abort", onStop, { once: true });
+		process.once("SIGTERM", onStop);
+		process.once("SIGINT", onStop);
+	});
+}
+
 /**
  * Waits out transient LLM gateway cooldowns / rate limits instead of failing
  * an email submission outright. Updates the submission to `queued` while
- * sleeping so operators see it is waiting for AI capacity, then resumes.
- * When `rateLimitWaitLimitMs === 0`, leaves the submission `queued` and
- * rethrows so an external queue can defer it.
+ * sleeping so operators see it is waiting for AI capacity, then atomically
+ * re-claims `running` only if the row was not retried, failed, or superseded
+ * while sleeping. When `rateLimitWaitLimitMs === 0`, leaves the submission
+ * `queued` and rethrows so an external queue can defer it.
  */
 async function withEmailLlmRateLimitWait<T>(
 	submissionId: bigint,
@@ -475,9 +513,9 @@ async function withEmailLlmRateLimitWait<T>(
 	dependencies: MailAnalysisDependencies,
 ): Promise<T> {
 	const now = dependencies.now ?? Date.now;
-	const sleepFn = dependencies.sleep ?? ((ms: number) => sleep(ms));
 	const waitLimitMs = dependencies.rateLimitWaitLimitMs ?? EMAIL_RATE_LIMIT_WAIT_LIMIT_MS;
 	for (;;) {
+		if (dependencies.signal?.aborted) throw new EmailWaitStoppedError("Email analysis aborted.");
 		try {
 			return await operation();
 		} catch (error) {
@@ -498,8 +536,17 @@ async function withEmailLlmRateLimitWait<T>(
 			const delayMs = Math.min(retryAfterMs, waitLimitMs - waitedMs);
 			console.warn(`Email analysis ${submissionId.toString()} waits ${Math.round(delayMs / 1_000)}s for AI capacity: ${errorText(error)}`);
 			await SubmissionsEntity.update(submissionId, { status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO });
-			await sleepFn(delayMs);
-			await SubmissionsEntity.update(submissionId, { status: "running", info: null });
+			if (dependencies.sleep) {
+				await dependencies.sleep(delayMs, dependencies.signal);
+				if (dependencies.signal?.aborted) throw new EmailWaitStoppedError("Email analysis aborted during cooldown wait.");
+			} else {
+				const waited = await sleepForEmailCooldown(delayMs, dependencies.signal);
+				if (waited.aborted) throw new EmailWaitStoppedError("Email analysis aborted during cooldown wait.");
+			}
+			const claimed = await SubmissionsEntity.claimQueuedResume(submissionId, WAITING_FOR_AI_RATE_LIMIT_INFO);
+			if (!claimed) {
+				throw new EmailWaitStoppedError(`Email analysis ${submissionId.toString()} was superseded while waiting for AI capacity.`);
+			}
 		}
 	}
 }
@@ -557,6 +604,10 @@ export async function analyzeMail(emlContent: string, stream_id: bigint, options
 
 		await emitStep(stream_id, "completed", 100);
 	} catch (error) {
+		if (error instanceof EmailWaitStoppedError) {
+			console.warn(error.message);
+			return;
+		}
 		if ((dependencies.rateLimitWaitLimitMs ?? EMAIL_RATE_LIMIT_WAIT_LIMIT_MS) <= 0 && isLlmRateLimited(error)) {
 			throw error;
 		}

@@ -66,6 +66,16 @@ export type AnalyzeWebsiteOptions = {
 	device?: WebsiteDevice;
 	/** Reuse the existing website archive artifacts instead of writing duplicates. */
 	reuseEvidenceArtifacts?: boolean;
+	/**
+	 * Reuse `mhtmlSnapshot` directly without launching a live browser; only set
+	 * when the stored capture comes from an already-completed walk.
+	 */
+	reuseStoredCapture?: boolean;
+	/**
+	 * Skip `device_cloaked` fallback walks on a resumed stored capture whose
+	 * route already completed full device-cloaking assessment before deferral.
+	 */
+	skipDeviceCloakingFallback?: boolean;
 	url: string;
 	/** The reporter's instructions for the visit and the analysis. */
 	instructions?: ReporterInstructions;
@@ -106,6 +116,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		// A page the case holds already (the reporter's MHTML, a retry's stored capture) is read without a browser.
 		const stored = options.mhtmlSnapshot?.byteLength ? await storedCapture({ ...options, mhtmlSnapshot: options.mhtmlSnapshot }) : undefined;
 
+		let firstRouteData: { archive: WebsiteCapture; analyzedHopIndex: number } | undefined;
 		/** Keep the first page of the case's first walk, and say whether the walk goes on: a decoy and a snapshot of another site end the case here. */
 		const recordFirstPage = async (archive: WebsiteCapture): Promise<boolean> => {
 			if (archive.cloaking?.outcome === "unresolved") {
@@ -135,9 +146,10 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 				await step("completed", 100);
 				return false;
 			}
+			firstRouteData = { archive, analyzedHopIndex: capturedHop.index };
 			await SubmissionsEntity.update(submissionId, {
 				status: "running",
-				info: undefined,
+				info: null,
 				data: {
 					kind: "website",
 					website: { ...submitted, whois: await startedWhois(), ...capturedWebsiteData(archive), routes: [{ hops: archive.navigationHops, analyzedHopIndex: capturedHop.index }] },
@@ -145,9 +157,23 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			});
 			return true;
 		};
+		const recordCompletedSinglePageWalk = async (record: NonNullable<WebsiteRoute["visit"]>): Promise<void> => {
+			if (!firstRouteData) return;
+			await SubmissionsEntity.update(submissionId, {
+				data: {
+					kind: "website",
+					website: {
+						...submitted,
+						whois: await startedWhois(),
+						...capturedWebsiteData(firstRouteData.archive),
+						routes: [{ hops: firstRouteData.archive.navigationHops, analyzedHopIndex: firstRouteData.analyzedHopIndex, visit: record }],
+					},
+				},
+			});
+		};
 
 		// Every walk of the link, the first one's as route 0: a link that rotates offers per click takes each walk down another.
-		const walkRoute = async (route: number, browser: RotationBrowser, walk: Pick<Parameters<typeof visitWebsite>[0], "browser" | "networks" | "egress" | "stored" | "reuseStoredCapture" | "onInitialPage" | "control" | "keepsDevice">): Promise<WalkedRoute | undefined> => {
+		const walkRoute = async (route: number, browser: RotationBrowser, walk: Pick<Parameters<typeof visitWebsite>[0], "browser" | "networks" | "egress" | "stored" | "reuseStoredCapture" | "onInitialPage" | "onCompletedSinglePageWalk" | "control" | "keepsDevice">): Promise<WalkedRoute | undefined> => {
 			const visited = await visitWebsite({ submissionId, route, url, ...(instructions ? { instructions } : {}), dependencies, ...walk });
 			if (!visited) return undefined;
 			const confirmed = visited.reportable.flatMap((site) => {
@@ -185,12 +211,14 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		};
 		const geoTorCountry = targetCountryForGeoTor(url, reporterCountry);
 		const firstBrowser = firstWalkBrowser(visitor);
-		const reuseStoredCapture = Boolean(stored && reuseEvidenceArtifacts);
+		const reuseStoredCapture = Boolean(stored && options.reuseStoredCapture);
 		const firstRoute = await walkRoute(0, firstBrowser, {
 			browser: (wanted) => ({ ...wanted, ...(visitor && !wanted.device ? { visitor } : {}), ...(geoTorCountry ? { egressCountry: geoTorCountry } : {}), backoffMs }),
 			...(stored ? { stored } : {}),
-			...(reuseStoredCapture ? { reuseStoredCapture: true, keepsDevice: true } : {}),
+			...(reuseStoredCapture ? { reuseStoredCapture: true } : {}),
+			...(reuseStoredCapture && options.skipDeviceCloakingFallback ? { keepsDevice: true } : {}),
 			onInitialPage: recordFirstPage,
+			onCompletedSinglePageWalk: recordCompletedSinglePageWalk,
 			control,
 		});
 		// The first page ended the case: a decoy, or a snapshot of another site.

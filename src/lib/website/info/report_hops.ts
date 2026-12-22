@@ -42,12 +42,30 @@ export function reportableFinding(classification: WebsiteSiteClassification): Re
 	throw new Error("A reportable classification is missing its finding or phishing basis.");
 }
 
+/**
+ * Canonical navigation hop an archive's captured document binds to:
+ * 1. The last hop with `contentCaptured && hop.url === archiveUrl` (handles same-URL revisit/redirect chains with ≥2 matches).
+ * 2. Else the last non-redirect hop at `archiveUrl` (when `contentCaptured` was left false on the matching destination hop).
+ * 3. Else the last hop with `contentCaptured` (when minor URL normalization such as a fragment changed `archiveUrl`).
+ * 4. Else the last hop at `archiveUrl`, else the last recorded hop.
+ * Always returns the actual hop reference from `hops` (never a detached copy), so
+ * `capturedArchiveHop`, `buildWebsiteClassificationInput`, and `reportableWebsiteHop`
+ * agree on the exact same hop.
+ */
+export function canonicalCapturedHop(hops: readonly WebsiteNavigationHop[], archiveUrl: string): WebsiteNavigationHop | undefined {
+	return hops.findLast((hop) => hop.contentCaptured && hop.url === archiveUrl)
+		?? hops.findLast((hop) => hop.url === archiveUrl && !hop.redirectTo)
+		?? hops.findLast((hop) => hop.contentCaptured)
+		?? hops.findLast((hop) => hop.url === archiveUrl)
+		?? hops.at(-1);
+}
+
 export function reportableWebsiteHop(
 	hops: WebsiteNavigationHop[],
 	assessments: WebsiteSiteAssessment[],
 	archive: Pick<WebsiteEvidenceArchive, "url" | "text" | "hiddenFrames" | "offeredDownload" | "clipboardWrites">,
 ): WebsiteNavigationHop | undefined {
-	const capturedHop = hops.findLast((hop) => hop.contentCaptured && hop.url === archive.url);
+	const capturedHop = canonicalCapturedHop(hops, archive.url);
 	if (!capturedHop) return undefined;
 	const assessment = assessments.find((candidate) => candidate.hopIndex === capturedHop.index);
 	if ((assessment?.finding !== "phishing" && assessment?.finding !== "malware") || !assessment.evidenceQuote) return undefined;
@@ -59,21 +77,10 @@ export function reportableWebsiteHop(
 		: undefined;
 }
 
-/**
- * Deterministically picks the canonical navigation hop an archive's captured
- * document binds to: the last captured hop matching `archive.url` (handles
- * same-URL revisit/redirect chains with ≥2 matches), else the last hop at
- * `archive.url`, else the last captured hop, else the last recorded hop.
- */
+/** Deterministically resolves the canonical navigation hop an archive binds to. */
 export function capturedArchiveHop(archive: Pick<WebsiteEvidenceArchive, "url" | "navigationHops">): WebsiteNavigationHop {
-	const exact = archive.navigationHops.filter((hop) => hop.contentCaptured && hop.url === archive.url);
-	if (exact.length >= 1) return exact.at(-1)!;
-	const sameUrl = archive.navigationHops.filter((hop) => hop.url === archive.url);
-	if (sameUrl.length >= 1) return { ...sameUrl.at(-1)!, contentCaptured: true };
-	const captured = archive.navigationHops.filter((hop) => hop.contentCaptured);
-	if (captured.length >= 1) return captured.at(-1)!;
-	const last = archive.navigationHops.at(-1);
-	if (last) return { ...last, contentCaptured: true };
+	const hop = canonicalCapturedHop(archive.navigationHops, archive.url);
+	if (hop) return hop;
 	throw new Error("Website archive must bind its content to at least one navigation hop.");
 }
 

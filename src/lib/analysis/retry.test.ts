@@ -19,7 +19,10 @@ describe("analysis stream retry policy", () => {
 
 	test("does not retry permanent request or authentication failures", () => {
 		expect(isRetryableAnalysisError({ status: 400, code: "invalid_request_error" })).toBeFalse();
+		expect(isRetryableAnalysisError({ status: 400, message: "The usage limit has been reached" })).toBeFalse();
+		expect(isRetryableAnalysisError(new Error("Analysis stream failed: HTTP 400 Invalid input: rate limit"))).toBeFalse();
 		expect(isRetryableAnalysisError({ status: 401, code: "invalid_api_key" })).toBeFalse();
+		expect(isRetryableAnalysisError({ status: 403, message: "Our servers are currently overloaded" })).toBeFalse();
 		expect(isRetryableAnalysisError({ status: 422, code: "invalid_schema" })).toBeFalse();
 		expect(isRetryableAnalysisError(new Error("Your input exceeds the context window of this model"))).toBeFalse();
 	});

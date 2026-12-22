@@ -570,6 +570,159 @@ describe("a site that serves its phishing page only to phones (device cloaking, 
 		expect(assessments.every((entry) => entry.rejectedClaim === undefined)).toBe(true);
 		expect(assessments.every((entry) => entry.finding === "benign")).toBe(true);
 	});
+
+	test("identical insufficient_evidence landing page with a button still runs the agent on iPhone and catches phishing behind the click", async () => {
+		const gateHtml = '<html><body><h1>Continue to document</h1><button id="go">Continue</button></body></html>';
+		const gateText = "Continue to document\nContinue";
+		const { calls, walks, submission, website } = await analyze({
+			desktop: "decoy",
+			iphone: "kit",
+			pageFor: (options) => {
+				const base = {
+					...page("decoy", options),
+					mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${options.url}\r\n\r\n${gateHtml}`, "utf8"),
+					html: Buffer.from(gateHtml, "utf8"),
+					text: Buffer.from(gateText, "utf8"),
+				};
+				// Desktop and macOS click "Continue" and land on nothing reportable; iPhone click reaches the phishing kit.
+				if (options.device === "iphone") {
+					return { ...base, walk: { steps: [page("kit", { ...options, url: `${PAGE}/signin` })] } };
+				}
+				return base;
+			},
+		});
+		expect(devices(calls)).toEqual([undefined, "macos", "iphone"]);
+		expect(walks).toHaveLength(3);
+		expect(submission?.status).toBe("reported");
+		expect(website?.device).toBe("iphone");
+	});
+
+	test("a benign landing page with visually different screenshots across profiles classifies both screenshots", async () => {
+		const altPng = await sharp({ create: { width: 32, height: 24, channels: 3, background: "#ff0000" } }).png().toBuffer();
+		const { classifyPrompts } = await analyze({
+			desktop: "decoy",
+			iphone: "decoy",
+			answers: { decoy: BENIGN },
+			pageFor: (options) => ({
+				...page("decoy", options),
+				screenshotPng: options.device === "iphone" ? altPng : PNG,
+			}),
+		});
+		// Desktop + macOS shared `PNG` (1 classification), iPhone had distinct `altPng` (classified separately).
+		expect(classifyPrompts).toHaveLength(2);
+	});
+
+	test("a benign landing page where desktop took interactive steps still runs the agent on macOS and iPhone", async () => {
+		const { walks } = await analyze({
+			desktop: "decoy",
+			iphone: "decoy",
+			answers: { decoy: BENIGN },
+			desktopWalk: {
+				agent: {
+					actions: [{ id: "1.1", kind: "click", text: 'clicked button "Continue"', actor: "agent", selector: 'button "Continue"', page: PAGE, at: "2026-11-20T09:00:01.000Z" }],
+				},
+			},
+		});
+		expect(walks).toHaveLength(3);
+	});
+
+	test("an intermediate macOS 404 does NOT stop the iPhone fallback and catches iPhone phishing", async () => {
+		const notFoundHtml = "<html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1></body></html>";
+		const { calls, submission, website } = await analyze({
+			desktop: "decoy",
+			iphone: "kit",
+			answers: { decoy: BENIGN },
+			pageFor: (options) => {
+				if (options.device === "macos") {
+					return {
+						...page("decoy", options),
+						navigationHops: [{ index: 0, url: options.url, hostname: new URL(options.url).hostname, status: 404, contentType: "text/html", contentCaptured: true }],
+						mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${options.url}\r\n\r\n${notFoundHtml}`, "utf8"),
+						html: Buffer.from(notFoundHtml, "utf8"),
+						text: Buffer.from("404 Not Found", "utf8"),
+					};
+				}
+				return page(options.device === "iphone" ? "kit" : "decoy", options);
+			},
+		});
+		expect(devices(calls)).toEqual([undefined, "macos", "iphone"]);
+		expect(submission?.status).toBe("reported");
+		expect(website?.device).toBe("iphone");
+	});
+
+	test("an intermediate macOS 404 followed by a failing iPhone preserves the desktop 200 HTML capture and verdict", async () => {
+		const notFoundHtml = "<html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1></body></html>";
+		const { calls, submission, website } = await analyze({
+			desktop: "decoy",
+			iphone: "decoy",
+			answers: { decoy: BENIGN },
+			pageFor: (options) => {
+				if (options.device === "iphone") throw new Error("iPhone browser unavailable");
+				if (options.device === "macos") {
+					return {
+						...page("decoy", options),
+						navigationHops: [{ index: 0, url: options.url, hostname: new URL(options.url).hostname, status: 404, contentType: "text/html", contentCaptured: true }],
+						mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${options.url}\r\n\r\n${notFoundHtml}`, "utf8"),
+						html: Buffer.from(notFoundHtml, "utf8"),
+						text: Buffer.from("404 Not Found", "utf8"),
+					};
+				}
+				return page("decoy", options);
+			},
+		});
+		expect(devices(calls)).toEqual([undefined, "macos", "iphone"]);
+		expect(submission?.status).toBe("invalid");
+		expect(website?.device).toBeUndefined();
+		expect(website?.routes?.[0]?.analyzedHopIndex).toBe(0);
+		expect(website?.routes?.[0]?.siteAssessments?.every((entry) => entry.finding === "benign")).toBe(true);
+	});
+
+	test("an initial HTTP 404 page with an actionable button still runs macOS and iPhone fallback walks", async () => {
+		const actionable404Html = '<html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1><button>Continue</button></body></html>';
+		const { calls, submission, website } = await analyze({
+			desktop: "decoy",
+			iphone: "kit",
+			pageFor: (options) => {
+				if (options.device === "iphone") return page("kit", options);
+				return {
+					...page("decoy", options),
+					navigationHops: [{ index: 0, url: options.url, hostname: new URL(options.url).hostname, status: 404, contentType: "text/html", contentCaptured: true }],
+					mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${options.url}\r\n\r\n${actionable404Html}`, "utf8"),
+					html: Buffer.from(actionable404Html, "utf8"),
+					text: Buffer.from("404 Not Found\nContinue", "utf8"),
+				};
+			},
+		});
+		expect(devices(calls)).toEqual([undefined, "macos", "iphone"]);
+		expect(submission?.status).toBe("reported");
+		expect(website?.device).toBe("iphone");
+	});
+
+	test("explicit phone and macOS handoffs protect an earlier 200 HTML verdict from a non-HTML 403 JSON revisit", async () => {
+		const jsonBody = '{"error":"Forbidden"}';
+		const { submission, website } = await analyze({
+			desktop: "decoy",
+			iphone: "decoy",
+			answers: { decoy: { ...BENIGN, mobileHandoff: true } },
+			pageFor: (options) => {
+				if (options.device === "iphone") {
+					return {
+						...page("decoy", options),
+						navigationHops: [{ index: 0, url: options.url, hostname: new URL(options.url).hostname, status: 403, contentType: "application/json", contentCaptured: true }],
+						mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${options.url}\r\n\r\n${jsonBody}`, "utf8"),
+						html: Buffer.from(`<html><body><pre>${jsonBody}</pre></body></html>`, "utf8"),
+						text: Buffer.from(jsonBody, "utf8"),
+					};
+				}
+				return page("decoy", options);
+			},
+		});
+		expect(submission?.status).toBe("invalid");
+		expect(submission?.info).not.toContain("was not corroborated");
+		expect(website?.device).toBeUndefined();
+		expect(website?.routes?.[0]?.analyzedHopIndex).toBe(0);
+		expect(website?.routes?.[0]?.siteAssessments?.every((entry) => entry.finding === "benign")).toBe(true);
+	});
 });
 
 describe("the report of a page captured as a phone", () => {

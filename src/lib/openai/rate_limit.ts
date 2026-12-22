@@ -119,45 +119,99 @@ function asStatusCode(value: unknown): number | undefined {
 	return Number.isInteger(parsed) ? parsed : undefined;
 }
 
-function resolveRetryAfterMs(error: unknown, nowMs: number, seen: Set<unknown>): number | undefined {
-	if (error instanceof LlmRateLimitedError) return clampRetryAfterMs(error.retryAfterMs);
-	if (!error) return undefined;
+const HTTP_4XX_MESSAGE_RE = /\bHTTP\s+(4\d\d)\b/gi;
+
+function isPermanentClientStatusCode(status: number, message: string): boolean {
+	if (status < 400 || status >= 500) return false;
+	if (status === 408 || status === 409 || status === 429) return false;
+	if (status === 401 && CODEX_WEBSOCKET_401_RE.test(message)) return false;
+	return true;
+}
+
+function hasPermanentStatusInTree(error: unknown, seen: Set<unknown>): boolean {
+	if (!error) return false;
 	if (typeof error === "object") {
-		if (seen.has(error)) return undefined;
+		if (seen.has(error)) return false;
 		seen.add(error);
 	}
-
 	const record = typeof error === "object"
-		? (error as Record<string, unknown> & { status?: unknown; statusCode?: unknown; headers?: unknown; message?: unknown; error?: unknown; cause?: unknown })
+		? (error as Record<string, unknown> & { status?: unknown; statusCode?: unknown; message?: unknown; error?: unknown; cause?: unknown })
+		: undefined;
+	const message = typeof error === "string" ? error : typeof record?.message === "string" ? record.message : "";
+	const status = asStatusCode(record?.status ?? record?.statusCode);
+	if (status !== undefined && isPermanentClientStatusCode(status, message)) return true;
+	for (const match of message.matchAll(HTTP_4XX_MESSAGE_RE)) {
+		const parsed = Number(match[1]);
+		if (isPermanentClientStatusCode(parsed, message)) return true;
+	}
+	if (record?.error && hasPermanentStatusInTree(record.error, seen)) return true;
+	if (record?.cause && hasPermanentStatusInTree(record.cause, seen)) return true;
+	return false;
+}
+
+/**
+ * Whether `error` (or a nested `error` / `cause`) carries a permanent 4xx HTTP
+ * client status (`400`, `403`, `404`, `422`, or non-Codex-websocket `401`).
+ * Permanent client errors must never trigger retries or AI cooldown deferral
+ * regardless of words like "usage limit" or "rate limit" in their text.
+ */
+export function hasPermanentClientHttpStatus(error: unknown): boolean {
+	return hasPermanentStatusInTree(error, new Set());
+}
+
+function matchesRateLimit(error: unknown, seen: Set<unknown>): boolean {
+	if (error instanceof LlmRateLimitedError) return true;
+	if (!error) return false;
+	if (typeof error === "object") {
+		if (seen.has(error)) return false;
+		seen.add(error);
+	}
+	const record = typeof error === "object"
+		? (error as Record<string, unknown> & { status?: unknown; statusCode?: unknown; message?: unknown; error?: unknown; cause?: unknown })
 		: undefined;
 	const message = typeof error === "string" ? error : typeof record?.message === "string" ? record.message : "";
 	const status = asStatusCode(record?.status ?? record?.statusCode);
 	const is429Status = status === 429;
 	const is429Message = /\b(?:HTTP\s+)?429\b/i.test(message) && LLM_429_HINT.test(message);
 	const isTransientSseOrGateway = LLM_SSE_TRANSIENT_MESSAGE.test(message) || hasLlmLimitCode(record);
+	if (is429Status || is429Message || isTransientSseOrGateway) return true;
+	if (record?.error && matchesRateLimit(record.error, seen)) return true;
+	if (record?.cause && matchesRateLimit(record.cause, seen)) return true;
+	return false;
+}
 
-	if (!is429Status && !is429Message && !isTransientSseOrGateway) {
-		const nested = record?.error ? resolveRetryAfterMs(record.error, nowMs, seen) : undefined;
-		if (nested !== undefined) return nested;
-		return record?.cause ? resolveRetryAfterMs(record.cause, nowMs, seen) : undefined;
+function explicitRetryAfterMs(error: unknown, nowMs: number, seen: Set<unknown>): number | undefined {
+	if (error instanceof LlmRateLimitedError) return error.retryAfterMs;
+	if (!error) return undefined;
+	if (typeof error === "object") {
+		if (seen.has(error)) return undefined;
+		seen.add(error);
 	}
-
-	const fromHeader = headerRetryAfterMs(record?.headers, nowMs);
-	const fromMessage = messageRetryAfterMs(message, nowMs);
-	const fromCause = record?.cause ? resolveRetryAfterMs(record.cause, nowMs, seen) : undefined;
-	const candidates = [fromHeader, fromMessage, fromCause].filter((value): value is number => value !== undefined);
-	if (candidates.length > 0) return clampRetryAfterMs(Math.max(...candidates));
-	return DEFAULT_LLM_RETRY_AFTER_MS;
+	const record = typeof error === "object"
+		? (error as Record<string, unknown> & { headers?: unknown; message?: unknown; error?: unknown; cause?: unknown })
+		: undefined;
+	const message = typeof error === "string" ? error : typeof record?.message === "string" ? record.message : "";
+	const candidates = [
+		headerRetryAfterMs(record?.headers, nowMs),
+		messageRetryAfterMs(message, nowMs),
+		record?.error ? explicitRetryAfterMs(record.error, nowMs, seen) : undefined,
+		record?.cause ? explicitRetryAfterMs(record.cause, nowMs, seen) : undefined,
+	].filter((value): value is number => value !== undefined);
+	return candidates.length > 0 ? Math.max(...candidates) : undefined;
 }
 
 /**
  * If `error` represents a transient LLM gateway rate limit, adapter cooldown
  * (HTTP 429), or post-200 SSE usage-limit / overloaded / Codex websocket 401
  * failure, returns how long to wait before retrying (clamped to [5s, 60m]).
- * Returns `undefined` for all other errors.
+ * Returns `undefined` for permanent 4xx errors and all other errors.
  */
 export function llmRateLimitRetryAfterMs(error: unknown, nowMs = Date.now()): number | undefined {
-	return resolveRetryAfterMs(error, nowMs, new Set());
+	if (error instanceof LlmRateLimitedError) return clampRetryAfterMs(error.retryAfterMs);
+	if (hasPermanentClientHttpStatus(error)) return undefined;
+	if (!matchesRateLimit(error, new Set())) return undefined;
+	const explicit = explicitRetryAfterMs(error, nowMs, new Set());
+	return clampRetryAfterMs(explicit ?? DEFAULT_LLM_RETRY_AFTER_MS);
 }
 
 export function isLlmRateLimited(error: unknown): boolean {

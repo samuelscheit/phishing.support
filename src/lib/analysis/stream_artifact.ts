@@ -45,6 +45,27 @@ export async function logAndPersistStream(response: Stream<ResponseStreamEvent>,
 				process.stdout.write(chunk.delta);
 			} else if (chunk.type === "response.reasoning_summary_text.delta") {
 				process.stdout.write(chunk.delta);
+			} else if (chunk.type === "response.failed") {
+				const err = chunk.response?.error;
+				const detail = err?.message || `Model response failed (status: ${chunk.response?.status ?? "failed"}).`;
+				throw Object.assign(new Error(detail), {
+					...(err?.code ? { code: err.code } : {}),
+					...(err ? { error: err } : {}),
+				});
+			} else if (chunk.type === "error") {
+				const detail = chunk.message || "Model response stream emitted an error event.";
+				throw Object.assign(new Error(detail), {
+					...(chunk.code ? { code: chunk.code } : {}),
+					...(chunk.param ? { param: chunk.param } : {}),
+				});
+			} else if (chunk.type === "response.incomplete") {
+				const err = chunk.response?.error;
+				const reason = chunk.response?.incomplete_details?.reason;
+				const detail = err?.message || (reason ? `Model response incomplete (${reason}).` : "Model response incomplete.");
+				throw Object.assign(new Error(detail), {
+					...(err?.code ? { code: err.code } : {}),
+					...(err ? { error: err } : {}),
+				});
 			} else if (chunk.type === "response.completed") {
 				// Do not retry a locally failed post-processing step after the
 				// provider has delivered generated output.

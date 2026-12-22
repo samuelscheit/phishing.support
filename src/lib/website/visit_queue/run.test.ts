@@ -319,4 +319,130 @@ describe("retryAnalysisOptions", () => {
 			expect(artifactsAfterResume.filter((artifact) => artifact.name === "visit-record.json")).toHaveLength(1);
 		});
 	}
+
+	test("an unfinished browser agent walk that failed on 429 runs a fresh live visit on wakeup instead of fabricating a completed benign verdict", async () => {
+		const png = await sharp({ create: { width: 32, height: 24, channels: 3, background: "#ffffff" } })
+			.composite([{ input: { create: { width: 16, height: 8, channels: 3, background: "#202124" } }, top: 8, left: 8 }])
+			.png().toBuffer();
+		const gateUrl = "https://unfinished-429.example.com/gate";
+		const signInUrl = "https://unfinished-429.example.com/signin";
+		const gateHtml = '<html><body><h1>Continue</h1><button>Continue</button></body></html>';
+		const kitHtml = '<html><body><h1>Sign In</h1><input type="email" name="email"><input type="password" name="password"><button>Sign In</button></body></html>';
+		const buildMhtml = (url: string, body: string) => Buffer.from(
+			`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${url}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; type="text/html"; boundary="b"\r\n\r\n--b\r\nContent-Type: text/html\r\nContent-Location: ${url}\r\n\r\n${body}\r\n--b--`,
+			"utf8",
+		);
+		const id = await website(203n, "queued", { url: gateUrl });
+		let browserVisits = 0;
+		const analysisClient = {
+			responses: {
+				create: async (options: { input: unknown; text?: unknown }) => {
+					const prompt = JSON.stringify(options.input);
+					const answer = prompt.includes("Sign In")
+						? { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign In", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false }
+						: { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
+					const outputText = options.text ? JSON.stringify(answer) : "The page reached after Continue asks for credentials.";
+					return (async function* () {
+						yield { type: "response.completed", response: { id: "r1", status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: outputText }] }], usage: { total_tokens: 10 } } };
+					})();
+				},
+			},
+		} as unknown as AnalysisClient;
+		const deps = {
+			getInfo: async () => ({ ip_rdaps: [] }),
+			analysisClient,
+			domainRegistration: async () => undefined,
+			brandAffiliation: async () => undefined,
+			timestampEvidence: async () => undefined,
+			browserBackoffMs: [1],
+			visitSite: scriptedSiteVisit((options) => {
+				browserVisits++;
+				const base = {
+					requestedUrl: options.url,
+					url: gateUrl,
+					hostname: "unfinished-429.example.com",
+					navigationHops: [{ index: 0, url: gateUrl, hostname: "unfinished-429.example.com", status: 200, contentType: "text/html", contentCaptured: true }],
+					archivedAt: new Date("2026-12-22T10:00:00Z"),
+					route: "Tor exit",
+					screenshotPng: png,
+					mhtml: buildMhtml(gateUrl, gateHtml),
+					html: Buffer.from(gateHtml, "utf8"),
+					text: Buffer.from("Continue", "utf8"),
+				};
+				if (browserVisits === 1) {
+					return { ...base, walk: { agent: { outcome: "failed", failure: 'HTTP 429: {"detail":"all adapters are in cooldown; retry in 60s"}' } } };
+				}
+				return {
+					...base,
+					walk: {
+						steps: [{
+							...base,
+							url: signInUrl,
+							navigationHops: [{ index: 0, url: signInUrl, hostname: "unfinished-429.example.com", status: 200, contentType: "text/html", contentCaptured: true }],
+							mhtml: buildMhtml(signInUrl, kitHtml),
+							html: Buffer.from(kitHtml, "utf8"),
+							text: Buffer.from("Sign In\nEmail\nPassword", "utf8"),
+						}],
+					},
+				};
+			}),
+		};
+		const payload = { submissionId: id.toString(), trigger: "initial" };
+		await expect(runWebsiteVisit({ payload }, { analyzeWebsite: (opts, runDeps) => analyzeWebsite(opts, { ...deps, ...runDeps }) })).rejects.toThrow("429");
+		expect(browserVisits).toBe(1);
+		// Wakeup MUST launch a fresh live visit (browserVisits === 2) so the agent clicks Continue and reports the kit.
+		await runWebsiteVisit({ payload }, { analyzeWebsite: (opts, runDeps) => analyzeWebsite(opts, { ...deps, ...runDeps }) });
+		expect(browserVisits).toBe(2);
+		expect((await SubmissionsEntity.get(id))?.status).toBe("reported");
+	});
+
+	test("freshVisit and released-host revisits never reuse stored captures, and screenshot pairing matches the chosen MHTML capture", async () => {
+		const url = "https://pairing-test.example.com/step";
+		const id = await website(204n, "queued", {
+			url,
+			archiveUrl: url,
+			routes: [{
+				analyzedHopIndex: 0,
+				hops: [{ index: 0, url, hostname: "pairing-test.example.com", status: 200, contentType: "text/html", contentCaptured: true }],
+				visit: { outcome: "completed", actions: [], accessSteps: [], dataSent: [], downloadFailures: [] },
+			}],
+		});
+		await SubmissionsEntity.update(id, { status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO });
+
+		// Visit 1 saved MHTML + PNG at T1; Visit 2 saved a screenshotless MHTML at T2.
+		const t1 = new Date("2026-12-22T09:00:00Z");
+		const t2 = new Date("2026-12-22T10:00:00Z");
+		await ArtifactsEntity.saveBuffer({ submissionId: id, name: "website.mhtml", kind: "website_mhtml", mimeType: "text/mhtml", archivedAt: t1, buffer: Buffer.from("old-mhtml") });
+		await ArtifactsEntity.saveBuffer({ submissionId: id, name: "website.png", kind: "website_png", mimeType: "image/png", archivedAt: t1, buffer: Buffer.from("old-png") });
+		await ArtifactsEntity.saveBuffer({ submissionId: id, name: "website.mhtml", kind: "website_mhtml", mimeType: "text/mhtml", archivedAt: t2, buffer: Buffer.from("new-mhtml") });
+
+		const sub = (await SubmissionsEntity.get(id))!;
+		// freshVisit: true overrides even an AI rate-limit deferred state.
+		const fresh = await retryAnalysisOptions(sub as never, "failed", true);
+		expect(fresh.mhtmlSnapshot).toBeUndefined();
+		expect(fresh.reuseStoredCapture).toBeUndefined();
+
+		// Reusing Visit 2's MHTML MUST NOT pair Visit 1's stale PNG.
+		const reused = await retryAnalysisOptions(sub as never, "failed", false);
+		expect(reused.mhtmlSnapshot?.toString("utf8")).toBe("new-mhtml");
+		expect(reused.screenshotSnapshot).toBeUndefined();
+		expect(reused.reuseStoredCapture).toBeTrue();
+
+		// A released-host revisit (`revisit: true`) and a non-429 initial queued job never reuse an existing capture.
+		const observed: Array<Parameters<typeof analyzeWebsite>[0]> = [];
+		await runWebsiteVisit({ payload: { submissionId: id.toString(), trigger: "initial", revisit: true } }, {
+			analyzeWebsite: async (opts) => { observed.push(opts); },
+		});
+		expect(observed).toHaveLength(1);
+		expect(observed[0]!.mhtmlSnapshot).toBeUndefined();
+		expect(observed[0]!.reuseStoredCapture).toBeUndefined();
+
+		await SubmissionsEntity.update(id, { status: "queued", info: "Waiting for the browser service." });
+		await runWebsiteVisit({ payload: { submissionId: id.toString(), trigger: "initial" } }, {
+			analyzeWebsite: async (opts) => { observed.push(opts); },
+		});
+		expect(observed).toHaveLength(2);
+		expect(observed[1]!.mhtmlSnapshot).toBeUndefined();
+		expect(observed[1]!.reuseStoredCapture).toBeUndefined();
+	});
 });

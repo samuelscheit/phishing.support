@@ -319,6 +319,21 @@ describe("the probe of a collected host", () => {
 		expect(await joinedCases(anchor.reportId)).toContain(sibling.id);
 		expect(await queuedVisits()).toEqual([]);
 	});
+
+	test("a gone sibling that redirected to the reported host is recorded as gone, never same", async () => {
+		const anchor = await reported("https://www.bestdog.cfd/login");
+		const sibling = await createWebsiteSubmission({ url: "https://gone.bestdog.cfd/", ...REPORTER });
+		expect(sibling.status).toBe("collected");
+
+		await probeCollectedHost(sibling.id, {
+			verify: async () => verdict("gone", { finalUrl: "https://www.bestdog.cfd/404" }),
+		});
+
+		const stayed = await caseOf(sibling.id);
+		expect(stayed.status).toBe("collected");
+		expect(stayed.data).toMatchObject({ website: { collected: { probe: { verdict: "gone" } } } });
+		expect(await joinedCases(anchor.reportId)).toContain(sibling.id);
+	});
 });
 
 describe("the clean-up of a flood visited host by host before the queue existed (the slon10.to one-off)", () => {

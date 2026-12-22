@@ -1,4 +1,4 @@
-import { CODEX_WEBSOCKET_401_RE, isLlmRateLimited } from "../openai/rate_limit";
+import { CODEX_WEBSOCKET_401_RE, hasPermanentClientHttpStatus, isLlmRateLimited } from "../openai/rate_limit";
 import { asRecord } from "../util/values";
 
 /**
@@ -67,6 +67,7 @@ export function isRetryableAnalysisError(error: unknown): boolean {
 	const message = describeAnalysisError(error).toLowerCase();
 	// Transient Codex upstream websocket 401 blips can arrive with or without status 401.
 	if (CODEX_WEBSOCKET_401_RE.test(message)) return true;
+	if (hasPermanentClientHttpStatus(error)) return false;
 
 	const nested = asRecord(candidate.error);
 	const cause = asRecord(candidate.cause);

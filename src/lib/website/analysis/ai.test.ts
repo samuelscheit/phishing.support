@@ -707,13 +707,15 @@ test("classification rules exclude self-branded mirror sites and unrelated or de
 	expect(system.content).toContain("active official website of the same service and industry");
 });
 
-test("websiteClassificationFingerprint deduplicates unchanged text-bearing snapshots while staying sensitive to new evidence", () => {
+test("websiteClassificationFingerprint deduplicates unchanged snapshots while staying sensitive to visual and content changes", () => {
 	const base = capturedPage("https://trip81.co/auth-in", "TripScan | ТрипСкан\nВойти", "<html><body><input name=\"username\"><input type=\"password\"></body></html>");
 	const fp = (archive: typeof base.archive) => websiteClassificationFingerprint(base.hop, archive);
 
-	// Different screenshots of the same text-bearing page (e.g. typing into an input) share one fingerprint.
+	// Identical screenshots of the same page share one fingerprint; visually different screenshots do not collide.
 	expect(fp({ ...base.archive, screenshotPng: Buffer.from("shot-1") }))
-		.toBe(fp({ ...base.archive, screenshotPng: Buffer.from("shot-2") }));
+		.toBe(fp({ ...base.archive, screenshotPng: Buffer.from("shot-1") }));
+	expect(fp({ ...base.archive, screenshotPng: Buffer.from("shot-1") }))
+		.not.toBe(fp({ ...base.archive, screenshotPng: Buffer.from("shot-2") }));
 	// Gaining a screenshot on a previously screenshotless page produces a new fingerprint so visual branding is classified.
 	expect(fp({ ...base.archive, screenshotPng: Buffer.from("shot-1") }))
 		.not.toBe(fp(base.archive));
