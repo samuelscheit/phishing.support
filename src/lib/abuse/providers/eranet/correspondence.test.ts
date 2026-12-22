@@ -94,6 +94,16 @@ describe("Eranet correspondence", () => {
 		expect(verdictFor("process completed", "The domain has not been suspended due to insufficient evidence.")).toBe("rejected");
 		expect(verdictFor("process completed", "Invalid complaint materials.")).toBe("rejected");
 
+		// Negated hold/lock statements and lifted holds must never be misclassified as action_taken.
+		expect(eranetDecision({ state: "process completed", detail: "The domain has not been placed on hold" })).toMatchObject({ outcome: "declined" });
+		expect(verdictFor("process completed", "The domain has not been placed on hold")).toBe("rejected");
+		expect(eranetDecision({ state: "process completed", detail: "The domain has not been placed on Client Hold" })).toMatchObject({ outcome: "declined" });
+		expect(verdictFor("process completed", "The domain has not been placed on Client Hold")).toBe("rejected");
+		expect(eranetDecision({ state: "process completed", detail: "The domain is not locked" })).toMatchObject({ outcome: "declined" });
+		expect(verdictFor("process completed", "The domain is not locked")).toBe("rejected");
+		expect(eranetDecision({ state: "process completed", detail: "The Client Hold has been lifted" })).toBeUndefined();
+		expect(verdictFor("process completed", "The Client Hold has been lifted")).toBe("acknowledged");
+
 		// Neutral or missing process_result falls back to acknowledged via reviewVerdicts.
 		expect(eranetDecision({ state: "process completed", detail: "Completed." })).toBeUndefined();
 		expect(verdictFor("process completed", "Completed.")).toBe("acknowledged");

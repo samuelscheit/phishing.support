@@ -99,10 +99,35 @@ describe("abuse provider reply classification", () => {
 			if (previousKey !== undefined) process.env.OPENAI_API_KEY = previousKey;
 		}
 
-		// Negated Client Hold or non-GNAME sender spoofing does not trigger deterministic GNAME rules.
+		expect(deterministicProviderReplyClassification({
+			from: "gname@gname.net",
+			text: "We have placed example.com on Client Hold.",
+		})).toMatchObject({ classification: "action_taken" });
+
+		// Supplement notice that also warns of future auto-closure MUST classify as needs_more_information, not rejected.
+		expect(deterministicProviderReplyClassification({
+			from: "gname@gname.net",
+			text: `Please supplement your evidence at ${tokenUrl} within 48 hours or the case will be automatically closed by the system`,
+		})).toMatchObject({ classification: "needs_more_information" });
+
+		// Future/conditional auto-closure warning without a link must not be classified as rejected.
+		expect(deterministicProviderReplyClassification({
+			from: "gname@gname.net",
+			text: "Please provide additional evidence within 48 hours or the case will be automatically closed by the system.",
+		})).toBeUndefined();
+
+		// Negated Client Hold (including across domain dots), lifted holds, or non-GNAME sender spoofing must not trigger action_taken.
 		expect(deterministicProviderReplyClassification({
 			from: "complaint@gname.com",
 			text: "We could not place the domain on Client Hold due to insufficient evidence.",
+		})).toBeUndefined();
+		expect(deterministicProviderReplyClassification({
+			from: "complaint@gname.com",
+			text: "We cannot put example.com on Client Hold.",
+		})).toBeUndefined();
+		expect(deterministicProviderReplyClassification({
+			from: "complaint@gname.com",
+			text: "The Client Hold has been lifted.",
 		})).toBeUndefined();
 		expect(deterministicProviderReplyClassification({
 			from: "spoof@evil.example",

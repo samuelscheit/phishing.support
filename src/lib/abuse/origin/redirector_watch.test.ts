@@ -1301,5 +1301,106 @@ describe("a daily redirector check", () => {
 		});
 		expect(third).toMatchObject({ reportId: first.reportId, created: false, joined: { submissionId: 7001n } });
 	});
+
+	test("keeps confirmed joined cases on distinct same-group hosts and never deletes queued investigate_joined_case jobs", async () => {
+		const db = await getDb();
+		const report = await confirmedDestination();
+		const rotator = "https://rotator-join.example.com/";
+		const t0 = CHECKED_AT.getTime();
+		const job = await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			reportId: report.reportId,
+			payload: {
+				url: rotator,
+				sites: ["s1.example.com"],
+				checks: 1,
+				misses: 0,
+				lastNewAt: "2026-11-11T12:00:00.000Z",
+				lastBrowserCheckAt: new Date(t0 - REDIRECTOR_WATCH_BROWSER_INTERVAL_MS).toISOString(),
+			},
+			dedupeKey: `watch-redirector:${rotator}`,
+		});
+
+		// Browser visit confirms phishing on s2.example.com (same site group as s1.example.com),
+		// joins s1's report, and queues investigate_joined_case with fresh exfil evidence.
+		let joinedSubmissionId: bigint | undefined;
+		await watch(
+			{ job },
+			{
+				checkRedirector: checkFinds({ kind: "stays", urls: [rotator], page: { url: rotator, status: 200, html: "<html>cloak</html>" } }),
+				analyzeWebsite: async (options) => {
+					joinedSubmissionId = options.submissionId;
+					const dest = "https://s2.example.com/login";
+					const hops = [navigationHop(0, options.url, { redirectTo: dest }), navigationHop(1, dest, { contentCaptured: true })];
+					await SubmissionsEntity.update(options.submissionId, {
+						status: "reported",
+						data: { kind: "website", website: { url: options.url, archiveUrl: dest, routes: [{ hops, analyzedHopIndex: 1 }] } },
+					});
+					db.insert(abuseReportCases).values({ id: 920n, reportId: report.reportId, submissionId: options.submissionId }).run();
+					await AbuseRepository.enqueueJob({
+						jobType: "investigate_joined_case",
+						reportId: report.reportId,
+						payload: { submissionId: options.submissionId.toString() },
+						dedupeKey: `investigate-joined:${report.reportId.toString()}:${options.submissionId.toString()}`,
+					});
+					return options.submissionId;
+				},
+				now: () => CHECKED_AT,
+			},
+		);
+		expect(joinedSubmissionId).toBeDefined();
+		// Both the confirmed joined submission and its queued investigate_joined_case job MUST survive watchRedirector.
+		expect(await SubmissionsEntity.get(joinedSubmissionId!)).toMatchObject({ status: "reported" });
+		const pendingInvestigations = db.select().from(jobs).where(eq(jobs.jobType, "investigate_joined_case")).all();
+		expect(pendingInvestigations).toHaveLength(1);
+		expect(pendingInvestigations[0]!.payload).toMatchObject({ submissionId: joinedSubmissionId!.toString() });
+
+		// Completing the watch job and running periodic cleanup MUST also preserve the confirmed joined submission & its job.
+		db.update(jobs).set({ status: "completed" }).where(eq(jobs.id, job.id)).run();
+		expect(await cleanupUnproductiveWatchSubmissions()).toBe(0);
+		expect(await SubmissionsEntity.get(joinedSubmissionId!)).toMatchObject({ status: "reported" });
+		expect(db.select().from(jobs).where(eq(jobs.jobType, "investigate_joined_case")).all()).toHaveLength(1);
+
+		// Even a same-host visit (x-com.email) with an active queued investigate_joined_case job is preserved until investigation runs.
+		const sameHostJob = await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			reportId: report.reportId,
+			payload: {
+				url: ROTATOR,
+				sites: ["x-com.email"],
+				checks: 2,
+				misses: 0,
+				lastNewAt: "2026-11-11T12:00:00.000Z",
+				lastBrowserCheckAt: new Date(t0 - REDIRECTOR_WATCH_BROWSER_INTERVAL_MS).toISOString(),
+			},
+			dedupeKey: `watch-redirector:${ROTATOR}:same-host-inv`,
+		});
+		let sameHostSubId: bigint | undefined;
+		await watch(
+			{ job: sameHostJob },
+			{
+				checkRedirector: checkFinds({ kind: "destination", url: DESTINATION, urls: [] }),
+				analyzeWebsite: async (options) => {
+					sameHostSubId = options.submissionId;
+					const hops = [navigationHop(0, options.url, { redirectTo: DESTINATION }), navigationHop(1, DESTINATION, { contentCaptured: true })];
+					await SubmissionsEntity.update(options.submissionId, {
+						status: "reported",
+						data: { kind: "website", website: { url: options.url, archiveUrl: DESTINATION, routes: [{ hops, analyzedHopIndex: 1 }] } },
+					});
+					db.insert(abuseReportCases).values({ id: 921n, reportId: report.reportId, submissionId: options.submissionId }).run();
+					await AbuseRepository.enqueueJob({
+						jobType: "investigate_joined_case",
+						reportId: report.reportId,
+						payload: { submissionId: options.submissionId.toString() },
+						dedupeKey: `investigate-joined:${report.reportId.toString()}:${options.submissionId.toString()}`,
+					});
+					return options.submissionId;
+				},
+				now: () => CHECKED_AT,
+			},
+		);
+		expect(await SubmissionsEntity.get(sameHostSubId!)).toMatchObject({ status: "reported" });
+		expect(db.select().from(jobs).where(eq(jobs.jobType, "investigate_joined_case")).all()).toHaveLength(2);
+	});
 });
 

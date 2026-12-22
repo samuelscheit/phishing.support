@@ -627,6 +627,88 @@ describe("delivery-status notifications", () => {
 		expect(await contactsOf(sent.reportId)).toEqual(["abuse@spam-scored.example"]);
 	});
 
+	test("an async 552 5.3.4 size DSN queues one screenshot-free resend, and a second size DSN moves to the next contact", async () => {
+		const recipient = "abuse@small-mx.example";
+		const sent = await reportWithNextContact("size-dsn.example.com", recipient);
+		// Record that the initial send carried a screenshot attachment.
+		await AbuseRepository.saveArtifact({
+			reportId: sent.reportId,
+			routeId: sent.route.id,
+			name: "landing.png",
+			kind: "outbound_mail_attachment",
+			mimeType: "image/png",
+			buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]),
+		});
+		const sizeDsn = (outbound: { messageId: string | null }, statusLine: string, diagnosticLine?: string) => eml([
+			"From: MAILER-DAEMON@mx.small-mx.example",
+			"To: bounces@mail.phishing.support",
+			"Subject: Undelivered Mail Returned to Sender",
+			'Content-Type: multipart/report; report-type=delivery-status; boundary="SIZE-DSN"',
+			`Message-ID: <size-dsn-${nextUid}@mx.small-mx.example>`,
+		], [
+			"--SIZE-DSN",
+			"Content-Type: text/plain; charset=utf-8",
+			"",
+			`Your message to ${recipient} could not be delivered.`,
+			`Original Message-ID: ${outbound.messageId}`,
+			"--SIZE-DSN",
+			"Content-Type: message/delivery-status",
+			"",
+			"Reporting-MTA: dns; mx.small-mx.example",
+			`Final-Recipient: rfc822; ${recipient}`,
+			"Action: failed",
+			statusLine,
+			...(diagnosticLine ? [diagnosticLine] : []),
+			"--SIZE-DSN--",
+		].join("\r\n"));
+
+		await ingestFetchedMail({
+			uid: nextUid++,
+			source: sizeDsn(sent.outbound, "Status: 5.3.4", "Diagnostic-Code: smtp; 552 5.3.4 Message size exceeds fixed maximum message size"),
+		}, config, { createIntakeSubmission: noIntake });
+		const [firstBounce] = await inboundMail(sent.reportId);
+		await classifyReply(firstBounce!.id);
+
+		expect(await AbuseRepository.getMailMessage(firstBounce!.id)).toMatchObject({ classification: "bounce", disposition: "size_refusal" });
+		expect(await AbuseRepository.getRoute(sent.route.id)).toMatchObject({ status: "delivery_failed" });
+		expect(await contactsOf(sent.reportId)).toEqual([recipient]);
+		const queued = await sendJobs(sent.route.id);
+		expect(queued).toHaveLength(1);
+		expect(queued[0]).toMatchObject({ dedupeKey: `size-resend:${sent.route.id.toString()}`, payload: { retryReason: "message_too_big" } });
+
+		// Simulate the screenshot-free resend going out and then bouncing for size again -> must NOT loop; moves to NEXT_CONTACT.
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, queued[0]!.id)).run();
+		const resent = await resendReport(sent);
+		await ingestFetchedMail({
+			uid: nextUid++,
+			source: sizeDsn(resent, "Status: 5.2.3", "Diagnostic-Code: smtp; 552 5.2.3 Message size exceeds fixed maximum message size"),
+		}, config, { createIntakeSubmission: noIntake });
+		const secondBounce = (await inboundMail(sent.reportId)).at(-1)!;
+		await classifyReply(secondBounce.id);
+		expect(await AbuseRepository.getMailMessage(secondBounce.id)).toMatchObject({ classification: "bounce", disposition: "delivery_status_notification" });
+		expect(await sendJobs(sent.route.id)).toHaveLength(1);
+		expect(await contactsOf(sent.reportId)).toEqual([recipient, NEXT_CONTACT]);
+
+		// Status: 5.3.4 without a Diagnostic-Code header also triggers size recovery.
+		const statusOnlySent = await reportWithNextContact("status-only-size.example.com", "abuse@status-only-mx.example");
+		await AbuseRepository.saveArtifact({
+			reportId: statusOnlySent.reportId,
+			routeId: statusOnlySent.route.id,
+			name: "landing.png",
+			kind: "outbound_mail_attachment",
+			mimeType: "image/png",
+			buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 4, 5, 6]),
+		});
+		await ingestFetchedMail({
+			uid: nextUid++,
+			source: sizeDsn(statusOnlySent.outbound, "Status: 5.3.4"),
+		}, config, { createIntakeSubmission: noIntake });
+		const [statusOnlyBounce] = await inboundMail(statusOnlySent.reportId);
+		await classifyReply(statusOnlyBounce!.id);
+		expect(await AbuseRepository.getMailMessage(statusOnlyBounce!.id)).toMatchObject({ classification: "bounce", disposition: "size_refusal" });
+		expect((await sendJobs(statusOnlySent.route.id)).map((job) => job.payload)).toEqual([{ retryReason: "message_too_big" }]);
+	});
+
 	test("a spam filter's refusal of a mail the operator approved is no reason to rewrite it: the report moves on to the next contact", async () => {
 		const sent = await reportWithNextContact("approved-spam.example.com", "abuse@approved-spam.example");
 		const db = await getDb();

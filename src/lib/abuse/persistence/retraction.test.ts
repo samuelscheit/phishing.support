@@ -94,4 +94,26 @@ describe("a site group an operator found legitimate", () => {
 		await retractSubmission({ submissionId: 301n, reason: "ignored" });
 		expect(await listRetractedSiteGroups()).toEqual([]);
 	});
+
+	test("retracting a reported email submission clears stale reportedAs so it is not labeled phishing", async () => {
+		await SubmissionsEntity.create({
+			id: 501n,
+			kind: "email",
+			status: "reported",
+			data: { kind: "email" },
+			dedupeKey: "email-retract-501",
+		});
+		await SubmissionsEntity.update(501n, { reportedAs: "phishing" });
+		await reportConfirmedEmailPhishing({
+			submissionId: 501n,
+			analysisText: "False positive email.",
+			redactedEml: "From: sender@legit.example.com\r\nSubject: Invoice\r\n\r\nLegitimate notice.",
+			sendingIp: "199.102.178.226",
+			reporter: {},
+		});
+		await retractSubmission({ submissionId: 501n, reason: "Legitimate invoice email." });
+		const stored = await SubmissionsEntity.get(501n);
+		expect(stored?.status).toBe("retracted");
+		expect(stored?.reportedAs).toBeNull();
+	});
 });

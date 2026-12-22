@@ -74,6 +74,8 @@ export type VerifiedEmailProviderPayload = {
 	email: AbuseEmailDraft;
 	/** The draft has its reported hosts unlinked (mail/content_refusal.ts): every retry of it goes without the files that hold them as links. */
 	hostsUnlinked?: true;
+	/** The route hit a message-size rejection: subsequent retries keep screenshot attachments omitted. */
+	omitScreenshots?: true;
 };
 
 type AbuseEmailSummaryInput = {
@@ -709,6 +711,7 @@ export function verifiedEmailProviderPayload(params: {
 	recipient: string;
 	email: AbuseEmailDraft;
 	hostsUnlinked?: boolean;
+	omitScreenshots?: boolean;
 }): VerifiedEmailProviderPayload {
 	return {
 		kind: "verified_email_report",
@@ -717,6 +720,7 @@ export function verifiedEmailProviderPayload(params: {
 		recipient: params.recipient,
 		email: params.email,
 		...(params.hostsUnlinked ? { hostsUnlinked: true as const } : {}),
+		...(params.omitScreenshots ? { omitScreenshots: true as const } : {}),
 	};
 }
 

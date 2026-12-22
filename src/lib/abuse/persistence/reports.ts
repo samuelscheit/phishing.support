@@ -525,9 +525,10 @@ export async function releaseCollectedCase(reportId: bigint, submissionId: bigin
  */
 export async function listGroupHostUrls(reportId: bigint): Promise<string[]> {
 	const db = await getDb();
-	const target = db.select({ normalizedTarget: abuseTargets.normalizedTarget }).from(abuseTargets)
+	const target = db.select({ normalizedTarget: abuseTargets.normalizedTarget, observedUrls: abuseTargets.observedUrls }).from(abuseTargets)
 		.where(and(eq(abuseTargets.reportId, reportId), eq(abuseTargets.ordinal, 0))).get();
 	if (!target) return [];
+	const targetSiteGroupKey = targetGroup(target);
 	const rows = db.select({ data: submissions.data }).from(abuseReportCases)
 		.innerJoin(submissions, eq(submissions.id, abuseReportCases.submissionId))
 		.where(eq(abuseReportCases.reportId, reportId))
@@ -538,11 +539,14 @@ export async function listGroupHostUrls(reportId: bigint): Promise<string[]> {
 		const url = data.kind === "website" ? data.website.url : undefined;
 		if (!url) continue;
 		let host: string;
+		let groupKey: string;
 		try {
 			host = new URL(url).hostname;
+			groupKey = siteGroupOf(url).key;
 		} catch {
 			continue;
 		}
+		if (groupKey !== targetSiteGroupKey) continue;
 		if (host !== target.normalizedTarget && !urls.has(host)) urls.set(host, url);
 	}
 	return [...urls.values()];

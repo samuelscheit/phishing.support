@@ -1,6 +1,6 @@
 import { classifyProviderReply, extractVerifiedProviderLinks } from "../mail/reply";
 import { isRelayRefusal } from "../mail/relay_refusal";
-import { isAttachmentRefusal } from "../mail/attachment_policy";
+import { isAttachmentRefusal, isImageAttachment, isMessageSizeRejection } from "../mail/attachment_policy";
 import { isContentRefusal } from "../mail/content_refusal";
 import { getProviderSubmissionProvider, getProviderSubmissionProviderForMailbox, listProviderSubmissionProviders } from "../providers";
 import { DAY_MS } from "../../util/date_time";
@@ -15,7 +15,7 @@ import { asRecord, type JsonRecord } from "../../util/values";
 import { abuseCaseTag } from "../mail/correlation";
 import { deliveryReport } from "../mail/delivery_report";
 import { caseReferenceCandidates } from "../../referral/case_reference";
-import { queueRelayResend } from "./email";
+import { queueRelayResend, queueSizeResendIfEligible, sizeResendDedupeKey } from "./email";
 import { isAuthorityRoute } from "../../referral/routes";
 import { disableBrandAfterBounces } from "../../brand_report/bounces";
 import { draftBgpContactRoute } from "../approval/drafted_mail";
@@ -180,6 +180,7 @@ async function settleDeliveryFailure(message: AbuseMailMessage, route: AbuseProv
 	const text = message.textBody ?? "";
 	const { outcome, diagnostic } = deliveryReport(text);
 	const failureReason = diagnostic ?? "The recipient's mail server rejected the report.";
+	const approved = Boolean(approvalDraftOf(route));
 	if (isRelayRefusal(text)) {
 		// Our relay, not the provider, refused the report: its mailbox is not dead, so no
 		// other contact is tried. The relay gets one more attempt (queueRelayResend).
@@ -189,10 +190,48 @@ async function settleDeliveryFailure(message: AbuseMailMessage, route: AbuseProv
 		if (settled?.status === "delivery_failed") await queueRelayResend(settled);
 		return;
 	}
-	const refusal = outcome === "permanent" ? CONTENT_REFUSALS.find((kind) => kind.refused({ text, diagnostic, approved: Boolean(approvalDraftOf(route)) })) : undefined;
+	const isSizeBounce = outcome === "permanent"
+		&& !approved
+		&& (
+			(diagnostic !== undefined && isMessageSizeRejection(diagnostic))
+			|| /\bStatus:\s*5\.(?:3\.4|2\.3)\b/i.test(text)
+			|| (diagnostic === undefined && isMessageSizeRejection(text))
+		);
+	if (isSizeBounce) {
+		const run = (message.runId ? await AbuseRepository.getProviderRun(message.runId) : undefined)
+			?? await AbuseRepository.getProviderRunByCorrelationKey(`email-run:${route.id.toString()}`);
+		const omitScreenshots = asRecord(run?.providerPayload)?.omitScreenshots === true;
+		const existingSizeJob = await AbuseRepository.latestJobByDedupeKey(sizeResendDedupeKey(route.id));
+		const earlierSizeRefusal = Boolean(existingSizeJob)
+			|| (await AbuseRepository.listMailForReport(route.reportId))
+				.some((other) => other.routeId === route.id && other.id !== message.id && other.disposition === "size_refusal");
+		const sentAttachments = await AbuseRepository.listRouteArtifacts(route.id, ["outbound_mail_attachment"]);
+		const hasSentImages = sentAttachments.some((artifact) => isImageAttachment({ filename: artifact.name, mimeType: artifact.mimeType }));
+		const isXarfOnlyRoute = Boolean(route.verifiedEmail && getProviderSubmissionProviderForMailbox(route.verifiedEmail)?.definition.emailFallback?.format === "xarf");
+		const hasXarfImages = isXarfOnlyRoute
+			&& ((await AbuseRepository.getReportInput(route.reportId))?.evidenceArtifacts ?? [])
+				.some((artifact) => isImageAttachment({ filename: artifact.name, mimeType: artifact.mimeType }));
+		const hasScreenshots = !omitScreenshots && (hasSentImages || hasXarfImages);
+		if (!earlierSizeRefusal && hasScreenshots) {
+			await AbuseRepository.setMailClassification(message.id, "bounce", "size_refusal");
+			if (await settleBounce(message.id, route, { retry: false, failureReason }) === "settled") {
+				await queueSizeResendIfEligible({
+					route,
+					runId: run?.id,
+					error: failureReason,
+					omitScreenshots,
+					hasScreenshots,
+				});
+			}
+			return;
+		}
+	}
+	const refusal = outcome === "permanent" ? CONTENT_REFUSALS.find((kind) => kind.refused({ text, diagnostic, approved })) : undefined;
 	if (refusal) {
+		const dedupeKey = `${refusal.dedupePrefix}:${route.id.toString()}`;
 		const earlier = (await AbuseRepository.listMailForReport(route.reportId))
-			.some((other) => other.routeId === route.id && other.id !== message.id && other.disposition === refusal.disposition);
+			.some((other) => other.routeId === route.id && other.id !== message.id && other.disposition === refusal.disposition)
+			|| Boolean(await AbuseRepository.latestJobByDedupeKey(dedupeKey));
 		if (!earlier) {
 			await AbuseRepository.setMailClassification(message.id, "bounce", refusal.disposition);
 			if (await settleBounce(message.id, route, { retry: false, failureReason }) === "settled") {
@@ -201,7 +240,7 @@ async function settleDeliveryFailure(message: AbuseMailMessage, route: AbuseProv
 					reportId: route.reportId,
 					routeId: route.id,
 					payload: { retryReason: refusal.retryReason },
-					dedupeKey: `${refusal.dedupePrefix}:${route.id.toString()}`,
+					dedupeKey,
 				});
 			}
 			return;

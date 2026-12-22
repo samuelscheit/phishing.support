@@ -48,6 +48,8 @@ describe("isMessageSizeRejection", () => {
 			"552-5.7.0 This message was blocked because its content presents a potential security issue https://support.google.com/mail/?p=BlockedMessage",
 			"550 5.1.1 User unknown",
 			"451 4.3.0 Temporary local problem",
+			"550 5.7.1 Client host [10.5.3.4] blocked",
+			"550 5.7.1 Relay rejected for 192.5.2.3",
 		]) expect(isMessageSizeRejection(diagnostic), diagnostic).toBe(false);
 	});
 });
@@ -127,6 +129,74 @@ describe("fitAttachmentsToBudget", () => {
 			["landing.jpg", "image/jpeg", 20_000],
 		]);
 		expect(fitted.droppedCount).toBe(1);
+	});
+
+	test("replaces an oversized 10 MiB .eml with a bounded headers + text excerpt instead of dropping all email evidence", async () => {
+		const rawHeaders = [
+			"Return-Path: <bounce@sender.example.com>",
+			"Received: from mail.sender.example.com (198.51.100.42) by mx.victim.example.com; Tue, 22 Dec 2026 12:00:00 +0000",
+			"From: \"Billing\" <billing@sender.example.com>",
+			"To: victim@example.org",
+			"Subject: Urgent invoice verification",
+			"Message-ID: <oversized-eml@sender.example.com>",
+			"MIME-Version: 1.0",
+			'Content-Type: multipart/mixed; boundary="BOUND"',
+		].join("\r\n");
+		const bigAttachment = Buffer.alloc(10 * 1024 * 1024, "A").toString("ascii");
+		const oversizedEml = Buffer.from([
+			rawHeaders,
+			"",
+			"--BOUND",
+			"Content-Type: text/plain; charset=utf-8",
+			"",
+			"Please verify your corporate account immediately at https://phish-login.example.com/verify.",
+			"--BOUND",
+			'Content-Type: application/octet-stream; name="invoice.bin"',
+			"Content-Transfer-Encoding: base64",
+			"",
+			bigAttachment,
+			"--BOUND--",
+			"",
+		].join("\r\n"));
+		expect(oversizedEml.byteLength).toBeGreaterThan(10 * 1024 * 1024);
+
+		const fitted = await fitAttachmentsToBudget([
+			{ filename: "phishing-email.eml", mimeType: "message/rfc822", content: oversizedEml },
+		]);
+		expect(fitted.droppedCount).toBe(0);
+		expect(fitted.compressedCount).toBe(1);
+		expect(fitted.attachments).toHaveLength(1);
+		const excerpt = fitted.attachments[0]!;
+		expect(excerpt.filename).toBe("phishing-email-headers.txt");
+		expect(excerpt.mimeType).toBe("text/plain");
+		expect(excerpt.content.byteLength).toBeLessThanOrEqual(256 * 1024);
+		const text = excerpt.content.toString("utf8");
+		expect(text).toContain("Return-Path: <bounce@sender.example.com>");
+		expect(text).toContain("Received: from mail.sender.example.com (198.51.100.42)");
+		expect(text).toContain("Subject: Urgent invoice verification");
+		expect(text).toContain("https://phish-login.example.com/verify");
+	});
+
+	test("renames .webp and extensionless images to .jpg when compact JPEG compression runs", async () => {
+		const raw = crypto.randomBytes(320 * 240 * 3);
+		const webp = await sharp(raw, { raw: { width: 320, height: 240, channels: 3 } }).webp({ lossless: true }).toBuffer();
+		expect(webp.byteLength).toBeGreaterThan(80_000);
+
+		const fittedWebp = await fitAttachmentsToBudget([
+			{ filename: "landing.webp", mimeType: "image/webp", content: webp },
+		], { maxRawBytes: 60_000 });
+		expect(fittedWebp.attachments).toHaveLength(1);
+		expect(fittedWebp.attachments[0]!.filename).toBe("landing.jpg");
+		expect(fittedWebp.attachments[0]!.mimeType).toBe("image/jpeg");
+		expect(fittedWebp.attachments[0]!.content.subarray(0, 2).equals(Buffer.from([0xff, 0xd8]))).toBe(true);
+
+		const fittedExtensionless = await fitAttachmentsToBudget([
+			{ filename: "screenshot", mimeType: "image/png", content: Buffer.alloc(100_000, 1) },
+		], {
+			maxRawBytes: 30_000,
+			compressImage: async () => Buffer.alloc(15_000, 2),
+		});
+		expect(fittedExtensionless.attachments[0]).toMatchObject({ filename: "screenshot.jpg", mimeType: "image/jpeg" });
 	});
 });
 

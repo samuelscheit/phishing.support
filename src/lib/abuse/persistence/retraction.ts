@@ -196,7 +196,7 @@ export async function withdrawRetractedCases(params: {
 	return db.transaction((tx) => {
 		if (params.submissionIds.length) {
 			tx.update(submissions)
-				.set({ status: "retracted", verdictOverride: params.override, updatedAt: params.at })
+				.set({ status: "retracted", verdictOverride: params.override, reportedAs: null, updatedAt: params.at })
 				.where(and(inArray(submissions.id, [...params.submissionIds]), ne(submissions.status, "retracted")))
 				.run();
 		}

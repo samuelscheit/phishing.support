@@ -8,10 +8,14 @@ let nextClassification: { classification: AbuseMailClassification; confidence: n
 	confidence: 0.99,
 	rationale: "Auto-acknowledgement.",
 };
+let nextClassificationError: Error | undefined;
 
 mock.module("../mail/reply", () => ({
 	...require("../mail/reply"),
-	classifyProviderReply: async () => nextClassification,
+	classifyProviderReply: async () => {
+		if (nextClassificationError) throw nextClassificationError;
+		return nextClassification;
+	},
 	extractVerifiedProviderLinks: async () => [],
 }));
 
@@ -20,6 +24,8 @@ import { useTemporaryDatabase } from "../../db/test_helpers";
 import { AbuseRepository } from "../repository";
 import { routeFixture } from "../providers/kit/testing";
 import { jobs } from "../schema";
+import { AbuseWorker } from "./";
+import { JOB_POLICY } from "./jobs";
 import { classifyReply, ensureDecisionFollowUps } from "./mail";
 
 useTemporaryDatabase();
@@ -143,6 +149,51 @@ describe("email reply classification and decision follow-up queueing", () => {
 		await classifyReply(await ingestInboundReply({ reportId: emptyRoute.reportId, routeId: emptyRoute.route.id, textBody: "   " }));
 		expect((await AbuseRepository.getRoute(emptyRoute.route.id))?.status).toBe("provider_rejected");
 		expect(await decisionFollowUpJobs(emptyRoute.route.id)).toHaveLength(0);
+	});
+
+	test("exhausting retries on classify_provider_reply fails only the classification job and preserves delivered route and report status", async () => {
+		expect(JOB_POLICY.classify_provider_reply.supplementary).toBe(true);
+		const { reportId, route } = await setupEmailRoute("abuse@delivered-keep.example.com");
+		await AbuseRepository.recomputeReportStatus(reportId);
+		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("awaiting_provider_reply");
+		expect((await AbuseRepository.getReport(reportId))?.status).toBe("waiting_provider");
+
+		const replyId = await ingestInboundReply({
+			reportId,
+			routeId: route.id,
+			from: "abuse@delivered-keep.example.com",
+			textBody: "Thank you, we have suspended the reported domain.",
+		});
+		const job = await AbuseRepository.enqueueJob({
+			jobType: "classify_provider_reply",
+			reportId,
+			routeId: route.id,
+			payload: { messageId: replyId.toString() },
+			dedupeKey: `classify-exhaust:${replyId.toString()}`,
+		});
+		// Put the job on its final retry so the next transient failure exhausts retries.
+		const db = await getDb();
+		db.update(jobs).set({ retryCount: 20 }).where(eq(jobs.id, job.id)).run();
+
+		nextClassificationError = Object.assign(new Error("503 Service Unavailable"), { status: 503 });
+		const worker = new AbuseWorker({ pollMs: 5 });
+		try {
+			await worker.start();
+			const deadline = Date.now() + 3_000;
+			while (Date.now() < deadline) {
+				const current = db.select().from(jobs).where(eq(jobs.id, job.id)).get();
+				if (current?.status === "failed") break;
+				await Bun.sleep(10);
+			}
+		} finally {
+			nextClassificationError = undefined;
+			await worker.stop();
+		}
+
+		expect(db.select().from(jobs).where(eq(jobs.id, job.id)).get()).toMatchObject({ status: "failed" });
+		// Delivered route and report MUST remain awaiting_provider_reply / waiting_provider (NOT flipped to failed).
+		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("awaiting_provider_reply");
+		expect((await AbuseRepository.getReport(reportId))?.status).toBe("waiting_provider");
 	});
 });
 

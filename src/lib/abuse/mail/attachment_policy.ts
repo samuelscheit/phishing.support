@@ -1,3 +1,4 @@
+import { simpleParser } from "mailparser";
 import sharp from "sharp";
 
 import { registrableDomain } from "../security/security";
@@ -28,7 +29,11 @@ export const MAX_XARF_ONLY_ATTACHMENTS_RAW_BYTES = 6 * 1024 * 1024;
 export const XARF_ATTACHMENT_RESERVE_BYTES = 64 * 1024;
 
 const MIN_SCREENSHOT_BUDGET_BYTES = 16 * 1024;
+const MIN_EML_EXCERPT_BUDGET_BYTES = 512;
+const MAX_OVERSIZED_EML_EXCERPT_BYTES = 256 * 1024;
 const SHARP_LIMIT_INPUT_PIXELS = 40_000_000;
+const NON_JPEG_IMAGE_EXTENSION = /\.(?:png|webp|gif|bmp|tiff?|avif)$/i;
+const JPEG_EXTENSION = /\.jpe?g$/i;
 
 export function refusesAttachedFiles(recipient: string): boolean {
 	const domain = registrableDomain(recipient.slice(recipient.lastIndexOf("@") + 1));
@@ -50,7 +55,7 @@ export function isAttachmentRefusal(diagnostic: string): boolean {
  * match quota/mailbox-full (`552 5.2.2`) or policy/content blocks (`552-5.7.0`).
  */
 export function isMessageSizeRejection(diagnostic: string): boolean {
-	return /\b5\.3\.4\b|\b5\.2\.3\b|\bmessage\s+(?:file\s+)?(?:is\s+)?too\s+(?:big|large)\b|\b(?:message|mail|email)\s+(?:size|length)\s+exceeds\b|\bexceeds\s+(?:the\s+)?(?:fixed\s+)?(?:max(?:imum)?\s+)?(?:message|mail|email)\s+size\b/i.test(diagnostic);
+	return /(?<![\d.])5\.(?:3\.4|2\.3)(?![\d.])|\bmessage\s+(?:file\s+)?(?:is\s+)?too\s+(?:big|large)\b|\b(?:message|mail|email)\s+(?:size|length)\s+exceeds\b|\bexceeds\s+(?:the\s+)?(?:fixed\s+)?(?:max(?:imum)?\s+)?(?:message|mail|email)\s+size\b/i.test(diagnostic);
 }
 
 /** An attached message or a JSON file: what a server's filter refuses where it lets images through. */
@@ -71,8 +76,75 @@ function isPngAttachment(attachment: Pick<AbuseMailAttachment, "filename" | "mim
 	return attachment.mimeType.toLowerCase() === "image/png" || attachment.filename.toLowerCase().endsWith(".png");
 }
 
+function isEmlAttachment(attachment: Pick<AbuseMailAttachment, "filename" | "mimeType">): boolean {
+	return attachment.mimeType.toLowerCase() === "message/rfc822" || attachment.filename.toLowerCase().endsWith(".eml");
+}
+
 function asJpegFilename(filename: string): string {
-	return /\.png$/i.test(filename) ? filename.replace(/\.png$/i, ".jpg") : `${filename}.jpg`;
+	if (JPEG_EXTENSION.test(filename)) return filename;
+	if (NON_JPEG_IMAGE_EXTENSION.test(filename)) return filename.replace(NON_JPEG_IMAGE_EXTENSION, ".jpg");
+	return `${filename}.jpg`;
+}
+
+function asEmlHeadersFilename(filename: string): string {
+	const stem = filename.replace(/\.eml$/i, "");
+	return `${stem}-headers.txt`;
+}
+
+/**
+ * Trim a buffer-safe UTF-8 string to fit within `maxBytes` bytes without
+ * splitting a multi-byte UTF-8 sequence.
+ */
+function truncateUtf8Bytes(text: string, maxBytes: number): Buffer {
+	const buf = Buffer.from(text, "utf8");
+	if (buf.byteLength <= maxBytes) return buf;
+	let end = Math.max(0, maxBytes);
+	// In valid UTF-8, `end` is a character boundary iff `buf[end]` is not a continuation byte (10xxxxxx).
+	while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+	return buf.subarray(0, end);
+}
+
+/**
+ * When a raw `.eml` attachment alone exceeds the outbound attachment budget
+ * (e.g. bulky attachments nested inside the phishing mail), extract its raw
+ * RFC 5322 headers plus a bounded plain-text body excerpt into a `.txt` file
+ * that fits within `maxBytes`.
+ */
+async function buildOversizedEmlExcerpt(attachment: AbuseMailAttachment, maxBytes: number): Promise<AbuseMailAttachment | undefined> {
+	if (maxBytes < MIN_EML_EXCERPT_BUDGET_BYTES) return undefined;
+	const cap = Math.min(maxBytes, MAX_OVERSIZED_EML_EXCERPT_BYTES);
+	const raw = attachment.content;
+	const crlfBreak = raw.indexOf("\r\n\r\n");
+	const lfBreak = raw.indexOf("\n\n");
+	const headerEnd = crlfBreak >= 0 && (lfBreak < 0 || crlfBreak <= lfBreak)
+		? crlfBreak
+		: lfBreak;
+	const rawHeaders = (headerEnd >= 0 ? raw.subarray(0, headerEnd) : raw.subarray(0, Math.min(raw.byteLength, cap)))
+		.toString("utf8")
+		.replace(/\r\n/g, "\n")
+		.trimEnd();
+
+	let bodyExcerpt = "";
+	try {
+		const parsed = await simpleParser(raw, { skipHtmlToText: false, skipTextToHtml: true, skipImageLinks: true });
+		bodyExcerpt = (parsed.text ?? "").replace(/\r\n/g, "\n").trim();
+	} catch {
+		if (headerEnd >= 0) {
+			const bodyStart = headerEnd + (crlfBreak === headerEnd ? 4 : 2);
+			bodyExcerpt = raw.subarray(bodyStart, Math.min(raw.byteLength, bodyStart + cap)).toString("utf8").replace(/\r\n/g, "\n").trim();
+		}
+	}
+
+	const notice = `[Original attachment ${attachment.filename} (${attachment.content.byteLength} bytes) exceeded the outbound email size budget; raw delivery headers and text excerpt are included below.]`;
+	const sections = [notice, "", rawHeaders];
+	if (bodyExcerpt) sections.push("", "--- Message text excerpt ---", bodyExcerpt);
+	const content = truncateUtf8Bytes(`${sections.join("\n")}\n`, cap);
+	if (content.byteLength === 0 || content.byteLength > maxBytes) return undefined;
+	return {
+		filename: asEmlHeadersFilename(attachment.filename),
+		mimeType: "text/plain",
+		content,
+	};
 }
 
 async function compressImageToJpeg(content: Buffer, pass: "standard" | "compact"): Promise<Buffer> {
@@ -137,9 +209,19 @@ export async function fitAttachmentsToBudget(
 
 	// Tier 0: critical non-image evidence (.eml, JSON, text, PDF).
 	for (const item of nonImages) {
-		if (usedBytes + item.attachment.content.byteLength <= maxRawBytes) {
+		const remaining = maxRawBytes - usedBytes;
+		if (item.attachment.content.byteLength <= remaining) {
 			kept.push(item);
 			usedBytes += item.attachment.content.byteLength;
+		} else if (isEmlAttachment(item.attachment)) {
+			const excerpt = await buildOversizedEmlExcerpt(item.attachment, remaining);
+			if (excerpt) {
+				kept.push({ attachment: excerpt, index: item.index });
+				usedBytes += excerpt.content.byteLength;
+				compressedCount++;
+			} else {
+				droppedCount++;
+			}
 		} else {
 			droppedCount++;
 		}
@@ -151,7 +233,7 @@ export async function fitAttachmentsToBudget(
 			if (jpeg.byteLength > 0 && jpeg.byteLength < attachment.content.byteLength) {
 				return {
 					...attachment,
-					filename: isPngAttachment(attachment) ? asJpegFilename(attachment.filename) : attachment.filename,
+					filename: asJpegFilename(attachment.filename),
 					mimeType: "image/jpeg",
 					content: jpeg,
 				};

@@ -12,8 +12,9 @@ import { browserUserAgent } from "../../../network/service_identity";
  */
 const ERANET_STATES = ["submitted", "material auditing", "supplement required", "processing", "process completed"] as const;
 
-const ERANET_DECLINED = /\b(?:rejected|denied|refused|invalid|not\s+(?:found|registered|managed|hosted)|no\s+(?:abuse|violation|evidence|phishing|malware|threat)|does\s+not\s+violate|insufficient|(?:cannot|unable\s+to)\s+(?:confirm|verify|suspend|take\s+action)|not\s+(?:been\s+)?(?:suspended|blocked|disabled|removed|on\s+hold|held))\b/i;
-const ERANET_ACTION_TAKEN = /\b(?:suspended|(?:client\s*)?hold|held|disabled|blocked|removed|deactivated|terminated|taken\s+down|locked|deleted)\b/i;
+const ERANET_DECLINED = /\b(?:rejected|denied|refused|invalid|not\s+(?:found|registered|managed|hosted)|no\s+(?:abuse|violation|evidence|phishing|malware|threat)|does\s+not\s+violate|insufficient|(?:cannot|can't|can\s+not|unable\s+to)\s+(?:confirm|verify|suspend|hold|place\b[^\n;!?]{0,40}\bhold|put\b[^\n;!?]{0,40}\bhold|lock|disable|block|remove|take\s+action)|(?:(?:has|have|was|were|is|are|will)\s+not|hasn't|haven't|isn't|wasn't|weren't|won't)\s+(?:been\s+)?(?:(?:placed|put|set)\s+on\s+(?:client\s*)?hold|suspended|blocked|disabled|removed|on\s+(?:client\s*)?hold|held|locked|deleted|terminated|taken\s+down|deactivated)|not\s+(?:been\s+)?(?:(?:placed|put|set)\s+on\s+(?:client\s*)?hold|suspended|blocked|disabled|removed|on\s+(?:client\s*)?hold|held|locked|deleted|terminated|taken\s+down|deactivated))\b/i;
+const ERANET_ACTION_REVERSED = /\b(?:unlocked|unsuspended|re-?enabled|reactivated|restored)\b|\b(?:hold|suspension|lock|block)\b[^\n;!?]{0,60}\b(?:has\s+been\s+|was\s+|is\s+)?(?:lifted|removed|released|cleared|canceled|cancelled|revoked|ended)\b/i;
+const ERANET_ACTION_TAKEN = /\b(?:has\s+been|have\s+been|was|were|is\s+now)\s+(?:placed\s+on\s+|put\s+on\s+|set\s+to\s+)?(?:suspended|(?:client\s*)?hold|held|disabled|blocked|removed|deactivated|terminated|taken\s+down|locked|deleted)\b|\b(?:domain|site|account|url|content)\s+(?:has\s+been\s+|was\s+|is\s+)?(?:suspended|disabled|blocked|removed|deactivated|terminated|taken\s+down|locked|deleted|held|on\s+(?:client\s*)?hold)\b|\b(?:placed|put|set)\s+(?:on|in|to)\s+(?:client\s*)?hold\b/i;
 
 /**
  * Interpret Eranet's portal review state and `process_result` text:
@@ -28,6 +29,7 @@ export function eranetDecision(input: { state?: string; detail?: string }): Prov
 	const detail = input.detail?.trim();
 	if (!detail) return undefined;
 	if (ERANET_DECLINED.test(detail)) return { outcome: "declined", label: "Declined", sentence: detail };
+	if (ERANET_ACTION_REVERSED.test(detail)) return undefined;
 	if (ERANET_ACTION_TAKEN.test(detail)) return { outcome: "action_taken", label: "Domain suspended", sentence: detail };
 	return undefined;
 }

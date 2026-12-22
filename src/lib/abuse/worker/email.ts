@@ -65,6 +65,46 @@ export function requeueEmailRoutesWithUnreadableDraft(routeIds: readonly bigint[
 	return AbuseRepository.requeueNeverSentEmailRuns({ routeIds, neverSentFailure: EMAIL_DRAFT_INTEGRITY_FAILURE, reason });
 }
 
+/** Dedupe prefix for the single screenshot-free resend after a message-size rejection (`552 5.3.4` / `5.2.3`). */
+export const SIZE_RESEND_DEDUPE_PREFIX = "size-resend";
+
+export const sizeResendDedupeKey = (routeId: bigint) => `${SIZE_RESEND_DEDUPE_PREFIX}:${routeId.toString()}`;
+
+/**
+ * Queue the single screenshot-free resend for a route rejected for message
+ * size (`552 5.3.4` / `5.2.3`). Returns `true` only when a runnable resend job
+ * is queued or running; returns `false` if screenshots were already omitted,
+ * none were sent, or a prior size-resend already finished (`completed`/`failed`).
+ */
+export async function queueSizeResendIfEligible(params: {
+	route: Pick<AbuseProviderRoute, "id" | "reportId">;
+	runId?: bigint;
+	error: string;
+	omitScreenshots: boolean;
+	hasScreenshots: boolean;
+}): Promise<boolean> {
+	if (params.omitScreenshots || !params.hasScreenshots) return false;
+	const dedupeKey = sizeResendDedupeKey(params.route.id);
+	const existing = await AbuseRepository.latestJobByDedupeKey(dedupeKey);
+	if (existing) return existing.status === "queued" || existing.status === "running";
+	const queued = await AbuseRepository.enqueueJobOnce({
+		jobType: "send_email",
+		reportId: params.route.reportId,
+		routeId: params.route.id,
+		payload: { retryReason: "message_too_big" },
+		dedupeKey,
+	});
+	if (queued.status !== "queued" && queued.status !== "running") return false;
+	await AbuseRepository.appendEvent({
+		reportId: params.route.reportId,
+		routeId: params.route.id,
+		...(params.runId !== undefined ? { runId: params.runId } : {}),
+		eventType: "email.size_refusal_retry_queued",
+		data: { error: params.error, omittedScreenshots: true },
+	});
+	return true;
+}
+
 /** A permanent 5xx SMTP refusal: retrying the same message will fail again (`worker/index.ts` fails immediately). */
 export class PermanentDeliveryError extends Error {
 	readonly retryable = false;
@@ -121,15 +161,20 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 	const correlationKey = `email-run:${route.id.toString()}`;
 	const caseUrl = abuseEmailCaseUrl(report.submissionId);
 	const existing = route.status === "delivery_failed" ? await AbuseRepository.getProviderRunByCorrelationKey(correlationKey) : undefined;
-	// Once unlinked, a route's report stays so: a plain retry of the resend (a temporary failure, our relay) must not bring the refused links back.
+	// Once unlinked or screenshot-stripped, a route's report stays so: a plain retry (e.g. a temporary 4xx bounce) must not bring the refused links or oversized screenshots back.
 	const hostsUnlinked = options.hostsUnlinked || asRecord(existing?.providerPayload)?.hostsUnlinked === true;
+	const omitScreenshots = options.omitScreenshots || asRecord(existing?.providerPayload)?.omitScreenshots === true;
 	const routeArtifacts = await AbuseRepository.listRouteArtifacts(route.id, ROUTE_MAIL_ATTACHMENT_KINDS);
 	const rawEvidence = [...routeArtifacts, ...evidenceArtifacts]
 		.filter((artifact, index, all) => all.findIndex((candidate) => candidate.id === artifact.id) === index)
 		.slice(0, 15)
 		.map((artifact) => ({ filename: artifact.name, mimeType: artifact.mimeType, content: artifact.blob }))
 		.filter((file) => !hostsUnlinked || !isFilteredFile(file))
-		.filter((file) => !options.omitScreenshots || !isImageAttachment(file));
+		.filter((file) => !omitScreenshots || !isImageAttachment(file));
+	// Derive XARF messaging headers from the unreduced original `.eml` before
+	// budgeting so an oversized `.eml` replaced with a header excerpt still yields
+	// a complete XARF messaging/spam report.
+	const message = await xarfMessageOf(rawEvidence);
 	const xarfOnly = getProviderSubmissionProviderForMailbox(route.verifiedEmail)?.definition.emailFallback?.format === "xarf";
 	const defaultBudget = xarfOnly
 		? MAX_XARF_ONLY_ATTACHMENTS_RAW_BYTES
@@ -172,7 +217,7 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 			route,
 			recipient: route.verifiedEmail,
 			attachmentNames: attachments.map((attachment) => attachment.filename),
-			attachmentMimeTypes: attachments.map((attachment) => attachment.mimeType),
+			attachmentMimeTypes: rawEvidence.map((attachment) => attachment.mimeType),
 			evidence: attachments,
 			...(accessSteps ? { accessSteps } : {}),
 		});
@@ -183,13 +228,13 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 			recipient: route.verifiedEmail,
 			email: draft,
 			hostsUnlinked,
+			omitScreenshots,
 		});
 	}
 	// Every report with an XARF type carries it as xarf.json beside its files, for desks
 	// whose tooling reads XARF. A mailbox whose provider names XARF as its mail format is
 	// run by tooling that reads nothing else: its mail is the XARF report, files inside.
 	const sourceIp = hostingAddress(route, target);
-	const message = await xarfMessageOf(evidence);
 	const xarf = hostsUnlinked ? undefined : buildXarfReport({
 		reportId: crypto.randomUUID(),
 		allegationCategory: report.allegationCategory,
@@ -320,21 +365,13 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 		}
 		const failure = result.error ?? "SMTP delivery was rejected before provider acceptance.";
 		if (result.rejection === "permanent") {
-			if (isMessageSizeRejection(failure) && !options.omitScreenshots && evidence.some(isImageAttachment)) {
-				await AbuseRepository.enqueueJobOnce({
-					jobType: "send_email",
-					reportId: report.id,
-					routeId: route.id,
-					payload: { retryReason: "message_too_big" },
-					dedupeKey: `size-resend:${route.id.toString()}`,
-				});
-				await AbuseRepository.appendEvent({
-					reportId: report.id,
-					routeId: route.id,
-					runId: run.id,
-					eventType: "email.size_refusal_retry_queued",
-					data: { error: failure, omittedScreenshots: true },
-				});
+			if (isMessageSizeRejection(failure) && await queueSizeResendIfEligible({
+				route,
+				runId: run.id,
+				error: failure,
+				omitScreenshots,
+				hasScreenshots: evidence.some(isImageAttachment),
+			})) {
 				return;
 			}
 			throw new PermanentDeliveryError(failure);

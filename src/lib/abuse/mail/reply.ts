@@ -40,7 +40,10 @@ function parseClassifierJson(text: string): unknown {
 }
 
 const GNAME_SENDER_DOMAINS = new Set(["gname.com", "gname.net"]);
-const GNAME_CLIENT_HOLD_NEGATED = /\b(?:not|no|cannot|unable|refuse\w*|declin\w*|without)\b[^.\n]{0,40}\bclient\s*hold\b/i;
+const GNAME_CLIENT_HOLD_NEGATED = /\b(?:cannot|can't|can\s+not|couldn't|didn't|doesn't|don't|hasn't|haven't|isn't|wasn't|weren't|won't|will\s+not|unable|not|no|never|refus\w*|declin\w*|without)\b[^\n;!?]{0,120}\bclient\s*hold\b|\bclient\s*hold\b[^\n;!?]{0,80}\b(?:has\s+been\s+|was\s+|is\s+)?(?:lifted|removed|released|restored|canceled|cancelled|cleared|revoked|not\s+applied|denied|rejected)\b/i;
+const GNAME_CLIENT_HOLD_AFFIRMATIVE = /\b(?:has|have)\s+been\s+(?:placed|put|set)\s+(?:on|in|under|to)\s+(?:the\s+)?client\s*hold\b|\b(?:have|was|were|is\s+now)\s+(?:placed|put|set)\s+(?:(?:the\s+(?:reported\s+)?domain\s+|it\s+)?(?:[a-z0-9.-]+\.[a-z]{2,}\s+)?)?(?:on|in|under|to)\s+(?:the\s+)?client\s*hold\b|\bplaced\s+(?:(?:the\s+(?:reported\s+)?domain\s+|it\s+)?(?:[a-z0-9.-]+\.[a-z]{2,}\s+)?)?(?:on|in|under|to)\s+(?:the\s+)?client\s*hold\b|\b(?:domain\s+)?status\s*(?:is\s+now|has\s+been\s+(?:changed|updated|set)\s+to|:)\s*["']?client\s*hold["']?|\bnow\s+in\s+client\s*hold\s+status\b/i;
+const GNAME_AUTO_CLOSED_COMPLETED = /\b(?:has\s+been|was|is)\s+automatically\s+closed\s+by\s+(?:the\s+)?system\b|\bautomatically\s+closed\s+by\s+(?:the\s+)?system\b/i;
+const GNAME_AUTO_CLOSED_CONDITIONAL = /\b(?:will|would|shall|may|might)\s+(?:be\s+)?automatically\s+closed\b|\b(?:otherwise|if\s+not|if\s+you\s+(?:do\s+not|don't|fail)|to\s+avoid\s+being|fail(?:s|ed)?\s+to|within\s+\d+\s*(?:hours?|days?|h\b))[\s\S]{0,160}\bautomatically\s+closed\b/i;
 
 function senderRegistrableDomain(from: string | undefined): string | undefined {
 	if (!from) return undefined;
@@ -51,7 +54,8 @@ function senderRegistrableDomain(from: string | undefined): string | undefined {
 /**
  * Deterministic classification rules for well-known templated provider status
  * emails so they are classified consistently without spending an LLM call (or
- * failing under gateway rate limits).
+ * failing under gateway rate limits). Falls through to the AI classifier
+ * whenever phrasing is conditional, negated, or ambiguous.
  */
 export function deterministicProviderReplyClassification(params: { text: string; from?: string }): AbuseReplyClassification | undefined {
 	const text = params.text;
@@ -62,25 +66,27 @@ export function deterministicProviderReplyClassification(params: { text: string;
 		: Boolean(supplementUrl || /\bgname\b/i.test(text));
 	if (!isGname) return undefined;
 
-	if (/\bclient\s*hold\b/i.test(text) && !GNAME_CLIENT_HOLD_NEGATED.test(text)) {
+	// Check supplement-link notifications FIRST: they routinely warn that the
+	// case "will be automatically closed by the system" if evidence is not added.
+	if (supplementUrl) {
+		return {
+			classification: "needs_more_information",
+			confidence: 0.99,
+			rationale: "GNAME requested supplemental evidence via its abuse supplement link.",
+		};
+	}
+	if (GNAME_CLIENT_HOLD_AFFIRMATIVE.test(text) && !GNAME_CLIENT_HOLD_NEGATED.test(text)) {
 		return {
 			classification: "action_taken",
 			confidence: 0.99,
 			rationale: "GNAME placed the reported domain on Client Hold.",
 		};
 	}
-	if (/\bautomatically\s+closed\s+by\s+(?:the\s+)?system\b/i.test(text)) {
+	if (GNAME_AUTO_CLOSED_COMPLETED.test(text) && !GNAME_AUTO_CLOSED_CONDITIONAL.test(text)) {
 		return {
 			classification: "rejected",
 			confidence: 0.99,
 			rationale: "GNAME automatically closed the abuse report.",
-		};
-	}
-	if (supplementUrl) {
-		return {
-			classification: "needs_more_information",
-			confidence: 0.99,
-			rationale: "GNAME requested supplemental evidence via its abuse supplement link.",
 		};
 	}
 	return undefined;

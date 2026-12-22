@@ -20,7 +20,7 @@ import { reportedSiteRoute, websiteRoutes } from "../../website/routes";
 import { analyzedPage, chainHopBodyFileName, isPageHop, latestArtifactNamed } from "../../website/visit/capture_files";
 import { CAMPAIGN_ACTIVE_FOR_MS, CampaignRepository } from "../../campaign/repository";
 import { AbuseRepository } from "../repository";
-import { abuseReports, jobs, type Job } from "../schema";
+import { abuseReportCases, abuseReports, jobs, type Job } from "../schema";
 import { normalizePublicHttpUrl } from "../security/security";
 import { throwIfAborted } from "../worker/shared";
 import { DAY_MS, HOUR_MS, MINUTE_MS } from "../../util/date_time";
@@ -561,9 +561,22 @@ const rotationVisitKey = (state: RedirectorWatchState, site: string) => websiteS
 const hasPendingAutoRetry = (submission: Submission | undefined): boolean =>
 	submission?.status === "failed" && submission.data.kind === "website" && Boolean(submission.data.website.autoRetry);
 
+/** Whether `submissionId` joined an existing abuse report (`abuse_report_cases`). */
+async function hasJoinedReport(submissionId: bigint): Promise<boolean> {
+	const db = await getDb();
+	return Boolean(
+		db.select({ id: abuseReportCases.id })
+			.from(abuseReportCases)
+			.where(eq(abuseReportCases.submissionId, submissionId))
+			.limit(1)
+			.get(),
+	);
+}
+
 /**
  * Remove a redirector-watch probe submission that found no new reported
- * destination and owns no abuse reports of its own. The watch's own
+ * destination, owns no abuse reports of its own, and has no active joined-case
+ * investigation waiting on its evidence. The watch's own
  * `redirector_watch.checked` event keeps the audit trail while the public
  * submission list and status counts stay free of failed, empty, or
  * same-destination watch probes.
@@ -582,10 +595,21 @@ async function discardUnproductiveWatchSubmission(submissionId: bigint): Promise
 			.get();
 		if (ownsReport) return false;
 		const idText = submissionId.toString();
+		const activeJoinedInvestigation = tx
+			.select({ id: jobs.id })
+			.from(jobs)
+			.where(and(
+				eq(jobs.jobType, "investigate_joined_case"),
+				inArray(jobs.status, ["queued", "running", "unknown_external_state"]),
+				sql`json_extract(${jobs.payload}, '$.submissionId') = ${idText}`,
+			))
+			.limit(1)
+			.get();
+		if (activeJoinedInvestigation) return false;
 		tx.delete(jobs)
 			.where(and(
 				eq(jobs.status, "queued"),
-				inArray(jobs.jobType, ["visit_website", "investigate_joined_case", "link_campaign", "probe_collected_host"]),
+				inArray(jobs.jobType, ["visit_website", "link_campaign", "probe_collected_host"]),
 				sql`json_extract(${jobs.payload}, '$.submissionId') = ${idText}`,
 			))
 			.run();
@@ -653,8 +677,11 @@ export async function cleanupUnproductiveWatchSubmissions(): Promise<number> {
 			const knownGroups = new Set([...knownSites].map(watchSiteGroup));
 			const destUrl = chainDestination(candidate.data.website, candidate.data.website.url);
 			const destSite = destUrl ? websiteSite(destUrl) : undefined;
-			// Keep confirmed rotations to a new destination site group.
+			// Keep confirmed rotations to a new destination site group, and keep
+			// confirmed joined cases on a distinct host (they may carry registrar
+			// host evidence or exfiltration investigation results).
 			if (destSite && (!knownGroups.size || !knownGroups.has(watchSiteGroup(destSite)))) continue;
+			if (destSite && !knownSites.has(destSite) && await hasJoinedReport(candidate.id)) continue;
 		}
 
 		if (await discardUnproductiveWatchSubmission(candidate.id)) removed++;
@@ -872,7 +899,11 @@ export async function watchRedirector(
 	}
 	if (visit) {
 		const visitSite = visit.destination ? websiteSite(visit.destination) : undefined;
-		const keepVisit = visit.status === "reported" && Boolean(visitSite && !knownGroups.has(watchSiteGroup(visitSite)));
+		const confirmedNewHostJoined = visit.status === "reported"
+			&& Boolean(visitSite && !state.sites.includes(visitSite))
+			&& await hasJoinedReport(visit.submissionId);
+		const keepVisit = (visit.status === "reported" && Boolean(visitSite && !knownGroups.has(watchSiteGroup(visitSite))))
+			|| confirmedNewHostJoined;
 		if (!keepVisit) await discardUnproductiveWatchSubmission(visit.submissionId);
 	}
 }

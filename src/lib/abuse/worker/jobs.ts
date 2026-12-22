@@ -84,7 +84,10 @@ const MINUTE = 60_000;
 export const JOB_POLICY: Readonly<Record<JobType, JobPolicy>> = {
 	resolve_report: { lane: "control", supplementary: false },
 	monitor_provider_reply: { lane: "control", supplementary: false, passive: true },
-	classify_provider_reply: { lane: "control", supplementary: false, passive: true },
+	// Classifying an inbound reply happens after delivery; retry exhaustion (e.g.
+	// sustained LLM 429s) fails only the classifier job and never flips a
+	// delivered route/report into immutable `failed`.
+	classify_provider_reply: { lane: "control", supplementary: true, passive: true },
 	poll_provider_correspondence: { lane: "control", supplementary: false, passive: true },
 	find_provider_receipt: { lane: "control", supplementary: false, passive: true },
 	send_email: { lane: "external", supplementary: false },
