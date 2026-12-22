@@ -17,10 +17,12 @@ import { openXDsaSession, type XDsaSession, type XDsaSubmitOutcome } from "./ses
 
 /** Cooldown when X's DSA form explicitly refuses Submit due to a rate limit. */
 const SUBMIT_RETRY_AFTER_MS = 30 * 60_000;
-/** Only explicit rate-limit refusals prove X declined to file; uncertain errors must never release the submission marker. */
-const RATE_LIMIT_SUBMIT_TOAST = /\b(?:too many requests|rate[\s-]?limit(?:ed|ing)?|limit exceeded|request limit|quota exceeded|daily limit|hourly limit)\b/i;
-/** Uncertain post-submit errors stay ambiguous (`unknown_external_state`) so we neither replay nor falsely mark rejected. */
-const AMBIGUOUS_SUBMIT_TOAST = /\b(?:something went wrong|network error|timed? ?out|timeout|temporarily unavailable|service unavailable|internal server error|server error|connection (?:lost|reset|failed)|try again later|unexpected error|unknown error)\b/i;
+/** Uncertain/network/server post-submit errors stay ambiguous (`unknown_external_state`) and must NEVER release the submission marker. */
+const AMBIGUOUS_SUBMIT_TOAST = /\b(?:something went wrong|network error|failed to fetch|fetch failed|timed? ?out|timeout|temporarily unavailable|service unavailable|internal server error|server error|bad gateway|gateway timeout|connection (?:lost|reset|failed|refused)|(?:internet|network) connection|offline|unexpected error|unknown error)\b/i;
+/** Only explicit submission/request rate-limit refusals (with no ambiguous/network terms) prove X declined to file. */
+const RATE_LIMIT_SUBMIT_TOAST = /\b(?:too many (?:requests|attempts|submissions)|rate[- ]?limit(?:ed| exceeded)?|request limit exceeded|submission limit exceeded)\b/i;
+/** Explicit form/validation/policy rejection phrases that prove X rejected the notice rather than failing ambiguously. */
+const EXPLICIT_REJECTION_TOAST = /\b(?:invalid|required|must be|must not|cannot be (?:reported|submitted|empty|blank)|can['’]?t be (?:reported|submitted)|already (?:suspended|reported|removed|deleted|submitted)|not found|does not exist|doesn['’]t exist|unsupported|not supported|not eligible|not valid|please (?:enter|provide|select|fix|correct|complete)|missing required|too (?:long|short)|character limit|file size|exceeds? (?:the )?(?:max(?:imum)?|allowed) (?:size|length)|not allowed|prohibited|policy violation|cannot submit|unable to report)\b/i;
 /** Progress/loading indicator text is never a rejection or rate-limit verdict. */
 const PROGRESS_SUBMIT_TOAST = /^(?:please wait|submitting|sending|processing|loading|verifying|working|one moment)\b/i;
 const NON_PROGRESS_HINT = /\b(?:error|fail(?:ed)?|wrong|invalid|limit|unable|cannot|couldn['’]t|denied|refused|rejected|try again|too many|blocked|suspended)\b/i;
@@ -100,13 +102,18 @@ export async function submitXDsaSubmission(context: ProviderSubmissionContext, p
 		throw new ProviderSubmissionRejectedError(`X did not confirm the notice: ${detail}`);
 	}
 	if (actionableToasts.length > 0) {
-		if (actionableToasts.some((toast) => RATE_LIMIT_SUBMIT_TOAST.test(toast))) {
-			throw new ProviderSubmissionRetryLaterError(`X refused the notice at its rate limit (nothing was filed): ${detail}`, SUBMIT_RETRY_AFTER_MS);
-		}
+		// Check ambiguous/network errors FIRST so messages like "Network error while checking rate limit" never trigger replay.
 		if (actionableToasts.some((toast) => AMBIGUOUS_SUBMIT_TOAST.test(toast))) {
 			throw new Error(`X did not confirm the notice (ambiguous post-submit error): ${detail}`);
 		}
-		throw new ProviderSubmissionRejectedError(`X did not confirm the notice: ${detail}`);
+		if (actionableToasts.some((toast) => RATE_LIMIT_SUBMIT_TOAST.test(toast))) {
+			throw new ProviderSubmissionRetryLaterError(`X refused the notice at its rate limit (nothing was filed): ${detail}`, SUBMIT_RETRY_AFTER_MS);
+		}
+		if (actionableToasts.some((toast) => EXPLICIT_REJECTION_TOAST.test(toast))) {
+			throw new ProviderSubmissionRejectedError(`X did not confirm the notice: ${detail}`);
+		}
+		// Unrecognized or generic post-submit toasts stay ambiguous (`unknown_external_state`) rather than falsely settling rejected or replaying.
+		throw new Error(`X did not confirm the notice (unrecognized post-submit toast): ${detail}`);
 	}
 	// No confirmation, no refused field, and no actionable toast (e.g. submit timed out or stuck in progress): leave ambiguous rather than marking permanently rejected or replaying.
 	throw new Error(`X did not confirm the notice (ambiguous/timed out): ${detail}`);

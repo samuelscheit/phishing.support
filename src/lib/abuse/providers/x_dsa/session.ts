@@ -104,7 +104,8 @@ function readVisibleSubmitAlerts(argument: {
 				) return false;
 			}
 		}
-		if (typeof htmlEl.getBoundingClientRect === "function") {
+		const ownDisplay = typeof getComputedStyle === "function" ? getComputedStyle(htmlEl).display : "";
+		if (ownDisplay !== "contents" && typeof htmlEl.getBoundingClientRect === "function") {
 			const box = htmlEl.getBoundingClientRect();
 			if (box.width <= 0 || box.height <= 0) return false;
 			if (box.width <= 1 && box.height <= 1 && typeof getComputedStyle === "function") {
@@ -114,12 +115,42 @@ function readVisibleSubmitAlerts(argument: {
 		}
 		return true;
 	};
+	const visibleText = (root: Element): string => {
+		if (typeof root.childNodes === "object" && root.childNodes !== null && typeof root.childNodes.length === "number" && root.childNodes.length > 0) {
+			const chunks: string[] = [];
+			const walk = (node: Node): void => {
+				if (node.nodeType === 3) {
+					if (node.nodeValue) chunks.push(node.nodeValue);
+					return;
+				}
+				if (node.nodeType === 1) {
+					const childEl = node as Element;
+					const tag = childEl.tagName?.toUpperCase();
+					if (tag === "SCRIPT" || tag === "STYLE" || tag === "TEMPLATE" || tag === "NOSCRIPT" || tag === "SVG") return;
+					if (tag === "BR") {
+						chunks.push(" ");
+						return;
+					}
+					if (!isVisible(childEl)) return;
+					const display = typeof getComputedStyle === "function" ? getComputedStyle(childEl).display : "";
+					const isBlock = Boolean(display && display !== "inline" && display !== "contents");
+					if (isBlock && chunks.length > 0) chunks.push(" ");
+					for (const grand of childEl.childNodes) walk(grand);
+					if (isBlock && chunks.length > 0) chunks.push(" ");
+				}
+			};
+			for (const child of root.childNodes) walk(child);
+			return collapse(chunks.join(""));
+		}
+		const htmlEl = root as HTMLElement;
+		return collapse(typeof htmlEl.innerText === "string" ? htmlEl.innerText : root.textContent);
+	};
 	const results: string[] = [];
 	const seen = new Set<string>();
 	for (const element of document.querySelectorAll('[data-sonner-toast], [role="alert"]')) {
 		if (element.parentElement?.closest('[data-sonner-toast], [role="alert"]')) continue;
 		if (!isVisible(element)) continue;
-		const text = collapse((element as HTMLElement).innerText || element.textContent);
+		const text = visibleText(element);
 		if (!text || preExisting.has(text) || seen.has(text)) continue;
 		if (progressPattern.test(text) && !nonProgressPattern.test(text)) continue;
 		seen.add(text);
@@ -353,11 +384,13 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 		submit: async () => {
 			// Snapshot already-visible alerts/toasts before clicking Submit so pre-existing
 			// banners or live-region notices are never mistaken for a submit verdict.
+			// Never swallow evaluation failures here: clicking Submit with an empty baseline
+			// would misclassify stale alerts as new post-submit errors.
 			const preExistingAlerts = await page.evaluate(readVisibleSubmitAlerts, {
 				preExisting: [],
 				progressSource: PROGRESS_TOAST_SOURCE,
 				nonProgressSource: NON_PROGRESS_HINT_SOURCE,
-			}).catch(() => [] as string[]);
+			});
 			await view.clickText("Submit", "button");
 			// Filing passes the Turnstile again, then the form shows its confirmation, a visible refused field,
 			// or a newly visible non-progress alert/toast.
@@ -385,7 +418,8 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 								) return false;
 							}
 						}
-						if (typeof htmlEl.getBoundingClientRect === "function") {
+						const ownDisplay = typeof getComputedStyle === "function" ? getComputedStyle(htmlEl).display : "";
+						if (ownDisplay !== "contents" && typeof htmlEl.getBoundingClientRect === "function") {
 							const box = htmlEl.getBoundingClientRect();
 							if (box.width <= 0 || box.height <= 0) return false;
 							if (box.width <= 1 && box.height <= 1 && typeof getComputedStyle === "function") {
@@ -394,6 +428,36 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 							}
 						}
 						return true;
+					};
+					const visibleText = (root: Element): string => {
+						if (typeof root.childNodes === "object" && root.childNodes !== null && typeof root.childNodes.length === "number" && root.childNodes.length > 0) {
+							const chunks: string[] = [];
+							const walk = (node: Node): void => {
+								if (node.nodeType === 3) {
+									if (node.nodeValue) chunks.push(node.nodeValue);
+									return;
+								}
+								if (node.nodeType === 1) {
+									const childEl = node as Element;
+									const tag = childEl.tagName?.toUpperCase();
+									if (tag === "SCRIPT" || tag === "STYLE" || tag === "TEMPLATE" || tag === "NOSCRIPT" || tag === "SVG") return;
+									if (tag === "BR") {
+										chunks.push(" ");
+										return;
+									}
+									if (!isVisible(childEl)) return;
+									const display = typeof getComputedStyle === "function" ? getComputedStyle(childEl).display : "";
+									const isBlock = Boolean(display && display !== "inline" && display !== "contents");
+									if (isBlock && chunks.length > 0) chunks.push(" ");
+									for (const grand of childEl.childNodes) walk(grand);
+									if (isBlock && chunks.length > 0) chunks.push(" ");
+								}
+							};
+							for (const child of root.childNodes) walk(child);
+							return collapse(chunks.join(""));
+						}
+						const htmlEl = root as HTMLElement;
+						return collapse(typeof htmlEl.innerText === "string" ? htmlEl.innerText : root.textContent);
 					};
 
 					if ([...document.querySelectorAll('[aria-invalid="true"]')].some(isVisible)) return true;
@@ -404,7 +468,7 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 					for (const element of document.querySelectorAll('[data-sonner-toast], [role="alert"]')) {
 						if (element.parentElement?.closest('[data-sonner-toast], [role="alert"]')) continue;
 						if (!isVisible(element)) continue;
-						const text = collapse((element as HTMLElement).innerText || element.textContent);
+						const text = visibleText(element);
 						if (!text || preExisting.has(text)) continue;
 						if (progressPattern.test(text) && !nonProgressPattern.test(text)) continue;
 						return true;
@@ -445,7 +509,8 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 							) return false;
 						}
 					}
-					if (typeof htmlEl.getBoundingClientRect === "function") {
+					const ownDisplay = typeof getComputedStyle === "function" ? getComputedStyle(htmlEl).display : "";
+					if (ownDisplay !== "contents" && typeof htmlEl.getBoundingClientRect === "function") {
 						const box = htmlEl.getBoundingClientRect();
 						if (box.width <= 0 || box.height <= 0) return false;
 						if (box.width <= 1 && box.height <= 1 && typeof getComputedStyle === "function") {
@@ -454,6 +519,36 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 						}
 					}
 					return true;
+				};
+				const visibleText = (root: Element): string => {
+					if (typeof root.childNodes === "object" && root.childNodes !== null && typeof root.childNodes.length === "number" && root.childNodes.length > 0) {
+						const chunks: string[] = [];
+						const walk = (node: Node): void => {
+							if (node.nodeType === 3) {
+								if (node.nodeValue) chunks.push(node.nodeValue);
+								return;
+							}
+							if (node.nodeType === 1) {
+								const childEl = node as Element;
+								const tag = childEl.tagName?.toUpperCase();
+								if (tag === "SCRIPT" || tag === "STYLE" || tag === "TEMPLATE" || tag === "NOSCRIPT" || tag === "SVG") return;
+								if (tag === "BR") {
+									chunks.push(" ");
+									return;
+								}
+								if (!isVisible(childEl)) return;
+								const display = typeof getComputedStyle === "function" ? getComputedStyle(childEl).display : "";
+								const isBlock = Boolean(display && display !== "inline" && display !== "contents");
+								if (isBlock && chunks.length > 0) chunks.push(" ");
+								for (const grand of childEl.childNodes) walk(grand);
+								if (isBlock && chunks.length > 0) chunks.push(" ");
+							}
+						};
+						for (const child of root.childNodes) walk(child);
+						return collapse(chunks.join(""));
+					}
+					const htmlEl = root as HTMLElement;
+					return collapse(typeof htmlEl.innerText === "string" ? htmlEl.innerText : root.textContent);
 				};
 
 				const preExisting = new Set(argument.preExisting);
@@ -464,7 +559,7 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 				for (const element of document.querySelectorAll('[data-sonner-toast], [role="alert"]')) {
 					if (element.parentElement?.closest('[data-sonner-toast], [role="alert"]')) continue;
 					if (!isVisible(element)) continue;
-					const text = collapse((element as HTMLElement).innerText || element.textContent);
+					const text = visibleText(element);
 					if (!text || preExisting.has(text) || seenToasts.has(text)) continue;
 					if (progressPattern.test(text) && !nonProgressPattern.test(text)) continue;
 					seenToasts.add(text);
@@ -492,7 +587,7 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 				}
 
 				const main = document.querySelector("main") as HTMLElement | null;
-				const mainText = collapse(main ? (main.innerText || main.textContent) : bodyText);
+				const mainText = collapse(main ? (typeof main.innerText === "string" ? main.innerText : main.textContent) : bodyText);
 				return { confirmed, toasts, refusedFields, mainText };
 			}, {
 				success: form.success,

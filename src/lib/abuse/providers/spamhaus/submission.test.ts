@@ -303,6 +303,58 @@ describe("Spamhaus submissions", () => {
 			{ routeId: conflict.route.id, runId: conflictRun!.id, payload: conflictRun!.providerPayload as Record<string, unknown>, sentAt: conflictRun!.createdAt },
 			{ fetch: conflictApi.fetch, environment: ENVIRONMENT },
 		)).toBeUndefined();
+
+		// Exhaustive recovery guard: if pagination stops early on an undefined/404 page or hits the 50-page cap
+		// while pages are still full (100 items), never adopt a single candidate from an unread listing.
+		const fillerEntry = (idx: number) => ({
+			threat_type: "phish",
+			reason: "r",
+			id: idx.toString(16).padStart(32, "0"),
+			submission_type: "domain",
+			source: { object: `other-${idx}.example` },
+			listed: null,
+			last_check: null,
+			submission_ts: now,
+		});
+		const incomplete = await webRoute("pep.incomplete-scan.ru", ["https://pep.incomplete-scan.ru/login"]);
+		const failPostApi = spamhausApi(() => new Response("bad gateway", { status: 502 }));
+		await expect(executeProviderSubmission({ routeId: incomplete.route.id, provider: providerWith(failPostApi.fetch) })).rejects.toThrow("HTTP 502");
+		const incompleteRun = await AbuseRepository.getLatestProviderRunForRoute(incomplete.route.id);
+		const incompleteContext = {
+			routeId: incomplete.route.id,
+			runId: incompleteRun!.id,
+			payload: incompleteRun!.providerPayload as Record<string, unknown>,
+			sentAt: incompleteRun!.createdAt,
+		};
+		const matchingEntry = { threat_type: "phish", reason: "r", id: ID("9"), submission_type: "domain", source: { object: "incomplete-scan.ru" }, listed: null, last_check: null, submission_ts: now };
+
+		// Case A: Page 1 has 100 items including 1 match, page 2 returns 404 (undefined page) -> must return undefined.
+		const undefinedPageFetch: FetchLike = async (input) => {
+			const page = Number(new URL(String(input)).searchParams.get("page"));
+			if (page === 1) return jsonResponse([matchingEntry, ...Array.from({ length: 99 }, (_, i) => fillerEntry(i + 1))]);
+			return new Response("not found", { status: 404 });
+		};
+		expect(await findSpamhausSubmission(incompleteContext, { fetch: undefinedPageFetch, environment: ENVIRONMENT })).toBeUndefined();
+
+		// Case B: All 50 pages are full (100 items each) with 1 match on page 1 -> hits 50-page cap -> must return undefined.
+		let pagesFetched = 0;
+		const fiftyFullPagesFetch: FetchLike = async (input) => {
+			const page = Number(new URL(String(input)).searchParams.get("page"));
+			pagesFetched++;
+			if (page === 1) return jsonResponse([matchingEntry, ...Array.from({ length: 99 }, (_, i) => fillerEntry(i + 1))]);
+			return jsonResponse(Array.from({ length: 100 }, (_, i) => fillerEntry(page * 1000 + i)));
+		};
+		expect(await findSpamhausSubmission(incompleteContext, { fetch: fiftyFullPagesFetch, environment: ENVIRONMENT })).toBeUndefined();
+		expect(pagesFetched).toBe(50);
+
+		// Case C: Page 1 has 100 items including 1 match, page 2 is a short page (< 100 items) with no conflict -> exhaustive, adopts match!
+		const exhaustiveFetch: FetchLike = async (input) => {
+			const page = Number(new URL(String(input)).searchParams.get("page"));
+			if (page === 1) return jsonResponse([matchingEntry, ...Array.from({ length: 99 }, (_, i) => fillerEntry(i + 1))]);
+			return jsonResponse([fillerEntry(2001)]);
+		};
+		expect(await findSpamhausSubmission(incompleteContext, { fetch: exhaustiveFetch, environment: ENVIRONMENT }))
+			.toMatchObject({ confirmationId: ID("9") });
 	});
 
 	test("HTTP 429 still defers with ProviderSubmissionRetryLaterError when reading the 429 body stream fails", async () => {

@@ -11,7 +11,7 @@ import {
 	type ProviderSubmissionSuccess,
 } from "../submission_contracts";
 import { type FetchLike } from "../../../http/fetch";
-import { findSpamhausListedSubmission, postSpamhausSubmission, requireSpamhausApiKey, spamhausApiKey, SpamhausInvalidDomainError, type SpamhausListedSubmission } from "./api";
+import { postSpamhausSubmission, requireSpamhausApiKey, scanSpamhausListedSubmissions, spamhausApiKey, SpamhausInvalidDomainError, type SpamhausListedSubmission } from "./api";
 import { SPAMHAUS_PROVIDER } from "./definition";
 import {
 	buildSpamhausSubmissionPayload,
@@ -180,7 +180,7 @@ export async function findSpamhausSubmission(
 	// a URL entry for a domain run that never fell back, or vice versa) and leave
 	// multiple matching candidates unresolved.
 	const matches: SpamhausListedSubmission[] = [];
-	await findSpamhausListedSubmission(
+	const { complete } = await scanSpamhausListedSubmissions(
 		(entry) => {
 			if (entry.submittedAt === undefined || entry.submittedAt.getTime() < since) return false;
 			if (entry.kind !== payload.source.kind || !spamhausSameObject(payload.source, entry.object)) return false;
@@ -190,7 +190,9 @@ export async function findSpamhausSubmission(
 		},
 		{ apiKey, fresh: true, ...(context.signal ? { signal: context.signal } : {}), ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}) },
 	);
-	if (matches.length !== 1) return undefined;
+	// Only adopt a single candidate if the scan reached the end of the listing exhaustively;
+	// an incomplete scan (50-page cap or undefined/404 page) could hide a conflicting entry on an unread page.
+	if (!complete || matches.length !== 1) return undefined;
 	return accepted(payload.source, payload.report.threatType, payload.target.normalizedTarget, matches[0]!.id);
 }
 

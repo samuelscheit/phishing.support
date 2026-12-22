@@ -145,23 +145,26 @@ describe("X DSA notice", () => {
 			expect(refusedResult.reason).toStartWith("X did not confirm the notice: refused fields: Username of the account you are reporting (Account not found)");
 		}
 
-		// 2. Non-transient policy/validation toast settles provider_rejected with toast first.
-		const policy = await xRoute(389815957935100189n);
-		const policyForm = fakeForm({
-			confirmed: false,
-			toasts: ["This account is already suspended and cannot be reported."],
-			mainText: longChrome,
-		});
-		const policyResult = await executeProviderSubmission({ routeId: policy.route.id, provider: provider({ openSession: async () => policyForm.session, readCode: async () => "222222" }) });
-		expect(policyResult).toMatchObject({ outcome: "provider_rejected" });
-		if (policyResult.outcome === "provider_rejected") {
-			expect(policyResult.reason).toStartWith("X did not confirm the notice: toasts: This account is already suspended and cannot be reported.");
+		// 2. Explicit policy/validation toasts settle provider_rejected with toast first (never rate-limit replay).
+		for (const [id, toast] of [
+			[389815957935100189n, "This account is already suspended and cannot be reported."],
+			[389815957935100198n, "File size limit exceeded"],
+			[389815957935100199n, "Invalid URL provided"],
+		] as const) {
+			const policy = await xRoute(id);
+			const policyForm = fakeForm({ confirmed: false, toasts: [toast], mainText: longChrome });
+			const policyResult = await executeProviderSubmission({ routeId: policy.route.id, provider: provider({ openSession: async () => policyForm.session, readCode: async () => "222222" }) });
+			expect(policyResult, toast).toMatchObject({ outcome: "provider_rejected" });
+			if (policyResult.outcome === "provider_rejected") {
+				expect(policyResult.reason, toast).toStartWith(`X did not confirm the notice: toasts: ${toast}`);
+			}
 		}
 
-		// 3. Only explicit rate-limit refusals release the marker and defer via ProviderSubmissionRetryLaterError.
+		// 3. Only explicit rate-limit refusals (without ambiguous/network wording) release the marker and defer via ProviderSubmissionRetryLaterError.
 		for (const [id, toast] of [
 			[389815957935100190n, "Too many requests. Please try again later."],
 			[389815957935100192n, "Rate limit exceeded"],
+			[389815957935100200n, "Too many submissions, please try again later"],
 		] as const) {
 			const limited = await xRoute(id);
 			const limitedForm = fakeForm({ confirmed: false, toasts: [toast], mainText: longChrome });
@@ -173,10 +176,14 @@ describe("X DSA notice", () => {
 			expect((await AbuseRepository.getLatestProviderRunForRoute(limited.route.id))?.executionStatus, toast).toBe("starting");
 		}
 
-		// 4. Uncertain post-submit errors and progress messages NEVER release the marker for replay and NEVER settle provider_rejected.
+		// 4. Uncertain, network, unrecognized/generic, and progress toasts NEVER release the marker for replay and NEVER settle provider_rejected.
 		for (const [id, toasts] of [
 			[389815957935100193n, ["Something went wrong. Please try again later."]],
 			[389815957935100194n, ["Network error while contacting server"]],
+			[389815957935100201n, ["Network error while checking rate limit"]],
+			[389815957935100202n, ["Failed to fetch"]],
+			[389815957935100204n, ["Please check your internet connection"]],
+			[389815957935100203n, ["An unexpected glitch occurred"]],
 			[389815957935100195n, ["Request timed out"]],
 			[389815957935100196n, ["Please wait..."]],
 			[389815957935100197n, ["Submitting your report..."]],

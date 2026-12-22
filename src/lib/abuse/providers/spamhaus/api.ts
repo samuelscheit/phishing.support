@@ -318,18 +318,30 @@ export type FindSpamhausListedOptions = {
 	now?: () => number;
 };
 
+export type SpamhausListScanResult = {
+	match: SpamhausListedSubmission | undefined;
+	/**
+	 * True only when pagination reached a definitive end of the listing (an empty
+	 * or short page with fewer than `LIST_PAGE_ITEMS` entries). False when stopped
+	 * early by `found`, when Spamhaus returned an undefined/404 page, or when the
+	 * `LIST_MAX_PAGES` cap was reached while pages were still full.
+	 */
+	complete: boolean;
+};
+
 /**
  * Walk the account's submissions of the last 30 days page by page until
- * `found` picks one: read-only, never another submission. Entries this
- * integration cannot read are skipped, not trusted. Pages are coalesced
- * (singleflight) and cached in one consistent generation per fetch/API key
- * with a shared expiry timestamp so concurrent/nearby correspondence polls
- * share one listing snapshot without pagination skew or 429 bursts.
+ * `found` picks one or pagination ends: read-only, never another submission.
+ * Entries this integration cannot read are skipped, not trusted. Pages are
+ * coalesced (singleflight) and cached in one consistent generation per
+ * fetch/API key with a shared expiry timestamp so concurrent/nearby
+ * correspondence polls share one listing snapshot without pagination skew or
+ * 429 bursts.
  */
-export async function findSpamhausListedSubmission(
+export async function scanSpamhausListedSubmissions(
 	found: (submission: SpamhausListedSubmission) => boolean,
 	options: FindSpamhausListedOptions,
-): Promise<SpamhausListedSubmission | undefined> {
+): Promise<SpamhausListScanResult> {
 	throwIfOperationCanceled(options.signal, "Spamhaus submission list request was canceled.");
 	const now = options.now ?? Date.now;
 	const ttlMs = options.cacheTtlMs ?? SPAMHAUS_LIST_CACHE_TTL_MS;
@@ -373,10 +385,18 @@ export async function findSpamhausListedSubmission(
 				pageData = await raceAbort(flight, options.signal, undefined, "Spamhaus submission list request was canceled.");
 			}
 		}
-		if (!pageData) return undefined;
+		if (!pageData) return { match: undefined, complete: false };
 		const match = pageData.entries.find(found);
-		if (match) return match;
-		if (pageData.rawCount < LIST_PAGE_ITEMS) return undefined;
+		if (match) return { match, complete: false };
+		if (pageData.rawCount < LIST_PAGE_ITEMS) return { match: undefined, complete: true };
 	}
-	return undefined;
+	return { match: undefined, complete: false };
+}
+
+/** Convenience wrapper returning only the first matching listed submission. */
+export async function findSpamhausListedSubmission(
+	found: (submission: SpamhausListedSubmission) => boolean,
+	options: FindSpamhausListedOptions,
+): Promise<SpamhausListedSubmission | undefined> {
+	return (await scanSpamhausListedSubmissions(found, options)).match;
 }

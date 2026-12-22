@@ -30,6 +30,7 @@ function xFormHtml(mode: "normal" | "drop-send" | "refuse-straight-apostrophe" |
 <div id="hidden-alert-opacity" role="alert" style="opacity:0">Hidden opacity error</div>
 <div style="opacity:0"><div id="hidden-alert-ancestor-opacity" role="alert">Hidden ancestor opacity error</div></div>
 <div id="hidden-alert-sr-only" role="alert" style="position:absolute;width:1px;height:1px;overflow:hidden">Hidden screen-reader announcer error</div>
+<div id="visible-alert-hidden-child" role="alert" style="min-height:16px"><span hidden>hidden child text</span><span style="display:none">display none child</span><span style="opacity:0">opacity zero child</span></div>
 <div id="hidden-toast-attr" data-sonner-toast hidden>Hidden attribute toast</div>`
 		: `<div role="alert" aria-live="assertive"></div>`;
 	return `<header><nav>Skip to main content Help Center Home Using X Managing your account Safety and security Rules and policies Resources ${"Navigation menu link ".repeat(20)}</nav></header>
@@ -120,7 +121,7 @@ decl.addEventListener('click', () => {
 });
 document.getElementById('submit').addEventListener('click', () => {
 	if (mode === 'submit-toast') {
-		document.getElementById('toast-root').innerHTML = '<div data-sonner-toast><div role="alert">Too many requests. Please try again later.</div></div>';
+		document.getElementById('toast-root').innerHTML = '<div data-sonner-toast><div role="alert">Too many requests. Please try again later.<span hidden>hidden internal detail</span><span style="display:none">display none detail</span></div></div>';
 		return;
 	}
 	if (mode === 'submit-refused') {
@@ -326,6 +327,7 @@ describe("X DSA session unit behavior (no browser required)", () => {
 	test("submit() extracts structured toasts, refused fields, and main text while ignoring hidden, pre-existing, and progress alerts (#80)", async () => {
 		type MockToast = {
 			text: string;
+			textContent?: string;
 			nested?: boolean;
 			hidden?: boolean;
 			ariaHidden?: boolean;
@@ -345,7 +347,7 @@ describe("X DSA session unit behavior (no browser required)", () => {
 			let submitted = false;
 			const makeToastNode = (toast: MockToast) => ({
 				innerText: toast.text,
-				textContent: toast.text,
+				textContent: toast.textContent ?? toast.text,
 				hidden: Boolean(toast.hidden),
 				getAttribute: (attr: string) => (attr === "aria-hidden" && toast.ariaHidden ? "true" : null),
 				closest: () => null,
@@ -428,6 +430,7 @@ describe("X DSA session unit behavior (no browser required)", () => {
 				{ text: "Please wait, submitting..." },
 				{ text: "Hidden visibility error", visibility: "hidden" },
 				{ text: "Zero-box alert", width: 0, height: 0 },
+				{ text: "", textContent: "Hidden descendant text inside visible alert" },
 				{ text: "Too many requests." },
 				{ text: "Too many requests.", nested: true },
 			],
@@ -451,6 +454,21 @@ describe("X DSA session unit behavior (no browser required)", () => {
 			refusedFields: [],
 			mainText: "We've received your report",
 		});
+	});
+
+	test("submit() propagates pre-submit alert snapshot failure without clicking Submit", async () => {
+		let submitClicked = false;
+		const brokenSnapshotPage = {
+			evaluate: async () => {
+				throw new Error("Execution context was destroyed");
+			},
+			click: async () => {
+				submitClicked = true;
+			},
+		} as unknown as Page;
+		const session = createXDsaSession(brokenSnapshotPage, async () => {}, { submitTimeoutMs: 20 });
+		await expect(session.submit()).rejects.toThrow("Execution context was destroyed");
+		expect(submitClicked).toBe(false);
 	});
 });
 
