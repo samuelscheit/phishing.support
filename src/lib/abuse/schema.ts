@@ -194,10 +194,16 @@ export const abuseReports = sqliteTable(
 	]
 );
 
+export const abuseReportCaseRoles = ["primary", "derived"] as const;
+export type AbuseReportCaseRole = (typeof abuseReportCaseRoles)[number];
+
 /**
  * A case that confirmed a site another case's open report already covers.
  * Instead of a second report to the same providers, the existing report names
  * the case (a `report.case_joined` event) and the case shows the report.
+ * `role` distinguishes a case joining as its own primary website report
+ * (`"primary"`, e.g. sibling collection or redirected landing) from a derived
+ * linked report (`"derived"`, e.g. payload-host, data-drop, exfil, redirector).
  */
 export const abuseReportCases = sqliteTable(
 	"abuse_report_cases",
@@ -209,6 +215,7 @@ export const abuseReportCases = sqliteTable(
 		submissionId: sqliteBigint("submission_id")
 			.notNull()
 			.references(() => submissions.id, { onDelete: "cascade" }),
+		role: text("role", { enum: abuseReportCaseRoles }).notNull().default("primary"),
 		createdAt: sqliteTimestamp("created_at").notNull().default(sql`(unixepoch() * 1000)`),
 	},
 	(table) => [

@@ -61,7 +61,8 @@ export async function unlessRetractedSite<T>(work: Promise<T>): Promise<T | unde
 export function targetSiteGroup(target: { targetType: AbuseTargetType; normalizedTarget: string; observedUrls: readonly string[] }): string | undefined {
 	if (target.targetType !== "domain" && target.targetType !== "ip") return undefined;
 	try {
-		return siteGroupOf(target.observedUrls[0] ?? `https://${target.normalizedTarget}/`).key;
+		const host = target.normalizedTarget.includes(":") ? `[${target.normalizedTarget}]` : target.normalizedTarget;
+		return siteGroupOf(target.observedUrls[0] ?? `https://${host}/`).key;
 	} catch {
 		return undefined;
 	}

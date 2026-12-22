@@ -8,6 +8,7 @@ import type { ReportableWebsiteFinding } from "../../website/types";
 import { chainHopBodyFileName, latestArtifactNamed } from "../../website/visit/capture_files";
 import type { ValidatedAbuseReportRequest } from "../contracts";
 import { linkedHostRequest, type LinkedBrand, type PageScreenshot } from "../linked_host_report";
+import { reportSubjectForRequest } from "../persistence/reports";
 import { unlessRetractedSite } from "../persistence/retraction";
 import { AbuseRepository, type CreatedAbuseReport } from "../repository";
 import { shortLinkServiceAccount, shortLinkServiceForHost } from "../resolver/service_account";
@@ -132,9 +133,6 @@ export function buildRedirectorRequest(params: {
 	return linkedHostRequest({
 		submissionId: params.submissionId,
 		kind: role === "doorway" ? "doorway" : "redirector",
-		// One report per feeder: the hosts it moves on to are found and
-		// reported as their own cases, never as another report of this URL.
-		scope: "host",
 		allegationCategory: destination.finding.finding === "malware" ? "malware" : "phishing",
 		url: redirector.url,
 		...(shortLinkTarget ? { target: { normalizedTarget: shortLinkTarget, targetType: "service_account" } } : {}),
@@ -321,7 +319,12 @@ export async function reportRedirectors(
 			...(pageScreenshot ? { pageScreenshot } : {}),
 			...(params.legalBrandUrl ? { legalBrandUrl: params.legalBrandUrl } : {}),
 		});
-		const report = await unlessRetractedSite(AbuseRepository.createReport({ request, reporter: params.reporter, submissionId: params.submissionId }));
+		const report = await unlessRetractedSite(AbuseRepository.createReport({
+			request,
+			reporter: params.reporter,
+			submissionId: params.submissionId,
+			subject: reportSubjectForRequest(request),
+		}));
 		if (!report) {
 			outcomes.push({ kind: "skipped", role, url: feeder.url, reason: "its site group was marked legitimate by an operator" });
 			continue;

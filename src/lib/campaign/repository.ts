@@ -78,7 +78,7 @@ function siteReports(executor: DbExecutor, filter: { submissionId?: bigint; repo
 		.from(abuseReportCases)
 		.innerJoin(abuseReports, eq(abuseReports.id, abuseReportCases.reportId))
 		.innerJoin(submissions, eq(submissions.id, abuseReportCases.submissionId))
-		.where(and(isNull(abuseReports.idempotencyKey), caseFilter))
+		.where(and(eq(abuseReportCases.role, "primary"), caseFilter))
 		.all();
 	return [...owned, ...joined]
 		.sort((a, b) => a.openedAt.getTime() - b.openedAt.getTime() || Number(a.submissionId - b.submissionId) || Number(a.reportId - b.reportId))
@@ -96,7 +96,8 @@ function reportSites(executor: DbExecutor, reportIds: readonly bigint[]): Map<bi
 		.orderBy(asc(abuseTargets.ordinal))
 		.all();
 	for (const target of targets) {
-		if (!sites.has(target.reportId)) sites.set(target.reportId, { site: reportSite(target), url: target.observedUrls[0] ?? `https://${target.normalizedTarget}/` });
+		const fallbackHost = target.normalizedTarget.includes(":") && !target.normalizedTarget.startsWith("[") ? `[${target.normalizedTarget}]` : target.normalizedTarget;
+		if (!sites.has(target.reportId)) sites.set(target.reportId, { site: reportSite(target), url: target.observedUrls[0] ?? `https://${fallbackHost}/` });
 	}
 	return sites;
 }

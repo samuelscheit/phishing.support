@@ -126,7 +126,7 @@ describe("exfiltration backend deduplication across submissions", () => {
 			request: { timestamp: "2026-12-20T01:00:00.000Z", method: "POST", url: "https://api.checklanding.pepelac.online/collect" },
 		};
 
-		expect(exfiltrationBackendSubject(backend1)).toMatchObject({ keyPrefix: "exfil", group: "pepelac.online" });
+		expect(exfiltrationBackendSubject(backend1)).toEqual({ site: "checklanding.pepelac.online", group: "pepelac.online" });
 
 		const first = await reportExfiltrationBackend({
 			submissionId: 101n,
@@ -176,8 +176,9 @@ describe("exfiltration backend deduplication across submissions", () => {
 		const joinedRows = (await getDb()).select().from(abuseReportCases).where(eq(abuseReportCases.reportId, first.reportId)).all();
 		expect(joinedRows.map((row) => row.submissionId).sort()).toEqual([102n, 103n]);
 
-		// Joined lure submissions on unrelated domains must NEVER be listed as sibling hosts under the collector's registrar report.
-		expect(await listGroupHostUrls(first.reportId)).toEqual([]);
+		// Joined lure submissions on unrelated domains must NEVER be listed as sibling hosts under the collector's registrar report,
+		// while a joined sibling subdomain under the collector's own domain (`api.checklanding.pepelac.online`) IS surfaced.
+		expect(await listGroupHostUrls(first.reportId)).toEqual(["https://api.checklanding.pepelac.online/collect"]);
 		const report = (await AbuseRepository.getReport(first.reportId))!;
 		const [target] = await AbuseRepository.listTargets(first.reportId);
 		const registrarRoute = await AbuseRepository.upsertResolvedRoute(target!.id, {
@@ -194,13 +195,14 @@ describe("exfiltration backend deduplication across submissions", () => {
 			{ report, target: target!, route: registrarRoute, recipient: "abuse@collector-registrar.example.com" },
 			{ generateSummary: async () => "checklanding.pepelac.online collects stolen phishing credentials." },
 		);
+		expect(draft.body).toContain("https://api.checklanding.pepelac.online/collect");
 		expect(draft.body).not.toContain("lure-2.example");
 		expect(draft.body).not.toContain("lure-3.example");
 
-		// Sibling hosts belonging to the report's own site group are still listed for registrar reports.
+		// A primary website report for another host of the SAME registrable domain (`pepelac.online`)
+		// joins the already-open collector report instead of filing a second report for the domain.
 		await makeSubmission(104n, "https://www.pepelac.online/login");
-		await makeSubmission(105n, "https://auth.pepelac.online/login");
-		const siteReport = await AbuseRepository.createReport({
+		const joinedWebsite = await AbuseRepository.createReport({
 			request: await validateAbuseReportRequest({
 				targets: ["www.pepelac.online"],
 				allegationCategory: "phishing",
@@ -211,19 +213,39 @@ describe("exfiltration backend deduplication across submissions", () => {
 			submissionId: 104n,
 			subject: websiteReportSubject("https://www.pepelac.online/login"),
 		});
-		const joinedSibling = await AbuseRepository.createReport({
+		expect(joinedWebsite).toMatchObject({ reportId: first.reportId, created: false, joined: { submissionId: 101n } });
+		expect(await listGroupHostUrls(first.reportId)).toEqual([
+			"https://api.checklanding.pepelac.online/collect",
+			"https://www.pepelac.online/login",
+		]);
+
+		// Sibling hosts belonging to a report's own site group are listed for registrar reports.
+		await makeSubmission(105n, "https://www.pepelac-site.online/login");
+		await makeSubmission(106n, "https://auth.pepelac-site.online/login");
+		const siteReport = await AbuseRepository.createReport({
 			request: await validateAbuseReportRequest({
-				targets: ["auth.pepelac.online"],
+				targets: ["www.pepelac-site.online"],
 				allegationCategory: "phishing",
-				description: "Phishing on auth.pepelac.online.",
-				observedUrls: [{ target: "auth.pepelac.online", urls: ["https://auth.pepelac.online/login"] }],
+				description: "Phishing on www.pepelac-site.online.",
+				observedUrls: [{ target: "www.pepelac-site.online", urls: ["https://www.pepelac-site.online/login"] }],
 			}),
 			reporter: {},
 			submissionId: 105n,
-			subject: websiteReportSubject("https://auth.pepelac.online/login"),
+			subject: websiteReportSubject("https://www.pepelac-site.online/login"),
+		});
+		const joinedSibling = await AbuseRepository.createReport({
+			request: await validateAbuseReportRequest({
+				targets: ["auth.pepelac-site.online"],
+				allegationCategory: "phishing",
+				description: "Phishing on auth.pepelac-site.online.",
+				observedUrls: [{ target: "auth.pepelac-site.online", urls: ["https://auth.pepelac-site.online/login"] }],
+			}),
+			reporter: {},
+			submissionId: 106n,
+			subject: websiteReportSubject("https://auth.pepelac-site.online/login"),
 		});
 		expect(joinedSibling.reportId).toBe(siteReport.reportId);
-		expect(await listGroupHostUrls(siteReport.reportId)).toEqual(["https://auth.pepelac.online/login"]);
+		expect(await listGroupHostUrls(siteReport.reportId)).toEqual(["https://auth.pepelac-site.online/login"]);
 	});
 
 	test("deduplicates Telegram bots by bot ID while keeping distinct multi-tenant platform collectors separate", async () => {

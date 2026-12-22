@@ -391,6 +391,7 @@ describe("drive-by exploit investigation", () => {
 	const REMOTE_STAGE = "https://92haoyun.icu/pe/0cb19f768eb8cd92.js";
 	const LOCAL_STAGE = "https://ktrced.top/pe_main.js";
 	const LOOT = "https://92haoyun.icu/coruna-loot";
+	const REMOTE_LOOT = "https://coruna-drop.top/coruna-loot";
 	const LOCAL_DROP = "https://ktrced.top/logs";
 
 	function hiddenFrame(): WebsiteHiddenFrame {
@@ -419,6 +420,12 @@ describe("drive-by exploit investigation", () => {
 	test("the loader's stages are fetched as the iPhone it attacks, and another host's stage and data drop get linked reports", async () => {
 		const submissionId = 520n;
 		await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: PAGE } }, dedupeKey: `investigation:${submissionId.toString()}` });
+		const frame = hiddenFrame();
+		frame.sentRequests = [{ url: REMOTE_LOOT, method: "POST", body: '{"cmd":"bridge_status"}' }];
+		frame.signals.dataUploads = [
+			{ url: REMOTE_LOOT, data: ["keychain", "wallet"], observed: true },
+			{ url: LOCAL_DROP, data: ["passwords"], observed: false },
+		];
 		const report = await reportConfirmedWebsiteAbuse({
 			submissionId,
 			urls: [PAGE],
@@ -426,10 +433,10 @@ describe("drive-by exploit investigation", () => {
 			reporter: {},
 			finding: { finding: "malware" },
 			screenshots: [{ filename: "website.png", png: SCREENSHOT }],
-			hiddenFrame: hiddenFrame(),
+			hiddenFrame: frame,
 		});
 		const payload = readInvestigationJobPayload((await jobsOf(report.reportId))[0]!.payload);
-		expect(payload.exploitLoader).toEqual({ frameUrl: FRAME, userAgent: IPHONE_USER_AGENT, stageUrls: [REMOTE_STAGE, LOCAL_STAGE], dataUploads: hiddenFrame().signals.dataUploads });
+		expect(payload.exploitLoader).toEqual({ frameUrl: FRAME, userAgent: IPHONE_USER_AGENT, stageUrls: [REMOTE_STAGE, LOCAL_STAGE], dataUploads: frame.signals.dataUploads });
 		// The page's own report carries the frame's source for the provider to check.
 		const pageEvidence = (await AbuseRepository.getReportInput(report.reportId))!.evidenceArtifacts;
 		expect(pageEvidence.map((artifact) => [artifact.name, artifact.mimeType])).toEqual([["website.png", "image/png"], [`hidden-frame-${"f".repeat(16)}.json`, "application/json"]]);
@@ -446,7 +453,7 @@ describe("drive-by exploit investigation", () => {
 		expect(released?.description).toContain("We downloaded the exploit loader's file https://92haoyun.icu/pe/0cb19f768eb8cd92.js as the browser it attacks would");
 		expect(released?.description).toContain("We downloaded the exploit loader's file https://ktrced.top/pe_main.js as the browser it attacks would");
 
-		// Only another host gets its own report: the page's own stage and drop are the page's report.
+		// Only distinct remote hosts get their own reports: the page's own stage and drop stay on the page's report.
 		const linked = (await AbuseRepository.listReportsForSubmission(submissionId)).filter((item) => item.id !== report.reportId);
 		const targets = await Promise.all(linked.map(async (item) => ({ item, targets: await AbuseRepository.listTargets(item.id) })));
 		const stageReport = targets.find(({ item }) => item.description.startsWith("This host serves malware"))!;
@@ -455,14 +462,33 @@ describe("drive-by exploit investigation", () => {
 		expect(stageReport.targets.map((target) => [target.normalizedTarget, target.observedUrls])).toEqual([["92haoyun.icu", [REMOTE_STAGE]]]);
 		const dropReport = targets.find(({ item }) => item.description.startsWith("This host receives data stolen"))!;
 		expect(dropReport.item.allegationCategory).toBe("malware");
-		expect(dropReport.item.description).toContain(`sends keychain, wallet data from the device to ${LOOT}`);
+		expect(dropReport.item.description).toContain(`sends keychain, wallet data from the device to ${REMOTE_LOOT}`);
 		expect(dropReport.item.description).toContain("Our capture saw the loader send a request to this endpoint.");
-		expect(dropReport.targets.map((target) => [target.normalizedTarget, target.observedUrls])).toEqual([["92haoyun.icu", [LOOT]]]);
+		expect(dropReport.targets.map((target) => [target.normalizedTarget, target.observedUrls])).toEqual([["coruna-drop.top", [REMOTE_LOOT]]]);
 		const dropEvidence = (await AbuseRepository.getReportInput(dropReport.item.id))!.evidenceArtifacts;
 		expect(dropEvidence.map((artifact) => artifact.name)).toEqual(["malware-data-drop-evidence.json", "lure-page.png"]);
 		expect(linked).toHaveLength(2);
 
 		expect((await SubmissionsEntity.get(submissionId))?.data).toMatchObject({ website: { investigation: { status: "completed", backendCount: 0 } } });
+	});
+
+	test("a remote stage host that also serves as the data drop gets one deduplicated linked report instead of two", async () => {
+		const submissionId = 521n;
+		await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: PAGE } }, dedupeKey: `investigation:${submissionId.toString()}` });
+		const report = await reportConfirmedWebsiteAbuse({
+			submissionId,
+			urls: [PAGE],
+			analysisText: "The page attacks its visitors' devices without any action from them.",
+			reporter: {},
+			finding: { finding: "malware" },
+			screenshots: [{ filename: "website.png", png: SCREENSHOT }],
+			hiddenFrame: hiddenFrame(),
+		});
+		const { deps } = offline();
+		expect(await workerWith(deps, "investigation-drive-by-dedupe").processOne({ jobTypes: ["investigate_report"] })).toBeTrue();
+		const linked = (await AbuseRepository.listReportsForSubmission(submissionId)).filter((item) => item.id !== report.reportId);
+		expect(linked).toHaveLength(1);
+		expect((await AbuseRepository.listTargets(linked[0]!.id)).map((t) => t.normalizedTarget)).toEqual(["92haoyun.icu"]);
 	});
 
 	test("a hidden frame's upload to a third-party service or Tranco top-ranked site is skipped as a data drop", async () => {

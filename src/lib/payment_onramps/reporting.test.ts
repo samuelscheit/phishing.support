@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
 
-import type { CreatedAbuseReport } from "../abuse/repository";
+import type { AbuseRepository, CreatedAbuseReport } from "../abuse/repository";
 import { LICENSE_VERIFICATION_EVIDENCE_NAME } from "../license_verification/report";
 import type { LicenseVerificationResult } from "../license_verification/types";
 import { sha256Hex } from "../util/hash";
@@ -8,8 +8,10 @@ import { reportRoutePaymentOnramps } from "../website/analysis/payment_onramps";
 import {
 	buildPaymentOnrampRequest,
 	PAYMENT_ONRAMP_EVIDENCE_NAME,
+	paymentOnrampSubject,
 	reportPaymentOnramp,
 } from "./reporting";
+import { REPORT_JOIN_WINDOW_MS } from "../abuse/persistence/reports";
 import type { PaymentOnrampDrop } from "./types";
 
 const OBSERVED_AT = new Date("2026-12-10T18:30:00.000Z");
@@ -143,7 +145,7 @@ describe("payment onramp compliance reporting", () => {
 	});
 
 	test("reportPaymentOnramp delegates to createReport with built request and submissionId", async () => {
-		const createReport = mock(async () => ({ reportId: 501n, trackingToken: "tok-501", created: true } satisfies CreatedAbuseReport));
+		const createReport = mock<typeof AbuseRepository.createReport>(async () => ({ reportId: 501n, trackingToken: "tok-501", created: true } satisfies CreatedAbuseReport));
 		const created = await reportPaymentOnramp(
 			{
 				submissionId: 42n,
@@ -161,6 +163,8 @@ describe("payment onramp compliance reporting", () => {
 		const call = createReport.mock.calls[0]![0]!;
 		expect(call.submissionId).toBe(42n);
 		expect(call.request.targets[0]!.normalizedTarget).toBe("banxa-merchant:or2");
+		expect(call.subject).toEqual(paymentOnrampSubject(BANXA_DROP));
+		expect(call.subject).toEqual({ target: "banxa-merchant:or2", windowMs: REPORT_JOIN_WINDOW_MS });
 	});
 });
 

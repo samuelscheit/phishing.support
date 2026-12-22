@@ -304,7 +304,10 @@ async function joinedCases(reports: ReadonlyArray<{ report: AbuseReport; targets
 	const standing: RetractionOutcome["standingCases"] = [];
 	for (const { report, targets } of reports) {
 		const group = reportGroup(targets);
-		for (const joinedId of await AbuseRepository.listJoinedCases(report.id)) {
+		for (const { submissionId: joinedId, role } of await AbuseRepository.listJoinedCaseLinks(report.id)) {
+			// A derived join (e.g. another case's payload-host or exfil link touching this site)
+			// does not rest that other case's own primary verdict on this report.
+			if (role === "derived") continue;
 			if (joinedId === submissionId || falling.some((item) => item.id === joinedId)) continue;
 			const joined = await SubmissionsEntity.get(joinedId);
 			if (!joined) continue;
@@ -317,12 +320,17 @@ async function joinedCases(reports: ReadonlyArray<{ report: AbuseReport; targets
 
 /**
  * The legitimate site a case reported: the first site report it owns, else
- * the first it joined (another case reported the site first), else its
- * submitted URL's host.
+ * the first primary site report it joined (another case reported the site
+ * first), else its submitted URL's host.
  */
-function caseSite(submission: Submission, reports: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>, joined: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>): string {
-	const siteReport = (each: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>) => each.find(({ report }) => report.idempotencyKey === null)?.targets[0]?.normalizedTarget;
-	const primary = siteReport(reports) ?? siteReport(joined);
+function caseSite(
+	submission: Submission,
+	reports: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[] }>,
+	joined: ReadonlyArray<{ report: AbuseReport; targets: AbuseTarget[]; role: "primary" | "derived" }>,
+): string {
+	const ownSite = reports.find(({ report }) => report.idempotencyKey === null)?.targets[0]?.normalizedTarget;
+	const joinedSite = joined.find(({ role }) => role === "primary")?.targets[0]?.normalizedTarget;
+	const primary = ownSite ?? joinedSite;
 	if (primary) return primary;
 	try {
 		return submission.data.kind === "website" ? new URL(submission.data.website.url).hostname : primary ?? "the reported site";
@@ -420,7 +428,7 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 
 	const inScope = ({ targets }: { targets: AbuseTarget[] }) => !scope || scope.has(reportGroup(targets) ?? "");
 	const loaded = (await loadReports(await AbuseRepository.listReportsForSubmission(submission.id))).filter(inScope);
-	const joined = await Promise.all((await AbuseRepository.listJoinedReportsForSubmission(submission.id)).map(async (report) => ({ report, targets: await AbuseRepository.listTargets(report.id) })));
+	const joined = await Promise.all((await AbuseRepository.listJoinedReportLinksForSubmission(submission.id)).map(async ({ report, role }) => ({ report, role, targets: await AbuseRepository.listTargets(report.id) })));
 	const left = scope ? joined.filter(inScope) : [];
 	const { falling, standing } = await joinedCases(loaded, submission.id, scope !== undefined);
 	if (standing.length && !params.dryRun) {

@@ -12,10 +12,16 @@ import { useTemporaryDatabase } from "./test_helpers";
 useTemporaryDatabase();
 
 const migrationSql = readFileSync(path.join(import.meta.dir, "../../../drizzle/0028_redirect_chain_cases.sql"), "utf8");
+const roleMigrationSql = readFileSync(path.join(import.meta.dir, "../../../drizzle/0049_abuse_report_case_role.sql"), "utf8");
 
 /** Run migration 0028 statement by statement, as drizzle's migrator does. */
 function runMigration(db: Database) {
 	for (const statement of migrationSql.split("--> statement-breakpoint")) db.run(statement);
+}
+
+/** Run subsequent migrations that alter `abuse_report_cases` (0049). */
+function runRoleMigration(db: Database) {
+	for (const statement of roleMigrationSql.split("--> statement-breakpoint")) db.run(statement);
 }
 
 /**
@@ -224,6 +230,7 @@ describe("a migrated hand-off on the app's database", () => {
 		handOff.run(destination.toString(), middle);
 		client.run("DROP TABLE abuse_report_cases");
 		runMigration(client);
+		runRoleMigration(client);
 
 		for (const id of [source, middle]) {
 			const reports = await getReportsForSubmission(id);

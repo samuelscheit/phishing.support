@@ -1,5 +1,6 @@
 import { normalizeObservedUrl, type DecodedEvidence, type NormalizedAbuseTarget, type ValidatedAbuseReportRequest } from "../abuse/contracts";
 import { pageScreenshotEvidence, type LinkedBrand, type PageScreenshot } from "../abuse/linked_host_report";
+import { REPORT_JOIN_WINDOW_MS, type ReportSubject } from "../abuse/persistence/reports";
 import { AbuseRepository, type CreatedAbuseReport } from "../abuse/repository";
 import type { ReporterMetadata } from "../http/reporter_headers";
 import { formatLicenseVerificationProof, licenseVerificationEvidenceAttachment } from "../license_verification/report";
@@ -142,6 +143,16 @@ export function buildPaymentOnrampRequest(params: BuildPaymentOnrampRequestParam
 	};
 }
 
+/**
+ * Deduplication subject for a payment-onramp partner/merchant account across
+ * submissions within `REPORT_JOIN_WINDOW_MS`: repeated cases funneling victims
+ * into the same Banxa/Onramper/MoonPay/etc. identifier join the open report.
+ */
+export function paymentOnrampSubject(drop: PaymentOnrampDrop): Extract<ReportSubject, { target: string }> {
+	const target = onrampTarget(drop);
+	return { target: target.normalizedTarget, windowMs: REPORT_JOIN_WINDOW_MS };
+}
+
 export type ReportPaymentOnrampDependencies = {
 	createReport?: typeof AbuseRepository.createReport;
 };
@@ -155,5 +166,6 @@ export async function reportPaymentOnramp(
 		request: buildPaymentOnrampRequest(params),
 		reporter: params.reporter,
 		submissionId: params.submissionId,
+		subject: paymentOnrampSubject(params.drop),
 	});
 }

@@ -18,14 +18,8 @@ export function pageScreenshotEvidence(screenshot: PageScreenshot): ValidatedAbu
 export type LinkedHostReport = {
 	/** The confirmed page's case; the linked report belongs to it. */
 	submissionId: bigint;
-	/** `payload-host`, `data-drop`, `redirector`: one report per kind and host within its scope. */
+	/** `payload-host`, `data-drop`, `redirector`, `doorway`, `forged-regulator-validator`: per-case key; cross-case deduplication uses `ReportSubject`. */
 	kind: string;
-	/**
-	 * Whose report it is. A host serving one case's payload is reported once
-	 * per case (the default); a host that keeps serving a whole campaign, such
-	 * as its redirector, once for good (`"host"`).
-	 */
-	scope?: "case" | "host";
 	allegationCategory: (typeof allegationCategories)[number];
 	/** The URL on the reported host the evidence is about. */
 	url: string;
@@ -55,8 +49,8 @@ export function linkedHostRequest(params: LinkedHostReport): ValidatedAbuseRepor
 	const observedUrl = normalizeObservedUrl(params.url);
 	const target = params.target ?? normalizeAbuseTarget(new URL(observedUrl).hostname);
 	const evidence = Buffer.from(stableJson(params.originalRequest), "utf8");
-	const site = sha256Hex(websiteSite(observedUrl)).slice(0, 32);
-	const idempotencyKey = params.scope === "host" ? `${params.kind}:${site}` : `${params.kind}:${params.submissionId.toString()}:${site}`;
+	const site = sha256Hex(params.target?.normalizedTarget ?? websiteSite(observedUrl)).slice(0, 32);
+	const idempotencyKey = `${params.kind}:${params.submissionId.toString()}:${site}`;
 	return {
 		originalRequest: params.originalRequest,
 		targets: [{ ordinal: 0, originalInput: target.normalizedTarget, originalInputs: [target.normalizedTarget], ...target, observedUrls: [observedUrl] }],

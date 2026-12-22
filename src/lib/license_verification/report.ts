@@ -1,6 +1,6 @@
 import { decodeImageEvidence, normalizeAbuseTarget, normalizeObservedUrl, type DecodedEvidence, type ValidatedAbuseReportRequest } from "../abuse/contracts";
 import { linkedHostRequest, type PageScreenshot } from "../abuse/linked_host_report";
-import { websiteReportSubject } from "../abuse/persistence/reports";
+import { reportSubjectForRequest, websiteReportSubject } from "../abuse/persistence/reports";
 import { unlessRetractedSite } from "../abuse/persistence/retraction";
 import { AbuseRepository, type CreatedAbuseReport } from "../abuse/repository";
 import { AbuseInputError } from "../abuse/security/security";
@@ -239,7 +239,6 @@ export function buildForgedValidatorHostRequest(params: {
 	return linkedHostRequest({
 		submissionId: params.submissionId,
 		kind: "forged-regulator-validator",
-		scope: "host",
 		allegationCategory: "impersonation",
 		url: observedVerifyUrl,
 		description: descriptionLines.join("\n"),
@@ -416,6 +415,7 @@ export async function reportLicenseImpersonation(
 			request,
 			reporter: params.reporter,
 			submissionId: params.submissionId,
+			subject: reportSubjectForRequest(request),
 		}));
 		if (!created) {
 			outcome.secondary.push({ kind: "skipped", domain: guard.normalizedHost, reason: "retracted as legitimate" });

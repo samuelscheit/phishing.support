@@ -74,7 +74,7 @@ describe("the report of a redirector", () => {
 			page: { url: ROTATOR, status: 200, html: ROTATOR_PAGE, sha256: expect.stringMatching(/^[a-f0-9]{64}$/) },
 		});
 		// One report per redirector, whichever case reached it.
-		expect(request.idempotencyKey).toMatch(/^redirector:[a-f0-9]{32}$/);
+		expect(request.idempotencyKey).toMatch(/^redirector:378865919855693904:[a-f0-9]{32}$/);
 	});
 
 	test("collapses consecutive hops on the same site in the delivery chain and omits it for two-site hops", () => {
@@ -455,5 +455,32 @@ describe("reporting a confirmed page's redirector", () => {
 		expect((await AbuseRepository.listEvents(page.reportId)).filter(({ eventType }) => eventType.startsWith("redirector."))).toMatchObject([
 			{ eventType: "redirector.skipped", data: { role: "redirector", url: ROTATOR, reason: "its site group was marked legitimate by an operator" } },
 		]);
+	});
+
+	test("sibling redirector subdomains across submissions join one open redirector report instead of filing duplicates", async () => {
+		const hopsA = [
+			navigationHop(0, "https://a.sibling-rotator.cc/go", { redirectTo: "https://dest-alpha.cc/" }),
+			navigationHop(1, "https://dest-alpha.cc/", { contentCaptured: true }),
+		];
+		const hopsB = [
+			navigationHop(0, "https://b.sibling-rotator.cc/go", { redirectTo: "https://dest-beta.cc/" }),
+			navigationHop(1, "https://dest-beta.cc/", { contentCaptured: true }),
+		];
+		const firstCase = await confirmedThrough(440000000000000061n, hopsA);
+		const secondCase = await confirmedThrough(440000000000000062n, hopsB);
+
+		const out1 = await reportRedirectors(
+			{ reportId: firstCase.reportId, pageUrl: firstCase.pageUrl, submissionId: 440000000000000061n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined },
+			offline({ kind: "destination", url: "https://dest-alpha.cc/", urls: ["https://a.sibling-rotator.cc/go", "https://dest-alpha.cc/"] }).dependencies,
+		);
+		const out2 = await reportRedirectors(
+			{ reportId: secondCase.reportId, pageUrl: secondCase.pageUrl, submissionId: 440000000000000062n, finding: X_LOGIN, reporter: {}, pageScreenshot: async () => undefined },
+			offline({ kind: "destination", url: "https://dest-beta.cc/", urls: ["https://b.sibling-rotator.cc/go", "https://dest-beta.cc/"] }).dependencies,
+		);
+
+		expect(out1).toMatchObject([{ kind: "reported", role: "redirector", url: "https://a.sibling-rotator.cc/go", report: { created: true } }]);
+		expect(out2).toMatchObject([{ kind: "reported", role: "redirector", url: "https://b.sibling-rotator.cc/go", report: { created: false, joined: { submissionId: 440000000000000061n } } }]);
+		expect(out2[0]?.kind === "reported" && out1[0]?.kind === "reported" && out2[0].report.reportId === out1[0].report.reportId).toBeTrue();
+		expect(await reportsOn(440000000000000062n)).toHaveLength(1);
 	});
 });

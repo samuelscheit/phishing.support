@@ -184,7 +184,7 @@ export function xPostFindingOf(reportedAs: ReturnType<typeof caseReportedAs>): X
 async function caseSiteReportId(submissionId: bigint): Promise<bigint | undefined> {
 	const own = (await AbuseRepository.listReportsForSubmission(submissionId)).find((report) => !report.idempotencyKey);
 	if (own) return own.id;
-	return (await AbuseRepository.listJoinedReportsForSubmission(submissionId)).find((report) => !report.idempotencyKey)?.id;
+	return (await AbuseRepository.listJoinedReportLinksForSubmission(submissionId)).find(({ role }) => role === "primary")?.report.id;
 }
 
 /**
