@@ -8,6 +8,7 @@ import { closeVisitControl, openVisitControl, viewerLabel, type VisitControl, ty
 import { describeElementAt, describeFocusedElement } from "./live_input";
 import type { LiveFrame } from "./screen";
 import type { SiteVisitLiveEvent } from "./visit";
+import { visitDoneTurn } from "./test_helpers";
 import type { FabricEgress } from "../browser/fabric";
 import { sleep } from "../util/sleep";
 
@@ -69,7 +70,7 @@ describe.skipIf(!chromiumAvailable)("a person driving a live visit, in a real br
 			},
 			(page) => {
 				expect(page).toContain("Inbox of the kit");
-				return { calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "A person signed in; the kit asks for a card." }, summary: "Done." } }] };
+				return visitDoneTurn("A person signed in; the kit asks for a card.");
 			},
 		]);
 		// A budget shorter than the person's turn: it does not run while they drive.
@@ -184,7 +185,7 @@ describe.skipIf(!chromiumAvailable)("a visit watched from second 0, in a real br
 			if (egress === "residential") throw new Error("the residential exit is offline");
 			return launchTestChromium();
 		};
-		const model = new ScriptedModel([() => ({ calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "Looked at the sign-in." }, summary: "Done." } }] })]);
+		const model = new ScriptedModel([() => visitDoneTurn("Looked at the sign-in.")]);
 		try {
 			const { initial, recording } = await visitSite({ url, control, walk: () => ({ canaries: createExfiltrationCanaries(), agent: taskAgentVisit(() => model) }) }, { ...fast, getBrowser });
 			stopWatching();

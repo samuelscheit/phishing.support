@@ -155,6 +155,7 @@ function dependencies(params: {
 		brandAffiliation: async () => undefined,
 		timestampEvidence: async () => undefined,
 		browserBackoffMs: [1],
+		bareVisit: { fetch: (async () => new Response("ok")) as unknown as typeof fetch, assertPublicHost: async () => {} },
 		downloadLookups: async () => [],
 		visitSite: scriptedSiteVisit(async (options) => (params.capture ? params.capture(options) : visited(liveCapture(options.url)).archive), { calls: params.captures }),
 	};

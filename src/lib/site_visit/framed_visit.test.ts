@@ -7,6 +7,7 @@ import { isBlankCapture } from "../website/visit/page_preview";
 import { chromiumAvailable, html, launchTestChromium, refIn, ScriptedModel } from "../browser/task/test_helpers";
 import { taskAgentVisit } from "./agent";
 import { visitPages } from "./evidence";
+import { visitDoneTurn } from "./test_helpers";
 
 const fast = { renderSettleMs: 800, visitPollMs: 150, visitStepQuietMs: 400 } as const;
 
@@ -79,7 +80,7 @@ describe.skipIf(!chromiumAvailable)("a visit of a site that lives in late, cross
 			(page) => ({ calls: [{ name: "click", arguments: { ref: refIn(page, 'button "Login"') } }] }),
 			(page) => {
 				expect(page).toContain("Gagal Login");
-				return { calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "The login was rejected." }, summary: "Done." } }] };
+				return visitDoneTurn("The login was rejected.");
 			},
 		]);
 

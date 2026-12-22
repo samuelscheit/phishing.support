@@ -16,6 +16,7 @@ import { analyzeWebsite } from "./ai";
 import type { WebsiteCapture } from "./analysis_types";
 import { CLOUD_STORAGE_URLS, cloudStorageVisit, capturedPage, funnelDependencies, funnelHop, productionVisit, type ModelCall } from "./funnel_test_helpers";
 import { BrowserUnavailableError } from "../../browser/fabric";
+import { reporterBrowserIdentity } from "../../browser/reporter_identity";
 import { WebsiteCaptureFailedError, WebsiteUnreachableError } from "../archive/errors";
 import { firstWalkBrowser, knownRoute, rotationBrowsers, routePageSites, sampleRotation, type RotationBrowser } from "./rotation";
 import { PROD_ROTATION_LINK, PROD_ROUTE_1_HOPS, PROD_ROUTE_2_HOPS } from "./rotation_fixtures";
@@ -241,8 +242,9 @@ describe("a link that rotates offers per click, sampled in one case", () => {
 
 		const { website } = await websiteOf(id);
 		expect(website.routes?.[0]?.visitor?.browser).toBe("The reporter's browser");
-		// The first walk presented the reporter's Safari; the samples Chrome on Windows and on macOS, then stopped after two repeats.
-		expect(link.calls[0]!.visitor?.override.userAgent).toBe(reporterHeaders["user-agent"]);
+		// The first walk presented the reporter's macOS browser (normalized to Chrome on macOS); the samples Chrome on Windows and on macOS, then stopped after two repeats.
+		expect(link.calls[0]!.visitor).toEqual(reporterBrowserIdentity(reporterHeaders));
+		expect(link.calls[0]!.visitor?.override.userAgent).toBe("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36");
 		expect(website.rotation?.visits.map(({ visitor }) => visitor.browser)).toEqual(["Chrome on Windows", "Chrome on macOS"]);
 		expect(website.rotation?.ended).toBe("2 visits in a row showed only routes seen before.");
 		expect(website.routes).toHaveLength(1);

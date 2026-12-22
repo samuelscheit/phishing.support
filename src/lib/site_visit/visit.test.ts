@@ -8,6 +8,7 @@ import type { ChatModel, ChatRequest } from "../browser/task/agent";
 import { chromiumAvailable, launchTestChromium, refIn, ScriptedModel, StalledModel, type ScriptedTurn } from "../browser/task/test_helpers";
 import { stepActions, taskAgentVisit, type VisitAgent } from "./agent";
 import { VISIT_MAX_STEPS } from "./visit_task";
+import { visitDoneTurn } from "./test_helpers";
 import { ClipboardRecorder } from "../browser/clipboard";
 import { startSiteRecording, type SiteVisitLiveEvent } from "./visit";
 import { closeVisitControl, openVisitControl, type VisitControl } from "./control";
@@ -84,7 +85,7 @@ function kitWalk(canaries: ExfiltrationCanaries): ScriptedTurn[] {
 			return { text: "The verify page offers a verifier.", calls: [{ name: "click", arguments: { ref: refIn(page, 'button "Get Verifier"') } }] };
 		},
 		(page) => ({ calls: [{ name: "click", arguments: { ref: refIn(page, 'button "Download Verifier.zip"') } }] }),
-		() => ({ calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "Downloaded the verifier." }, summary: "Done." } }] }),
+		() => visitDoneTurn("Downloaded the verifier."),
 	];
 }
 
@@ -385,7 +386,7 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 				return { calls: [{ name: "click", arguments: { ref: refIn(page, 'button "Copy"') } }] };
 			},
 			() => ({ calls: [{ name: "wait", arguments: { seconds: 1 } }] }),
-			() => ({ calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "Copied the install command." }, summary: "Done." } }] }),
+			() => visitDoneTurn("Copied the install command."),
 		]);
 		try {
 			const { initial: archive, recording } = await walkSite(url, { canaries, agent: taskAgentVisit(() => model) });
@@ -509,7 +510,7 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 			(page) => ({ calls: [{ name: "click", arguments: { ref: refIn(page, 'button "Back to the document"') } }] }),
 			(page) => {
 				expect(page).toContain("Invoice 4711");
-				return { calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "Signed in and downloaded the invoice." }, summary: "Done." } }] };
+				return visitDoneTurn("Signed in and downloaded the invoice.");
 			},
 		]);
 		const live: SiteVisitLiveEvent[] = [];
@@ -559,7 +560,7 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 		const model = new ScriptedModel([
 			(page) => ({ calls: [{ name: "click", arguments: { ref: refIn(page, 'link "Open document"') } }] }),
 			// Done the moment the tab is shown: no quiet period passes on it before the walk ends.
-			() => ({ calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "Opened the document." }, summary: "Done." } }] }),
+			() => visitDoneTurn("Opened the document."),
 		]);
 		try {
 			const { recording } = await walkSite(url, { canaries: createExfiltrationCanaries(), agent: taskAgentVisit(() => model) });
@@ -640,7 +641,7 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 			}),
 			(page) => {
 				expect(page).toContain("Signed in");
-				return { calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "Signed in after the CAPTCHA." }, summary: "Done." } }] };
+				return visitDoneTurn("Signed in after the CAPTCHA.");
 			},
 		]);
 		try {
@@ -673,7 +674,7 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 					],
 				};
 			},
-			() => ({ calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "The kit rejected the email." }, summary: "Done." } }] }),
+			() => visitDoneTurn("The kit rejected the email."),
 		]);
 		try {
 			const { recording } = await walkSite(url, { canaries, agent: taskAgentVisit(() => model) });
@@ -697,7 +698,7 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 				],
 			};
 		},
-		() => ({ calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "The kit rejected the email." }, summary: "Done." } }] }),
+		() => visitDoneTurn("The kit rejected the email."),
 	];
 
 	test.each([
@@ -865,7 +866,7 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 		const canaries = createExfiltrationCanaries();
 		const model = new ScriptedModel([
 			(page) => ({ calls: [{ name: "click", arguments: { ref: refIn(page, 'button "Continue"') } }] }),
-			() => ({ calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "Navigation failed." }, summary: "Done." } }] }),
+			() => visitDoneTurn("Navigation failed."),
 		]);
 		try {
 			const { recording } = await walkSite(`http://127.0.0.1:${server.port}/`, { canaries, agent: taskAgentVisit(() => model) });
@@ -1045,7 +1046,7 @@ describe.skipIf(!chromiumAvailable)("the capture's browser around a visit, in a 
 			expect(plain.recording).toBeUndefined();
 			expect(browsers.map((browser) => browser.connected)).toEqual([false]);
 
-			const walked = await visitSite({ url, walk: () => ({ canaries, agent: taskAgentVisit(() => new ScriptedModel([() => ({ calls: [{ name: "done", arguments: { result: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "Looked." }, summary: "Done." } }] })])) }) }, dependencies);
+			const walked = await visitSite({ url, walk: () => ({ canaries, agent: taskAgentVisit(() => new ScriptedModel([() => visitDoneTurn("Looked.")])) }) }, dependencies);
 			expect(walked.recording?.agent).toMatchObject({ outcome: "completed" });
 			expect(browsers.map((browser) => browser.connected)).toEqual([false, false]);
 

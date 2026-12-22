@@ -4,6 +4,27 @@ import type { DownloadedFile } from "../website/visit/download";
 import type { ClipboardWrite } from "../browser/clipboard";
 import type { CapturedNetworkRequest, ExfiltrationCanaries } from "../exfiltration/types";
 import type { SiteVisitRecording } from "./visit";
+import type { VisitAgentReport } from "./visit_task";
+
+/** A schema-valid `done` tool call for scripted browser-agent turns. */
+export function visitDoneTurn(stoppedReason: string, overrides: Partial<VisitAgentReport> = {}, summary = "Done.") {
+	return {
+		calls: [{
+			name: "done",
+			arguments: {
+				result: {
+					asksForPhone: false,
+					asksForDesktop: false,
+					asksForMac: false,
+					blockedByChallenge: false,
+					...overrides,
+					stoppedReason,
+				},
+				summary,
+			},
+		}],
+	};
+}
 
 /**
  * What a scripted visit does, for tests that drive the analysis without a

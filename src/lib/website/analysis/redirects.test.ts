@@ -361,7 +361,15 @@ describe("one report per site across cases", () => {
 		await reachKit(second, lure(2));
 
 		const submission = await SubmissionsEntity.get(second);
-		expect(submission?.status).toBe("reported");
+		expect(submission?.status).toBe("collected");
+		expect(websiteOf(submission)?.collected).toMatchObject({
+			reason: "redirector_joined",
+			destinationUrl: kitPage,
+			destinationSite: "kit.example.net",
+			reportId: report!.id.toString(),
+			intoSubmissionId: first.toString(),
+			visited: true,
+		});
 		expect(submission?.info).toBe(`Phishing confirmed at ${kitPage}; kit.example.net is already being reported in case ${first.toString()}, whose report now names this case too.`);
 		// The second case owns no report of its own; the first one's is linked to it and says so.
 		expect(await AbuseRepository.listReportsForSubmission(second)).toEqual([]);
