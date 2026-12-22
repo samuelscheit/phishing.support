@@ -99,6 +99,18 @@ describe("Cloudflare submitted-report correspondence", () => {
 		}).catch((error: unknown) => error);
 		expect(limited).toBeInstanceOf(ProviderSubmissionRetryLaterError);
 		expect((limited as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(300_000);
+
+		const brokenLimited = await fetchCloudflareCorrespondence({ confirmationId: "ddfb9a8d1137a9e7" }, {
+			environment,
+			getSession: async () => session,
+			fetch: async () => ({
+				status: 429,
+				headers: new Headers({ "retry-after": "120" }),
+				text: async () => { throw new TypeError("stream aborted"); },
+			}) as unknown as Response,
+		}).catch((error: unknown) => error);
+		expect(brokenLimited).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((brokenLimited as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(120_000);
 	});
 
 	test("rejects a receipt that is not a submitted-report ID before any request", async () => {

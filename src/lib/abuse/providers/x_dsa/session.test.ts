@@ -22,9 +22,18 @@ const REPORT: XDsaReport = {
  * - A hidden [role=checkbox] sits before the visible good-faith declaration checkbox
  * - The good-faith declaration drops its first click while the details field settles
  */
-function xFormHtml(mode: "normal" | "drop-send" | "refuse-straight-apostrophe" | "submit-toast" | "submit-refused" | "submit-timeout" = "normal"): string {
+function xFormHtml(mode: "normal" | "drop-send" | "refuse-straight-apostrophe" | "submit-toast" | "submit-refused" | "submit-timeout" | "submit-progress-then-confirm" | "submit-hidden-and-preexisting-alerts" = "normal"): string {
+	const preExistingAlert = mode === "submit-hidden-and-preexisting-alerts"
+		? `<div id="preexisting-banner" role="alert">EU DSA notice: all fields are required.</div>
+<div id="hidden-alert-display" role="alert" style="display:none">Hidden display-none error</div>
+<div id="hidden-alert-vis" role="alert" style="visibility:hidden">Hidden visibility error</div>
+<div id="hidden-alert-opacity" role="alert" style="opacity:0">Hidden opacity error</div>
+<div style="opacity:0"><div id="hidden-alert-ancestor-opacity" role="alert">Hidden ancestor opacity error</div></div>
+<div id="hidden-alert-sr-only" role="alert" style="position:absolute;width:1px;height:1px;overflow:hidden">Hidden screen-reader announcer error</div>
+<div id="hidden-toast-attr" data-sonner-toast hidden>Hidden attribute toast</div>`
+		: `<div role="alert" aria-live="assertive"></div>`;
 	return `<header><nav>Skip to main content Help Center Home Using X Managing your account Safety and security Rules and policies Resources ${"Navigation menu link ".repeat(20)}</nav></header>
-<div role="alert" aria-live="assertive"></div>
+${preExistingAlert}
 <main>
 <h1>European Union (EU) Reporting</h1>
 <div id="email-step">
@@ -111,7 +120,7 @@ decl.addEventListener('click', () => {
 });
 document.getElementById('submit').addEventListener('click', () => {
 	if (mode === 'submit-toast') {
-		document.getElementById('toast-root').innerHTML = '<div data-sonner-toast><div role="alert">Something went wrong. Please try again later.</div></div>';
+		document.getElementById('toast-root').innerHTML = '<div data-sonner-toast><div role="alert">Too many requests. Please try again later.</div></div>';
 		return;
 	}
 	if (mode === 'submit-refused') {
@@ -120,6 +129,20 @@ document.getElementById('submit').addEventListener('click', () => {
 		return;
 	}
 	if (mode === 'submit-timeout') return;
+	if (mode === 'submit-progress-then-confirm') {
+		document.getElementById('toast-root').innerHTML = '<div data-sonner-toast role="alert">Please wait, submitting your report...</div>';
+		setTimeout(() => {
+			document.getElementById('toast-root').innerHTML = '';
+			document.getElementById('result').textContent = "We’ve received your report";
+		}, 150);
+		return;
+	}
+	if (mode === 'submit-hidden-and-preexisting-alerts') {
+		setTimeout(() => {
+			document.getElementById('result').textContent = "We’ve received your report";
+		}, 150);
+		return;
+	}
 	document.getElementById('result').textContent = "We’ve received your report";
 });
 </script>`;
@@ -139,6 +162,8 @@ beforeAll(async () => {
 			if (pathname === "/submit-toast") return html(xFormHtml("submit-toast"), "Report Illegal Content");
 			if (pathname === "/submit-refused") return html(xFormHtml("submit-refused"), "Report Illegal Content");
 			if (pathname === "/submit-timeout") return html(xFormHtml("submit-timeout"), "Report Illegal Content");
+			if (pathname === "/submit-progress-then-confirm") return html(xFormHtml("submit-progress-then-confirm"), "Report Illegal Content");
+			if (pathname === "/submit-hidden-and-preexisting-alerts") return html(xFormHtml("submit-hidden-and-preexisting-alerts"), "Report Illegal Content");
 			return html(xFormHtml("normal"), "Report Illegal Content");
 		},
 	});
@@ -298,37 +323,69 @@ describe("X DSA session unit behavior (no browser required)", () => {
 		expect(domDeclClicks).toBe(1);
 	});
 
-	test("submit() extracts structured toasts, refused fields, and main text without Help Center header nav (#80)", async () => {
+	test("submit() extracts structured toasts, refused fields, and main text while ignoring hidden, pre-existing, and progress alerts (#80)", async () => {
+		type MockToast = {
+			text: string;
+			nested?: boolean;
+			hidden?: boolean;
+			ariaHidden?: boolean;
+			display?: string;
+			visibility?: string;
+			opacity?: string;
+			width?: number;
+			height?: number;
+		};
 		const runSubmit = async (dom: {
 			bodyText: string;
 			mainText: string;
-			toasts?: Array<{ text: string; nested?: boolean }>;
-			invalid?: Array<{ id?: string; label?: string; name?: string; ariaLabel?: string; describedBy?: Record<string, string> }>;
+			preToasts?: MockToast[];
+			toasts?: MockToast[];
+			invalid?: Array<{ id?: string; label?: string; name?: string; ariaLabel?: string; describedBy?: Record<string, string>; hidden?: boolean }>;
 		}) => {
+			let submitted = false;
+			const makeToastNode = (toast: MockToast) => ({
+				innerText: toast.text,
+				textContent: toast.text,
+				hidden: Boolean(toast.hidden),
+				getAttribute: (attr: string) => (attr === "aria-hidden" && toast.ariaHidden ? "true" : null),
+				closest: () => null,
+				parentElement: toast.nested ? { closest: () => ({}) } : { closest: () => null },
+				getBoundingClientRect: () => ({ width: toast.width ?? 200, height: toast.height ?? 32 }),
+				__style: {
+					display: toast.display ?? "block",
+					visibility: toast.visibility ?? "visible",
+					opacity: toast.opacity ?? "1",
+					clip: "auto",
+					clipPath: "none",
+				},
+			});
+			const makeInvalidNode = (field: NonNullable<typeof dom.invalid>[number]) => ({
+				id: field.id ?? "",
+				hidden: Boolean(field.hidden),
+				closest: () => null,
+				getBoundingClientRect: () => ({ width: field.hidden ? 0 : 200, height: field.hidden ? 0 : 32 }),
+				getAttribute: (attr: string) => {
+					if (attr === "name") return field.name ?? null;
+					if (attr === "aria-label") return field.ariaLabel ?? null;
+					if (attr === "aria-describedby") return field.describedBy ? Object.keys(field.describedBy).join(" ") : null;
+					return null;
+				},
+				__style: { display: field.hidden ? "none" : "block", visibility: "visible", opacity: "1", clip: "auto", clipPath: "none" },
+			});
 			const fakePage = {
-				click: async () => {},
+				click: async () => { submitted = true; },
 				waitForFunction: async () => true,
 				evaluate: async (fn: (...args: unknown[]) => unknown, ...args: unknown[]) => {
 					const source = fn.toString();
 					if (source.includes("data-ps-click")) return true;
 					const scoped = globalThis as unknown as Record<string, unknown>;
-					const saved = { document: scoped.document, CSS: scoped.CSS };
-					const toastNodes = (dom.toasts ?? []).map((toast) => ({
-						innerText: toast.text,
-						textContent: toast.text,
-						parentElement: toast.nested ? { closest: () => ({}) } : { closest: () => null },
-					}));
-					const invalidNodes = (dom.invalid ?? []).map((field) => ({
-						id: field.id ?? "",
-						getAttribute: (attr: string) => {
-							if (attr === "name") return field.name ?? null;
-							if (attr === "aria-label") return field.ariaLabel ?? null;
-							if (attr === "aria-describedby") return field.describedBy ? Object.keys(field.describedBy).join(" ") : null;
-							return null;
-						},
-					}));
+					const saved = { document: scoped.document, CSS: scoped.CSS, getComputedStyle: scoped.getComputedStyle };
+					const activeToasts = submitted ? [...(dom.preToasts ?? []), ...(dom.toasts ?? [])] : (dom.preToasts ?? []);
+					const toastNodes = activeToasts.map(makeToastNode);
+					const invalidNodes = submitted ? (dom.invalid ?? []).map(makeInvalidNode) : [];
 					const describedByMap = Object.assign({}, ...(dom.invalid ?? []).map((field) => field.describedBy ?? {}));
 					scoped.CSS = { escape: (value: string) => value };
+					scoped.getComputedStyle = (el: { __style?: Record<string, string> }) => el.__style ?? { display: "block", visibility: "visible", opacity: "1", clip: "auto", clipPath: "none" };
 					scoped.document = {
 						body: { innerText: dom.bodyText },
 						querySelector: (selector: string) => {
@@ -352,6 +409,7 @@ describe("X DSA session unit behavior (no browser required)", () => {
 					} finally {
 						scoped.document = saved.document;
 						scoped.CSS = saved.CSS;
+						scoped.getComputedStyle = saved.getComputedStyle;
 					}
 				},
 			} as unknown as Page;
@@ -360,13 +418,26 @@ describe("X DSA session unit behavior (no browser required)", () => {
 		};
 
 		expect(await runSubmit({
-			bodyText: "Skip to main content Help Center Home Something went wrong. Please try again later.",
+			bodyText: "Skip to main content Help Center Home Too many requests.",
 			mainText: "European Union (EU) Reporting Submit",
-			toasts: [{ text: "Something went wrong. Please try again later." }, { text: "Something went wrong. Please try again later.", nested: true }],
-			invalid: [{ id: "acct", label: "Username", describedBy: { "acct-err": "Invalid account" } }],
+			preToasts: [
+				{ text: "Pre-existing form banner" },
+				{ text: "Hidden stale error", display: "none" },
+			],
+			toasts: [
+				{ text: "Please wait, submitting..." },
+				{ text: "Hidden visibility error", visibility: "hidden" },
+				{ text: "Zero-box alert", width: 0, height: 0 },
+				{ text: "Too many requests." },
+				{ text: "Too many requests.", nested: true },
+			],
+			invalid: [
+				{ id: "hidden-f", label: "Hidden field", hidden: true },
+				{ id: "acct", label: "Username", describedBy: { "acct-err": "Invalid account" } },
+			],
 		})).toEqual({
 			confirmed: false,
-			toasts: ["Something went wrong. Please try again later."],
+			toasts: ["Too many requests."],
 			refusedFields: ["Username (Invalid account)"],
 			mainText: "European Union (EU) Reporting Submit",
 		});
@@ -403,9 +474,11 @@ describe.skipIf(!chromiumAvailable)("X DSA browser session", () => {
 
 	test("submit() captures toasts, refused fields with descriptions, and timeouts without Help Center nav chrome (#80)", async () => {
 		for (const [path, expected] of [
-			["/submit-toast", { confirmed: false, toasts: ["Something went wrong. Please try again later."], refusedFields: [] }],
+			["/submit-toast", { confirmed: false, toasts: ["Too many requests. Please try again later."], refusedFields: [] }],
 			["/submit-refused", { confirmed: false, toasts: [], refusedFields: ["Username of the account you are reporting (Account could not be found)"] }],
 			["/submit-timeout", { confirmed: false, toasts: [], refusedFields: [] }],
+			["/submit-progress-then-confirm", { confirmed: true, toasts: [], refusedFields: [] }],
+			["/submit-hidden-and-preexisting-alerts", { confirmed: true, toasts: [], refusedFields: [] }],
 		] as const) {
 			const page = await browser.newPage();
 			try {
@@ -414,7 +487,7 @@ describe.skipIf(!chromiumAvailable)("X DSA browser session", () => {
 					sendCodeReactionMs: 300,
 					codeResponseTimeoutMs: 5_000,
 					declarationAttemptTimeoutMs: 300,
-					submitTimeoutMs: 250,
+					submitTimeoutMs: path === "/submit-timeout" ? 250 : 2_000,
 				});
 				await session.requestCode("support@phishing.support");
 				await session.fill("594136", REPORT);

@@ -240,14 +240,18 @@ export async function fetchNetcraftSubmissionState(params: {
 export async function parseNetcraftSubmissionResponse(
 	response: Pick<Response, "ok" | "status" | "text"> & { headers?: Headers },
 ): Promise<NetcraftSubmissionReceipt> {
+	// Check HTTP 429 and Retry-After before awaiting the body stream so a truncated
+	// or errored 429 response still defers cleanly instead of throwing a plain error.
+	if (response.status === 429) {
+		const waitMs = (response.headers ? retryAfterMs(response.headers) : undefined) ?? NETCRAFT_DEFAULT_RETRY_AFTER_MS;
+		const body = await response.text().catch(() => "");
+		throw new ProviderSubmissionRetryLaterError(
+			"Netcraft refused the report at its rate limit (HTTP 429), to be filed later: " + responseDetail(body),
+			waitMs,
+		);
+	}
 	const body = await response.text();
 	if (!response.ok) {
-		if (response.status === 429) {
-			throw new ProviderSubmissionRetryLaterError(
-				"Netcraft refused the report at its rate limit (HTTP 429), to be filed later: " + responseDetail(body),
-				(response.headers ? retryAfterMs(response.headers) : undefined) ?? NETCRAFT_DEFAULT_RETRY_AFTER_MS,
-			);
-		}
 		if (response.status >= 400 && response.status < 500) {
 			const message = "Netcraft report was rejected with HTTP " + response.status + ": " + netcraftRefusalDetail(response.status, body);
 			throw isNetcraftDuplicateAnswer(response.status, body) ? new NetcraftDuplicateSubmissionError(message) : new NetcraftSubmissionRejectedError(message);

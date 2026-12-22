@@ -105,6 +105,42 @@ export async function replaceStartingDraft(runId: bigint, payload: Record<string
 }
 
 /**
+ * Record the exact fallback payload of an in-flight `submission_started` run
+ * after the provider explicitly rejected the primary submission (proving
+ * nothing was filed) and before the single fallback request leaves. Keeps the
+ * persisted payload aligned with what was actually submitted so duplicate
+ * adoption and lost-response recovery never conflate primary and fallback
+ * identities. Returns false if the run is no longer in `submission_started`.
+ */
+export async function recordSubmittedFallbackPayload(
+	runId: bigint,
+	payload: Record<string, unknown>,
+	reason: string,
+): Promise<boolean> {
+	const db = await getDb();
+	return db.transaction(
+		(tx) => {
+			const run = tx
+				.update(abuseProviderRuns)
+				.set({ providerPayload: payload, payloadHash: hashStableJson(payload), updatedAt: now() })
+				.where(and(eq(abuseProviderRuns.id, runId), eq(abuseProviderRuns.executionStatus, "submission_started")))
+				.returning()
+				.get();
+			if (!run) return false;
+			recordEvent(tx, {
+				reportId: run.reportId,
+				routeId: run.routeId,
+				runId,
+				eventType: "provider_run.fallback_payload_recorded",
+				data: { payloadHash: run.payloadHash, reason },
+			});
+			return true;
+		},
+		{ behavior: "immediate" },
+	);
+}
+
+/**
  * Atomically finish a direct-provider job whose local preflight exhausted all
  * retries before the irreversible submission marker was acquired.
  */

@@ -15,13 +15,23 @@ import { X_DSA_PROVIDER } from "./definition";
 import { buildXDsaPayload, storedXDsaPayload, xDsaRefusal, xPostEvidence } from "./payload";
 import { openXDsaSession, type XDsaSession, type XDsaSubmitOutcome } from "./session";
 
-/** Cooldown when X's DSA form answers Submit with a transient rate-limit/try-again toast. */
+/** Cooldown when X's DSA form explicitly refuses Submit due to a rate limit. */
 const SUBMIT_RETRY_AFTER_MS = 30 * 60_000;
-const TRANSIENT_SUBMIT_TOAST = /too many requests|rate[\s-]?limit|try again later|something went wrong|temporarily unavailable|service unavailable|please wait|timed? ?out|network error/i;
+/** Only explicit rate-limit refusals prove X declined to file; uncertain errors must never release the submission marker. */
+const RATE_LIMIT_SUBMIT_TOAST = /\b(?:too many requests|rate[\s-]?limit(?:ed|ing)?|limit exceeded|request limit|quota exceeded|daily limit|hourly limit)\b/i;
+/** Uncertain post-submit errors stay ambiguous (`unknown_external_state`) so we neither replay nor falsely mark rejected. */
+const AMBIGUOUS_SUBMIT_TOAST = /\b(?:something went wrong|network error|timed? ?out|timeout|temporarily unavailable|service unavailable|internal server error|server error|connection (?:lost|reset|failed)|try again later|unexpected error|unknown error)\b/i;
+/** Progress/loading indicator text is never a rejection or rate-limit verdict. */
+const PROGRESS_SUBMIT_TOAST = /^(?:please wait|submitting|sending|processing|loading|verifying|working|one moment)\b/i;
+const NON_PROGRESS_HINT = /\b(?:error|fail(?:ed)?|wrong|invalid|limit|unable|cannot|couldn['’]t|denied|refused|rejected|try again|too many|blocked|suspended)\b/i;
 
-function formatSubmitOutcome(outcome: XDsaSubmitOutcome): string {
+function isProgressToast(toast: string): boolean {
+	return PROGRESS_SUBMIT_TOAST.test(toast.trim()) && !NON_PROGRESS_HINT.test(toast);
+}
+
+function formatSubmitOutcome(outcome: XDsaSubmitOutcome, toasts: readonly string[] = outcome.toasts): string {
 	const parts: string[] = [];
-	if (outcome.toasts.length > 0) parts.push(`toasts: ${outcome.toasts.join("; ")}`);
+	if (toasts.length > 0) parts.push(`toasts: ${toasts.join("; ")}`);
 	if (outcome.refusedFields.length > 0) parts.push(`refused fields: ${outcome.refusedFields.join("; ")}`);
 	const main = snippet(outcome.mainText, 240);
 	if (main) parts.push(`page: ${main}`);
@@ -84,16 +94,20 @@ export async function submitXDsaSubmission(context: ProviderSubmissionContext, p
 			submittedTargets: payload.report.postUrls,
 		};
 	}
-	const detail = formatSubmitOutcome(outcome);
+	const actionableToasts = outcome.toasts.filter((toast) => !isProgressToast(toast));
+	const detail = formatSubmitOutcome(outcome, actionableToasts);
 	if (outcome.refusedFields.length > 0) {
 		throw new ProviderSubmissionRejectedError(`X did not confirm the notice: ${detail}`);
 	}
-	if (outcome.toasts.length > 0) {
-		if (outcome.toasts.some((toast) => TRANSIENT_SUBMIT_TOAST.test(toast))) {
-			throw new ProviderSubmissionRetryLaterError(`X temporarily refused the notice (nothing was filed): ${detail}`, SUBMIT_RETRY_AFTER_MS);
+	if (actionableToasts.length > 0) {
+		if (actionableToasts.some((toast) => RATE_LIMIT_SUBMIT_TOAST.test(toast))) {
+			throw new ProviderSubmissionRetryLaterError(`X refused the notice at its rate limit (nothing was filed): ${detail}`, SUBMIT_RETRY_AFTER_MS);
+		}
+		if (actionableToasts.some((toast) => AMBIGUOUS_SUBMIT_TOAST.test(toast))) {
+			throw new Error(`X did not confirm the notice (ambiguous post-submit error): ${detail}`);
 		}
 		throw new ProviderSubmissionRejectedError(`X did not confirm the notice: ${detail}`);
 	}
-	// No confirmation, no refused field, and no toast (e.g. submit timed out): leave ambiguous rather than marking permanently rejected.
+	// No confirmation, no refused field, and no actionable toast (e.g. submit timed out or stuck in progress): leave ambiguous rather than marking permanently rejected or replaying.
 	throw new Error(`X did not confirm the notice (ambiguous/timed out): ${detail}`);
 }

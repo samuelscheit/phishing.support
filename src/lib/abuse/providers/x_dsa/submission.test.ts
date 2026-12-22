@@ -158,21 +158,37 @@ describe("X DSA notice", () => {
 			expect(policyResult.reason).toStartWith("X did not confirm the notice: toasts: This account is already suspended and cannot be reported.");
 		}
 
-		// 3. Transient rate-limit/server toast releases the marker and defers via ProviderSubmissionRetryLaterError.
-		const transient = await xRoute(389815957935100190n);
-		const transientForm = fakeForm({
-			confirmed: false,
-			toasts: ["Something went wrong. Please try again later."],
-			mainText: longChrome,
-		});
-		const transientError = await executeProviderSubmission({ routeId: transient.route.id, provider: provider({ openSession: async () => transientForm.session, readCode: async () => "222222" }) })
-			.catch((error: unknown) => error);
-		expect(transientError).toBeInstanceOf(ProviderSubmissionRetryLaterError);
-		expect((transientError as Error).message).toContain("toasts: Something went wrong. Please try again later.");
-		expect((await AbuseRepository.getRoute(transient.route.id))?.status).toBe("running");
-		expect((await AbuseRepository.getLatestProviderRunForRoute(transient.route.id))?.executionStatus).toBe("starting");
+		// 3. Only explicit rate-limit refusals release the marker and defer via ProviderSubmissionRetryLaterError.
+		for (const [id, toast] of [
+			[389815957935100190n, "Too many requests. Please try again later."],
+			[389815957935100192n, "Rate limit exceeded"],
+		] as const) {
+			const limited = await xRoute(id);
+			const limitedForm = fakeForm({ confirmed: false, toasts: [toast], mainText: longChrome });
+			const limitedError = await executeProviderSubmission({ routeId: limited.route.id, provider: provider({ openSession: async () => limitedForm.session, readCode: async () => "222222" }) })
+				.catch((error: unknown) => error);
+			expect(limitedError, toast).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+			expect((limitedError as Error).message, toast).toContain(`toasts: ${toast}`);
+			expect((await AbuseRepository.getRoute(limited.route.id))?.status, toast).toBe("running");
+			expect((await AbuseRepository.getLatestProviderRunForRoute(limited.route.id))?.executionStatus, toast).toBe("starting");
+		}
 
-		// 4. Timeout with no confirmation, no toast, and no refused field stays unknown_external_state (never provider_rejected).
+		// 4. Uncertain post-submit errors and progress messages NEVER release the marker for replay and NEVER settle provider_rejected.
+		for (const [id, toasts] of [
+			[389815957935100193n, ["Something went wrong. Please try again later."]],
+			[389815957935100194n, ["Network error while contacting server"]],
+			[389815957935100195n, ["Request timed out"]],
+			[389815957935100196n, ["Please wait..."]],
+			[389815957935100197n, ["Submitting your report..."]],
+		] as const) {
+			const uncertain = await xRoute(id);
+			const uncertainForm = fakeForm({ confirmed: false, toasts: [...toasts], mainText: "European Union (EU) Reporting Submit" });
+			await expect(executeProviderSubmission({ routeId: uncertain.route.id, provider: provider({ openSession: async () => uncertainForm.session, readCode: async () => "222222" }) }), toasts[0])
+				.rejects.toBeInstanceOf(ProviderSubmissionUnknownExternalStateError);
+			expect((await AbuseRepository.getRoute(uncertain.route.id))?.status, toasts[0]).toBe("unknown_external_state");
+		}
+
+		// 5. Timeout with no confirmation, no toast, and no refused field stays unknown_external_state (never provider_rejected).
 		const timedOut = await xRoute(389815957935100191n);
 		const timedOutForm = fakeForm({
 			confirmed: false,

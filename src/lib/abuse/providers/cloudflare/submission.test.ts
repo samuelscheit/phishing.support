@@ -174,7 +174,7 @@ describe("Cloudflare dashboard API", () => {
 		expect(calls).toBe(1);
 	});
 
-	test("HTTP 429 defers immediately with Retry-After without triggering extra GET lookups", async () => {
+	test("HTTP 429 defers immediately with Retry-After without triggering extra GET lookups, even if reading the 429 body fails", async () => {
 		const methods: string[] = [];
 		const caught = await submitCloudflareAbuseReport({
 			config,
@@ -189,6 +189,25 @@ describe("Cloudflare dashboard API", () => {
 		expect(caught).toBeInstanceOf(ProviderSubmissionRetryLaterError);
 		expect((caught as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(240_000);
 		expect(methods).toEqual(["POST"]);
+
+		const brokenMethods: string[] = [];
+		const brokenCaught = await submitCloudflareAbuseReport({
+			config,
+			session,
+			report,
+			target: context.target,
+			fetch: async (_url, init) => {
+				brokenMethods.push(init?.method ?? "GET");
+				return {
+					status: 429,
+					headers: new Headers({ "retry-after": "180" }),
+					text: async () => { throw new TypeError("body stream truncated"); },
+				} as unknown as Response;
+			},
+		}).catch((error: unknown) => error);
+		expect(brokenCaught).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((brokenCaught as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(180_000);
+		expect(brokenMethods).toEqual(["POST"]);
 	});
 
 	test("never retries network failures, server errors, redirects, rejections or missing receipts", async () => {

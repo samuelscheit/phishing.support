@@ -98,6 +98,15 @@ describe("Netcraft submission receipt parsing", () => {
 		expect(withoutHeader).toBeInstanceOf(ProviderSubmissionRetryLaterError);
 		expect((withoutHeader as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(15 * 60_000);
 
+		const brokenBody429 = await parseNetcraftSubmissionResponse({
+			ok: false,
+			status: 429,
+			headers: new Headers({ "retry-after": "75" }),
+			text: async () => { throw new TypeError("truncated body stream"); },
+		}).catch((error: unknown) => error);
+		expect(brokenBody429).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((brokenBody429 as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(75_000);
+
 		const opaque = "lFQ9vJzdwxWau2LTPeu665VWSCpxiFGV";
 		const statusLimited = await fetchNetcraftSubmissionState({
 			uuid: opaque,

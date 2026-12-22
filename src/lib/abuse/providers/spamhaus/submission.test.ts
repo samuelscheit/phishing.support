@@ -196,8 +196,32 @@ describe("Spamhaus submissions", () => {
 		]);
 		const result = await settled(route.id);
 		expect(result).toMatchObject({ status: "submitted", confirmationId: UUID });
+		expect(result.payload?.source).toEqual({ kind: "url", object: "https://pep.greenvitality.ru/login" });
+		expect(result.payload?.fallbackUrl).toBeUndefined();
+		expect(spamhausReportedObjects(result.payload as unknown as Record<string, unknown>)).toEqual(["https://pep.greenvitality.ru/login"]);
 		const run = await AbuseRepository.getLatestProviderRunForRoute(route.id);
 		expect(run?.confirmationText).toBe('Spamhaus accepted the submission of url https://pep.greenvitality.ru/login as "phish".');
+
+		// A later DOMAIN duplicate for greenvitality.ru must NOT adopt the earlier URL fallback receipt!
+		const domainDup = await webRoute("other.greenvitality.ru", ["https://other.greenvitality.ru/"]);
+		const domainDupApi = spamhausApi(() => new Response(JSON.stringify({ status: 208, message: "submission already reported" }), { status: 208 }));
+		await expect(executeProviderSubmission({ routeId: domainDup.route.id, provider: providerWith(domainDupApi.fetch) }))
+			.resolves.toMatchObject({ outcome: "submitted" });
+		expect(await settled(domainDup.route.id)).toMatchObject({ status: "submitted", confirmationId: null });
+
+		// Conversely, a completed DOMAIN submission must NOT be adopted for a later URL duplicate!
+		const primaryDomain = await webRoute("a.domain-only-site.ru", ["https://a.domain-only-site.ru/login"]);
+		const primaryApi = spamhausApi(echo(ID("5")));
+		await expect(executeProviderSubmission({ routeId: primaryDomain.route.id, provider: providerWith(primaryApi.fetch) }))
+			.resolves.toMatchObject({ outcome: "submitted" });
+		expect(spamhausReportedObjects((await settled(primaryDomain.route.id)).payload as unknown as Record<string, unknown>)).toEqual(["domain-only-site.ru"]);
+		const urlDupOfDomain = await webRoute("a.domain-only-site.ru", ["https://a.domain-only-site.ru/login"]);
+		const urlDupApi = spamhausApi((request) => request.url.endsWith("/domain")
+			? jsonResponse({ status: 400, message: "invalid domain" }, 400)
+			: new Response(JSON.stringify({ status: 208, message: "submission already reported" }), { status: 208 }));
+		await expect(executeProviderSubmission({ routeId: urlDupOfDomain.route.id, provider: providerWith(urlDupApi.fetch) }))
+			.resolves.toMatchObject({ outcome: "submitted" });
+		expect(await settled(urlDupOfDomain.route.id)).toMatchObject({ status: "submitted", confirmationId: null });
 
 		// If the URL fallback is also refused with 400, the route settles as provider_rejected after 2 POSTs total.
 		const bothRefused = await webRoute("pep.bad-both.ru", ["https://pep.bad-both.ru/login"]);
@@ -229,19 +253,70 @@ describe("Spamhaus submissions", () => {
 		expect((caught as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(90_000);
 		expect((await settled(limited.route.id)).status).toBe("running");
 
-		// If the URL fallback answer is lost (502), findSpamhausSubmission recovers the URL submission from submissions/list.
+		// If the URL fallback answer is lost (502), the run already recorded source=url so findSpamhausSubmission recovers ONLY the URL submission.
 		const lost = await webRoute("pep.lost-fallback.ru", ["https://pep.lost-fallback.ru/login"]);
 		const now = new Date().toISOString();
 		const lostApi = spamhausApi((request) => {
 			if (request.method === "POST" && request.url.endsWith("/domain")) return jsonResponse({ status: 400, message: "invalid domain" }, 400);
 			if (request.method === "POST" && request.url.endsWith("/url")) return new Response("bad gateway", { status: 502 });
-			return jsonResponse([{ threat_type: "phish", reason: "r", id: ID("6"), submission_type: "url", source: { object: "pep.lost-fallback.ru/login" }, listed: null, last_check: null, submission_ts: now }]);
+			return jsonResponse([
+				{ threat_type: "phish", reason: "r", id: ID("7"), submission_type: "domain", source: { object: "lost-fallback.ru" }, listed: null, last_check: null, submission_ts: now },
+				{ threat_type: "phish", reason: "r", id: ID("6"), submission_type: "url", source: { object: "pep.lost-fallback.ru/login" }, listed: null, last_check: null, submission_ts: now },
+			]);
 		});
 		const lostProvider = providerWith(lostApi.fetch);
 		await expect(executeProviderSubmission({ routeId: lost.route.id, provider: lostProvider })).rejects.toThrow("HTTP 502");
 		const lostRun = await AbuseRepository.getLatestProviderRunForRoute(lost.route.id);
 		await findProviderReceipt({ runId: lostRun!.id, jobId: 9n, providerFor: () => lostProvider });
 		expect(await settled(lost.route.id)).toMatchObject({ status: "submitted", confirmationId: ID("6") });
+
+		// A domain run whose primary POST lost its response (never fell back to URL) must NEVER adopt an unrelated URL entry.
+		const domainLostOnlyUrl = await webRoute("pep.domain-lost-only-url.ru", ["https://pep.domain-lost-only-url.ru/login"]);
+		const domainLostOnlyUrlApi = spamhausApi((request) => {
+			if (request.method === "POST") return new Response("bad gateway", { status: 502 });
+			return jsonResponse([
+				{ threat_type: "phish", reason: "r", id: ID("2"), submission_type: "url", source: { object: "pep.domain-lost-only-url.ru/login" }, listed: null, last_check: null, submission_ts: now },
+			]);
+		});
+		const domainLostOnlyUrlProvider = providerWith(domainLostOnlyUrlApi.fetch);
+		await expect(executeProviderSubmission({ routeId: domainLostOnlyUrl.route.id, provider: domainLostOnlyUrlProvider })).rejects.toThrow("HTTP 502");
+		const domainLostOnlyUrlRun = await AbuseRepository.getLatestProviderRunForRoute(domainLostOnlyUrl.route.id);
+		expect(await findSpamhausSubmission(
+			{ routeId: domainLostOnlyUrl.route.id, runId: domainLostOnlyUrlRun!.id, payload: domainLostOnlyUrlRun!.providerPayload as Record<string, unknown>, sentAt: domainLostOnlyUrlRun!.createdAt },
+			{ fetch: domainLostOnlyUrlApi.fetch, environment: ENVIRONMENT },
+		)).toBeUndefined();
+
+		// When multiple conflicting candidates match the same submitted identity in submissions/list,
+		// leave the conflict unresolved instead of blindly picking the first match.
+		const conflict = await webRoute("pep.conflict-apex.ru", ["https://pep.conflict-apex.ru/login"]);
+		const conflictApi = spamhausApi((request) => {
+			if (request.method === "POST") return new Response("bad gateway", { status: 502 });
+			return jsonResponse([
+				{ threat_type: "phish", reason: "r", id: ID("1"), submission_type: "domain", source: { object: "conflict-apex.ru" }, listed: null, last_check: null, submission_ts: now },
+				{ threat_type: "phish", reason: "r", id: ID("3"), submission_type: "domain", source: { object: "conflict-apex.ru" }, listed: null, last_check: null, submission_ts: now },
+			]);
+		});
+		const conflictProvider = providerWith(conflictApi.fetch);
+		await expect(executeProviderSubmission({ routeId: conflict.route.id, provider: conflictProvider })).rejects.toThrow("HTTP 502");
+		const conflictRun = await AbuseRepository.getLatestProviderRunForRoute(conflict.route.id);
+		expect(await findSpamhausSubmission(
+			{ routeId: conflict.route.id, runId: conflictRun!.id, payload: conflictRun!.providerPayload as Record<string, unknown>, sentAt: conflictRun!.createdAt },
+			{ fetch: conflictApi.fetch, environment: ENVIRONMENT },
+		)).toBeUndefined();
+	});
+
+	test("HTTP 429 still defers with ProviderSubmissionRetryLaterError when reading the 429 body stream fails", async () => {
+		const { route } = await webRoute("broken-429-body.com", ["https://broken-429-body.com/"]);
+		const broken429 = () => ({
+			ok: false,
+			status: 429,
+			headers: new Headers({ "retry-after": "150" }),
+			text: async () => { throw new TypeError("terminated"); },
+		}) as unknown as Response;
+		const caught = await executeProviderSubmission({ routeId: route.id, provider: providerWith(async () => broken429()) }).catch((error: unknown) => error);
+		expect(caught).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((caught as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(150_000);
+		expect((await settled(route.id)).status).toBe("running");
 	});
 
 	test("a rate limit files the same run later, after Spamhaus's Retry-After", async () => {

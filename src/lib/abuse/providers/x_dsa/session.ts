@@ -69,6 +69,65 @@ const CHALLENGE_WAIT_MS = 30 * 60_000;
 const TUNNEL_WAIT_MS = 5 * 60_000;
 const GOTO_RETRY_DELAY_MS = 2_000;
 
+/** Progress/loading alert text that must never short-circuit submit waits or count as a failure. */
+const PROGRESS_TOAST_SOURCE = "^(?:please wait|submitting|sending|processing|loading|verifying|working|one moment)\\b";
+const NON_PROGRESS_HINT_SOURCE = "\\b(?:error|fail(?:ed)?|wrong|invalid|limit|unable|cannot|couldn['’]t|denied|refused|rejected|try again|too many|blocked|suspended)\\b";
+
+/**
+ * Runs in the page: collect visible, deduplicated, non-progress alert/toast
+ * texts (`[data-sonner-toast]`, `[role="alert"]`) excluding any text that was
+ * already visible before Submit. No closures.
+ */
+function readVisibleSubmitAlerts(argument: {
+	preExisting: string[];
+	progressSource: string;
+	nonProgressSource: string;
+}): string[] {
+	const collapse = (raw: string | null | undefined) => (raw ?? "").replace(/\s+/g, " ").trim();
+	const progressPattern = new RegExp(argument.progressSource, "i");
+	const nonProgressPattern = new RegExp(argument.nonProgressSource, "i");
+	const preExisting = new Set(argument.preExisting);
+	const isVisible = (element: Element): boolean => {
+		const htmlEl = element as HTMLElement;
+		if (htmlEl.hidden || htmlEl.getAttribute("aria-hidden") === "true") return false;
+		if (htmlEl.closest?.('[hidden], [aria-hidden="true"]')) return false;
+		if (typeof getComputedStyle === "function") {
+			for (let current: Element | null = htmlEl; current && current !== document.documentElement; current = current.parentElement) {
+				const style = getComputedStyle(current);
+				if (
+					style.display === "none"
+					|| style.visibility === "hidden"
+					|| style.visibility === "collapse"
+					|| Number(style.opacity) === 0
+					|| style.clip === "rect(0px, 0px, 0px, 0px)"
+					|| style.clipPath === "inset(50%)"
+				) return false;
+			}
+		}
+		if (typeof htmlEl.getBoundingClientRect === "function") {
+			const box = htmlEl.getBoundingClientRect();
+			if (box.width <= 0 || box.height <= 0) return false;
+			if (box.width <= 1 && box.height <= 1 && typeof getComputedStyle === "function") {
+				const overflow = getComputedStyle(htmlEl).overflow;
+				if (overflow === "hidden" || overflow === "clip") return false;
+			}
+		}
+		return true;
+	};
+	const results: string[] = [];
+	const seen = new Set<string>();
+	for (const element of document.querySelectorAll('[data-sonner-toast], [role="alert"]')) {
+		if (element.parentElement?.closest('[data-sonner-toast], [role="alert"]')) continue;
+		if (!isVisible(element)) continue;
+		const text = collapse((element as HTMLElement).innerText || element.textContent);
+		if (!text || preExisting.has(text) || seen.has(text)) continue;
+		if (progressPattern.test(text) && !nonProgressPattern.test(text)) continue;
+		seen.add(text);
+		results.push(text);
+	}
+	return results;
+}
+
 /** Runs in the page: whether a dropdown's popup lists `option` visibly. No closures. */
 function optionShown(option: string): boolean {
 	return [...document.querySelectorAll<HTMLElement>("[role=option]")].some((element) => {
@@ -292,32 +351,122 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 			await checkDeclaration(page, declarationAttemptTimeoutMs);
 		},
 		submit: async () => {
+			// Snapshot already-visible alerts/toasts before clicking Submit so pre-existing
+			// banners or live-region notices are never mistaken for a submit verdict.
+			const preExistingAlerts = await page.evaluate(readVisibleSubmitAlerts, {
+				preExisting: [],
+				progressSource: PROGRESS_TOAST_SOURCE,
+				nonProgressSource: NON_PROGRESS_HINT_SOURCE,
+			}).catch(() => [] as string[]);
 			await view.clickText("Submit", "button");
-			// Filing passes the Turnstile again, then the form shows its confirmation, a refused field, or an alert/toast.
+			// Filing passes the Turnstile again, then the form shows its confirmation, a visible refused field,
+			// or a newly visible non-progress alert/toast.
 			await page.waitForFunction(
-				(success: string) => {
+				(success: string, preExistingList: string[], progressSource: string, nonProgressSource: string) => {
+					const collapse = (raw: string | null | undefined) => (raw ?? "").replace(/\s+/g, " ").trim();
 					const bodyText = document.body?.innerText ?? "";
 					const straight = success.replace(/’/g, "'");
 					if (bodyText.includes(success) || bodyText.includes(straight)) return true;
-					if (document.querySelector('[aria-invalid="true"]')) return true;
-					return [...document.querySelectorAll('[data-sonner-toast], [role="alert"]')]
-						.some((element) => Boolean(element.textContent?.trim()));
+
+					const isVisible = (element: Element): boolean => {
+						const htmlEl = element as HTMLElement;
+						if (htmlEl.hidden || htmlEl.getAttribute("aria-hidden") === "true") return false;
+						if (htmlEl.closest?.('[hidden], [aria-hidden="true"]')) return false;
+						if (typeof getComputedStyle === "function") {
+							for (let current: Element | null = htmlEl; current && current !== document.documentElement; current = current.parentElement) {
+								const style = getComputedStyle(current);
+								if (
+									style.display === "none"
+									|| style.visibility === "hidden"
+									|| style.visibility === "collapse"
+									|| Number(style.opacity) === 0
+									|| style.clip === "rect(0px, 0px, 0px, 0px)"
+									|| style.clipPath === "inset(50%)"
+								) return false;
+							}
+						}
+						if (typeof htmlEl.getBoundingClientRect === "function") {
+							const box = htmlEl.getBoundingClientRect();
+							if (box.width <= 0 || box.height <= 0) return false;
+							if (box.width <= 1 && box.height <= 1 && typeof getComputedStyle === "function") {
+								const overflow = getComputedStyle(htmlEl).overflow;
+								if (overflow === "hidden" || overflow === "clip") return false;
+							}
+						}
+						return true;
+					};
+
+					if ([...document.querySelectorAll('[aria-invalid="true"]')].some(isVisible)) return true;
+
+					const preExisting = new Set(preExistingList);
+					const progressPattern = new RegExp(progressSource, "i");
+					const nonProgressPattern = new RegExp(nonProgressSource, "i");
+					for (const element of document.querySelectorAll('[data-sonner-toast], [role="alert"]')) {
+						if (element.parentElement?.closest('[data-sonner-toast], [role="alert"]')) continue;
+						if (!isVisible(element)) continue;
+						const text = collapse((element as HTMLElement).innerText || element.textContent);
+						if (!text || preExisting.has(text)) continue;
+						if (progressPattern.test(text) && !nonProgressPattern.test(text)) continue;
+						return true;
+					}
+					return false;
 				},
 				{ timeout: submitTimeoutMs },
 				form.success,
+				preExistingAlerts,
+				PROGRESS_TOAST_SOURCE,
+				NON_PROGRESS_HINT_SOURCE,
 			).catch(() => undefined);
-			return page.evaluate((success: string): XDsaSubmitOutcome => {
+			return page.evaluate((argument: {
+				success: string;
+				preExisting: string[];
+				progressSource: string;
+				nonProgressSource: string;
+			}): XDsaSubmitOutcome => {
 				const collapse = (raw: string | null | undefined) => (raw ?? "").replace(/\s+/g, " ").trim();
 				const bodyText = document.body?.innerText ?? "";
-				const straight = success.replace(/’/g, "'");
-				const confirmed = bodyText.includes(success) || bodyText.includes(straight);
+				const straight = argument.success.replace(/’/g, "'");
+				const confirmed = bodyText.includes(argument.success) || bodyText.includes(straight);
 
+				const isVisible = (element: Element): boolean => {
+					const htmlEl = element as HTMLElement;
+					if (htmlEl.hidden || htmlEl.getAttribute("aria-hidden") === "true") return false;
+					if (htmlEl.closest?.('[hidden], [aria-hidden="true"]')) return false;
+					if (typeof getComputedStyle === "function") {
+						for (let current: Element | null = htmlEl; current && current !== document.documentElement; current = current.parentElement) {
+							const style = getComputedStyle(current);
+							if (
+								style.display === "none"
+								|| style.visibility === "hidden"
+								|| style.visibility === "collapse"
+								|| Number(style.opacity) === 0
+								|| style.clip === "rect(0px, 0px, 0px, 0px)"
+								|| style.clipPath === "inset(50%)"
+							) return false;
+						}
+					}
+					if (typeof htmlEl.getBoundingClientRect === "function") {
+						const box = htmlEl.getBoundingClientRect();
+						if (box.width <= 0 || box.height <= 0) return false;
+						if (box.width <= 1 && box.height <= 1 && typeof getComputedStyle === "function") {
+							const overflow = getComputedStyle(htmlEl).overflow;
+							if (overflow === "hidden" || overflow === "clip") return false;
+						}
+					}
+					return true;
+				};
+
+				const preExisting = new Set(argument.preExisting);
+				const progressPattern = new RegExp(argument.progressSource, "i");
+				const nonProgressPattern = new RegExp(argument.nonProgressSource, "i");
 				const toasts: string[] = [];
 				const seenToasts = new Set<string>();
 				for (const element of document.querySelectorAll('[data-sonner-toast], [role="alert"]')) {
 					if (element.parentElement?.closest('[data-sonner-toast], [role="alert"]')) continue;
+					if (!isVisible(element)) continue;
 					const text = collapse((element as HTMLElement).innerText || element.textContent);
-					if (!text || seenToasts.has(text)) continue;
+					if (!text || preExisting.has(text) || seenToasts.has(text)) continue;
+					if (progressPattern.test(text) && !nonProgressPattern.test(text)) continue;
 					seenToasts.add(text);
 					toasts.push(text);
 				}
@@ -325,6 +474,7 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 				const refusedFields: string[] = [];
 				const seenFields = new Set<string>();
 				for (const field of document.querySelectorAll('[aria-invalid="true"]')) {
+					if (!isVisible(field)) continue;
 					const label = field.id
 						? collapse(document.querySelector(`label[for="${CSS.escape(field.id)}"]`)?.textContent)
 						: "";
@@ -344,7 +494,12 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 				const main = document.querySelector("main") as HTMLElement | null;
 				const mainText = collapse(main ? (main.innerText || main.textContent) : bodyText);
 				return { confirmed, toasts, refusedFields, mainText };
-			}, form.success);
+			}, {
+				success: form.success,
+				preExisting: preExistingAlerts,
+				progressSource: PROGRESS_TOAST_SOURCE,
+				nonProgressSource: NON_PROGRESS_HINT_SOURCE,
+			});
 		},
 		close,
 	};

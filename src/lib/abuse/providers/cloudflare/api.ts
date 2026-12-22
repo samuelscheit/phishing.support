@@ -112,7 +112,7 @@ export function parseCloudflareApiResponse(
 	const detail = text(json?.msg) ?? (errors.map((error) => text(error?.message)).filter(Boolean).join("; ") || problemDetail || snippet(body, 500));
 	if (status === 429) {
 		throw new ProviderSubmissionRetryLaterError(
-			`Cloudflare refused the abuse report at its rate limit (HTTP 429), to be filed later: ${detail}`,
+			`Cloudflare refused the abuse report at its rate limit (HTTP 429), to be filed later: ${detail || "no detail"}`,
 			(headers ? retryAfterMs(headers) : undefined) ?? DEFAULT_RETRY_AFTER_MS,
 		);
 	}
@@ -176,7 +176,12 @@ async function cloudflareDashboardRequest<T>(
 			},
 			...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
 		});
-		return parse(response.status, await response.text(), response.headers);
+		// Check HTTP 429 before reading the body stream so a truncated/errored 429 body
+		// still defers cleanly via ProviderSubmissionRetryLaterError instead of throwing a plain error.
+		const rawBody = response.status === 429
+			? await response.text().catch(() => "")
+			: await response.text();
+		return parse(response.status, rawBody, response.headers);
 	};
 	try {
 		return await send(context.session);
@@ -362,7 +367,7 @@ function parseCloudflareRead(status: number, rawBody: string, headers: Headers):
 	const errors = Array.isArray(json?.errors) ? json.errors.map(asRecord) : [];
 	if (status === 403 && (String(json?.err_code) === "9300" || errors.some((error) => String(error?.code) === "9300"))) throw new CloudflareSessionExpiredError();
 	if (status === 429) {
-		const detail = errors.map((error) => text(error?.message)).filter(Boolean).join("; ") || snippet(rawBody);
+		const detail = errors.map((error) => text(error?.message)).filter(Boolean).join("; ") || snippet(rawBody) || "no detail";
 		throw new ProviderSubmissionRetryLaterError(
 			`Cloudflare rate-limited the submitted-report read (HTTP 429): ${detail}`,
 			retryAfterMs(headers) ?? DEFAULT_RETRY_AFTER_MS,

@@ -1,5 +1,6 @@
 import { abuseEmailCaseUrl } from "../../mail/draft";
 import { isPopularSite, loadPopularDomains, type PopularDomains } from "../../origin/popular_domains";
+import { recordSubmittedFallbackPayload } from "../../persistence/provider_runs";
 import { createDraft, type RouteDeps, type VerifiedOf } from "../kit/draft";
 import { reportedMessageArtifact } from "../kit/reported_message";
 import { preparedState } from "../kit/session";
@@ -10,7 +11,7 @@ import {
 	type ProviderSubmissionSuccess,
 } from "../submission_contracts";
 import { type FetchLike } from "../../../http/fetch";
-import { findSpamhausListedSubmission, postSpamhausSubmission, requireSpamhausApiKey, spamhausApiKey, SpamhausInvalidDomainError } from "./api";
+import { findSpamhausListedSubmission, postSpamhausSubmission, requireSpamhausApiKey, spamhausApiKey, SpamhausInvalidDomainError, type SpamhausListedSubmission } from "./api";
 import { SPAMHAUS_PROVIDER } from "./definition";
 import {
 	buildSpamhausSubmissionPayload,
@@ -144,6 +145,14 @@ export async function submitSpamhausSubmission(
 			&& Object.values<string>(SPAMHAUS_PROVIDER.threatTypes.url).includes(payload.report.threatType);
 		if (!canFallbackToUrl) throw error;
 		const urlSource = { kind: "url" as const, object: url };
+		// Persist the exact URL identity before sending the fallback POST so completed runs
+		// and lost-response recovery never conflate domain vs URL receipts.
+		if (context.runId !== undefined) {
+			const { fallbackUrl: _dropped, ...basePayload } = payload;
+			const urlPayload: SpamhausSubmissionPayload = { ...basePayload, source: urlSource };
+			const recorded = await recordSubmittedFallbackPayload(context.runId, urlPayload as unknown as Record<string, unknown>, "spamhaus_invalid_domain_url_fallback");
+			if (!recorded) throw new Error("Spamhaus submission run left submission_started before recording the URL fallback payload.");
+		}
 		const { id } = await postSpamhausSubmission(
 			{ kind: "url", threatType: payload.report.threatType, reason: payload.report.reason, object: url },
 			{ ...requestOptions, duplicate: () => spamhausDuplicate(urlSource, payload.target.normalizedTarget) },
@@ -155,7 +164,8 @@ export async function submitSpamhausSubmission(
 /**
  * After an answer was lost: the submission of the same object since the run
  * began, from the account's own list. Read-only; undefined while it is not
- * listed (or the key is gone), so the worker looks again and never submits twice.
+ * listed (or the key is gone), or when conflicting candidates match, so the
+ * worker never adopts the wrong receipt or submits twice.
  */
 export async function findSpamhausSubmission(
 	context: ProviderSubmissionContext & { sentAt: Date },
@@ -165,25 +175,27 @@ export async function findSpamhausSubmission(
 	const apiKey = spamhausApiKey(dependencies.environment);
 	if (!payload || !apiKey) return undefined;
 	const since = context.sentAt.getTime() - LIST_CLOCK_SKEW_MS;
-	const fallbackSource = payload.source.kind === "domain" && payload.fallbackUrl
-		? { kind: "url" as const, object: payload.fallbackUrl }
-		: undefined;
-	const match = await findSpamhausListedSubmission(
+	// `submitSpamhausSubmission` persists the exact submitted `source` before any
+	// fallback URL POST leaves, so match ONLY `payload.source` (never cross-adopting
+	// a URL entry for a domain run that never fell back, or vice versa) and leave
+	// multiple matching candidates unresolved.
+	const matches: SpamhausListedSubmission[] = [];
+	await findSpamhausListedSubmission(
 		(entry) => {
 			if (entry.submittedAt === undefined || entry.submittedAt.getTime() < since) return false;
-			if (entry.kind === payload.source.kind && spamhausSameObject(payload.source, entry.object)) return true;
-			return Boolean(fallbackSource && entry.kind === "url" && spamhausSameObject(fallbackSource, entry.object));
+			if (entry.kind !== payload.source.kind || !spamhausSameObject(payload.source, entry.object)) return false;
+			if (!matches.some((existing) => existing.id === entry.id)) matches.push(entry);
+			// Stop walking once two conflicting candidates exist: leave unresolved rather than picking arbitrarily.
+			return matches.length > 1;
 		},
 		{ apiKey, fresh: true, ...(context.signal ? { signal: context.signal } : {}), ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}) },
 	);
-	if (!match) return undefined;
-	const matchedSource = fallbackSource && match.kind === "url" ? fallbackSource : payload.source;
-	return accepted(matchedSource, payload.report.threatType, payload.target.normalizedTarget, match.id);
+	if (matches.length !== 1) return undefined;
+	return accepted(payload.source, payload.report.threatType, payload.target.normalizedTarget, matches[0]!.id);
 }
 
-/** The submission's reported object(s), for duplicate adoption. */
+/** The submission's exact submitted object, for duplicate adoption. */
 export function spamhausReportedObjects(payload: Record<string, unknown>): string[] {
 	const stored = storedSpamhausSubmissionPayload(payload);
-	if (!stored) return [];
-	return stored.fallbackUrl ? [spamhausSourceKey(stored.source), stored.fallbackUrl] : [spamhausSourceKey(stored.source)];
+	return stored ? [spamhausSourceKey(stored.source)] : [];
 }

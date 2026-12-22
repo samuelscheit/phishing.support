@@ -140,14 +140,16 @@ export async function postSpamhausSubmission(
 		},
 		body: JSON.stringify({ threat_type: request.threatType, reason: request.reason, source: { object: request.object } }),
 	});
+	if (response.status === 429) {
+		const waitMs = retryAfterMs(response.headers);
+		const body = await response.text().catch(() => "");
+		throw spamhausRateLimitError("the submission", waitMs, answerDetail(body));
+	}
 	const body = await response.text();
 	const json = asRecord(parseJson(body));
 	if (response.status === 208 || (response.ok && json?.status === 208)) throw options.duplicate();
 	if (response.status === 401 || response.status === 403) {
 		throw new ProviderSubmissionNeedsHumanError(`Spamhaus refused the API key (HTTP ${response.status}): ${answerDetail(body)}. Renew SPAMHAUS_SUBMISSION_API_KEY.`);
-	}
-	if (response.status === 429) {
-		throw spamhausRateLimitError("the submission", retryAfterMs(response.headers), answerDetail(body));
 	}
 	if (response.status === 400) {
 		const detail = answerDetail(body);
@@ -184,42 +186,98 @@ function listedSubmission(value: unknown): SpamhausListedSubmission | undefined 
 	return { id, kind, object, listed, ...(lastCheck ? { lastCheck } : {}), ...(submittedAt ? { submittedAt } : {}) };
 }
 
+/** Maximum object length retained in the in-process `submissions/list` cache (drops 150 KB raw email bodies). */
+const MAX_CACHED_OBJECT_CHARS = 2_048;
+
 type SpamhausListPage = {
 	entries: SpamhausListedSubmission[];
 	rawCount: number;
-	fetchedAt: number;
 };
 
-type SpamhausListCacheBucket = {
+/**
+ * One consistent snapshot generation for a `(fetch, apiKey)` bucket: every
+ * page cached under this generation shares a single `expiresAt` timestamp so
+ * page 1 never refreshes ahead of a stale page 2 (which could skip entries
+ * pushed across a page boundary).
+ */
+type SpamhausListGeneration = {
+	expiresAt: number;
 	pages: Map<number, SpamhausListPage>;
 	inflight: Map<number, Promise<SpamhausListPage | undefined>>;
 };
 
-let listCache = new WeakMap<FetchLike, Map<string, SpamhausListCacheBucket>>();
+let listCache = new WeakMap<FetchLike, Map<string, SpamhausListGeneration>>();
 
 /** Clear the in-process `submissions/list` cache (intended for tests). */
 export function resetSpamhausListCache(): void {
 	listCache = new WeakMap();
 }
 
-function listCacheBucket(fetchImpl: FetchLike, apiKey: string): SpamhausListCacheBucket {
+/** Snapshot of cached state for one fetch implementation (for tests verifying eviction and bounded retention). */
+export function spamhausListCacheStats(fetchImpl: FetchLike = globalThis.fetch): { buckets: number; pages: number; maxObjectLength: number } {
+	const byKey = listCache.get(fetchImpl);
+	if (!byKey) return { buckets: 0, pages: 0, maxObjectLength: 0 };
+	let pages = 0;
+	let maxObjectLength = 0;
+	for (const generation of byKey.values()) {
+		pages += generation.pages.size;
+		for (const page of generation.pages.values()) {
+			for (const entry of page.entries) {
+				if (entry.object.length > maxObjectLength) maxObjectLength = entry.object.length;
+			}
+		}
+	}
+	return { buckets: byKey.size, pages, maxObjectLength };
+}
+
+function compactCachedEntry(entry: SpamhausListedSubmission): SpamhausListedSubmission {
+	// Correspondence polling only matches by `id`; never retain raw email bodies (up to 150 KB each) or oversized objects in RAM.
+	if (entry.kind === "email" || entry.object.length > MAX_CACHED_OBJECT_CHARS) {
+		return { ...entry, object: "" };
+	}
+	return entry;
+}
+
+function evictExpiredBuckets(fetchImpl: FetchLike, byKey: Map<string, SpamhausListGeneration>, currentTime: number): void {
+	for (const [keyHash, generation] of byKey) {
+		if (generation.inflight.size === 0 && (generation.expiresAt <= currentTime || generation.pages.size === 0)) {
+			byKey.delete(keyHash);
+		}
+	}
+	if (byKey.size === 0) listCache.delete(fetchImpl);
+}
+
+function acquireListGeneration(
+	fetchImpl: FetchLike,
+	apiKey: string,
+	currentTime: number,
+	ttlMs: number,
+): { byKey: Map<string, SpamhausListGeneration>; keyHash: string; generation: SpamhausListGeneration } {
 	let byKey = listCache.get(fetchImpl);
+	if (byKey) evictExpiredBuckets(fetchImpl, byKey, currentTime);
 	if (!byKey) {
 		byKey = new Map();
 		listCache.set(fetchImpl, byKey);
+	} else if (!listCache.has(fetchImpl)) {
+		listCache.set(fetchImpl, byKey);
 	}
 	const keyHash = sha256Hex(apiKey);
-	let bucket = byKey.get(keyHash);
-	if (!bucket) {
-		bucket = { pages: new Map(), inflight: new Map() };
-		byKey.set(keyHash, bucket);
+	const existing = byKey.get(keyHash);
+	if (existing && existing.expiresAt > currentTime) {
+		return { byKey, keyHash, generation: existing };
 	}
-	return bucket;
+	const generation: SpamhausListGeneration = {
+		expiresAt: currentTime + ttlMs,
+		pages: new Map(),
+		inflight: new Map(),
+	};
+	byKey.set(keyHash, generation);
+	return { byKey, keyHash, generation };
 }
 
 async function fetchSpamhausListPage(
 	page: number,
-	options: { apiKey: string; signal?: AbortSignal; fetch?: FetchLike; now: () => number },
+	options: { apiKey: string; signal?: AbortSignal; fetch?: FetchLike; compact?: boolean },
 ): Promise<SpamhausListPage | undefined> {
 	const url = new URL("submissions/list", SPAMHAUS_API_BASE);
 	url.searchParams.set("items", String(LIST_PAGE_ITEMS));
@@ -241,8 +299,11 @@ async function fetchSpamhausListPage(
 	}
 	if (entries === undefined) return undefined;
 	if (!Array.isArray(entries)) throw new Error("Spamhaus answered submissions/list with something other than a list.");
-	const parsed = entries.map(listedSubmission).filter((entry): entry is SpamhausListedSubmission => entry !== undefined);
-	return { entries: parsed, rawCount: entries.length, fetchedAt: options.now() };
+	const parsed = entries
+		.map(listedSubmission)
+		.filter((entry): entry is SpamhausListedSubmission => entry !== undefined)
+		.map((entry) => (options.compact ? compactCachedEntry(entry) : entry));
+	return { entries: parsed, rawCount: entries.length };
 }
 
 export type FindSpamhausListedOptions = {
@@ -261,50 +322,53 @@ export type FindSpamhausListedOptions = {
  * Walk the account's submissions of the last 30 days page by page until
  * `found` picks one: read-only, never another submission. Entries this
  * integration cannot read are skipped, not trusted. Pages are coalesced
- * (singleflight) and cached briefly in-process per fetch/API key so concurrent
- * correspondence polls share one listing fetch instead of tripping 429 limits.
+ * (singleflight) and cached in one consistent generation per fetch/API key
+ * with a shared expiry timestamp so concurrent/nearby correspondence polls
+ * share one listing snapshot without pagination skew or 429 bursts.
  */
 export async function findSpamhausListedSubmission(
 	found: (submission: SpamhausListedSubmission) => boolean,
 	options: FindSpamhausListedOptions,
 ): Promise<SpamhausListedSubmission | undefined> {
+	throwIfOperationCanceled(options.signal, "Spamhaus submission list request was canceled.");
 	const now = options.now ?? Date.now;
 	const ttlMs = options.cacheTtlMs ?? SPAMHAUS_LIST_CACHE_TTL_MS;
 	const effectiveFetch: FetchLike = options.fetch ?? globalThis.fetch;
-	const bucket = options.fresh ? undefined : listCacheBucket(effectiveFetch, options.apiKey);
+	const slot = options.fresh ? undefined : acquireListGeneration(effectiveFetch, options.apiKey, now(), ttlMs);
 
 	for (let page = 1; page <= LIST_MAX_PAGES; page++) {
 		throwIfOperationCanceled(options.signal, "Spamhaus submission list request was canceled.");
 		let pageData: SpamhausListPage | undefined;
-		if (!bucket) {
+		if (!slot) {
 			pageData = await fetchSpamhausListPage(page, {
 				apiKey: options.apiKey,
 				...(options.signal ? { signal: options.signal } : {}),
 				...(options.fetch ? { fetch: options.fetch } : {}),
-				now,
 			});
 		} else {
-			const cached = bucket.pages.get(page);
-			if (cached && now() - cached.fetchedAt < ttlMs) {
+			const { byKey, generation } = slot;
+			const cached = generation.pages.get(page);
+			if (cached) {
 				pageData = cached;
 			} else {
-				let flight = bucket.inflight.get(page);
+				let flight = generation.inflight.get(page);
 				if (!flight) {
 					flight = fetchSpamhausListPage(page, {
 						apiKey: options.apiKey,
 						...(options.fetch ? { fetch: options.fetch } : {}),
-						now,
+						compact: true,
 					})
 						.then((result) => {
-							if (result) bucket.pages.set(page, result);
+							if (result && generation.expiresAt > now()) generation.pages.set(page, result);
 							return result;
 						})
 						.finally(() => {
-							if (bucket.inflight.get(page) === flight) bucket.inflight.delete(page);
+							if (generation.inflight.get(page) === flight) generation.inflight.delete(page);
+							evictExpiredBuckets(effectiveFetch, byKey, now());
 						});
 					// Prevent unhandled rejection if every awaiting caller cancels before the shared fetch settles.
 					void flight.catch(() => undefined);
-					bucket.inflight.set(page, flight);
+					generation.inflight.set(page, flight);
 				}
 				pageData = await raceAbort(flight, options.signal, undefined, "Spamhaus submission list request was canceled.");
 			}

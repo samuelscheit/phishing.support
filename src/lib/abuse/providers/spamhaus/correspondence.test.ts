@@ -15,7 +15,7 @@ import { OperationCanceledError } from "../../worker/cancellation";
 import { jsonResponse } from "../kit/testing";
 import { verdictOfDecision } from "../message_decision";
 import { ProviderSubmissionRetryLaterError } from "../submission_contracts";
-import { resetSpamhausListCache, SPAMHAUS_LIST_CACHE_TTL_MS } from "./api";
+import { resetSpamhausListCache, SPAMHAUS_LIST_CACHE_TTL_MS, spamhausListCacheStats } from "./api";
 import { fetchSpamhausCorrespondence, spamhausDecision } from "./correspondence";
 
 const KEY = "spamhaus-test-key";
@@ -163,6 +163,73 @@ describe("Spamhaus review state", () => {
 		await expect(fetchSpamhausCorrespondence({ confirmationId: idA }, { fetch, environment: ENVIRONMENT, now: () => clock }))
 			.resolves.toEqual({ messages: [], status: { state: "listed: DBL" }, final: true });
 		expect(requests).toEqual(["1", "2", "1", "1", "1"]);
+	});
+
+	test("uses one shared expiry per snapshot generation (no page-1/page-2 skew), evicts expired/empty buckets, and drops raw email bodies in cache", async () => {
+		const idShifted = "dd".repeat(32);
+		const idEmail = "ee".repeat(32);
+		const hugeEmailBody = "From: phish@example.com\r\nSubject: lure\r\n\r\n" + "A".repeat(140_000);
+		let clock = 10_000_000;
+		let snapshotVersion = 1;
+		const calls: Array<{ version: number; page: string }> = [];
+		const fetch: FetchLike = async (input) => {
+			const page = new URL(String(input)).searchParams.get("page") ?? "1";
+			calls.push({ version: snapshotVersion, page });
+			if (snapshotVersion === 1) {
+				// In snapshot v1: idShifted is at the end of page 1, and page 2 holds a 140 KB email submission.
+				if (page === "1") return jsonResponse([...filler(99), entry(idShifted, { listed: ["DBL"] })]);
+				return jsonResponse([{
+					...entry(idEmail, { listed: ["SBL"] }),
+					submission_type: "email",
+					source: { object: hugeEmailBody },
+				}]);
+			}
+			// In snapshot v2: a new submission pushed idShifted from page 1 onto page 2!
+			if (page === "1") return jsonResponse(filler(100));
+			return jsonResponse([entry(idShifted, { listed: ["DBL"] }), {
+				...entry(idEmail, { listed: ["SBL"] }),
+				submission_type: "email",
+				source: { object: hugeEmailBody },
+			}]);
+		};
+
+		// T = 0: fetch page 1 in generation 1 (expires at T + TTL).
+		await expect(fetchSpamhausCorrespondence({ confirmationId: idShifted }, { fetch, environment: ENVIRONMENT, now: () => clock }))
+			.resolves.toEqual({ messages: [], status: { state: "listed: DBL" }, final: true });
+
+		// T = 120s: fetch page 2 in the SAME generation 1 (still expires at T + TTL, NOT T + 120s + TTL).
+		clock += 120_000;
+		await expect(fetchSpamhausCorrespondence({ confirmationId: idEmail }, { fetch, environment: ENVIRONMENT, now: () => clock }))
+			.resolves.toEqual({ messages: [], status: { state: "listed: SBL" }, final: true });
+
+		// Cached entries must NOT retain the 140 KB raw email body!
+		expect(spamhausListCacheStats(fetch).maxObjectLength).toBeLessThan(1_000);
+
+		// Also populate a second API-key bucket that will expire before the next sweep.
+		await fetchSpamhausCorrespondence({ confirmationId: idShifted }, { fetch, environment: { SPAMHAUS_SUBMISSION_API_KEY: "temp-key" }, now: () => clock });
+		expect(spamhausListCacheStats(fetch).buckets).toBe(2);
+
+		// T = 181s: generation 1 has expired while a new submission shifted idShifted from page 1 to page 2.
+		// Because generation 1 expires as a whole, BOTH page 1 and page 2 are re-fetched from v2 (no skew!).
+		snapshotVersion = 2;
+		clock += SPAMHAUS_LIST_CACHE_TTL_MS - 120_000 + 1_000;
+		await expect(fetchSpamhausCorrespondence({ confirmationId: idShifted }, { fetch, environment: ENVIRONMENT, now: () => clock }))
+			.resolves.toEqual({ messages: [], status: { state: "listed: DBL" }, final: true });
+		expect(calls.filter((call) => call.version === 2)).toEqual([
+			{ version: 2, page: "1" },
+			{ version: 2, page: "2" },
+		]);
+
+		// Advance past temp-key's expiry and verify expired bucket eviction on next access.
+		clock += SPAMHAUS_LIST_CACHE_TTL_MS + 1_000;
+		await fetchSpamhausCorrespondence({ confirmationId: idShifted }, { fetch, environment: ENVIRONMENT, now: () => clock });
+		expect(spamhausListCacheStats(fetch).buckets).toBe(1);
+
+		// A failed fetch on a fresh key leaves no empty bucket behind.
+		const failingFetch: FetchLike = async () => new Response("rate limited", { status: 429, headers: { "retry-after": "60" } });
+		await expect(fetchSpamhausCorrespondence({ confirmationId: idShifted }, { fetch: failingFetch, environment: ENVIRONMENT, now: () => clock }))
+			.rejects.toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect(spamhausListCacheStats(failingFetch)).toEqual({ buckets: 0, pages: 0, maxObjectLength: 0 });
 	});
 
 	test("a listing is the blocklist's action, a check without one found no threat, a pending one decides nothing", () => {
