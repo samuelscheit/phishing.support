@@ -376,9 +376,18 @@ function matchesTruncatedAllowedUrl(match: string, allowed: ReadonlySet<string>)
 	return false;
 }
 
+/**
+ * Disallowed non-HTTP(S) URI schemes in outbound abuse email bodies.
+ * Matches concrete URIs (`javascript:alert(1)`, `file:///etc/passwd`,
+ * `mailto:a@b.example`, `data:text/html,...`, `data:;base64,...`, `data:,...`)
+ * without falsely flagging ordinary prose or quoted code properties such as
+ * `data: kc` or `Attached file: screenshot.png`.
+ */
+const DISALLOWED_URI_SCHEME_RE = /\b(?:javascript:(?:\S|\s*(?:void\b|\/\/|[\w$.]+\s*\())|file:\/|mailto:\S|data:(?:[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+|;base64\b|[,;]))/i;
+
 function containsUnapprovedUrl(summary: string, allowedUrls: readonly string[], options: { allowTruncated?: boolean } = {}): boolean {
 	const allowed = new Set(allowedUrls.map(safeBodyUrl).filter((value): value is string => Boolean(value)).map((value) => value.toLowerCase()));
-	if (/\b(?:javascript|data|file|mailto):/i.test(summary)) return true;
+	if (DISALLOWED_URI_SCHEME_RE.test(summary)) return true;
 	for (const match of summary.match(/https?:\/\/[^\s<>'"`]+/gi) ?? []) {
 		if (options.allowTruncated && matchesTruncatedAllowedUrl(match, allowed)) continue;
 		if (!matchesAllowedUrl(match, allowed)) return true;
