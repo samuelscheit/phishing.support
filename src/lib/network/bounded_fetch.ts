@@ -125,8 +125,8 @@ export async function readResponseBody(response: Response, maxBytes: number): Pr
 				void reader.cancel().catch(() => undefined);
 				throw new Error("Response exceeded its size limit.");
 			}
-			// Copy each chunk so streams that reuse one backing buffer across pulls cannot overwrite earlier bytes.
-			chunks.push(value.slice());
+			// Copy each chunk via new Uint8Array(value) (not .slice(), which aliases Node/Bun Buffers) so streams reusing a backing buffer cannot overwrite earlier bytes.
+			chunks.push(new Uint8Array(value));
 		}
 	} finally {
 		reader.releaseLock();

@@ -114,5 +114,21 @@ describe("bounded network requests", () => {
 			fetch: async () => new Response(textStream),
 		});
 		expect(text).toBe("abcdef");
+
+		// Node/Bun Buffer.prototype.slice() returns a shared view rather than a copy; ensure reused Buffers are copied too.
+		const sharedBuffer = Buffer.alloc(1);
+		let bufIndex = 0;
+		const bufferStream = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				if (bufIndex >= sequence.length) {
+					controller.close();
+					return;
+				}
+				sharedBuffer[0] = sequence[bufIndex++]!;
+				controller.enqueue(sharedBuffer);
+			},
+		}, { highWaterMark: 0 });
+		const bufferBody = await readResponseBody(new Response(bufferStream), 16);
+		expect(Array.from(bufferBody)).toEqual([0x01, 0x02, 0x03]);
 	});
 });
