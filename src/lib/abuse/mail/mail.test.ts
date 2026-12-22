@@ -110,13 +110,21 @@ describe("abuse provider reply classification", () => {
 			text: `Please supplement your evidence at ${tokenUrl} within 48 hours or the case will be automatically closed by the system`,
 		})).toMatchObject({ classification: "needs_more_information" });
 
-		// Future/conditional auto-closure warning without a link must not be classified as rejected.
+		// Future/conditional/negated auto-closure notices must not be classified as rejected.
 		expect(deterministicProviderReplyClassification({
 			from: "gname@gname.net",
 			text: "Please provide additional evidence within 48 hours or the case will be automatically closed by the system.",
 		})).toBeUndefined();
+		expect(deterministicProviderReplyClassification({
+			from: "gname@gname.net",
+			text: "Your report will not be automatically closed by the system.",
+		})).toBeUndefined();
 
-		// Negated Client Hold (including across domain dots), lifted holds, or non-GNAME sender spoofing must not trigger action_taken.
+		// Future-tense, negated Client Hold (including across domain dots), lifted holds, or non-GNAME sender spoofing must not trigger action_taken.
+		expect(deterministicProviderReplyClassification({
+			from: "complaint@gname.com",
+			text: "The domain will be placed on Client Hold.",
+		})).toBeUndefined();
 		expect(deterministicProviderReplyClassification({
 			from: "complaint@gname.com",
 			text: "We could not place the domain on Client Hold due to insufficient evidence.",

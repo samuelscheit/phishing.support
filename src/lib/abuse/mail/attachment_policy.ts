@@ -55,7 +55,7 @@ export function isAttachmentRefusal(diagnostic: string): boolean {
  * match quota/mailbox-full (`552 5.2.2`) or policy/content blocks (`552-5.7.0`).
  */
 export function isMessageSizeRejection(diagnostic: string): boolean {
-	return /(?<![\d.])5\.(?:3\.4|2\.3)(?![\d.])|\bmessage\s+(?:file\s+)?(?:is\s+)?too\s+(?:big|large)\b|\b(?:message|mail|email)\s+(?:size|length)\s+exceeds\b|\bexceeds\s+(?:the\s+)?(?:fixed\s+)?(?:max(?:imum)?\s+)?(?:message|mail|email)\s+size\b/i.test(diagnostic);
+	return /(?<![\d.])5\.(?:3\.4|2\.3)(?![\d.])|\bmessage\s+(?:file\s+)?(?:is\s+)?too\s+(?:big|large)\b|\b(?:message|mail|email)\s+(?:size|length)\s+(?:limit\s+)?exceed(?:s|ed)\b|\b(?:fixed\s+)?max(?:imum)?\s+(?:message|mail|email)\s+size\s+exceeded\b|\bexceeds\s+(?:the\s+)?(?:fixed\s+)?(?:max(?:imum)?\s+)?(?:message|mail|email)\s+size\b/i.test(diagnostic);
 }
 
 /** An attached message or a JSON file: what a server's filter refuses where it lets images through. */

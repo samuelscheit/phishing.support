@@ -41,6 +41,8 @@ describe("isMessageSizeRejection", () => {
 			"552 5.2.3 Message size exceeds fixed maximum message size (26214400)",
 			"552 Message is too large; max size is 10MB",
 			"552 5.3.4 Message length exceeds administrative limit",
+			"552 Maximum message size exceeded",
+			"552 Message size limit exceeded",
 		]) expect(isMessageSizeRejection(diagnostic), diagnostic).toBe(true);
 
 		for (const diagnostic of [
