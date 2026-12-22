@@ -5,7 +5,7 @@ import type { JobGiveUp } from "../persistence/provider_runs";
 import { browserTaskModel, type ChatModel } from "../../browser/task/agent";
 import type { FabricCdpSessionAcquirer } from "../../browser/task/fabric";
 import { fabricBrowserSessionIdFromProviderPayload } from "../../browser/fabric_session";
-import type { Job } from "../schema";
+import type { Job, JobType } from "../schema";
 import { ensureRelayRefusalResends } from "./email";
 import { ensureDecisionFollowUps } from "./mail";
 import { ensureCorrespondencePolls } from "./correspondence";
@@ -40,10 +40,23 @@ import { ensureWebsiteVisitJobs } from "../../website/visit_queue/run";
 import { backfillSiteGroups } from "../../website/visit_queue/site_group";
 import { ensureMalwareProofChecks } from "../approval/malware_proof";
 import { ProviderSubmissionUnknownExternalStateError } from "../providers/submission_execution";
+import { llmRateLimitRetryAfterMs } from "../../openai/rate_limit";
 import { reportProductionError } from "../../monitoring";
 import { withdrawnJobReason } from "./withdrawn";
 
 const RETRY_EXHAUSTED: JobGiveUp = { routeStatus: "failed", reason: "retry_exhausted" };
+
+/** Job types that directly call the LLM gateway and share its 429 cooldown pause. */
+const LLM_JOB_TYPES: ReadonlySet<JobType> = new Set<JobType>([
+	"visit_website",
+	"run_portal",
+	"classify_provider_reply",
+	"follow_up_provider_decision",
+	"escalate_target",
+	"describe_campaign",
+	"discover_brand_channel",
+]);
+const DEFAULT_LLM_COOLDOWN_CAP_MS = 60 * 60_000;
 
 const DEFAULT_LEASE_MS = 90_000;
 const DEFAULT_POLL_MS = 1_500;
@@ -123,6 +136,8 @@ export type AbuseWorkerOptions = {
 	abortGraceMs?: number;
 	/** The visit lane's pauses after consecutive browser outages (primarily for tests). */
 	visitOutageBackoffMs?: readonly number[];
+	/** Upper bound on the shared worker-wide LLM cooldown pause (primarily for tests). */
+	llmCooldownCapMs?: number;
 	/** Deterministic test hook; production always dispatches through the provider registry. */
 	processJob?: (job: Job, signal?: AbortSignal) => Promise<void>;
 	/** Test hook: the model that drives browser tasks (production uses the app's OpenAI model). */
@@ -135,6 +150,8 @@ export type AbuseWorkerOptions = {
 	investigateReport?: typeof runReportInvestigation;
 	/** Deterministic test hook for the evidence of a case that joined another case's report. */
 	investigateJoinedCase?: typeof runJoinedCaseInvestigation;
+	/** Test seam for production error reporting. */
+	reportError?: typeof reportProductionError;
 };
 
 /**
@@ -158,6 +175,8 @@ export class AbuseWorker {
 	 * hammering Fabric with its own retries.
 	 */
 	private readonly laneOutages: Partial<Record<JobLane, OutageBackoff>>;
+	private readonly llmCooldownCapMs: number;
+	private llmCooldownUntil = 0;
 	private readonly resolveTarget: typeof resolveAbuseTarget;
 	private readonly services: WorkerServices;
 	private stopped = true;
@@ -168,6 +187,7 @@ export class AbuseWorker {
 	private readonly processJobOverride: AbuseWorkerOptions["processJob"];
 	private readonly investigateReport: typeof runReportInvestigation;
 	private readonly investigateJoinedCase: typeof runJoinedCaseInvestigation;
+	private readonly reportError: typeof reportProductionError;
 
 	constructor(options: AbuseWorkerOptions = {}) {
 		this.owner = options.owner ?? randomOwner();
@@ -181,6 +201,7 @@ export class AbuseWorker {
 		this.sweepJobTimeoutMs = boundedTimeout(options.sweepJobTimeoutMs ?? DEFAULT_SWEEP_JOB_TIMEOUT_MS, DEFAULT_SWEEP_JOB_TIMEOUT_MS);
 		this.abortGraceMs = Math.max(0, options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS);
 		this.laneOutages = { visit: new OutageBackoff(options.visitOutageBackoffMs ?? OUTAGE_BACKOFF_MS) };
+		this.llmCooldownCapMs = Math.max(10, options.llmCooldownCapMs ?? DEFAULT_LLM_COOLDOWN_CAP_MS);
 		this.processJobOverride = options.processJob;
 		this.resolveTarget = options.resolveTarget ?? ((target, dependencies) =>
 			resolveAbuseTarget(target, {
@@ -189,6 +210,7 @@ export class AbuseWorker {
 			}));
 		this.investigateReport = options.investigateReport ?? runReportInvestigation;
 		this.investigateJoinedCase = options.investigateJoinedCase ?? runJoinedCaseInvestigation;
+		this.reportError = options.reportError ?? reportProductionError;
 		this.services = {
 			owner: this.owner,
 			// Resolved per task, so routes that never use a portal never need a model.
@@ -249,6 +271,10 @@ export class AbuseWorker {
 		this.loopPromises = [];
 	}
 
+	private llmCooldownRemainingMs(): number {
+		return Math.max(0, this.llmCooldownUntil - Date.now());
+	}
+
 	private async runLoop(lane: JobLane, filter: JobClaimFilter): Promise<void> {
 		while (!this.stopped) {
 			// A paused lane claims nothing; it naps in poll-sized steps so a stop is never held up.
@@ -257,8 +283,20 @@ export class AbuseWorker {
 				await sleep(Math.min(pausedMs, this.pollMs));
 				continue;
 			}
+			const llmPausedMs = this.llmCooldownRemainingMs();
+			let claimFilter = filter;
+			if (llmPausedMs > 0 && filter.jobTypes?.length) {
+				const eligible = filter.jobTypes.filter((type) => !LLM_JOB_TYPES.has(type));
+				if (eligible.length === 0) {
+					await sleep(Math.min(llmPausedMs, this.pollMs));
+					continue;
+				}
+				if (eligible.length !== filter.jobTypes.length) {
+					claimFilter = { ...filter, jobTypes: eligible };
+				}
+			}
 			try {
-				const processed = await this.processOne(filter);
+				const processed = await this.processOne(claimFilter);
 				if (!processed) await sleep(this.pollMs);
 			} catch (error) {
 				console.error("Abuse worker loop error:", error);
@@ -287,11 +325,24 @@ export class AbuseWorker {
 		try {
 			await this.runJobWithDeadline(job, controller, jobTimeoutMs(job.jobType, { control: this.controlJobTimeoutMs, external: this.externalJobTimeoutMs, sweep: this.sweepJobTimeoutMs, liveness: LIVENESS_JOB_TIMEOUT_MS }));
 			outage?.recordSuccess();
+			if (LLM_JOB_TYPES.has(job.jobType)) this.llmCooldownUntil = 0;
 			await AbuseRepository.completeJob(job.id, this.owner);
 		} catch (error) {
 			if (outage && isBrowserUnavailable(error)) {
 				const pauseMs = outage.recordOutage();
 				console.warn(`No browser for ${job.jobType} job ${job.id.toString()}; its lane claims nothing for ${pauseMs / 1_000} s.`);
+			}
+			const llmRetryAfterMs = llmRateLimitRetryAfterMs(error);
+			if (llmRetryAfterMs !== undefined) {
+				const pauseMs = Math.min(llmRetryAfterMs, this.llmCooldownCapMs);
+				const now = Date.now();
+				const wasActive = this.llmCooldownUntil > now;
+				const nextUntil = Math.max(this.llmCooldownUntil, now + pauseMs);
+				this.llmCooldownUntil = nextUntil;
+				if (!wasActive) {
+					const seconds = Number(((nextUntil - now) / 1_000).toFixed(1));
+					console.warn(`LLM rate-limited on ${job.jobType} job ${job.id.toString()}; pausing LLM jobs worker-wide for ${seconds} s.`);
+				}
 			}
 			await this.settleFailedJob(job, error);
 		} finally {
@@ -309,7 +360,7 @@ export class AbuseWorker {
 		if (job.unknownExternalState || (error as { unknownExternalState?: unknown })?.unknownExternalState === true) {
 			await AbuseRepository.markJobUnknownExternalState({ jobId: job.id, owner: this.owner, error: message });
 			if (!(error instanceof ProviderSubmissionUnknownExternalStateError) && (error as { name?: string })?.name !== "UnknownExternalStateError") {
-				void reportProductionError({
+				void this.reportError({
 					source: "worker",
 					category: "unknown_external_state",
 					jobType: job.jobType,
@@ -414,7 +465,7 @@ export class AbuseWorker {
 				owner: this.owner,
 				error: `${message} The external operation was fenced; reconciliation is required before any retry.`,
 			});
-			void reportProductionError({
+			void this.reportError({
 				source: "worker",
 				category: reason,
 				jobType: job.jobType,
@@ -437,9 +488,10 @@ export class AbuseWorker {
 	}
 
 	private async failRetryExhaustedJob(job: Job, error: string, giveUp: JobGiveUp = RETRY_EXHAUSTED): Promise<void> {
-		void reportProductionError({
+		void this.reportError({
 			source: "worker",
 			category: giveUp.reason,
+			...(giveUp.reason === "llm_rate_limited" ? { fingerprintKey: `${job.jobType}:llm_rate_limited` } : {}),
 			jobType: job.jobType,
 			error,
 			context: {

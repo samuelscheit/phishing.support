@@ -5,6 +5,7 @@ import { getDb } from "../../db";
 import { useTemporaryDatabase } from "../../db/test_helpers";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { BrowserUnavailableError } from "../../browser/fabric";
+import { LlmRateLimitedError } from "../../openai/rate_limit";
 import { validateAbuseReportRequest } from "../contracts";
 import { AbuseRepository } from "../repository";
 import { jobs, type Job } from "../schema";
@@ -181,5 +182,64 @@ describe("the worker's lanes", () => {
 		// The job without a browser was deferred, spending none of its attempts.
 		const db = await getDb();
 		expect(db.select().from(jobs).where(eq(jobs.id, first.id)).get()).toMatchObject({ status: "queued", retryCount: 0 });
+	}, 15_000);
+
+	test("an LLM 429 cooldown pauses LLM jobs across lanes while non-LLM jobs on the same and other lanes keep running", async () => {
+		const rateLimited = () => new LlmRateLimitedError('HTTP 429: {"detail":"all adapters are in cooldown; retry in 60s"}', 60_000);
+		const visit0 = await AbuseRepository.enqueueJob({ jobType: "visit_website", payload: {}, dedupeKey: "llm-visit-0" });
+		const visitTimes: number[] = [];
+		let portalAt = 0;
+		let sendEmailAt = 0;
+		let failedAt = 0;
+		let allDone!: () => void;
+		const finished = new Promise<void>((resolve) => { allDone = resolve; });
+		const maybeDone = () => {
+			if (visitTimes.length >= 2 && portalAt > 0 && sendEmailAt > 0) allDone();
+		};
+		const worker = new AbuseWorker({
+			pollMs: 5,
+			visitConcurrency: 2,
+			externalConcurrency: 2,
+			llmCooldownCapMs: 280,
+			processJob: async (job: Job) => {
+				const now = Date.now();
+				if (job.jobType === "visit_website") {
+					visitTimes.push(now);
+					if (visitTimes.length === 1) {
+						// Queue another visit, a portal job (LLM, external lane), and a send_email job (non-LLM, external lane).
+						await AbuseRepository.enqueueJob({ jobType: "visit_website", payload: {}, dedupeKey: "llm-visit-1" });
+						await AbuseRepository.enqueueJob({ jobType: "run_portal", payload: {}, dedupeKey: "llm-portal-1" });
+						await AbuseRepository.enqueueJob({ jobType: "send_email", payload: {}, dedupeKey: "non-llm-email-1" });
+						failedAt = Date.now();
+						throw rateLimited();
+					}
+					maybeDone();
+					return;
+				}
+				if (job.jobType === "run_portal") {
+					portalAt = now;
+					maybeDone();
+					return;
+				}
+				if (job.jobType === "send_email") {
+					sendEmailAt = now;
+					maybeDone();
+				}
+			},
+		});
+		await worker.start();
+		try {
+			await Promise.race([finished, new Promise((_, reject) => setTimeout(() => reject(new Error("LLM cooldown test timed out")), 5_000))]);
+		} finally {
+			await worker.stop();
+		}
+		// Non-LLM send_email on the shared external lane ran immediately without waiting for the LLM cooldown.
+		expect(sendEmailAt - failedAt).toBeLessThan(200);
+		// Both the queued visit_website and run_portal waited for the shared LLM cooldown before claiming.
+		expect(visitTimes[1]! - failedAt).toBeGreaterThanOrEqual(250);
+		expect(portalAt - failedAt).toBeGreaterThanOrEqual(250);
+		// The rate-limited visit was deferred cleanly without spending retries.
+		const db = await getDb();
+		expect(db.select().from(jobs).where(eq(jobs.id, visit0.id)).get()).toMatchObject({ status: "queued", retryCount: 0 });
 	}, 15_000);
 });

@@ -8,6 +8,7 @@ import { validateAbuseReportRequest } from "../contracts";
 import { BrowserFormError } from "../providers/kit/browser_form";
 import { ProviderSubmissionRetryLaterError } from "../providers/submission_contracts";
 import { LlmRateLimitedError } from "../../openai/rate_limit";
+import type { ProductionErrorInput } from "../../monitoring";
 import { ProviderLoginError } from "../providers/login_session/session";
 import { AbuseRepository } from "../repository";
 import { replaceQueuedJob } from "../persistence/jobs";
@@ -75,15 +76,19 @@ async function setJob(id: bigint, values: Partial<typeof jobs.$inferInsert>) {
 }
 
 /** Run exactly this job once, its handler failing with `error`. */
-async function failOnce(jobId: bigint, error: () => unknown) {
+async function failOnce(jobId: bigint, error: () => unknown, reported?: ProductionErrorInput[]) {
 	const db = await getDb();
 	// Only this job is due: every other queued one waits.
 	db.update(jobs).set({ nextAttemptAt: new Date(Date.now() + 365 * 24 * HOUR) }).where(and(eq(jobs.status, "queued"), ne(jobs.id, jobId))).run();
 	await setJob(jobId, { nextAttemptAt: new Date(0) });
-	const worker = new AbuseWorker({ owner: `browser-wait-${jobId.toString()}`, processJob: async (job) => {
-		if (job.id !== jobId) throw new Error(`unexpected job ${job.id.toString()}`);
-		throw error();
-	} });
+	const worker = new AbuseWorker({
+		owner: `browser-wait-${jobId.toString()}`,
+		...(reported ? { reportError: async (input) => { reported.push(input); } } : {}),
+		processJob: async (job) => {
+			if (job.id !== jobId) throw new Error(`unexpected job ${job.id.toString()}`);
+			throw error();
+		},
+	});
 	expect(await worker.processOne()).toBeTrue();
 }
 
@@ -195,10 +200,18 @@ describe("a job that finds no browser", () => {
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "running" });
 		expect(await AbuseRepository.getProviderRun(run.id)).toMatchObject({ executionStatus: "starting" });
 
+		const reported: ProductionErrorInput[] = [];
 		await setJob(job.id, { waitingSince: new Date(Date.now() - JOB_WAIT_LIMIT_MS - 1_000) });
-		await failOnce(job.id, cooldown);
+		await failOnce(job.id, cooldown, reported);
 		expect((await jobRow(job.id)).lastError).toContain("The AI service stayed rate-limited for 24 h; a person must decide.");
 		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "needs_human" });
+		expect(reported).toHaveLength(1);
+		expect(reported[0]).toMatchObject({
+			source: "worker",
+			category: "llm_rate_limited",
+			jobType: "run_portal",
+			fingerprintKey: "run_portal:llm_rate_limited",
+		});
 	});
 
 	test("any other error still spends attempts and fails the route once they are spent", async () => {

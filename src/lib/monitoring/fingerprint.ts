@@ -32,13 +32,15 @@ export function normalizeErrorText(text: string): string {
 			.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "<email>")
 			.replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, "<ip>")
 			.replace(/\b(?:0x)?[0-9a-f]{8,}\b/gi, "<hex>")
+			.replace(/\b(?:\d+(?:\.\d+)?(?:ms|s|m|h|d))+\b/gi, "<duration>")
 			.replace(/\b\d+\b/g, "<n>"),
 	).slice(0, 300);
 }
 
 /**
  * Extract the top application stack frames (relative path + function + line)
- * while stripping absolute checkout/container prefixes and runtime frames.
+ * while stripping absolute checkout/container prefixes, runtime internals, and
+ * Bun/JSC JIT `(unknown)` / native frames.
  */
 export function extractAppStackFrames(stack: string | undefined, maxFrames = 3): string[] {
 	if (!stack) return [];
@@ -46,7 +48,14 @@ export function extractAppStackFrames(stack: string | undefined, maxFrames = 3):
 	for (const rawLine of stack.split(/\r?\n/)) {
 		const line = rawLine.trim();
 		if (!line.startsWith("at ")) continue;
-		if (line.includes("node_modules") || line.includes("node:") || line.includes("bun:") || line.includes("<anonymous>")) continue;
+		if (
+			line.includes("node_modules")
+			|| line.includes("node:")
+			|| line.includes("bun:")
+			|| line.includes("<anonymous>")
+			|| line.includes("(unknown)")
+			|| line.includes("[native code]")
+		) continue;
 		const srcMatch = line.match(/(?:^at\s+(?:async\s+)?([^\s(]+)\s+\()?.*?(src\/[^\s):]+:\d+)/);
 		if (!srcMatch?.[2]) continue;
 		const fn = srcMatch[1] && !srcMatch[1].includes("/") ? `${srcMatch[1]}@` : "";
@@ -58,18 +67,31 @@ export function extractAppStackFrames(stack: string | undefined, maxFrames = 3):
 
 /** Compute a 16-hex-char deterministic fingerprint for one production error class. */
 export function computeErrorFingerprint(input: FingerprintInput): string {
+	if (input.fingerprintKey) {
+		const parts = [
+			`source=${input.source}`,
+			`category=${input.category}`,
+			`key=${normalizeErrorText(input.fingerprintKey)}`,
+			...(input.providerKey ? [`provider=${input.providerKey}`] : []),
+			...(input.routePath ? [`route=${input.routePath}`] : []),
+			...(input.jobType ? [`job=${input.jobType}`] : []),
+		];
+		return sha256Hex(parts.join("\n")).slice(0, 16);
+	}
 	const parts = [
 		`source=${input.source}`,
 		`category=${input.category}`,
-		...(input.fingerprintKey ? [`key=${normalizeErrorText(input.fingerprintKey)}`] : []),
 		...(input.providerKey ? [`provider=${input.providerKey}`] : []),
 		...(input.routePath ? [`route=${input.routePath}`] : []),
 		...(input.jobType ? [`job=${input.jobType}`] : []),
 		...(input.errorName ? [`name=${input.errorName}`] : []),
 		`msg=${normalizeErrorText(input.message)}`,
 	];
-	const frames = extractAppStackFrames(input.stack);
-	if (frames.length > 0) parts.push(`frames=${frames.join("|")}`);
+	// Hash only the top application frame (throwing origin) so Bun/JSC JIT
+	// turning deeper async caller frames into `(unknown)` cannot shift a
+	// multi-frame window and split identical errors into separate issues.
+	const [topFrame] = extractAppStackFrames(input.stack, 1);
+	if (topFrame) parts.push(`frame=${topFrame}`);
 	return sha256Hex(parts.join("\n")).slice(0, 16);
 }
 

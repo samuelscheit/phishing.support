@@ -92,6 +92,94 @@ describe("monitoring fingerprinting and sanitization", () => {
 		]);
 	});
 
+	test("normalizes duration tokens (57s, 59s, 60s, 15000ms, 1m30s) to one fingerprint", () => {
+		expect(normalizeErrorText('HTTP 429: {"detail":"all adapters are in cooldown; retry in 57s"}')).toBe(
+			'HTTP <n>: {"detail":"all adapters are in cooldown; retry in <duration>"}',
+		);
+		expect(normalizeErrorText("Timed out after 15000ms (retry in 1m30s, waited 24h)")).toBe(
+			"Timed out after <duration> (retry in <duration>, waited <duration>)",
+		);
+		const fps = ["57s", "59s", "60s", "120.5s"].map((cooldown) =>
+			computeErrorFingerprint({
+				source: "worker",
+				category: "llm_rate_limited",
+				jobType: "visit_website",
+				message: `failed: Error: HTTP 429: {"detail":"all adapters are in cooldown; retry in ${cooldown}"}`,
+			}),
+		);
+		expect(new Set(fps).size).toBe(1);
+	});
+
+	test("ignores Bun JIT (unknown) and native frames so identical errors keep one fingerprint", () => {
+		const coldStack = [
+			"BrowserFormError: Newfold Digital: the Cloudflare challenge on /bin/newfold/lead was not passed within 60 s",
+			"    at submitNewfoldSubmission (/app/src/lib/abuse/providers/newfold/submission.ts:145:11)",
+			"    at async executeProviderSubmission (/app/src/lib/abuse/providers/submission_execution.ts:396:13)",
+			"    at async submitProvider (/app/src/lib/abuse/worker/jobs.ts:232:2)",
+			"    at async processJob (/app/src/lib/abuse/worker/index.ts:523:3)",
+		].join("\n");
+		const jitStack = [
+			"BrowserFormError: Newfold Digital: the Cloudflare challenge on /bin/newfold/lead was not passed within 60 s",
+			"    at submitNewfoldSubmission (/app/src/lib/abuse/providers/newfold/submission.ts:145:11)",
+			"    at executeProviderSubmission (unknown)",
+			"    at [native code]",
+			"    at async submitProvider (/app/src/lib/abuse/worker/jobs.ts:232:2)",
+			"    at async processJob (/app/src/lib/abuse/worker/index.ts:523:3)",
+		].join("\n");
+
+		expect(extractAppStackFrames(jitStack)).toEqual([
+			"submitNewfoldSubmission@src/lib/abuse/providers/newfold/submission.ts:145",
+			"submitProvider@src/lib/abuse/worker/jobs.ts:232",
+			"processJob@src/lib/abuse/worker/index.ts:523",
+		]);
+
+		const coldFp = computeErrorFingerprint({
+			source: "provider",
+			category: "unknown_external_state",
+			providerKey: "newfold",
+			errorName: "BrowserFormError",
+			message: "Newfold Digital: the Cloudflare challenge on /bin/newfold/lead was not passed within 60 s",
+			stack: coldStack,
+		});
+		const jitFp = computeErrorFingerprint({
+			source: "provider",
+			category: "unknown_external_state",
+			providerKey: "newfold",
+			errorName: "BrowserFormError",
+			message: "Newfold Digital: the Cloudflare challenge on /bin/newfold/lead was not passed within 60 s",
+			stack: jitStack,
+		});
+		expect(jitFp).toBe(coldFp);
+	});
+
+	test("explicit fingerprintKey groups errors regardless of message or stack variations", () => {
+		const a = computeErrorFingerprint({
+			source: "worker",
+			category: "llm_rate_limited",
+			jobType: "visit_website",
+			fingerprintKey: "visit_website:llm_rate_limited",
+			message: 'HTTP 429: {"detail":"all adapters are in cooldown; retry in 57s"}',
+			stack: "Error\n at a (/app/src/lib/a.ts:1:1)",
+		});
+		const b = computeErrorFingerprint({
+			source: "worker",
+			category: "llm_rate_limited",
+			jobType: "visit_website",
+			fingerprintKey: "visit_website:llm_rate_limited",
+			message: "OpenAI rate limit reached for gpt-5.4; please retry later",
+			stack: "Error\n at b (/app/src/lib/b.ts:9:1)",
+		});
+		const otherJob = computeErrorFingerprint({
+			source: "worker",
+			category: "llm_rate_limited",
+			jobType: "run_portal",
+			fingerprintKey: "run_portal:llm_rate_limited",
+			message: "OpenAI rate limit reached",
+		});
+		expect(a).toBe(b);
+		expect(otherJob).not.toBe(a);
+	});
+
 	test("redacts sensitive keys and stringifies bigints in context", () => {
 		expect(sanitizeContext({
 			routeId: 42n,
