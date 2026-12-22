@@ -1,17 +1,9 @@
 import { OperatorActionError } from "../abuse/approval/drafted_mail";
+import { isId, parseId } from "../db/ids";
 import { errorText } from "../util/error_text";
 import { isOperatorRequest, operatorChallenge } from "./operator_auth";
 
-const MAX_ID = 2n ** 63n - 1n;
-
-/** Whether `value` is a row id: decimal digits within SQLite's signed 64-bit integers. */
-export function isId(value: string): boolean {
-	return /^\d{1,19}$/.test(value) && BigInt(value) <= MAX_ID;
-}
-
-export function parseId(value: string): bigint | undefined {
-	return isId(value) ? BigInt(value) : undefined;
-}
+export { isId, parseId };
 
 /**
  * Run an operator API handler: the login is checked again here (the proxy is
