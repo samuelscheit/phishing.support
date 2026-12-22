@@ -655,7 +655,7 @@ describe("cloaked websites", () => {
 
 		const submission = await SubmissionsEntity.get(id);
 		expect(submission?.status).toBe("failed");
-		expect(submission?.info).toBe(`Cloaking suspected: ${detail}, which shows nothing reportable. No verdict or report was made from the decoy; retry to visit the site again.`);
+		expect(submission?.info).toBe(`Cloaking suspected: ${detail}, which shows nothing reportable. No verdict or report was made; retry to visit the site again.`);
 		expect(websiteOf(submission)?.cloaking).toEqual({ outcome: "unresolved", detail: `${detail}, which shows nothing reportable` });
 		// The decoy was judged where it was reached; no other case is opened for it.
 		expect(verdicts(submission)).toEqual([
@@ -682,7 +682,7 @@ describe("cloaked websites", () => {
 
 		const submission = await SubmissionsEntity.get(id);
 		expect(submission?.status).toBe("failed");
-		expect(submission?.info).toBe(`Cloaking suspected: ${detail}. No verdict or report was made from the decoy; retry to visit the site again.`);
+		expect(submission?.info).toBe(`Cloaking suspected: ${detail}. No verdict or report was made; retry to visit the site again.`);
 		expect(websiteOf(submission)?.cloaking).toEqual({ outcome: "unresolved", detail });
 		expect(modelCalls).toBe(0);
 		expect(await AbuseRepository.getReportForSubmission(id)).toBeUndefined();
@@ -710,7 +710,7 @@ describe("scripted jumps of the residential exit to another site", () => {
 		const submission = await SubmissionsEntity.get(id);
 		expect(submission?.status).toBe("failed");
 		const detail = `${uniform(decoyUrl).detail}, which shows nothing reportable`;
-		expect(submission?.info).toBe(`Cloaking suspected: ${detail}. No verdict or report was made from the decoy; retry to visit the site again.`);
+		expect(submission?.info).toBe(`Cloaking suspected: ${detail}. No verdict or report was made; retry to visit the site again.`);
 		expect(websiteOf(submission)?.cloaking).toEqual({ outcome: "unresolved", detail });
 		// The Windows chain's last hop records the macOS revisit, then the iPhone revisit, whose hops follow.
 		expect(websiteOf(submission)?.routes?.[0]?.hops).toEqual([

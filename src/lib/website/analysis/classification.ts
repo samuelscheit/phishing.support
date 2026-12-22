@@ -188,11 +188,10 @@ export function capturedDeviceStatement(archive: Pick<WebsiteEvidenceArchive, "d
 		archive.providerWarning
 			? `${archive.providerWarning.provider} showed its own "${archive.providerWarning.warning}" warning page before this site; the capture dismissed it, as a visitor would, and everything below is the site itself. The warning is ${archive.providerWarning.provider}'s judgement, not evidence on this page.\n`
 			: "",
-		archive.device === "iphone"
-			? `The page turned desktop visitors away to a phone, so it was opened again as ${WEBSITE_DEVICE_LABEL.iphone}; everything below is what that phone was shown.\n`
-			: archive.device === "macos"
-				? `The page was opened as ${WEBSITE_DEVICE_LABEL.macos}; everything below is what that macOS browser was shown.\n`
-				: "",
+		// Why it was opened as that device (a hand-off, device cloaking, a sampled browser) is the arrival's to say.
+		archive.device === "iphone" || archive.device === "macos"
+			? `The page was opened as ${WEBSITE_DEVICE_LABEL[archive.device]}; everything below is what that ${archive.device === "iphone" ? "phone" : "macOS browser"} was shown.\n`
+			: "",
 	].join("");
 }
 

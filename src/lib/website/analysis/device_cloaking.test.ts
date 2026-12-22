@@ -71,6 +71,29 @@ function page(shown: Shown, options: SiteVisitOptions, walk: ScriptedVisit = {})
 	};
 }
 
+/** A page reached from the submitted link through `hops`, the last of which is shown. */
+function redirected(options: SiteVisitOptions, hops: Array<{ url: string; status: number }>, text: string, html: string): ScriptedPage {
+	const shown = page("decoy", options);
+	const all = [{ url: options.url, status: 302 }, ...hops];
+	const url = all.at(-1)!.url;
+	return {
+		...shown,
+		url,
+		hostname: new URL(url).hostname,
+		navigationHops: all.map((hop, index) => ({
+			index,
+			url: hop.url,
+			hostname: new URL(hop.url).hostname,
+			status: hop.status,
+			...(all[index + 1] ? { redirectTo: all[index + 1]!.url } : { contentType: "text/html" }),
+			contentCaptured: !all[index + 1],
+		})),
+		mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${url}\r\n\r\n${html}`, "utf8"),
+		html: Buffer.from(html, "utf8"),
+		text: Buffer.from(text, "utf8"),
+	};
+}
+
 type Answer = Record<string, unknown>;
 const NOTHING: Answer = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
 const BENIGN: Answer = { ...NOTHING, finding: "benign" };
@@ -113,6 +136,8 @@ type Scenario = {
 	macosFails?: boolean;
 	/** The iPhone's browser fails to open the page. */
 	iphoneFails?: boolean;
+	/** What each browser is shown, instead of the scenario's kinds of page. */
+	pageFor?: (options: SiteVisitOptions) => ScriptedPage;
 };
 
 let nextId = 389_000_000_000_000_000n;
@@ -131,6 +156,7 @@ async function analyze(scenario: Scenario) {
 		browserBackoffMs: [1],
 		bareVisit: { fetch: (async () => new Response("ok")) as unknown as typeof fetch, assertPublicHost: async () => {} },
 		visitSite: scriptedSiteVisit((options) => {
+			if (scenario.pageFor) return scenario.pageFor(options);
 			if (options.device === "iphone") {
 				if (scenario.iphoneFails) throw new Error("The iPhone's browser lease was refused.");
 				return page(scenario.iphone, options);
@@ -174,6 +200,9 @@ describe("a site that serves its phishing page only to phones (device cloaking, 
 		const iphonePrompt = prompts.find((prompt) => prompt.includes("Sign in to release it"))!;
 		expect(iphonePrompt).toContain(`it was opened again as Safari on an iPhone (iOS 18.6.2)`);
 		expect(iphonePrompt).toContain("a desktop browser opening it was shown nothing reportable");
+		// Device cloaking is no hand-off: the phone was not sent there by the page.
+		expect(iphonePrompt).toContain("The page was opened as Safari on an iPhone (iOS 18.6.2); everything below is what that phone was shown.");
+		expect(iphonePrompt).not.toContain("turned desktop visitors away to a phone");
 
 		// The report rests on the phone's capture and says why a desktop reviewer sees nothing.
 		const report = await AbuseRepository.getReportForSubmission(submission!.id);
@@ -390,6 +419,72 @@ describe("a site that serves its phishing page only to phones (device cloaking, 
 		expect(devices(calls)).toEqual([undefined]);
 		expect(submission?.status).not.toBe("reported");
 		expect(submission?.info).toContain("Inconclusive");
+	});
+
+	test("a site that shows a macOS reporter its clone and sends Windows and iPhone to the brand's own site keeps the clone and says it cloaks (production case 393547719228002371)", async () => {
+		const CLONE = "https://tryalcove.net/";
+		const BRAND = "https://tryalcove.com/";
+		const { calls, prompts, submission, website, hops } = await analyze({
+			desktop: "decoy",
+			iphone: "decoy",
+			reporterUserAgent: MAC_SAFARI,
+			answers: { decoy: BENIGN },
+			pageFor: (options) => {
+				const mac = !options.device && /\bMacintosh\b/.test(options.visitor?.override.userAgent ?? "");
+				return mac
+					? redirected(options, [{ url: CLONE, status: 200 }], DECOY_TEXT, DECOY_HTML)
+					: redirected(options, [{ url: CLONE, status: 302 }, { url: BRAND, status: 200 }], LEGIT_TEXT, LEGIT_HTML);
+			},
+		});
+
+		expect(devices(calls)).toEqual([undefined, "desktop", "iphone"]);
+		expect(calls.map(({ url }) => url)).toEqual([PAGE, PAGE, PAGE]);
+		// The clone, not the brand's site the other walks were sent to, is the case's page.
+		expect(website?.archiveUrl).toBe(CLONE);
+		expect(website?.device).toBeUndefined();
+		expect(website?.routes?.[0]?.analyzedHopIndex).toBe(1);
+		// Every walk's chain is kept.
+		expect(hops).toEqual([
+			{ index: 0, url: PAGE, status: 302, redirectTo: CLONE, revisit: undefined, contentCaptured: false },
+			{ index: 1, url: CLONE, status: 200, redirectTo: PAGE, revisit: { reason: "device_cloaked", device: "desktop", shown: CLONE }, contentCaptured: false },
+			{ index: 2, url: PAGE, status: 302, redirectTo: CLONE, revisit: undefined, contentCaptured: false },
+			{ index: 3, url: CLONE, status: 302, redirectTo: BRAND, revisit: undefined, contentCaptured: false },
+			{ index: 4, url: BRAND, status: 200, redirectTo: PAGE, revisit: { reason: "device_cloaked", device: "iphone", shown: BRAND }, contentCaptured: false },
+			{ index: 5, url: PAGE, status: 302, redirectTo: CLONE, revisit: undefined, contentCaptured: false },
+			{ index: 6, url: CLONE, status: 302, redirectTo: BRAND, revisit: undefined, contentCaptured: false },
+			{ index: 7, url: BRAND, status: 200, redirectTo: undefined, revisit: undefined, contentCaptured: true },
+		]);
+		// The reporter's Mac, as the browser presented it.
+		const detail = `tryalcove.net showed the browser with User-Agent "${calls[0]!.visitor!.override.userAgent}" its page ${CLONE} but sent Google Chrome on Windows and Safari on an iPhone (iOS 18.6.2) to ${BRAND} (OS/device cloaking), and that page shows nothing reportable by itself`;
+		expect(website?.cloaking).toEqual({ outcome: "unresolved", detail });
+		expect(submission?.status).toBe("failed");
+		expect(submission?.info).toBe(`Cloaking suspected: ${detail}. No verdict or report was made; retry to visit the site again.`);
+		expect(await AbuseRepository.getReportForSubmission(submission!.id)).toBeUndefined();
+		// The written analysis is told the site cloaks.
+		expect(prompts.at(-1)).toContain("Cloaking suspected: tryalcove.net showed");
+	});
+
+	test("a later walk that finds the kit decides the case even though an earlier one was sent elsewhere", async () => {
+		const { calls, submission, website } = await analyze({ desktop: "decoy", macos: "offsite", iphone: "kit" });
+		expect(devices(calls)).toEqual([undefined, "macos", "iphone"]);
+		expect(submission?.status).toBe("reported");
+		expect(website?.device).toBe("iphone");
+		expect(website?.cloaking).toBeUndefined();
+	});
+
+	test("a walk shown the site's page is kept when only the last walk is sent elsewhere, and the case names that device alone", async () => {
+		const { calls, submission, website } = await analyze({ desktop: "decoy", iphone: "offsite" });
+		expect(devices(calls)).toEqual([undefined, "macos", "iphone"]);
+		expect(website?.archiveUrl).toBe(PAGE);
+		expect(submission?.status).toBe("failed");
+		expect(submission?.info).toContain(`secure-parcel-update.top showed Google Chrome on Windows its page ${PAGE} but sent Safari on an iPhone (iOS 18.6.2) to ${ELSEWHERE} (OS/device cloaking)`);
+	});
+
+	test("a walk sent to a page the site's own link shows is not cloaking: walks shown pages of another site leave the case invalid", async () => {
+		const { submission, website } = await analyze({ desktop: "offsite", macos: "decoy", iphone: "decoy" });
+		// The first walk's page is dhl.com: later walks shown the link's own page were not turned away from it.
+		expect(submission?.status).toBe("invalid");
+		expect(website?.cloaking).toBeUndefined();
 	});
 
 	test("a macOS walk that fails to open still tries iPhone", async () => {

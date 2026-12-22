@@ -272,9 +272,11 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			?? firstRoute!;
 		const headline = headlineRoute.confirmed[0] ?? { archive: headlineRoute.visited.archive, capturedHop: headlineRoute.visited.capturedHop, classification: headlineRoute.visited.classification };
 		const whoisInfo = await startedWhois();
-		// A scripted jump of the residential exit to a chain that shows nothing reportable led to a decoy.
-		// A destination that turned every network away is said as such, not as a decoy.
-		const decoy = !found && !visited.inconclusive && !visited.cloakedDestination && archive.cloaking?.outcome === "scripted" ? harmlessScriptedDestination(archive.cloaking) : undefined;
+		// A site that sent other devices elsewhere, or a scripted jump of the residential exit to a chain that shows
+		// nothing reportable, cloaks: no verdict rests on what it showed. A destination that turned every network away
+		// is said as such, not as a decoy.
+		const decoy = found || visited.inconclusive || visited.cloakedDestination ? undefined
+			: visited.deviceCloaking ?? (archive.cloaking?.outcome === "scripted" ? harmlessScriptedDestination(archive.cloaking) : undefined);
 		const inconclusive = found ? undefined : visited.inconclusive
 			&& `Inconclusive: the visit could not finish the site's flow: ${visited.inconclusive} The last page it reached, ${archive.url}, shows nothing reportable by itself; no verdict or report was made.`;
 		// Each route found something of its own; with several, each finding names its route.

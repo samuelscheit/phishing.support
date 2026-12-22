@@ -41,6 +41,9 @@ describe("the site visit task", () => {
 		expect(goal).toContain("do not count a click that only opened such a step");
 		expect(goal).toContain("open the dialog first with the page's own button that leads to it");
 		expect(goal).toContain("Never open, run, install, execute, extract");
+		// Case 393547719228002371: a covered "Download for Mac" click failed once and the agent finished without the ClickFix dialog.
+		expect(goal).toContain("A click that fails (the control is covered by another element, outside the view, or not visible) did not happen");
+		expect(goal).toContain("Never finish while the site's download, install, copy, or submit control is still unclicked after such a failure.");
 	});
 
 	test("presses a command's own Copy button once, so the recording sees what the page copies, and never pastes or runs it", () => {

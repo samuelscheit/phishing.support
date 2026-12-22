@@ -3,8 +3,8 @@ import type { SiteVisitOptions } from "../archive/types";
 import { visitSite } from "../archive/visit_site";
 import { errorText } from "../../util/error_text";
 import { unescapeHtml } from "../../util/html";
-import type { WebsiteCloakedDestination, WebsiteDevice, WebsiteRevisit, VisitDataSent, WebsiteKitResource, WebsiteNavigationHop, WebsiteSiteAssessment, WebsiteSiteClassification, WebsiteVisitRecord } from "../types";
-import { cloakedDestination, WEBSITE_CAPTURE_EGRESS } from "../archive/cloaking";
+import type { WebsiteCloakedDestination, WebsiteCloaking, WebsiteDevice, WebsiteRevisit, VisitDataSent, WebsiteKitResource, WebsiteNavigationHop, WebsiteSiteAssessment, WebsiteSiteClassification, WebsiteVisitRecord } from "../types";
+import { cloakedDestination, deviceCloaking, turnedAwayWalks, WEBSITE_CAPTURE_EGRESS } from "../archive/cloaking";
 import { VISIT_BUDGET_MS } from "../../site_visit/visit_task";
 import { ArtifactsEntity } from "../../db/entities/artifacts";
 import { runStreamedAnalysisRun } from "../../analysis/run";
@@ -154,6 +154,12 @@ export type WebsiteVisitResult = {
 	inconclusive?: string;
 	/** Set when the flow's destination answered every network tried with nothing and sent the visit back. */
 	cloakedDestination?: WebsiteCloakedDestination;
+	/**
+	 * Set when nothing reportable was found and the site whose page this walk
+	 * was shown sent a later walk, as another device, elsewhere: that page is
+	 * the one the site keeps for the browsers it targets, not a verdict on it.
+	 */
+	deviceCloaking?: WebsiteCloaking;
 };
 
 /** What each live visit of a walk presents and where it comes from, given what the walk asks for: a phone, a network. */
@@ -318,6 +324,13 @@ function presentedProfile(browser: WalkBrowser, device: WebsiteDevice | undefine
 	if (/\bWindows\b/i.test(presented.visitor.override.userAgent)) return "desktop";
 	if (/\bMacintosh\b/i.test(presented.visitor.override.userAgent)) return "macos";
 	return "other_desktop";
+}
+
+/** How a person reads the browser a walk presented: a device of the case's, else the User-Agent it was given. */
+function presentedBrowserLabel(browser: WalkBrowser, device: WebsiteDevice | undefined): string {
+	const presented = browser(device ? { device } : {});
+	if (presented.device) return WEBSITE_DEVICE_LABEL[presented.device];
+	return presented.visitor ? `the browser with User-Agent "${presented.visitor.override.userAgent}"` : WEBSITE_DEVICE_LABEL.desktop;
 }
 
 /** Judge what one live walk recorded, and walk again (as a phone, from another network) when the site asks for it. */
@@ -591,6 +604,9 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	// until one finds something reportable or none remain. A failing profile is skipped; if none open, the earlier result stands.
 	// A chain through an affiliate tracking link is judged as one funnel, and its link is sampled again as other
 	// browsers, Windows and iPhone among them: walking it again here would double the funnel it is judged as.
+	// A later profile that the site of this walk's page sent elsewhere was shown the cloaker's decoy (often the
+	// imitated brand's own site): unless a later walk found something reportable, this walk's page stays the
+	// case's, every walk's chain kept, and the case says the site cloaks instead of judging the decoy.
 	if (!inconclusive && !params.keepsDevice && !extractFunnel({ hops: chain, pages: shownPages }).trackingHops.length) {
 		const start = walkStart(params);
 		for (const candidate of CLOAKING_FALLBACK_DEVICES) {
@@ -604,7 +620,20 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 				revisit: again(start, { reason: "device_cloaked", device: candidate, shown: capturedHop.url }),
 			});
 			const retried = await tryWalkLive(next, `Walking ${start} again as ${WEBSITE_DEVICE_LABEL[candidate]}`);
-			if (retried) return judgeWalk(next, retried);
+			if (!retried) continue;
+			const later = await judgeWalk(next, retried);
+			const turnedAway = later.reportable.length ? [] : turnedAwayWalks(later.chain, chain.at(-1)!.index, websiteSite(capturedHop.url));
+			if (!turnedAway.length) return later;
+			return {
+				...judged,
+				chain: later.chain,
+				assessments: later.assessments,
+				pages: later.pages,
+				archive,
+				capturedHop,
+				classification,
+				deviceCloaking: deviceCloaking(capturedHop.url, presentedBrowserLabel(params.browser, walkDevice(params)), turnedAway),
+			};
 		}
 	}
 	return { ...judged, archive, capturedHop, classification, ...(inconclusive ? { inconclusive } : {}) };

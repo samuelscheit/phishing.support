@@ -1,7 +1,9 @@
 import { residentialExitCountry, type FabricEgress } from "../../browser/fabric";
 import { normalizeCountryCode } from "../../http/reporter_headers";
 import { siteOf } from "../../network/registered_domain";
-import type { WebsiteCloakedDestination, WebsiteCloaking, WebsiteNavigationHop } from "../types";
+import { andList } from "../../util/text";
+import { websiteSiteName } from "../info/site";
+import { WEBSITE_DEVICE_LABEL, type WebsiteCloakedDestination, type WebsiteCloaking, type WebsiteDevice, type WebsiteNavigationHop } from "../types";
 import type { WebsiteArchiveResult } from "./types";
 
 const GEO_QUERY_PARAMS = ["r_countrycode", "country_code", "country", "geo"] as const;
@@ -77,7 +79,7 @@ function isHttpRedirect(status: number | null): boolean {
 
 /** What a case says when its capture holds only a decoy: nothing is judged or reported from it. */
 export function cloakingSuspectedInfo(cloaking: WebsiteCloaking): string {
-	return `Cloaking suspected: ${cloaking.detail}. No verdict or report was made from the decoy; retry to visit the site again.`;
+	return `Cloaking suspected: ${cloaking.detail}. No verdict or report was made; retry to visit the site again.`;
 }
 
 /**
@@ -89,6 +91,50 @@ export function cloakingSuspectedInfo(cloaking: WebsiteCloaking): string {
  */
 export function harmlessScriptedDestination(cloaking: WebsiteCloaking): WebsiteCloaking {
 	return { outcome: "unresolved", detail: `${cloaking.detail}, which shows nothing reportable` };
+}
+
+/** A later walk of a chain that a site sent elsewhere: the device it presented and where the site sent it. */
+export type TurnedAwayWalk = { device: WebsiteDevice; sentTo: string };
+
+/**
+ * The walks after an earlier one that `site` sent elsewhere, though the
+ * earlier walk was shown its page: server-side OS or device cloaking, whose
+ * decoy for the browsers it does not target is often the imitated brand's own
+ * site (tryalcove.net showed macOS its ClickFix clone and sent Windows and
+ * iPhone to tryalcove.com, case 393547719228002371). `from` is the hop the
+ * earlier walk ended on, where the next walk was opened again; each walk
+ * begins after a hop opened again (`revisit`). A walk was turned away when it
+ * reached the site only through redirects (HTTP or script), was never shown a
+ * page there, and the last of them left the site.
+ */
+export function turnedAwayWalks(chain: readonly WebsiteNavigationHop[], from: number, site: string): TurnedAwayWalk[] {
+	const walks: Array<{ device: WebsiteDevice | undefined; hops: WebsiteNavigationHop[] }> = [];
+	for (const hop of chain) {
+		if (hop.index < from) continue;
+		if (hop.index > from) walks.at(-1)?.hops.push(hop);
+		// The hop a walk ended on opens the next one, as the device it names; a network revisit keeps the device.
+		if (hop.revisit) walks.push({ device: "device" in hop.revisit ? hop.revisit.device : walks.at(-1)?.device, hops: [] });
+	}
+	return walks.flatMap(({ device, hops }) => {
+		const onSite = hops.filter((hop) => websiteSiteName(hop.url) === site);
+		const last = onSite.at(-1);
+		if (!device || !last?.redirectTo || websiteSiteName(last.redirectTo) === site) return [];
+		if (onSite.some((hop) => !hop.redirectTo || hop.revisit || hop.visitorStep)) return [];
+		return [{ device, sentTo: last.redirectTo }];
+	});
+}
+
+/**
+ * The unresolved cloaking of a page a site showed one browser while it sent
+ * the browsers of later walks elsewhere, when no walk found anything
+ * reportable: the page is the site's own, not a verdict on it.
+ */
+export function deviceCloaking(page: string, shownTo: string, turnedAway: readonly TurnedAwayWalk[]): WebsiteCloaking {
+	const sent = [...new Set(turnedAway.map(({ sentTo }) => sentTo))].map((sentTo) => {
+		const devices = new Set(turnedAway.filter((walk) => walk.sentTo === sentTo).map(({ device }) => WEBSITE_DEVICE_LABEL[device]));
+		return `${andList([...devices])} to ${sentTo}`;
+	});
+	return { outcome: "unresolved", detail: `${new URL(page).hostname} showed ${shownTo} its page ${page} but sent ${andList(sent)} (OS/device cloaking), and that page shows nothing reportable by itself` };
 }
 
 /** What the case says when every network was turned away by the flow's destination. */
