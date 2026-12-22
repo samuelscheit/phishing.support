@@ -40,7 +40,8 @@
 		"@esbuild-kit/core-utils": {
 			"esbuild": "0.25.12"
 		},
-		"follow-redirects": "1.16.2"
+		"follow-redirects": "1.16.2",
+		"ws": "8.23.0"
 	},
 	"dependencies": {
 		"@bernierllc/smtp-analyzer": "0.6.0",
