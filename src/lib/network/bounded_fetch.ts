@@ -119,13 +119,14 @@ export async function readResponseBody(response: Response, maxBytes: number): Pr
 		while (true) {
 			const { done, value } = await reader.read();
 			if (done) break;
-			if (!value) continue;
+			if (!value || value.byteLength === 0) continue;
 			byteLength += value.byteLength;
 			if (byteLength > maxBytes) {
 				void reader.cancel().catch(() => undefined);
 				throw new Error("Response exceeded its size limit.");
 			}
-			chunks.push(value);
+			// Copy each chunk so streams that reuse one backing buffer across pulls cannot overwrite earlier bytes.
+			chunks.push(value.slice());
 		}
 	} finally {
 		reader.releaseLock();

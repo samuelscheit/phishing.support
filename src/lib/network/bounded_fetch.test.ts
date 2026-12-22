@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { fetchJson, fetchText, RequestStatusError, RequestTimeoutError, retryWithTimeout } from "./bounded_fetch";
+import { fetchJson, fetchText, readResponseBody, RequestStatusError, RequestTimeoutError, retryWithTimeout } from "./bounded_fetch";
 import { serviceUserAgent } from "./service_identity";
 
 describe("bounded network requests", () => {
@@ -73,5 +73,46 @@ describe("bounded network requests", () => {
 		await expect(fetchText("https://example.test/err", {}, { attempts: 1, fetch: async () => makeResponse("503", 503) })).rejects.toBeInstanceOf(RequestStatusError);
 		await expect(fetchText("https://example.test/huge", {}, { attempts: 1, maxResponseBytes: 16, fetch: async () => makeResponse("huge", 200, { "content-length": "9999" }) })).rejects.toThrow("size limit");
 		expect(cancelled).toEqual(["404", "503", "huge"]);
+	});
+
+	test("copies chunks when a ReadableStream reuses one backing buffer across pulls", async () => {
+		const shared = new Uint8Array(1);
+		const sequence = [0x01, 0x02, 0x03];
+		let index = 0;
+		const stream = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				if (index >= sequence.length) {
+					controller.close();
+					return;
+				}
+				shared[0] = sequence[index++]!;
+				controller.enqueue(shared);
+			},
+		}, { highWaterMark: 0 });
+		const body = await readResponseBody(new Response(stream), 16);
+		expect(Array.from(body)).toEqual([0x01, 0x02, 0x03]);
+
+		// Also verify subviews over a larger reusable buffer preserve distinct text chunks.
+		const backing = new Uint8Array(8);
+		const encoder = new TextEncoder();
+		const parts = ["ab", "cd", "ef"];
+		let partIndex = 0;
+		const textStream = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				if (partIndex >= parts.length) {
+					controller.close();
+					return;
+				}
+				const encoded = encoder.encode(parts[partIndex++]!);
+				backing.set(encoded, 2);
+				controller.enqueue(backing.subarray(2, 2 + encoded.byteLength));
+			},
+		}, { highWaterMark: 0 });
+		const text = await fetchText("https://example.test/reused", {}, {
+			attempts: 1,
+			maxResponseBytes: 16,
+			fetch: async () => new Response(textStream),
+		});
+		expect(text).toBe("abcdef");
 	});
 });

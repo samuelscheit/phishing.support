@@ -325,24 +325,11 @@ export class AbuseWorker {
 		try {
 			await this.runJobWithDeadline(job, controller, jobTimeoutMs(job.jobType, { control: this.controlJobTimeoutMs, external: this.externalJobTimeoutMs, sweep: this.sweepJobTimeoutMs, liveness: LIVENESS_JOB_TIMEOUT_MS }));
 			outage?.recordSuccess();
-			if (LLM_JOB_TYPES.has(job.jobType)) this.llmCooldownUntil = 0;
 			await AbuseRepository.completeJob(job.id, this.owner);
 		} catch (error) {
 			if (outage && isBrowserUnavailable(error)) {
 				const pauseMs = outage.recordOutage();
 				console.warn(`No browser for ${job.jobType} job ${job.id.toString()}; its lane claims nothing for ${pauseMs / 1_000} s.`);
-			}
-			const llmRetryAfterMs = llmRateLimitRetryAfterMs(error);
-			if (llmRetryAfterMs !== undefined) {
-				const pauseMs = Math.min(llmRetryAfterMs, this.llmCooldownCapMs);
-				const now = Date.now();
-				const wasActive = this.llmCooldownUntil > now;
-				const nextUntil = Math.max(this.llmCooldownUntil, now + pauseMs);
-				this.llmCooldownUntil = nextUntil;
-				if (!wasActive) {
-					const seconds = Number(((nextUntil - now) / 1_000).toFixed(1));
-					console.warn(`LLM rate-limited on ${job.jobType} job ${job.id.toString()}; pausing LLM jobs worker-wide for ${seconds} s.`);
-				}
 			}
 			await this.settleFailedJob(job, error);
 		} finally {
@@ -368,10 +355,23 @@ export class AbuseWorker {
 					context: { jobId: job.id, reportId: job.reportId, routeId: job.routeId, runId: job.runId },
 				});
 			}
-		} else if (jobWaitOf(error, waitedMsOf(job))) {
+			return;
+		}
+		const waitedMs = waitedMsOf(job);
+		const wait = jobWaitOf(error, waitedMs);
+		if (wait) {
+			if (wait.giveUp.reason === "llm_rate_limited") {
+				const pauseMs = Math.min(llmRateLimitRetryAfterMs(error) ?? wait.afterMs, this.llmCooldownCapMs);
+				const now = Date.now();
+				const wasActive = this.llmCooldownUntil > now;
+				const nextUntil = Math.max(this.llmCooldownUntil, now + pauseMs);
+				this.llmCooldownUntil = nextUntil;
+				if (!wasActive) {
+					const seconds = Number(((nextUntil - now) / 1_000).toFixed(1));
+					console.warn(`LLM rate-limited on ${job.jobType} job ${job.id.toString()}; pausing LLM jobs worker-wide for ${seconds} s.`);
+				}
+			}
 			// The job did nothing and waits for what it needs, so the wait spends none of its attempts; it is bounded by how long it has waited instead.
-			const waitedMs = waitedMsOf(job);
-			const wait = jobWaitOf(error, waitedMs)!;
 			if (waitedMs >= JOB_WAIT_LIMIT_MS) {
 				await this.failRetryExhaustedJob(job, `${message} ${wait.describe(Math.round(waitedMs / 3_600_000))}`, wait.giveUp);
 			} else {

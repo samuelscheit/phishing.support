@@ -256,13 +256,13 @@ export function diagnoseWorkerExit(params: {
 	const oomKillDelta = cgroup?.oomKillEvents !== undefined && params.previousOomKills !== undefined
 		? Math.max(0, cgroup.oomKillEvents - params.previousOomKills)
 		: undefined;
-	const oomKilled = exitCode === 137
-		|| signalCode === "SIGKILL"
-		|| (oomKillDelta !== undefined && oomKillDelta > 0);
+	const killedBySigkill = signalCode === "SIGKILL" || exitCode === 137;
+	const oomKilled = killedBySigkill && oomKillDelta !== undefined && oomKillDelta > 0;
 
 	const details: string[] = [];
 	if (signalCode) details.push(`signal=${signalCode}`);
-	if (oomKilled) details.push(oomKillDelta && oomKillDelta > 0 ? `cgroup OOM kill (+${oomKillDelta})` : "likely OOM kill");
+	if (oomKilled) details.push(`cgroup OOM kill (+${oomKillDelta})`);
+	else if (oomKillDelta !== undefined && oomKillDelta > 0) details.push(`cgroup oom_kill=+${oomKillDelta}`);
 	details.push(`uptime=${uptimeSeconds}s`);
 	if (cgroup) details.push(formatCgroupMemory(cgroup));
 	details.push(`server ${formatProcessMemorySnapshot(serverMemory)}`);

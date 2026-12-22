@@ -42,11 +42,18 @@ async function downloadPopularDomains(dependencies: PopularDomainsDependencies):
 		while (start < csv.length) {
 			let end = csv.indexOf("\n", start);
 			if (end === -1) end = csv.length;
-			const comma = csv.indexOf(",", start);
-			const fieldStart = comma !== -1 && comma < end ? comma + 1 : start;
-			const domain = normalizeDomain(csv.slice(fieldStart, end).trim());
-			// Detach from the multi-MB CSV string so the 24h Set never retains the raw document.
-			if (domain) domains.add(detachString(domain));
+			if (end > start) {
+				let fieldStart = start;
+				for (let i = start; i < end; i++) {
+					if (csv.charCodeAt(i) === 44) {
+						fieldStart = i + 1;
+						break;
+					}
+				}
+				const domain = normalizeDomain(csv.slice(fieldStart, end).trim());
+				// Detach from the multi-MB CSV string so the 24h Set never retains the raw document.
+				if (domain) domains.add(detachString(domain));
+			}
 			start = end + 1;
 		}
 	}

@@ -6,6 +6,7 @@ import { useTemporaryDatabase } from "../../db/test_helpers";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { BrowserUnavailableError } from "../../browser/fabric";
 import { LlmRateLimitedError } from "../../openai/rate_limit";
+import { ProviderSubmissionRetryLaterError } from "../providers/submission_contracts";
 import { validateAbuseReportRequest } from "../contracts";
 import { AbuseRepository } from "../repository";
 import { jobs, type Job } from "../schema";
@@ -241,5 +242,100 @@ describe("the worker's lanes", () => {
 		// The rate-limited visit was deferred cleanly without spending retries.
 		const db = await getDb();
 		expect(db.select().from(jobs).where(eq(jobs.id, visit0.id)).get()).toMatchObject({ status: "queued", retryCount: 0 });
+	}, 15_000);
+
+	test("completing an already in-flight LLM job does not cancel an active LLM cooldown", async () => {
+		await AbuseRepository.enqueueJob({ jobType: "visit_website", payload: { role: "inflight-ok" }, dedupeKey: "cooldown-inflight-ok" });
+		await AbuseRepository.enqueueJob({ jobType: "visit_website", payload: { role: "inflight-429" }, dedupeKey: "cooldown-inflight-429" });
+		let releaseOk!: () => void;
+		const okCanFinish = new Promise<void>((resolve) => { releaseOk = resolve; });
+		let bothStarted!: () => void;
+		const startedBoth = new Promise<void>((resolve) => { bothStarted = resolve; });
+		let startedInflight = 0;
+		let failedAt = 0;
+		let queuedAfterAt = 0;
+		let done!: () => void;
+		const finished = new Promise<void>((resolve) => { done = resolve; });
+
+		const worker = new AbuseWorker({
+			pollMs: 5,
+			visitConcurrency: 2,
+			llmCooldownCapMs: 320,
+			processJob: async (job: Job) => {
+				const role = (job.payload as { role?: string })?.role;
+				if (role === "inflight-ok") {
+					if (++startedInflight === 2) bothStarted();
+					await okCanFinish;
+					return;
+				}
+				if (role === "inflight-429") {
+					if (++startedInflight === 2) bothStarted();
+					await startedBoth;
+					await AbuseRepository.enqueueJob({ jobType: "visit_website", payload: { role: "after-cooldown" }, dedupeKey: "cooldown-after" });
+					failedAt = Date.now();
+					// Let settleFailedJob arm llmCooldownUntil before the concurrent in-flight job completes.
+					setTimeout(() => releaseOk(), 25);
+					throw new LlmRateLimitedError('HTTP 429: {"detail":"all adapters are in cooldown; retry in 60s"}', 60_000);
+				}
+				if (role === "after-cooldown") {
+					queuedAfterAt = Date.now();
+					done();
+				}
+			},
+		});
+		await worker.start();
+		try {
+			await Promise.race([finished, new Promise((_, reject) => setTimeout(() => reject(new Error("In-flight completion test timed out")), 5_000))]);
+		} finally {
+			releaseOk();
+			await worker.stop();
+		}
+		expect(queuedAfterAt - failedAt).toBeGreaterThanOrEqual(280);
+	}, 15_000);
+
+	test("a provider HTTP 429 retry-later error does not pause unrelated LLM jobs", async () => {
+		const providerJob = await AbuseRepository.enqueueJob({ jobType: "submit_provider", payload: {}, dedupeKey: "provider-429-only" });
+		let failedAt = 0;
+		let visitAt = 0;
+		let portalAt = 0;
+		let done!: () => void;
+		const finished = new Promise<void>((resolve) => { done = resolve; });
+		const maybeDone = () => {
+			if (visitAt > 0 && portalAt > 0) done();
+		};
+		const worker = new AbuseWorker({
+			pollMs: 5,
+			visitConcurrency: 1,
+			externalConcurrency: 2,
+			llmCooldownCapMs: 2_000,
+			processJob: async (job: Job) => {
+				if (job.jobType === "submit_provider") {
+					await AbuseRepository.enqueueJob({ jobType: "visit_website", payload: {}, dedupeKey: "unaffected-visit" });
+					await AbuseRepository.enqueueJob({ jobType: "run_portal", payload: {}, dedupeKey: "unaffected-portal" });
+					failedAt = Date.now();
+					throw new ProviderSubmissionRetryLaterError("Spamhaus API HTTP 429: too many requests; retry in 60s", 60_000);
+				}
+				if (job.jobType === "visit_website") {
+					visitAt = Date.now();
+					maybeDone();
+					return;
+				}
+				if (job.jobType === "run_portal") {
+					portalAt = Date.now();
+					maybeDone();
+				}
+			},
+		});
+		await worker.start();
+		try {
+			await Promise.race([finished, new Promise((_, reject) => setTimeout(() => reject(new Error("Provider 429 isolation test timed out")), 5_000))]);
+		} finally {
+			await worker.stop();
+		}
+		// Unrelated LLM jobs ran immediately rather than waiting for llmCooldownCapMs (2000ms).
+		expect(visitAt - failedAt).toBeLessThan(400);
+		expect(portalAt - failedAt).toBeLessThan(400);
+		const db = await getDb();
+		expect(db.select().from(jobs).where(eq(jobs.id, providerJob.id)).get()).toMatchObject({ status: "queued", retryCount: 0 });
 	}, 15_000);
 });

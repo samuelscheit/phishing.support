@@ -67,11 +67,12 @@ export function extractAppStackFrames(stack: string | undefined, maxFrames = 3):
 
 /** Compute a 16-hex-char deterministic fingerprint for one production error class. */
 export function computeErrorFingerprint(input: FingerprintInput): string {
-	if (input.fingerprintKey) {
+	const explicitKey = input.fingerprintKey?.trim();
+	if (explicitKey) {
 		const parts = [
 			`source=${input.source}`,
 			`category=${input.category}`,
-			`key=${normalizeErrorText(input.fingerprintKey)}`,
+			`key=${explicitKey}`,
 			...(input.providerKey ? [`provider=${input.providerKey}`] : []),
 			...(input.routePath ? [`route=${input.routePath}`] : []),
 			...(input.jobType ? [`job=${input.jobType}`] : []),

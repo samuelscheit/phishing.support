@@ -73,4 +73,26 @@ describe("popular sites from the Tranco list", () => {
 		expect(isPopularSite("", popular)).toBe(false);
 		expect(isPopularSite("8.8.8.8", popular)).toBe(false);
 	});
+
+	test("parses CSVs with many blank or comma-less lines in linear time", async () => {
+		const validCount = POPULAR_DOMAIN_COUNT / 2;
+		const lines: string[] = [
+			"x.com",
+			"2,google.com\r",
+			...Array.from({ length: validCount }, (_, index) => `${index + 3},d${index}.com`),
+		];
+		// Both blank lines and non-empty comma-less lines would trigger O(N^2) scanning if indexOf(",", start) crosses newlines.
+		const csv = `${lines.join("\n")}\n${" \r\n".repeat(50_000)}${"\n".repeat(150_000)}`;
+		const fetch = async (url: string) => {
+			if (url === LATEST) return Response.json({ list_id: "Y895G", available: true });
+			return new Response(csv, { headers: { "content-type": "text/csv" } });
+		};
+		const startedAt = performance.now();
+		const loaded = await loadPopularDomains({ fetch });
+		const elapsedMs = performance.now() - startedAt;
+		expect(loaded.has("x.com")).toBe(true);
+		expect(loaded.has("google.com")).toBe(true);
+		expect(loaded.size).toBe(validCount + 2);
+		expect(elapsedMs).toBeLessThan(2_000);
+	});
 });

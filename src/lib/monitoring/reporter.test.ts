@@ -180,6 +180,23 @@ describe("monitoring fingerprinting and sanitization", () => {
 		expect(otherJob).not.toBe(a);
 	});
 
+	test("explicit fingerprintKey is hashed verbatim (trimmed) without normalizing distinct numeric suffixes", () => {
+		const exit1 = computeErrorFingerprint({ source: "server", category: "worker_exit", fingerprintKey: "worker_exit:1", message: "Worker exited with code 1" });
+		const exit2 = computeErrorFingerprint({ source: "server", category: "worker_exit", fingerprintKey: "worker_exit:2", message: "Worker exited with code 2" });
+		const exit139 = computeErrorFingerprint({ source: "server", category: "worker_exit", fingerprintKey: "worker_exit:139", message: "Worker exited with code 139" });
+		const exit137 = computeErrorFingerprint({ source: "server", category: "worker_exit", fingerprintKey: "worker_exit:137", message: "Worker exited with code 137" });
+		const exit137Oom = computeErrorFingerprint({ source: "server", category: "worker_exit", fingerprintKey: "worker_exit:137:oom", message: "Worker exited with code 137" });
+		const exit137OomPadded = computeErrorFingerprint({ source: "server", category: "worker_exit", fingerprintKey: "  worker_exit:137:oom  ", message: "different message" });
+
+		expect(new Set([exit1, exit2, exit139, exit137, exit137Oom]).size).toBe(5);
+		expect(exit137OomPadded).toBe(exit137Oom);
+
+		// A whitespace-only key falls back to normal message-based fingerprinting.
+		const blankKey = computeErrorFingerprint({ source: "server", category: "worker_exit", fingerprintKey: "   ", message: "alpha" });
+		const noKey = computeErrorFingerprint({ source: "server", category: "worker_exit", message: "alpha" });
+		expect(blankKey).toBe(noKey);
+	});
+
 	test("redacts sensitive keys and stringifies bigints in context", () => {
 		expect(sanitizeContext({
 			routeId: 42n,

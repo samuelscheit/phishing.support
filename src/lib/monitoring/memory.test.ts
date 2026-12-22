@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { computeErrorFingerprint } from "./fingerprint";
 import {
 	diagnoseWorkerExit,
 	formatBytes,
@@ -141,6 +142,54 @@ describe("memory & cgroup OOM diagnostics", () => {
 		expect(crash.oomKilled).toBe(false);
 		expect(crash.oomKillDelta).toBe(0);
 		expect(crash.fingerprintKey).toBe("worker_exit:1");
+
+		// A cgroup oom_kill delta from another process must not mark a non-SIGKILL worker exit as OOM-killed.
+		const nonSigkillWithDelta = diagnoseWorkerExit({
+			exitCode: 1,
+			signalCode: null,
+			uptimeMs: 12_000,
+			previousOomKills: 0,
+			cgroup: { version: "v2", currentBytes: 900 * MIB, maxBytes: 4 * GIB, oomKillEvents: 1 },
+			serverMemory,
+		});
+		expect(nonSigkillWithDelta.oomKilled).toBe(false);
+		expect(nonSigkillWithDelta.oomKillDelta).toBe(1);
+		expect(nonSigkillWithDelta.fingerprintKey).toBe("worker_exit:1");
+		expect(nonSigkillWithDelta.summary).toContain("cgroup oom_kill=+1");
+		expect(nonSigkillWithDelta.summary).not.toContain("cgroup OOM kill");
+
+		// SIGKILL without a positive cgroup oom_kill delta (e.g. external kill -9 or no cgroup stats) is not attributed to OOM.
+		const sigkillNoDelta = diagnoseWorkerExit({
+			exitCode: 137,
+			signalCode: "SIGKILL",
+			uptimeMs: 30_000,
+			previousOomKills: 2,
+			cgroup: { version: "v2", currentBytes: 800 * MIB, maxBytes: 4 * GIB, oomKillEvents: 2 },
+			serverMemory,
+		});
+		expect(sigkillNoDelta.oomKilled).toBe(false);
+		expect(sigkillNoDelta.oomKillDelta).toBe(0);
+		expect(sigkillNoDelta.fingerprintKey).toBe("worker_exit:137");
+
+		const sigkillNoCgroup = diagnoseWorkerExit({
+			exitCode: 137,
+			signalCode: "SIGKILL",
+			uptimeMs: 30_000,
+			serverMemory,
+		});
+		expect(sigkillNoCgroup.oomKilled).toBe(false);
+		expect(sigkillNoCgroup.oomKillDelta).toBeUndefined();
+		expect(sigkillNoCgroup.fingerprintKey).toBe("worker_exit:137");
+
+		// Distinct exit diagnostics produce distinct monitoring fingerprints.
+		const segfault = diagnoseWorkerExit({ exitCode: 139, signalCode: "SIGSEGV", uptimeMs: 1_000, serverMemory });
+		const fingerprints = [oomA, crash, sigkillNoDelta, segfault].map((diag) => computeErrorFingerprint({
+			source: "server",
+			category: "worker_exit",
+			fingerprintKey: diag.fingerprintKey,
+			message: diag.summary,
+		}));
+		expect(new Set(fingerprints).size).toBe(4);
 	});
 
 	test("startWorkerMemoryMonitor logs periodic heartbeats and warns once per crossed RSS tier", async () => {

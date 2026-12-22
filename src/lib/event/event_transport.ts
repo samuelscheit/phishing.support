@@ -66,13 +66,19 @@ function endsTopic(data: unknown): boolean {
 		|| event?.progress === 100;
 }
 
+function pruneExpiredHistory(now: number): void {
+	for (const [name, entry] of eventHistory) {
+		if (entry.expiresAt <= now) eventHistory.delete(name);
+	}
+}
+
 export async function publishEvent(topic: string, data: unknown) {
 	if (isEventHistoryEnabled()) {
 		// Keep a bounded history per topic so late subscribers can catch up; a
 		// finished topic's goes after a while, idle topics are bounded, and only
 		// so many topics are kept.
 		const now = Date.now();
-		for (const [name, entry] of eventHistory) if (entry.expiresAt <= now) eventHistory.delete(name);
+		pruneExpiredHistory(now);
 		const events = eventHistory.get(topic)?.events ?? [];
 		events.push(data);
 		if (events.length > MAX_EVENT_HISTORY) {
@@ -107,7 +113,10 @@ export async function subscribeToEvents(topic: string): Promise<EventSubscriber>
 		push(message.data);
 	};
 
-	queue.push(...(eventHistory.get(topic)?.events ?? []));
+	if (eventHistory.size > 0) {
+		pruneExpiredHistory(Date.now());
+		queue.push(...(eventHistory.get(topic)?.events ?? []));
+	}
 
 	emitter.on("event", onEvent);
 

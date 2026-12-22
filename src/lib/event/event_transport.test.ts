@@ -105,6 +105,24 @@ describe("event transport", () => {
 		expect(await keptHistory(abandoned)).toBeFalse();
 	});
 
+	test("expired history is evicted on subscribe even when no other event was published afterwards", async () => {
+		const finished = unique();
+		const idle = unique();
+		let now = Date.now();
+		spyOn(Date, "now").mockImplementation(() => now);
+		await publishEvent(finished, { type: "run.completed" });
+		await publishEvent(idle, { type: "run.started" });
+
+		// Advance past finished TTL without publishing anything else.
+		now += 11 * 60_000;
+		expect(await keptHistory(finished)).toBeFalse();
+		expect(await keptHistory(idle)).toBeTrue();
+
+		// Advance past idle TTL without publishing anything else.
+		now += 2 * 60 * 60_000;
+		expect(await keptHistory(idle)).toBeFalse();
+	});
+
 	test("disabling event history prevents buffering while still delivering live events", async () => {
 		const beforeDisable = unique();
 		await publishEvent(beforeDisable, { type: "run.started" });
