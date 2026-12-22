@@ -28,23 +28,24 @@ const WEBHOOK_ID = "1547121100977344622";
 const TOKEN = "BnQ1iwXK9GR7DUurhT1s7PFYYY2fD02RLsZAjqTHVKyS0JEhf0wihay1k3fKhkzeHFvA";
 const WEBHOOK_URL = `https://discord.com/api/webhooks/${WEBHOOK_ID}/${TOKEN}`;
 
-function backend(endpointUrl = WEBHOOK_URL): ExfiltrationBackend {
+function backend(endpointUrl = WEBHOOK_URL, webhookId = WEBHOOK_ID): ExfiltrationBackend {
 	return {
 		kind: "discord_webhook",
-		key: `discord:${WEBHOOK_ID}`,
+		key: `discord:${webhookId}`,
 		endpointUrl,
 		hostname: new URL(endpointUrl).hostname,
 		method: "POST",
 		matchedCanaries: ["email", "password"],
 		request: { timestamp: "2026-11-14T14:10:15.533Z", url: endpointUrl, method: "POST", postData: "{}" },
-		discord: { webhookId: WEBHOOK_ID, token: TOKEN, guildId: "1547120658775941120", channelId: "1547120931049316433" },
+		discord: { webhookId, token: TOKEN, guildId: "1547120658775941120", channelId: "1547120931049316433" },
 	};
 }
 
 /** The webhook report the form probe files, resolved as the worker resolves it. */
-async function webhookRoutes(submissionId: bigint, endpointUrl?: string) {
+async function webhookRoutes(submissionId: bigint, endpointUrl?: string, webhookId = WEBHOOK_ID) {
 	await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: "https://roblox2365.github.io/" } }, dedupeKey: `discord-${submissionId}` });
-	const report = await reportExfiltrationBackend({ submissionId, sourceReportId: 1n, backend: backend(endpointUrl), pageUrl: "https://roblox2365.github.io/", observedAt: new Date("2026-11-14T14:10:15.533Z"), reporter: {} });
+	const resolvedUrl = endpointUrl ?? `https://discord.com/api/webhooks/${webhookId}/${TOKEN}`;
+	const report = await reportExfiltrationBackend({ submissionId, sourceReportId: 1n, backend: backend(resolvedUrl, webhookId), pageUrl: "https://roblox2365.github.io/", observedAt: new Date("2026-11-14T14:10:15.533Z"), reporter: {} });
 	const [target] = await AbuseRepository.listTargets(report.reportId);
 	const resolved = await resolveAbuseTarget(target!);
 	return Promise.all(resolved.routes.map((route) => AbuseRepository.upsertResolvedRoute(target!.id, route)));
@@ -99,7 +100,8 @@ describe("Discord webhook routes", () => {
 		expect(api.requests).toHaveLength(4);
 		expect(waits).toEqual([1500, 5000, 10000]);
 
-		const refused = await webhookRoutes(379996268098752548n);
+		// Use a distinct webhook ID so cross-submission exfiltration dedupe does not join the already-deleted webhook above.
+		const refused = await webhookRoutes(379996268098752548n, undefined, "1547121100977344623");
 		const denied = discord(jsonResponse({ message: "Invalid Webhook Token", code: 50027 }, 401));
 		await expect(executeProviderSubmission({ routeId: refused[0]!.id, provider: provider(denied) })).resolves.toMatchObject({ outcome: "provider_rejected" });
 		expect((await AbuseRepository.getRoute(refused[0]!.id))?.status).toBe("provider_rejected");
