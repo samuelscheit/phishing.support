@@ -1,6 +1,6 @@
 import { ArtifactsEntity } from "../db/entities/artifacts";
 import { SubmissionsEntity } from "../db/entities/submissions";
-import { runStreamedAnalysisRun } from "../analysis/run";
+import { runStreamedAnalysisRun, type AnalysisClient } from "../analysis/run";
 import { simpleParser } from "mailparser";
 import { analyzeHeaders, getAddressesText, getMailImage, getMailWebsiteUrls } from "./parse";
 import { getInfo } from "../website/info/info";
@@ -77,14 +77,17 @@ export async function parseMail(eml: string, dependencies: ParseMailDependencies
 export type MailData = Awaited<ReturnType<typeof parseMail>>;
 
 /**
- * Every page a confirmed phishing mail links to is analyzed and, if confirmed,
- * reported as its own website. The returned links name the case each one
- * landed in, so the email case can show where its links went.
+ * Every page a confirmed phishing mail links to, or every site a takedown
+ * request names (`urls`), is analyzed and, if confirmed, reported as its own
+ * website. The returned links name the case each one landed in, so the email
+ * case can show where its links went.
  */
 export async function handOffMailLinks(params: {
 	mail: MailData;
 	submissionId: bigint;
 	reporter: ReporterMetadata;
+	/** The pages to open cases for: every page the mail links to by default. */
+	urls?: readonly string[];
 	createWebsite?: typeof createWebsiteSubmission;
 }): Promise<NonNullable<EmailSubmissionData["linkedWebsites"]>> {
 	const createWebsite = params.createWebsite ?? createWebsiteSubmission;
@@ -94,7 +97,7 @@ export async function handOffMailLinks(params: {
 	// Keep IP/country for geo-targeting, but drop the uploader's browser headers:
 	// the browser used to submit an email is not the environment a victim opens its links in.
 	const { reporterHeaders: _omittedHeaders, ...emailReporter } = params.reporter;
-	for (const url of getMailWebsiteUrls(params.mail)) {
+	for (const url of params.urls ?? getMailWebsiteUrls(params.mail)) {
 		if (isOwnServiceUrl(url)) continue;
 		try {
 			const { id } = await createWebsite({ url, source: `email:${params.submissionId.toString()}`, ...emailReporter, fairKey });
@@ -124,7 +127,40 @@ Your analysis must include:
 4) Content red flags:
 	- credential collection, payment request, QR codes, fake invoices, “verify account”, “unusual activity”, etc.`;
 
-const CLASSIFICATION_SYSTEM_PROMPT = `Classify the email from the supplied evidence. Answer {"phishing":true} if the email is phishing, credential theft, payment fraud, delivery-scam abuse, malicious, or strongly impersonates a trusted brand. Answer {"phishing":false} only when the evidence supports a legitimate/benign email. Do not treat SPF/DKIM/DMARC pass as proof of legitimacy when the authenticated domain itself is unrelated to the impersonated brand. Provide no other text.`;
+const CLASSIFICATION_SYSTEM_PROMPT = `Classify the email from the supplied evidence.
+- "phishing": the email is phishing, credential theft, payment fraud, delivery-scam abuse, malicious, or strongly impersonates a trusted brand. A phishing email forwarded with a note asking to take it down is "phishing", judged by the forwarded email.
+- "takedown_request": the email is no such lure itself but a person writing to ${serviceIdentity.name} (or forwarding their abuse report) to ask for sites it names to be reported, taken down, or blocklisted, for example a list of scam, fake-bank, or phishing domains with the reporter's evidence.
+- "benign": only when the evidence supports a legitimate/benign email that is neither.
+Do not treat SPF/DKIM/DMARC pass as proof of legitimacy when the authenticated domain itself is unrelated to the impersonated brand.
+For "takedown_request", list in takedownSites every site the person asks to be taken down, as the http(s) URL the email gives for it (https://<domain>/ for a domain named without one), and none of the registries, articles, or other sources cited as evidence. Otherwise leave takedownSites empty. Provide no other text.`;
+
+/** What the mail is: a lure to report, a person's request to take down the sites it names, or neither. */
+export type MailVerdict = { verdict: "phishing" } | { verdict: "takedown_request"; sites: string[] } | { verdict: "benign" };
+
+/**
+ * The sites a takedown request names, as pages to visit: each candidate the
+ * classifier read from the mail, kept only when its host is written in the
+ * mail (a model never adds a site of its own), once each, never our own.
+ */
+export function requestedSites(mail: Pick<MailData, "html" | "text" | "subject">, candidates: readonly string[]): string[] {
+	const written = `${mail.subject}\n${mail.text}\n${mail.html}`.toLowerCase();
+	const sites = new Set<string>();
+	for (const candidate of candidates) {
+		const raw = candidate.trim();
+		const parsed = URL.canParse(raw) ? new URL(raw) : URL.canParse(`https://${raw}`) ? new URL(`https://${raw}`) : undefined;
+		if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname.includes(".")) continue;
+		if (!written.includes(parsed.hostname.replace(/^www\./, "")) || isOwnServiceUrl(parsed.toString())) continue;
+		sites.add(parsed.toString());
+	}
+	return [...sites];
+}
+
+export type MailAnalysisDependencies = {
+	analysisClient?: AnalysisClient;
+	/** Renders the mail for its screenshot. */
+	renderMail?: typeof getMailImage;
+	createWebsite?: typeof createWebsiteSubmission;
+};
 
 type ReporterNotification = { subject: string; body: string };
 
@@ -134,7 +170,7 @@ type ReporterNotification = { subject: string; body: string };
  * it (best effort, since a missing screenshot must not block analysis) and
  * stores both.
  */
-async function collectEvidenceArtifacts(submissionId: bigint, mail: MailData, reuseEvidenceArtifacts: boolean): Promise<Buffer | undefined> {
+async function collectEvidenceArtifacts(submissionId: bigint, mail: MailData, reuseEvidenceArtifacts: boolean, renderMail: typeof getMailImage): Promise<Buffer | undefined> {
 	if (reuseEvidenceArtifacts) {
 		const stored = (await ArtifactsEntity.listForSubmission(submissionId)).find((artifact) => artifact.kind === "screenshot");
 		return stored ? (await ArtifactsEntity.get(stored.id))?.blob : undefined;
@@ -142,7 +178,7 @@ async function collectEvidenceArtifacts(submissionId: bigint, mail: MailData, re
 
 	let screenshotPng: Buffer | undefined;
 	try {
-		screenshotPng = await getMailImage(mail);
+		screenshotPng = await renderMail(mail);
 		await ArtifactsEntity.saveBuffer({
 			submissionId,
 			name: "mail.png",
@@ -165,7 +201,7 @@ async function collectEvidenceArtifacts(submissionId: bigint, mail: MailData, re
 }
 
 /** The first model run: a free-form web-searching analysis of the mail. */
-async function runMailAnalysis(submissionId: bigint, mail: MailData): Promise<string> {
+async function runMailAnalysis(submissionId: bigint, mail: MailData, client: AnalysisClient | undefined): Promise<string> {
 	const { result } = await runStreamedAnalysisRun({
 		submissionId,
 		analysisKind: "analysis",
@@ -179,12 +215,12 @@ async function runMailAnalysis(submissionId: bigint, mail: MailData): Promise<st
 			tools: [{ type: "web_search" }],
 			stream: true,
 		},
-	});
+	}, { client });
 	return result.output_text;
 }
 
-/** The second model run: a strict yes/no verdict derived from the mail and the analysis. */
-async function classifyMailAsPhishing(submissionId: bigint, mail: MailData, analysisText: string): Promise<boolean> {
+/** The second model run: a strict verdict derived from the mail and the analysis. */
+async function classifyMail(submissionId: bigint, mail: MailData, analysisText: string, client: AnalysisClient | undefined): Promise<MailVerdict> {
 	const { result } = await runStreamedAnalysisRun({
 		submissionId,
 		analysisKind: "classification",
@@ -198,13 +234,14 @@ async function classifyMailAsPhishing(submissionId: bigint, mail: MailData, anal
 			text: {
 				format: {
 					type: "json_schema",
-					name: "PhishingResult",
+					name: "MailVerdict",
 					schema: {
 						type: "object",
 						properties: {
-							phishing: { type: "boolean" },
+							verdict: { type: "string", enum: ["phishing", "takedown_request", "benign"] },
+							takedownSites: { type: "array", items: { type: "string" } },
 						},
-						required: ["phishing"],
+						required: ["verdict", "takedownSites"],
 						additionalProperties: false,
 					},
 					strict: true,
@@ -212,23 +249,29 @@ async function classifyMailAsPhishing(submissionId: bigint, mail: MailData, anal
 				verbosity: "low",
 			},
 		},
-	});
-	const { phishing } = result.output_parsed || ({} as { phishing?: unknown });
-	if (typeof phishing !== "boolean") {
-		throw new Error(`Failed to classify email phishing result: ${result.output_text}`);
+	}, { client });
+	const { verdict, takedownSites } = result.output_parsed || ({} as { verdict?: unknown; takedownSites?: unknown });
+	if (verdict === "phishing" || verdict === "benign") return { verdict };
+	if (verdict === "takedown_request" && Array.isArray(takedownSites)) {
+		return { verdict, sites: requestedSites(mail, takedownSites.filter((site): site is string => typeof site === "string")) };
 	}
-	return phishing;
+	throw new Error(`Failed to classify email: ${result.output_text}`);
 }
 
-/** Files the provider reports and opens a case for every linked website. */
-async function reportConfirmedPhishing(params: { submissionId: bigint; mail: MailData; analysisText: string; screenshotPng?: Buffer }) {
-	const { submissionId, mail } = params;
+/** The reporter's metadata the case was submitted with. */
+async function caseReporter(submissionId: bigint): Promise<ReporterMetadata> {
 	const submission = await SubmissionsEntity.get(submissionId);
-	const reporter = {
+	return {
 		reporterIp: submission?.reporterIp ?? undefined,
 		reporterCountry: submission?.reporterCountry ?? undefined,
 		reporterHeaders: submission?.reporterHeaders ?? undefined,
 	};
+}
+
+/** Files the provider reports and opens a case for every linked website. */
+async function reportConfirmedPhishing(params: { submissionId: bigint; mail: MailData; analysisText: string; screenshotPng?: Buffer; createWebsite?: typeof createWebsiteSubmission }) {
+	const { submissionId, mail } = params;
+	const reporter = await caseReporter(submissionId);
 	await reportConfirmedEmailPhishing({
 		submissionId,
 		analysisText: params.analysisText,
@@ -237,15 +280,51 @@ async function reportConfirmedPhishing(params: { submissionId: bigint; mail: Mai
 		screenshotPng: params.screenshotPng,
 		reporter,
 	});
-	const linkedWebsites = await handOffMailLinks({ mail, submissionId, reporter });
+	const linkedWebsites = await handOffMailLinks({ mail, submissionId, reporter, ...(params.createWebsite ? { createWebsite: params.createWebsite } : {}) });
 	await SubmissionsEntity.update(submissionId, { status: "reported", info: undefined, data: { kind: "email", email: { ...mail, linkedWebsites } } });
 }
 
-function reporterNotification(phishing: boolean, mail: MailData, submissionId: bigint): ReporterNotification {
-	const date = mail.date ? new Date(mail.date).toLocaleString("en-US", { timeZone: "UTC" }) : undefined;
-	const submissionSubject = `"${mail.from_object?.name || mail.from_object?.address}" ${date ? "from " + date : ""}`;
+/**
+ * A person's request to take down the sites it names: the mail itself is no
+ * lure, so nothing is reported from it; each site is opened as its own case,
+ * which visits it and reports what its page confirms. The email case is
+ * collected into those cases.
+ */
+async function collectTakedownRequest(params: { submissionId: bigint; mail: MailData; sites: readonly string[]; createWebsite?: typeof createWebsiteSubmission }): Promise<NonNullable<EmailSubmissionData["linkedWebsites"]>> {
+	const { submissionId, mail, sites } = params;
+	const linkedWebsites = await handOffMailLinks({ mail, submissionId, reporter: await caseReporter(submissionId), urls: sites, ...(params.createWebsite ? { createWebsite: params.createWebsite } : {}) });
+	await SubmissionsEntity.update(submissionId, {
+		status: linkedWebsites.length ? "collected" : "failed",
+		info: linkedWebsites.length
+			? `A request to take down ${linkedWebsites.length === 1 ? "the site it names" : `the ${linkedWebsites.length} sites it names`}, not a phishing mail itself: each site is visited and judged in its own case, which reports what its page confirms.`
+			: "A request to take down the sites it names, but no case could be opened for them; retry to open them again.",
+		data: { kind: "email", email: { ...mail, linkedWebsites } },
+	});
+	return linkedWebsites;
+}
 
-	if (phishing) {
+function reporterNotification(verdict: MailVerdict["verdict"], mail: MailData, submissionId: bigint, linkedWebsites: NonNullable<EmailSubmissionData["linkedWebsites"]> = []): ReporterNotification {
+	const date = mail.date ? new Date(mail.date).toLocaleString("en-US", { timeZone: "UTC" }) : undefined;
+	const submissionSubject = `"${mail.from_object?.name || mail.from_object?.address || mail.subject}" ${date ? "from " + date : ""}`;
+
+	if (verdict === "takedown_request") {
+		return {
+			subject: `Sites Received - ${submissionSubject}`,
+			body: [
+				`Thank you very much for your report!`,
+				"",
+				`Each site you asked us to take down is now visited and analyzed in its own case, and reported to the providers responsible for it once its page confirms phishing or fraud:`,
+				...linkedWebsites.map(({ url, submissionId: caseId }) => `- ${url}: ${serviceIdentity.url}/submissions/${caseId}`),
+				"",
+				`Your request: ${serviceIdentity.url}/submissions/${submissionId}`,
+				"",
+				`Thank you for helping to combat phishing!`,
+				`Your ${serviceIdentity.name} Team`,
+			].join("\n"),
+		};
+	}
+
+	if (verdict === "phishing") {
 		return {
 			subject: `Phishing Reported - ${submissionSubject}`,
 			body: [
@@ -293,7 +372,7 @@ export async function analyzeMail(emlContent: string, stream_id: bigint, options
 	reuseEvidenceArtifacts?: boolean;
 	/** A retry of a case judged not phishing: the reporter heard that verdict already, so only a changed one is sent. */
 	reporterToldNotPhishing?: boolean;
-} = {}) {
+} = {}, dependencies: MailAnalysisDependencies = {}) {
 	try {
 		const originalMail = await parseMail(emlContent);
 		const mail = cleanPrivateInformation(originalMail);
@@ -301,25 +380,33 @@ export async function analyzeMail(emlContent: string, stream_id: bigint, options
 		await emitStep(stream_id, "start", 0);
 		await SubmissionsEntity.update(stream_id, { status: "running", data: { kind: "email", email: mail } });
 
-		const screenshotPng = await collectEvidenceArtifacts(stream_id, mail, options.reuseEvidenceArtifacts ?? false);
+		const screenshotPng = await collectEvidenceArtifacts(stream_id, mail, options.reuseEvidenceArtifacts ?? false, dependencies.renderMail ?? getMailImage);
 
 		await emitStep(stream_id, "analysis_run", 30);
-		const analysisText = await runMailAnalysis(stream_id, mail);
+		const analysisText = await runMailAnalysis(stream_id, mail, dependencies.analysisClient);
 
 		await emitStep(stream_id, "structured_response", 70);
-		const phishing = await classifyMailAsPhishing(stream_id, mail, analysisText);
+		const classified = await classifyMail(stream_id, mail, analysisText, dependencies.analysisClient);
+		const createWebsite = dependencies.createWebsite ? { createWebsite: dependencies.createWebsite } : {};
 
-		if (phishing) {
+		// A takedown request naming no site we can visit is judged as the mail it is.
+		let verdict: MailVerdict["verdict"] = classified.verdict;
+		let linkedWebsites: NonNullable<EmailSubmissionData["linkedWebsites"]> = [];
+		if (classified.verdict === "phishing") {
 			await emitStep(stream_id, "reporting", 90);
-			await reportConfirmedPhishing({ submissionId: stream_id, mail, analysisText, screenshotPng });
+			await reportConfirmedPhishing({ submissionId: stream_id, mail, analysisText, screenshotPng, ...createWebsite });
+		} else if (classified.verdict === "takedown_request" && classified.sites.length) {
+			await emitStep(stream_id, "reporting", 90);
+			linkedWebsites = await collectTakedownRequest({ submissionId: stream_id, mail, sites: classified.sites, ...createWebsite });
 		} else {
+			verdict = "benign";
 			await SubmissionsEntity.update(stream_id, { status: "invalid" });
 		}
 
 		// A mail addressed to the service itself has no reporter mailbox to answer.
 		const reporterAddress = originalMail.to_object?.address;
 		const to = reporterAddress && !isServiceAddress(reporterAddress) ? reporterAddress : undefined;
-		if (phishing || !options.reporterToldNotPhishing) await notifyReporter(stream_id, to, reporterNotification(phishing, mail, stream_id));
+		if (verdict !== "benign" || !options.reporterToldNotPhishing) await notifyReporter(stream_id, to, reporterNotification(verdict, mail, stream_id, linkedWebsites));
 
 		await emitStep(stream_id, "completed", 100);
 	} catch (error) {
