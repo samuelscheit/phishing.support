@@ -23,7 +23,7 @@ export { netcraftSubmissionUrl };
  * safe terminal provider outcomes.
  */
 export async function parseNetcraftSubmissionResponse(
-	response: Pick<Response, "ok" | "status" | "text">,
+	response: Pick<Response, "ok" | "status" | "text"> & { headers?: Headers },
 	payload: NetcraftSubmissionPayload,
 ): Promise<ProviderSubmissionSuccess> {
 	try {

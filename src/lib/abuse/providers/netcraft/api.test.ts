@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { serviceUserAgent } from "../../../network/service_identity";
 
+import { ProviderSubmissionRetryLaterError } from "../submission_contracts";
 import {
 	fetchNetcraftSubmissionState,
 	netcraftSubmissionUrl,
@@ -82,6 +83,28 @@ describe("Netcraft submission receipt parsing", () => {
 		// `pending` omitted on a classified submission is treated as not pending.
 		await expect(read({ state: "malicious", has_urls: 1, last_update: "1788177992" }))
 			.resolves.toEqual({ uuid: opaque, state: "malicious", pending: false, hasUrls: true, lastUpdate: 1_788_177_992 });
+	});
+
+	test("maps HTTP 429 on submission and status reads to ProviderSubmissionRetryLaterError", async () => {
+		const withHeader = await parseNetcraftSubmissionResponse(
+			new Response("Too many requests", { status: 429, headers: { "retry-after": "90" } }),
+		).catch((error: unknown) => error);
+		expect(withHeader).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((withHeader as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(90_000);
+
+		const withoutHeader = await parseNetcraftSubmissionResponse(
+			new Response("Too many requests", { status: 429 }),
+		).catch((error: unknown) => error);
+		expect(withoutHeader).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((withoutHeader as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(15 * 60_000);
+
+		const opaque = "lFQ9vJzdwxWau2LTPeu665VWSCpxiFGV";
+		const statusLimited = await fetchNetcraftSubmissionState({
+			uuid: opaque,
+			fetch: async () => new Response("rate limited", { status: 429, headers: { "retry-after": "45" } }),
+		}).catch((error: unknown) => error);
+		expect(statusLimited).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((statusLimited as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(45_000);
 	});
 
 	test("fails closed when a state response is malformed", async () => {

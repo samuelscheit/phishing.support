@@ -15,6 +15,7 @@ import { cloudflareLoginSessions } from "./session";
 import { sqliteLoginSessionStore } from "../login_session/store";
 import { fetchCloudflareCorrespondence } from "./submission";
 import { jsonResponse } from "../kit/testing";
+import { ProviderSubmissionRetryLaterError } from "../submission_contracts";
 
 const ACCOUNT_ID = "b9077acfb4ef45e0f94b0f52c06c289a";
 const environment = { ABUSE_CLOUDFLARE_ACCOUNT_ID: ACCOUNT_ID, ABUSE_CLOUDFLARE_LOGIN_EMAIL: "operator@example.com", ABUSE_CLOUDFLARE_LOGIN_PASSWORD: "test-password" };
@@ -84,12 +85,20 @@ describe("Cloudflare submitted-report correspondence", () => {
 		expect(result).toEqual({ messages: [], status: { state: "removed", detail: "Cloudflare no longer lists this report (HTTP 404: failed to get submitted abuse report)." }, final: true });
 	});
 
-	test("other failed reads stay retryable errors", async () => {
+	test("other failed reads stay retryable errors, and HTTP 429 defers via ProviderSubmissionRetryLaterError", async () => {
 		await expect(fetchCloudflareCorrespondence({ confirmationId: "ddfb9a8d1137a9e7" }, {
 			environment,
 			getSession: async () => session,
 			fetch: async () => jsonResponse({ success: false, errors: [{ message: "internal" }] }, 500),
 		})).rejects.toThrow("HTTP 500: internal");
+
+		const limited = await fetchCloudflareCorrespondence({ confirmationId: "ddfb9a8d1137a9e7" }, {
+			environment,
+			getSession: async () => session,
+			fetch: async () => new Response(JSON.stringify({ success: false, errors: [{ message: "rate limited" }] }), { status: 429, headers: { "retry-after": "300" } }),
+		}).catch((error: unknown) => error);
+		expect(limited).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((limited as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(300_000);
 	});
 
 	test("rejects a receipt that is not a submitted-report ID before any request", async () => {

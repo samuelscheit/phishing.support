@@ -3,6 +3,7 @@ import { llmRateLimitRetryAfterMs } from "../../openai/rate_limit";
 import { DAY_MS, MINUTE_MS } from "../../util/date_time";
 import type { JobGiveUp } from "../persistence/provider_runs";
 import type { Job } from "../schema";
+import { ProviderLoginUnavailableError } from "../providers/login_session/session";
 import { ProviderSubmissionRetryLaterError } from "../providers/submission_contracts";
 import { WebsiteVisitPendingError } from "../../website/visit_queue/queue";
 
@@ -11,9 +12,9 @@ export const MAX_RETRIES = 8;
 
 /**
  * How long a job keeps waiting for what it needs (a browser, a provider's
- * limit to lift, a website visit), counted from its first wait
- * (`waitedMsOf`), before a person takes over. Such waits spend none of the
- * job's `MAX_RETRIES`: nothing was done, so nothing failed.
+ * limit to lift, a provider login, a website visit), counted from its first
+ * wait (`waitedMsOf`), before a person takes over. Such waits spend none of
+ * the job's `MAX_RETRIES`: nothing was done, so nothing failed.
  */
 export const JOB_WAIT_LIMIT_MS = 24 * 60 * 60_000;
 
@@ -55,6 +56,14 @@ export function jobWaitOf(error: unknown, waitedMs: number): JobWait | undefined
 			afterMs: Math.min(MAX_RETRY_AFTER_MS, Math.max(browserWaitDelayMs(waitedMs), error.retryAfterMs)),
 			giveUp: { routeStatus: "needs_human", reason: "provider_limit" },
 			describe: (hours) => `The provider kept refusing the report at its limit for ${hours} h; a person must decide.`,
+		};
+	}
+	if (error instanceof ProviderLoginUnavailableError) {
+		const retryAfterMs = Number.isFinite(error.retryAfterMs) ? Math.max(0, Math.ceil(error.retryAfterMs)) : 0;
+		return {
+			afterMs: Math.min(MAX_RETRY_AFTER_MS, Math.max(browserWaitDelayMs(waitedMs), retryAfterMs)),
+			giveUp: { routeStatus: "needs_human", reason: "provider_login_unavailable" },
+			describe: (hours) => `Provider login stayed unavailable for ${hours} h; a person must decide.`,
 		};
 	}
 	const llmRetryAfterMs = llmRateLimitRetryAfterMs(error);

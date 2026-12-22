@@ -11,8 +11,11 @@ import { validateAbuseReportRequest } from "../../contracts";
 import { AbuseRepository } from "../../repository";
 import { jobs } from "../../schema";
 import { pollProviderCorrespondence } from "../../worker/correspondence";
+import { OperationCanceledError } from "../../worker/cancellation";
 import { jsonResponse } from "../kit/testing";
 import { verdictOfDecision } from "../message_decision";
+import { ProviderSubmissionRetryLaterError } from "../submission_contracts";
+import { resetSpamhausListCache, SPAMHAUS_LIST_CACHE_TTL_MS } from "./api";
 import { fetchSpamhausCorrespondence, spamhausDecision } from "./correspondence";
 
 const KEY = "spamhaus-test-key";
@@ -84,6 +87,82 @@ describe("Spamhaus review state", () => {
 		await expect(fetchSpamhausCorrespondence({ confirmationId: ID }, { fetch: listing([]).fetch, environment: {} })).rejects.toThrow("SPAMHAUS_SUBMISSION_API_KEY");
 		const revoked: FetchLike = async () => jsonResponse({ status: 401, message: "user is not authorized" }, 401);
 		await expect(fetchSpamhausCorrespondence({ confirmationId: ID }, { fetch: revoked, environment: ENVIRONMENT })).rejects.toThrow("HTTP 401");
+	});
+
+	test("HTTP 429 on submissions/list maps to ProviderSubmissionRetryLaterError without caching the error", async () => {
+		let calls = 0;
+		const rateLimited: FetchLike = async () => {
+			calls += 1;
+			if (calls === 1) return new Response(JSON.stringify({ status: 429, message: "too many requests" }), { status: 429, headers: { "retry-after": "180" } });
+			if (calls === 2) return new Response(JSON.stringify({ status: 429, message: "too many requests" }), { status: 429 });
+			return jsonResponse([entry(ID, { listed: ["DBL"] })]);
+		};
+		const withHeader = await fetchSpamhausCorrespondence({ confirmationId: ID }, { fetch: rateLimited, environment: ENVIRONMENT }).catch((error: unknown) => error);
+		expect(withHeader).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((withHeader as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(180_000);
+
+		const withoutHeader = await fetchSpamhausCorrespondence({ confirmationId: ID }, { fetch: rateLimited, environment: ENVIRONMENT }).catch((error: unknown) => error);
+		expect(withoutHeader).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((withoutHeader as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(15 * 60_000);
+
+		// A subsequent attempt after backoff actually fetches and succeeds.
+		await expect(fetchSpamhausCorrespondence({ confirmationId: ID }, { fetch: rateLimited, environment: ENVIRONMENT }))
+			.resolves.toEqual({ messages: [], status: { state: "listed: DBL" }, final: true });
+		expect(calls).toBe(3);
+	});
+
+	test("coalesces concurrent polls and caches submissions/list pages across nearby polls until TTL expires or reset", async () => {
+		const idA = "aa".repeat(32);
+		const idB = "bb".repeat(32);
+		const idC = "cc".repeat(32);
+		let clock = 1_000_000;
+		let releasePage1!: () => void;
+		const page1Gate = new Promise<void>((resolve) => { releasePage1 = resolve; });
+		const requests: string[] = [];
+		const fetch: FetchLike = async (input) => {
+			const url = new URL(String(input));
+			const page = url.searchParams.get("page") ?? "1";
+			requests.push(page);
+			if (page === "1" && requests.length === 1) await page1Gate;
+			if (page === "1") return jsonResponse([entry(idA, { listed: ["DBL"] }), ...filler(99)]);
+			return jsonResponse([entry(idB, { last_check: "2026-12-02T08:00:00Z" }), entry(idC)]);
+		};
+
+		// Two concurrent polls share one page-1 fetch; one aborts early without breaking the other.
+		const abortController = new AbortController();
+		const first = fetchSpamhausCorrespondence({ confirmationId: idA }, { fetch, environment: ENVIRONMENT, now: () => clock });
+		const second = fetchSpamhausCorrespondence({ confirmationId: idB }, { fetch, environment: ENVIRONMENT, now: () => clock });
+		const canceled = fetchSpamhausCorrespondence({ confirmationId: idC, signal: abortController.signal }, { fetch, environment: ENVIRONMENT, now: () => clock });
+		abortController.abort();
+		await expect(canceled).rejects.toBeInstanceOf(OperationCanceledError);
+		releasePage1();
+
+		await expect(first).resolves.toEqual({ messages: [], status: { state: "listed: DBL" }, final: true });
+		await expect(second).resolves.toEqual({ messages: [], status: { state: "not listed" } });
+		expect(requests).toEqual(["1", "2"]);
+
+		// Nearby poll for idC reads both cached pages with zero extra HTTP calls.
+		clock += SPAMHAUS_LIST_CACHE_TTL_MS - 1_000;
+		await expect(fetchSpamhausCorrespondence({ confirmationId: idC }, { fetch, environment: ENVIRONMENT, now: () => clock }))
+			.resolves.toEqual({ messages: [], status: { state: "pending" } });
+		expect(requests).toEqual(["1", "2"]);
+
+		// Different API keys never share cache entries.
+		await expect(fetchSpamhausCorrespondence({ confirmationId: idA }, { fetch, environment: { SPAMHAUS_SUBMISSION_API_KEY: "other-key" }, now: () => clock }))
+			.resolves.toEqual({ messages: [], status: { state: "listed: DBL" }, final: true });
+		expect(requests).toEqual(["1", "2", "1"]);
+
+		// Once TTL expires, pages are re-fetched cleanly.
+		clock += 2_000;
+		await expect(fetchSpamhausCorrespondence({ confirmationId: idA }, { fetch, environment: ENVIRONMENT, now: () => clock }))
+			.resolves.toEqual({ messages: [], status: { state: "listed: DBL" }, final: true });
+		expect(requests).toEqual(["1", "2", "1", "1"]);
+
+		// Explicit reset clears cached pages immediately.
+		resetSpamhausListCache();
+		await expect(fetchSpamhausCorrespondence({ confirmationId: idA }, { fetch, environment: ENVIRONMENT, now: () => clock }))
+			.resolves.toEqual({ messages: [], status: { state: "listed: DBL" }, final: true });
+		expect(requests).toEqual(["1", "2", "1", "1", "1"]);
 	});
 
 	test("a listing is the blocklist's action, a check without one found no threat, a pending one decides nothing", () => {

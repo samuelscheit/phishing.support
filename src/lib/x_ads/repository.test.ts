@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
-import { repositoryAdsOf, repositorySearchUrl, serverComponentData } from "./repository";
+import { openRepositorySession, repositoryAdsOf, repositorySearchUrl, serverComponentData } from "./repository";
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}.html`, import.meta.url), "utf8");
 
@@ -51,5 +51,50 @@ describe("X Ads Repository pages", () => {
 		expect(url.searchParams.get("period")).toBe("30d");
 		expect(url.searchParams.get("countries")!.split(",")).toHaveLength(27);
 		expect(new URL(repositorySearchUrl("a b")).searchParams.has("page")).toBe(false);
+	});
+
+	test("openRepositorySession wraps ready-wait timeouts with actual page URL and document title, and closes the browser (#82)", async () => {
+		let closed = 0;
+		const fakeBrowser = {
+			defaultBrowserContext: () => ({
+				newPage: async () => ({
+					goto: async () => {},
+					waitForFunction: async () => {
+						throw new Error("Waiting failed: 60000ms exceeded");
+					},
+					evaluate: async () => "Just a moment...",
+					title: async () => "Just a moment...",
+					url: () => "https://ads.x.com/ads-repository?__cf_chl_rt_tk=abc",
+				}),
+			}),
+			close: async () => { closed += 1; },
+		};
+		const error = await openRepositorySession({ openBrowser: async () => fakeBrowser as never, readyTimeoutMs: 60_000 })
+			.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toBe(
+			'X Ads Repository did not become ready within 60 s (url: https://ads.x.com/ads-repository?__cf_chl_rt_tk=abc, title: "Just a moment...")',
+		);
+		expect((error as Error).cause).toBeInstanceOf(Error);
+		expect(closed).toBe(1);
+
+		// Falls back cleanly when evaluate throws and preserves non-timeout reasons too.
+		const brokenBrowser = {
+			defaultBrowserContext: () => ({
+				newPage: async () => ({
+					goto: async () => {},
+					waitForFunction: async () => {
+						throw new Error("Execution context was destroyed");
+					},
+					evaluate: async () => { throw new Error("detached"); },
+					title: async () => "503 Service Unavailable",
+					url: () => "https://ads.x.com/ads-repository",
+				}),
+			}),
+			close: async () => { closed += 1; },
+		};
+		await expect(openRepositorySession({ openBrowser: async () => brokenBrowser as never }))
+			.rejects.toThrow('X Ads Repository failed while waiting to load (Execution context was destroyed) (url: https://ads.x.com/ads-repository, title: "503 Service Unavailable")');
+		expect(closed).toBe(2);
 	});
 });

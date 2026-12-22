@@ -17,7 +17,7 @@ const PENDING = "pending";
  */
 export async function fetchSpamhausCorrespondence(
 	context: { confirmationId: string; signal?: AbortSignal },
-	dependencies: { fetch?: FetchLike; environment?: Readonly<Record<string, string | undefined>> } = {},
+	dependencies: { fetch?: FetchLike; environment?: Readonly<Record<string, string | undefined>>; now?: () => number; cacheTtlMs?: number } = {},
 ): Promise<ProviderCorrespondence> {
 	const apiKey = spamhausApiKey(dependencies.environment);
 	if (!apiKey) throw new Error("Spamhaus submissions cannot be read: SPAMHAUS_SUBMISSION_API_KEY is not set.");
@@ -26,6 +26,8 @@ export async function fetchSpamhausCorrespondence(
 		apiKey,
 		...(context.signal ? { signal: context.signal } : {}),
 		...(dependencies.fetch ? { fetch: dependencies.fetch } : {}),
+		...(dependencies.now ? { now: dependencies.now } : {}),
+		...(dependencies.cacheTtlMs !== undefined ? { cacheTtlMs: dependencies.cacheTtlMs } : {}),
 	});
 	if (!entry) return { messages: [] };
 	if (entry.listed.length) return { messages: [], status: { state: `listed: ${entry.listed.join(", ")}` }, final: true };

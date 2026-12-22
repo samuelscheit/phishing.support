@@ -11,11 +11,11 @@ import { dsaReporter } from "../kit/dsa_reporter";
 import { mailedCodeFrom } from "../kit/mailed_code";
 import { defineProvider } from "../kit/provider";
 import { verifiedPrepare } from "../kit/testing";
-import { executeProviderSubmission } from "../submission_execution";
-import type { ProviderSubmissionProvider } from "../submission_contracts";
+import { executeProviderSubmission, ProviderSubmissionUnknownExternalStateError } from "../submission_execution";
+import { ProviderSubmissionRetryLaterError, type ProviderSubmissionProvider } from "../submission_contracts";
 import { X_DSA_PROVIDER } from "./definition";
 import type { XDsaReport } from "./payload";
-import type { XDsaSession } from "./session";
+import type { XDsaSession, XDsaSubmitOutcome } from "./session";
 import { prepareXDsaExternalSubmission as rawPrepareXDsaExternalSubmission, submitXDsaSubmission, xDsaDraft, type XDsaDependencies } from "./submission";
 
 const prepareXDsaExternalSubmission = verifiedPrepare(xDsaDraft, rawPrepareXDsaExternalSubmission);
@@ -48,13 +48,20 @@ async function xRoute(submissionId: bigint, options: { post?: XPost; finding?: "
 	return { resolved, route: await AbuseRepository.upsertResolvedRoute(target!.id, resolved.routes.find((route) => route.providerRegistryKey === X_DSA_PROVIDER.key)!) };
 }
 
-/** A form that records what it was given; `answer` is what the page shows after "Submit". */
-function fakeForm(answer = "Thank you We’ve received your report. We typically respond within a few days.") {
+/** A form that records what it was given; `outcome` is what the page shows after "Submit". */
+function fakeForm(outcome: Partial<XDsaSubmitOutcome> = {}) {
+	const resolved: XDsaSubmitOutcome = {
+		confirmed: true,
+		toasts: [],
+		refusedFields: [],
+		mainText: "Thank you We’ve received your report. We typically respond within a few days.",
+		...outcome,
+	};
 	const calls: Array<{ step: string; email?: string; code?: string; report?: XDsaReport }> = [];
 	const session: XDsaSession = {
 		requestCode: async (email) => { calls.push({ step: "requestCode", email }); },
 		fill: async (code, report) => { calls.push({ step: "fill", code, report }); },
-		submit: async () => { calls.push({ step: "submit" }); return answer; },
+		submit: async () => { calls.push({ step: "submit" }); return resolved; },
 		close: async () => { calls.push({ step: "close" }); },
 	};
 	return { calls, session };
@@ -116,16 +123,66 @@ describe("X DSA notice", () => {
 		expect(form.calls[1]!.report).toMatchObject({ contentType: "post", subcategory: "Phishing", postUrls: [post.url] });
 	});
 
-	test("a code that never arrives or a form that changed files nothing and is retried; a form that does not confirm is a rejection", async () => {
+	test("distinguishes field/policy rejections, transient rate-limit toasts, and ambiguous timeouts while putting real errors first (#80)", async () => {
 		const late = await xRoute(389815957935100185n);
 		const lateForm = fakeForm();
 		await expect(executeProviderSubmission({ routeId: late.route.id, provider: provider({ openSession: async () => lateForm.session, readCode: async () => { throw new Error("X's verification code did not arrive in time."); } }) })).rejects.toThrow("did not arrive in time");
 		expect(lateForm.calls.map(({ step }) => step)).toEqual(["requestCode", "close"]);
 		expect((await AbuseRepository.getRoute(late.route.id))?.status).toBe("running");
 
+		const longChrome = "Report illegal content ".repeat(40);
+
+		// 1. Explicit refused fields settle provider_rejected and place refused fields ahead of page text.
 		const refused = await xRoute(389815957935100186n);
-		const refusedForm = fakeForm("Report illegal content Username of the account you are reporting refused");
-		await expect(executeProviderSubmission({ routeId: refused.route.id, provider: provider({ openSession: async () => refusedForm.session, readCode: async () => "222222" }) })).resolves.toMatchObject({ outcome: "provider_rejected" });
+		const refusedForm = fakeForm({
+			confirmed: false,
+			refusedFields: ["Username of the account you are reporting (Account not found)"],
+			mainText: longChrome,
+		});
+		const refusedResult = await executeProviderSubmission({ routeId: refused.route.id, provider: provider({ openSession: async () => refusedForm.session, readCode: async () => "222222" }) });
+		expect(refusedResult).toMatchObject({ outcome: "provider_rejected" });
+		if (refusedResult.outcome === "provider_rejected") {
+			expect(refusedResult.reason).toStartWith("X did not confirm the notice: refused fields: Username of the account you are reporting (Account not found)");
+		}
+
+		// 2. Non-transient policy/validation toast settles provider_rejected with toast first.
+		const policy = await xRoute(389815957935100189n);
+		const policyForm = fakeForm({
+			confirmed: false,
+			toasts: ["This account is already suspended and cannot be reported."],
+			mainText: longChrome,
+		});
+		const policyResult = await executeProviderSubmission({ routeId: policy.route.id, provider: provider({ openSession: async () => policyForm.session, readCode: async () => "222222" }) });
+		expect(policyResult).toMatchObject({ outcome: "provider_rejected" });
+		if (policyResult.outcome === "provider_rejected") {
+			expect(policyResult.reason).toStartWith("X did not confirm the notice: toasts: This account is already suspended and cannot be reported.");
+		}
+
+		// 3. Transient rate-limit/server toast releases the marker and defers via ProviderSubmissionRetryLaterError.
+		const transient = await xRoute(389815957935100190n);
+		const transientForm = fakeForm({
+			confirmed: false,
+			toasts: ["Something went wrong. Please try again later."],
+			mainText: longChrome,
+		});
+		const transientError = await executeProviderSubmission({ routeId: transient.route.id, provider: provider({ openSession: async () => transientForm.session, readCode: async () => "222222" }) })
+			.catch((error: unknown) => error);
+		expect(transientError).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((transientError as Error).message).toContain("toasts: Something went wrong. Please try again later.");
+		expect((await AbuseRepository.getRoute(transient.route.id))?.status).toBe("running");
+		expect((await AbuseRepository.getLatestProviderRunForRoute(transient.route.id))?.executionStatus).toBe("starting");
+
+		// 4. Timeout with no confirmation, no toast, and no refused field stays unknown_external_state (never provider_rejected).
+		const timedOut = await xRoute(389815957935100191n);
+		const timedOutForm = fakeForm({
+			confirmed: false,
+			toasts: [],
+			refusedFields: [],
+			mainText: "European Union (EU) Reporting Submit",
+		});
+		await expect(executeProviderSubmission({ routeId: timedOut.route.id, provider: provider({ openSession: async () => timedOutForm.session, readCode: async () => "222222" }) }))
+			.rejects.toBeInstanceOf(ProviderSubmissionUnknownExternalStateError);
+		expect((await AbuseRepository.getRoute(timedOut.route.id))?.status).toBe("unknown_external_state");
 	});
 
 	test("a post of another account is no content of the reported one; without a reporter the notice waits for a person", async () => {

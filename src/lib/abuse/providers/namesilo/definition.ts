@@ -31,3 +31,12 @@ export const NAMESILO_PROVIDER = definePinned({
 	},
 });
 
+/**
+ * Real NameSilo abuse form element selector used by `openBrowserForm` (#73).
+ * Decoupled from `textarea[name="g-recaptcha-response"]` (which is injected
+ * asynchronously by reCAPTCHA JS and hides lazy loads or transient 5xx pages),
+ * and kept outside the pinned `NAMESILO_PROVIDER` literal so queued routes keep
+ * their definition pin hash.
+ */
+export const NAMESILO_FORM_SELECTOR = 'input[name="phishingWebsite"], input[name="realWebsite"], textarea[name="report"], input[type="file"]';
+

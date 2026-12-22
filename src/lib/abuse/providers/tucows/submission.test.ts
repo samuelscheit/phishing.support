@@ -165,12 +165,22 @@ describe("tucowsDraft.prepare", () => {
 		expect(payload.report.description).toContain("Hosting IP address: 203.0.113.9");
 	});
 
-	test("both mailboxes and Tucows' and Enom's registrar IDs select this provider", async () => {
+	test("both mailboxes and Tucows' and Enom's registrar IDs select this provider for phishing only, falling back to email for malware", async () => {
 		const { getProviderSubmissionProvider, getProviderSubmissionProviderForMailbox, getProviderSubmissionProviderForRegistrarId } = await import("../submission_registry_default");
+		const { contactRoute } = await import("../../resolver/routes");
 		expect(getProviderSubmissionProvider("tucows_bullwark")).toBe(tucowsProvider);
-		for (const mailbox of MAILBOXES) expect(getProviderSubmissionProviderForMailbox(mailbox)).toBe(tucowsProvider);
-		expect(getProviderSubmissionProviderForRegistrarId(69)).toBe(tucowsProvider);
-		expect(getProviderSubmissionProviderForRegistrarId(48)).toBe(tucowsProvider);
+		for (const mailbox of MAILBOXES) {
+			expect(getProviderSubmissionProviderForMailbox(mailbox)).toBe(tucowsProvider);
+			expect(getProviderSubmissionProviderForMailbox(mailbox, "phishing")).toBe(tucowsProvider);
+			expect(getProviderSubmissionProviderForMailbox(mailbox, "malware")).toBeUndefined();
+			expect(contactRoute({ email: mailbox, providerName: "Tucows", provenance: {}, snapshot: {}, allegationCategory: "malware" }))
+				.toMatchObject({ routeType: "email", routeKey: `email:${mailbox}`, verifiedEmail: mailbox });
+		}
+		for (const registrarId of [69, 48]) {
+			expect(getProviderSubmissionProviderForRegistrarId(registrarId)).toBe(tucowsProvider);
+			expect(getProviderSubmissionProviderForRegistrarId(registrarId, "phishing")).toBe(tucowsProvider);
+			expect(getProviderSubmissionProviderForRegistrarId(registrarId, "malware")).toBeUndefined();
+		}
 	});
 
 	test("ends the route as insufficient evidence when the form cannot take the report", async () => {

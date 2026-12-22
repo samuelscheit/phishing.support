@@ -4,7 +4,7 @@ import { browserUserAgent } from "../../../network/service_identity";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
 import { readyDraft, verifiedPrepare } from "../kit/testing";
 
-import { ProviderSubmissionDuplicateError, ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionDuplicateError, ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, ProviderSubmissionRetryLaterError } from "../submission_contracts";
 import { buildCloudflareApiBody, cloudflareApiConfig, cloudflareDuplicateOfRejection, cloudflareReportsUrl, CloudflareSessionExpiredError, parseCloudflareApiResponse, submitCloudflareAbuseReport } from "./api";
 import type { CloudflareReportPayload } from "./report";
 import { retryDelayMs } from "../../worker/retry";
@@ -62,9 +62,20 @@ describe("Cloudflare dashboard API", () => {
 		for (const body of [{ err_code: 9300 }, { err_code: "9300" }, { errors: [{ code: 9300 }] }]) {
 			expect(() => parseCloudflareApiResponse(403, JSON.stringify(body), context)).toThrow(CloudflareSessionExpiredError);
 		}
-		for (const status of [400, 401, 403, 405, 422, 429]) {
+		for (const status of [400, 401, 403, 405, 422]) {
 			expect(() => parseCloudflareApiResponse(status, '{"result":"error","msg":"bad justification","err_code":"bad_just"}', context)).toThrow(ProviderSubmissionRejectedError);
 		}
+		// HTTP 429 defers for retry rather than permanently rejecting the report.
+		const rateLimitedWithHeader = (() => {
+			try { parseCloudflareApiResponse(429, '{"result":"error","msg":"rate limited"}', context, new Headers({ "retry-after": "180" })); } catch (caught) { return caught; }
+		})();
+		expect(rateLimitedWithHeader).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((rateLimitedWithHeader as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(180_000);
+		const rateLimitedDefault = (() => {
+			try { parseCloudflareApiResponse(429, '{"result":"error","msg":"rate limited"}', context); } catch (caught) { return caught; }
+		})();
+		expect(rateLimitedDefault).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((rateLimitedDefault as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(15 * 60_000);
 		expect(() => parseCloudflareApiResponse(200, '{"result":"error","msg":"bad justification","err_code":"bad_just"}', context)).toThrow("bad justification");
 		try { parseCloudflareApiResponse(503, '{"result":"error","msg":"upstream"}', context); } catch (error) {
 			expect(error).not.toBeInstanceOf(ProviderSubmissionRejectedError);
@@ -98,13 +109,17 @@ describe("Cloudflare dashboard API", () => {
 			[400, `Note: You have already submitted this URL recently: ${report.urls}`],
 			[400, `${duplicate} and another`],
 			[400, "You have already submitted this URL recently: not-a-url"],
-			[429, duplicate],
 			[403, duplicate],
 		] as const) {
 			const error = (() => { try { parseCloudflareApiResponse(status, JSON.stringify({ result: "error", msg }), context); } catch (caught) { return caught; } })();
 			expect(error).toBeInstanceOf(ProviderSubmissionRejectedError);
 			expect(error).not.toBeInstanceOf(ProviderSubmissionDuplicateError);
 		}
+		// HTTP 429 stays a rate-limit deferral even if its body echoes duplicate wording.
+		const rateLimitedDuplicate = (() => { try { parseCloudflareApiResponse(429, JSON.stringify({ result: "error", msg: duplicate }), context); } catch (caught) { return caught; } })();
+		expect(rateLimitedDuplicate).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect(rateLimitedDuplicate).not.toBeInstanceOf(ProviderSubmissionDuplicateError);
+		expect(rateLimitedDuplicate).not.toBeInstanceOf(ProviderSubmissionRejectedError);
 		// A run rejected before duplicates were recognised, exactly as production recorded it.
 		expect(cloudflareDuplicateOfRejection(`Cloudflare abuse report was rejected with HTTP 400: ${duplicate}`, context)?.urls).toEqual([report.urls]);
 		for (const reason of [`Cloudflare abuse report was rejected with HTTP 429: ${duplicate}`, "Cloudflare abuse report was rejected with HTTP 400: bad justification", duplicate]) {
@@ -157,6 +172,23 @@ describe("Cloudflare dashboard API", () => {
 		} });
 		expect(result.confirmationId).toBe("r-1");
 		expect(calls).toBe(1);
+	});
+
+	test("HTTP 429 defers immediately with Retry-After without triggering extra GET lookups", async () => {
+		const methods: string[] = [];
+		const caught = await submitCloudflareAbuseReport({
+			config,
+			session,
+			report,
+			target: context.target,
+			fetch: async (_url, init) => {
+				methods.push(init?.method ?? "GET");
+				return new Response(JSON.stringify({ result: "error", msg: "Too many requests" }), { status: 429, headers: { "retry-after": "240" } });
+			},
+		}).catch((error: unknown) => error);
+		expect(caught).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((caught as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(240_000);
+		expect(methods).toEqual(["POST"]);
 	});
 
 	test("never retries network failures, server errors, redirects, rejections or missing receipts", async () => {

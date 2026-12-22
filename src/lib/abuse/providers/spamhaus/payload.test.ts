@@ -38,7 +38,7 @@ describe("what Spamhaus may publish of an observed URL", () => {
 	test("neither the submitted object nor the reason carries the victim or a canary", () => {
 		for (const [target, urls] of [["secure-login.examplebank-verify.com", [LURE]], ["kit.onrender.com", [COLLECTOR, `https://kit.onrender.com/r/${HINT}`]]] as const) {
 			const payload = buildSpamhausSubmissionPayload({ target, observedUrls: urls, description: DESCRIPTION, allegationCategory: "phishing", caseUrl: "https://phishing.support/c/1", source: "page", popular: false })!;
-			const text = JSON.stringify([payload.source, payload.report.reason.replace("https://phishing.support/c/1", "")]);
+			const text = JSON.stringify([payload.source, payload.fallbackUrl, payload.report.reason.replace("https://phishing.support/c/1", "")]);
 			for (const leak of LEAKS) expect(text, `${target}: ${leak}`).not.toContain(leak);
 		}
 		expect(spamhausWebSource("kit.onrender.com", [COLLECTOR], false)).toEqual({ kind: "url", object: "https://kit.onrender.com/login/check" });
@@ -145,7 +145,11 @@ describe("the stored payload", () => {
 	test("reads back exactly what the builder wrote, and nothing else", () => {
 		const payload = web();
 		expect(payload.source).toEqual({ kind: "domain", object: "examplebank-verify.com" });
+		expect(payload.fallbackUrl).toBe("https://secure-login.examplebank-verify.com/signin");
 		expect(storedSpamhausSubmissionPayload(JSON.parse(JSON.stringify(payload)))).toEqual(payload);
+		// Legacy domain payloads stored before fallbackUrl was added still validate cleanly.
+		const { fallbackUrl: _omitted, ...legacy } = payload;
+		expect(storedSpamhausSubmissionPayload(legacy)).toEqual(legacy);
 		expect(storedSpamhausSubmissionPayload({ ...payload, source: { kind: "domain", object: "Examplebank-Verify.com" } })).toBeUndefined();
 		expect(storedSpamhausSubmissionPayload({ ...payload, source: { kind: "ip", object: "203.0.113.7" } })).toBeUndefined();
 		expect(storedSpamhausSubmissionPayload({ ...payload, source: { kind: "url", object: "javascript:alert(1)" } })).toBeUndefined();

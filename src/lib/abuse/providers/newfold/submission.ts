@@ -47,17 +47,18 @@ export const newfoldDraft = createDraft({
 });
 
 /**
- * Runs in the page: accept OneTrust's cookie banner and hide its container
- * for good (it can come back late), so it never covers the reCAPTCHA widget
- * the solver clicks. Whether there was a banner to accept.
+ * Runs in the page: remove OneTrust's cookie banner container and hide it for
+ * good (it can re-mount late) without clicking its accept button (which fires a
+ * background OneTrust consent-receipt XHR). Returns whether the container was
+ * present when removed.
  */
-function dismissCookieBanner(banner: { accept: string; container: string }): boolean {
-	const accept = document.querySelector(banner.accept) as HTMLElement | null;
-	accept?.click();
+export function dismissCookieBanner(banner: { accept: string; container: string }): boolean {
+	const container = document.querySelector(banner.container);
+	container?.remove();
 	const style = document.createElement("style");
 	style.textContent = `${banner.container} { display: none !important; }`;
-	document.head.append(style);
-	return accept !== null;
+	(document.head ?? document.documentElement)?.append(style);
+	return container !== null;
 }
 
 /**

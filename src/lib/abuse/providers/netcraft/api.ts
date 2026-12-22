@@ -1,8 +1,9 @@
-import { fetchJson, RequestTimeoutError } from "../../../network/bounded_fetch";
+import { fetchJson, RequestStatusError, RequestTimeoutError, retryAfterMs } from "../../../network/bounded_fetch";
 import { errorText } from "../../../util/error_text";
 import { asRecord } from "../../../util/values";
 import { snippet } from "../../../util/text";
 import { type FetchLike } from "../../../http/fetch";
+import { ProviderSubmissionRetryLaterError } from "../submission_contracts";
 
 export const NETCRAFT_REPORT_URLS_URL = "https://report.netcraft.com/api/v3/report/urls";
 export const NETCRAFT_REPORT_MAIL_URL = "https://report.netcraft.com/api/v3/report/mail";
@@ -10,6 +11,8 @@ export const NETCRAFT_SUBMISSION_URL_PREFIX = "https://report.netcraft.com/api/v
 const NETCRAFT_STATUS_REQUEST_TIMEOUT_MS = 15_000;
 const NETCRAFT_STATUS_MAX_BODY_BYTES = 256 * 1024;
 const NETCRAFT_STATUS_MAX_STATE_LENGTH = 64;
+/** Cooldown when Netcraft answers HTTP 429 without a Retry-After header. */
+const NETCRAFT_DEFAULT_RETRY_AFTER_MS = 15 * 60_000;
 
 // Netcraft's published schema marks the submission identifier as `format:
 // uuid`, while its own examples use a compact 32-hex representation. The live
@@ -204,6 +207,12 @@ async function fetchNetcraftJson(
 		if (error instanceof RequestTimeoutError) {
 			throw new Error(`Netcraft ${label} request timed out.`);
 		}
+		if (error instanceof RequestStatusError && error.status === 429) {
+			throw new ProviderSubmissionRetryLaterError(
+				`Netcraft ${label} request was rate-limited (HTTP 429), to be tried later.`,
+				error.retryAfterMs ?? NETCRAFT_DEFAULT_RETRY_AFTER_MS,
+			);
+		}
 		const message = errorText(error);
 		if (/not valid JSON/i.test(message)) throw new Error(`Netcraft ${label} request returned malformed JSON.`);
 		throw new Error(`Netcraft ${label} request failed: ${message}`);
@@ -226,13 +235,19 @@ export async function fetchNetcraftSubmissionState(params: {
 /**
  * Parse a Netcraft v3 API response without coupling it to a specific report
  * channel. Malformed 2xx responses and 5xx/network errors stay ambiguous;
- * only explicit client errors are safe terminal rejections.
+ * HTTP 429 defers for retry; other explicit 4xx errors are safe terminal rejections.
  */
 export async function parseNetcraftSubmissionResponse(
-	response: Pick<Response, "ok" | "status" | "text">,
+	response: Pick<Response, "ok" | "status" | "text"> & { headers?: Headers },
 ): Promise<NetcraftSubmissionReceipt> {
 	const body = await response.text();
 	if (!response.ok) {
+		if (response.status === 429) {
+			throw new ProviderSubmissionRetryLaterError(
+				"Netcraft refused the report at its rate limit (HTTP 429), to be filed later: " + responseDetail(body),
+				(response.headers ? retryAfterMs(response.headers) : undefined) ?? NETCRAFT_DEFAULT_RETRY_AFTER_MS,
+			);
+		}
 		if (response.status >= 400 && response.status < 500) {
 			const message = "Netcraft report was rejected with HTTP " + response.status + ": " + netcraftRefusalDetail(response.status, body);
 			throw isNetcraftDuplicateAnswer(response.status, body) ? new NetcraftDuplicateSubmissionError(message) : new NetcraftSubmissionRejectedError(message);

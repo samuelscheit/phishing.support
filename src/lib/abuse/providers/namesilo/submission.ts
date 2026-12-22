@@ -17,7 +17,7 @@ import {
 	type ProviderSubmissionPreflight,
 	type ProviderSubmissionSuccess,
 } from "../submission_contracts";
-import { NAMESILO_PROVIDER } from "./definition";
+import { NAMESILO_FORM_SELECTOR, NAMESILO_PROVIDER } from "./definition";
 import {
 	buildNameSiloSubmissionPayload,
 	NAMESILO_EVIDENCE_CONTRACT,
@@ -75,10 +75,10 @@ export type NameSiloPreflightDependencies = {
 	now?: () => number;
 };
 
-function nameSiloFormOpener(dependencies: BrowserFormDependencies = {}) {
+export function nameSiloFormOpener(dependencies: BrowserFormDependencies = {}) {
 	return formOpener(NAMESILO_PROVIDER, "namesilo-report", {
 		url: NAMESILO_PROVIDER.reportPageUrl,
-		formSelector: NAMESILO_PROVIDER.captcha.formSelector,
+		formSelector: NAMESILO_FORM_SELECTOR,
 	}, dependencies);
 }
 
@@ -374,7 +374,7 @@ const solveNameSiloCaptcha = (signal?: AbortSignal) => captchaTokenFromPage({
 	provider: NAMESILO_PROVIDER.displayName,
 	operation: "namesilo-report",
 	url: NAMESILO_PROVIDER.reportPageUrl,
-	formSelector: NAMESILO_PROVIDER.captcha.formSelector,
+	formSelector: NAMESILO_FORM_SELECTOR,
 	kind: NAMESILO_PROVIDER.captcha.kind,
 }, signal);
 

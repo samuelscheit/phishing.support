@@ -1,8 +1,10 @@
 import { fetchJson, RequestStatusError, retryAfterMs } from "../../../network/bounded_fetch";
 import { fetchAs, type FetchLike } from "../../../http/fetch";
 import { serviceUserAgent } from "../../../network/service_identity";
+import { sha256Hex } from "../../../util/hash";
 import { asRecord } from "../../../util/values";
 import { snippet } from "../../../util/text";
+import { raceAbort, throwIfOperationCanceled } from "../../worker/cancellation";
 import {
 	ProviderSubmissionDuplicateError,
 	ProviderSubmissionNeedsHumanError,
@@ -30,8 +32,29 @@ const LIST_MAX_BODY_BYTES = 24 * 1024 * 1024;
 /** 30 days of submissions; a deployment files far fewer than this many pages. */
 const LIST_MAX_PAGES = 50;
 const LIST_TIMEOUT_MS = 30_000;
+/** Shared in-process TTL for `submissions/list` pages so concurrent/nearby polls do not hammer Spamhaus into 429s. */
+export const SPAMHAUS_LIST_CACHE_TTL_MS = 3 * 60_000;
 /** Spamhaus publishes no limit figures; an answer without Retry-After waits this long. */
 const DEFAULT_RETRY_AFTER_MS = 15 * 60_000;
+
+/**
+ * Spamhaus explicitly rejected a `submissions/add/domain` request as an invalid
+ * domain (for example a subdomain whose apex has no DNS A/AAAA/MX records, #72).
+ * Callers with an observed URL may fall back once to `submissions/add/url`.
+ */
+export class SpamhausInvalidDomainError extends ProviderSubmissionRejectedError {
+	constructor(message: string) {
+		super(message);
+		this.name = "SpamhausInvalidDomainError";
+	}
+}
+
+function spamhausRateLimitError(action: string, waitMs: number | undefined, detail?: string): ProviderSubmissionRetryLaterError {
+	return new ProviderSubmissionRetryLaterError(
+		`Spamhaus refused ${action} at its rate limit (HTTP 429), to be tried later${detail ? `: ${detail}` : "."}`,
+		waitMs ?? DEFAULT_RETRY_AFTER_MS,
+	);
+}
 
 /** The deployment's API key; undefined when it is not configured. */
 export function spamhausApiKey(environment: Readonly<Record<string, string | undefined>> = process.env): string | undefined {
@@ -124,14 +147,18 @@ export async function postSpamhausSubmission(
 		throw new ProviderSubmissionNeedsHumanError(`Spamhaus refused the API key (HTTP ${response.status}): ${answerDetail(body)}. Renew SPAMHAUS_SUBMISSION_API_KEY.`);
 	}
 	if (response.status === 429) {
-		throw new ProviderSubmissionRetryLaterError(`Spamhaus refused the submission at its rate limit (HTTP 429), to be filed later: ${answerDetail(body)}`, retryAfterMs(response.headers) ?? DEFAULT_RETRY_AFTER_MS);
+		throw spamhausRateLimitError("the submission", retryAfterMs(response.headers), answerDetail(body));
 	}
 	if (response.status === 400) {
 		const detail = answerDetail(body);
 		if (/threat[\s_-]?type/i.test(detail)) {
 			throw new ProviderSubmissionNeedsHumanError(`Spamhaus no longer accepts the pinned threat type "${request.threatType}" for ${request.kind} submissions (HTTP 400: ${detail}). Re-pin it from lookup/threats-types.`);
 		}
-		throw new ProviderSubmissionRejectedError(`Spamhaus refused the ${request.kind} submission (HTTP 400): ${detail}`);
+		const message = `Spamhaus refused the ${request.kind} submission (HTTP 400): ${detail}`;
+		if (request.kind === "domain" && /invalid domain/i.test(detail)) {
+			throw new SpamhausInvalidDomainError(message);
+		}
+		throw new ProviderSubmissionRejectedError(message);
 	}
 	if (!response.ok) throw new Error(`Spamhaus answered the submission with HTTP ${response.status}: ${snippet(body, 500) || "no detail"}`);
 	const id = typeof json?.id === "string" ? json.id.trim().toLowerCase() : undefined;
@@ -157,36 +184,135 @@ function listedSubmission(value: unknown): SpamhausListedSubmission | undefined 
 	return { id, kind, object, listed, ...(lastCheck ? { lastCheck } : {}), ...(submittedAt ? { submittedAt } : {}) };
 }
 
+type SpamhausListPage = {
+	entries: SpamhausListedSubmission[];
+	rawCount: number;
+	fetchedAt: number;
+};
+
+type SpamhausListCacheBucket = {
+	pages: Map<number, SpamhausListPage>;
+	inflight: Map<number, Promise<SpamhausListPage | undefined>>;
+};
+
+let listCache = new WeakMap<FetchLike, Map<string, SpamhausListCacheBucket>>();
+
+/** Clear the in-process `submissions/list` cache (intended for tests). */
+export function resetSpamhausListCache(): void {
+	listCache = new WeakMap();
+}
+
+function listCacheBucket(fetchImpl: FetchLike, apiKey: string): SpamhausListCacheBucket {
+	let byKey = listCache.get(fetchImpl);
+	if (!byKey) {
+		byKey = new Map();
+		listCache.set(fetchImpl, byKey);
+	}
+	const keyHash = sha256Hex(apiKey);
+	let bucket = byKey.get(keyHash);
+	if (!bucket) {
+		bucket = { pages: new Map(), inflight: new Map() };
+		byKey.set(keyHash, bucket);
+	}
+	return bucket;
+}
+
+async function fetchSpamhausListPage(
+	page: number,
+	options: { apiKey: string; signal?: AbortSignal; fetch?: FetchLike; now: () => number },
+): Promise<SpamhausListPage | undefined> {
+	const url = new URL("submissions/list", SPAMHAUS_API_BASE);
+	url.searchParams.set("items", String(LIST_PAGE_ITEMS));
+	url.searchParams.set("page", String(page));
+	let entries: unknown;
+	try {
+		entries = await fetchJson<unknown>(url.toString(), {
+			method: "GET",
+			redirect: "error",
+			headers: { accept: "application/json", authorization: `Bearer ${options.apiKey}` },
+			...(options.signal ? { signal: options.signal } : {}),
+		}, { ...(options.fetch ? { fetch: options.fetch } : {}), timeoutMs: LIST_TIMEOUT_MS, attempts: 1, retryDelayMs: 0, maxResponseBytes: LIST_MAX_BODY_BYTES });
+	} catch (error) {
+		if (error instanceof RequestStatusError && (error.status === 401 || error.status === 403)) throw new Error(`Spamhaus refused the API key while listing submissions (HTTP ${error.status}).`);
+		if (error instanceof RequestStatusError && error.status === 429) {
+			throw spamhausRateLimitError("listing submissions", error.retryAfterMs);
+		}
+		throw error;
+	}
+	if (entries === undefined) return undefined;
+	if (!Array.isArray(entries)) throw new Error("Spamhaus answered submissions/list with something other than a list.");
+	const parsed = entries.map(listedSubmission).filter((entry): entry is SpamhausListedSubmission => entry !== undefined);
+	return { entries: parsed, rawCount: entries.length, fetchedAt: options.now() };
+}
+
+export type FindSpamhausListedOptions = {
+	apiKey: string;
+	signal?: AbortSignal;
+	fetch?: FetchLike;
+	/** Skip cached pages (used for post-error receipt recovery so a just-filed submission is never hidden). */
+	fresh?: boolean;
+	/** Override cache TTL in milliseconds (defaults to `SPAMHAUS_LIST_CACHE_TTL_MS`). */
+	cacheTtlMs?: number;
+	/** Clock for cache expiry checks (defaults to `Date.now`). */
+	now?: () => number;
+};
+
 /**
  * Walk the account's submissions of the last 30 days page by page until
  * `found` picks one: read-only, never another submission. Entries this
- * integration cannot read are skipped, not trusted.
+ * integration cannot read are skipped, not trusted. Pages are coalesced
+ * (singleflight) and cached briefly in-process per fetch/API key so concurrent
+ * correspondence polls share one listing fetch instead of tripping 429 limits.
  */
 export async function findSpamhausListedSubmission(
 	found: (submission: SpamhausListedSubmission) => boolean,
-	options: { apiKey: string; signal?: AbortSignal; fetch?: FetchLike },
+	options: FindSpamhausListedOptions,
 ): Promise<SpamhausListedSubmission | undefined> {
+	const now = options.now ?? Date.now;
+	const ttlMs = options.cacheTtlMs ?? SPAMHAUS_LIST_CACHE_TTL_MS;
+	const effectiveFetch: FetchLike = options.fetch ?? globalThis.fetch;
+	const bucket = options.fresh ? undefined : listCacheBucket(effectiveFetch, options.apiKey);
+
 	for (let page = 1; page <= LIST_MAX_PAGES; page++) {
-		const url = new URL("submissions/list", SPAMHAUS_API_BASE);
-		url.searchParams.set("items", String(LIST_PAGE_ITEMS));
-		url.searchParams.set("page", String(page));
-		let entries: unknown;
-		try {
-			entries = await fetchJson<unknown>(url.toString(), {
-				method: "GET",
-				redirect: "error",
-				headers: { accept: "application/json", authorization: `Bearer ${options.apiKey}` },
+		throwIfOperationCanceled(options.signal, "Spamhaus submission list request was canceled.");
+		let pageData: SpamhausListPage | undefined;
+		if (!bucket) {
+			pageData = await fetchSpamhausListPage(page, {
+				apiKey: options.apiKey,
 				...(options.signal ? { signal: options.signal } : {}),
-			}, { ...(options.fetch ? { fetch: options.fetch } : {}), timeoutMs: LIST_TIMEOUT_MS, attempts: 1, retryDelayMs: 0, maxResponseBytes: LIST_MAX_BODY_BYTES });
-		} catch (error) {
-			if (error instanceof RequestStatusError && (error.status === 401 || error.status === 403)) throw new Error(`Spamhaus refused the API key while listing submissions (HTTP ${error.status}).`);
-			throw error;
+				...(options.fetch ? { fetch: options.fetch } : {}),
+				now,
+			});
+		} else {
+			const cached = bucket.pages.get(page);
+			if (cached && now() - cached.fetchedAt < ttlMs) {
+				pageData = cached;
+			} else {
+				let flight = bucket.inflight.get(page);
+				if (!flight) {
+					flight = fetchSpamhausListPage(page, {
+						apiKey: options.apiKey,
+						...(options.fetch ? { fetch: options.fetch } : {}),
+						now,
+					})
+						.then((result) => {
+							if (result) bucket.pages.set(page, result);
+							return result;
+						})
+						.finally(() => {
+							if (bucket.inflight.get(page) === flight) bucket.inflight.delete(page);
+						});
+					// Prevent unhandled rejection if every awaiting caller cancels before the shared fetch settles.
+					void flight.catch(() => undefined);
+					bucket.inflight.set(page, flight);
+				}
+				pageData = await raceAbort(flight, options.signal, undefined, "Spamhaus submission list request was canceled.");
+			}
 		}
-		if (entries === undefined) return undefined;
-		if (!Array.isArray(entries)) throw new Error("Spamhaus answered submissions/list with something other than a list.");
-		const match = entries.map(listedSubmission).find((entry): entry is SpamhausListedSubmission => entry !== undefined && found(entry));
+		if (!pageData) return undefined;
+		const match = pageData.entries.find(found);
 		if (match) return match;
-		if (entries.length < LIST_PAGE_ITEMS) return undefined;
+		if (pageData.rawCount < LIST_PAGE_ITEMS) return undefined;
 	}
 	return undefined;
 }

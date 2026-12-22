@@ -9,13 +9,13 @@ import { providerDefinitionHasValidHash } from "../kit/pin";
 import { selectProviderEvidenceImageArtifact } from "../kit/evidence";
 import { executeProviderSubmission } from "../submission_execution";
 import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, type ProviderSubmissionProvider } from "../submission_contracts";
-import { NAMESILO_PROVIDER } from "./definition";
+import { NAMESILO_FORM_SELECTOR, NAMESILO_PROVIDER } from "./definition";
 import {
 	buildNameSiloSubmissionPayload,
 	NAMESILO_EVIDENCE_CONTRACT,
 	storedNameSiloSubmissionPayload,
 } from "./payload";
-import { buildNameSiloHttpPayload, nameSiloPhishingWebsite, nameSiloReportText, parseNameSiloSessionResponse, parseNameSiloSubmissionResponse, prepareNameSiloExternalSubmission as rawPrepareNameSiloExternalSubmission, nameSiloDraft, submitNameSiloSubmission, type NameSiloBrowserSession } from "./submission";
+import { buildNameSiloHttpPayload, nameSiloFormOpener, nameSiloPhishingWebsite, nameSiloReportText, parseNameSiloSessionResponse, parseNameSiloSubmissionResponse, prepareNameSiloExternalSubmission as rawPrepareNameSiloExternalSubmission, nameSiloDraft, submitNameSiloSubmission, type NameSiloBrowserSession } from "./submission";
 import { sha256Hex } from "../../../util/hash";
 import { evidenceArtifact, verifiedPrepare } from "../kit/testing";
 import { defineProvider } from "../kit/provider";
@@ -76,9 +76,24 @@ describe("nameSiloPhishingWebsite", () => {
 });
 
 describe("NameSilo phishing report submission", () => {
-	test("pins the reviewed definition and exact form mailboxes", () => {
+	test("pins the reviewed definition, exact form mailboxes, and opens on a non-CAPTCHA abuse form selector (#73)", async () => {
 		expect(providerDefinitionHasValidHash(NAMESILO_PROVIDER)).toBeTrue();
 		expect(NAMESILO_PROVIDER.exactMailboxes).toEqual(["abuse@namesilo.com", "support@namesilo.com"]);
+		expect(NAMESILO_FORM_SELECTOR).not.toContain("g-recaptcha-response");
+		expect(NAMESILO_FORM_SELECTOR).toContain("phishingWebsite");
+		const leased: unknown[] = [];
+		await expect(nameSiloFormOpener({
+			acquire: async (options) => {
+				leased.push(options);
+				throw new Error("no browser in tests");
+			},
+		})(undefined)).rejects.toThrow("no browser in tests");
+		expect(leased).toEqual([{
+			provider: NAMESILO_PROVIDER.displayName,
+			operation: "namesilo-report",
+			url: NAMESILO_PROVIDER.reportPageUrl,
+			formSelector: NAMESILO_FORM_SELECTOR,
+		}]);
 	});
 
 	test("round-trips a provider-owned draft and builds every multipart form field", async () => {

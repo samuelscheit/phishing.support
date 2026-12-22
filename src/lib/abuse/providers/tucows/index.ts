@@ -12,6 +12,8 @@ import { prepareTucowsExternalSubmission, tucowsDraft, submitTucowsSubmission } 
  */
 export const tucowsProvider = defineProvider({
 	definition: TUCOWS_PROVIDER,
+	// Tucows' Bullwark adapter only files under the Phishing & Pharming category; malware and other categories fall back to email.
+	allegationCategories: ["phishing"],
 	draft: tucowsDraft,
 	preview: (context) => {
 		const urls = tucowsReportUrls(context.target, context.observedUrls);

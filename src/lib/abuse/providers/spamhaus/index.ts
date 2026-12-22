@@ -12,6 +12,8 @@ import { findSpamhausSubmission, prepareSpamhausExternalSubmission, spamhausDraf
  */
 export const spamhausProvider = defineProvider({
 	definition: SPAMHAUS_PROVIDER,
+	// Spamhaus Threat Intel Community has no threat type for malware, copyright, or other.
+	allegationCategories: ["phishing", "impersonation", "fraud"],
 	draft: spamhausDraft,
 	available: () => spamhausApiKey() !== undefined,
 	// A preview context names no target type: a web target always has observed URLs, the email target none.

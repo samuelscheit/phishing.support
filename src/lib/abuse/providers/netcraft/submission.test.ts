@@ -4,7 +4,7 @@ import { serviceUserAgent } from "../../../network/service_identity";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
 import { validateAbuseReportRequest } from "../../contracts";
 import { AbuseRepository } from "../../repository";
-import { ProviderSubmissionDuplicateError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionDuplicateError, ProviderSubmissionRejectedError, ProviderSubmissionRetryLaterError } from "../submission_contracts";
 import { executeProviderSubmission } from "../submission_execution";
 import type { ProviderSubmissionProvider } from "../submission_contracts";
 import { NETCRAFT_PROVIDER } from "./definition";
@@ -38,15 +38,23 @@ describe("Netcraft v3 submission response", () => {
 		});
 	});
 
-	test("treats only explicit client-side API rejections as known outcomes", async () => {
+	test("treats explicit non-429 client errors as rejections and HTTP 429 as retry-later", async () => {
 		await expect(parseNetcraftSubmissionResponse(
 			new Response(JSON.stringify({ error: "Invalid URLs" }), { status: 400 }),
 			payload(),
 		)).rejects.toBeInstanceOf(ProviderSubmissionRejectedError);
-		await expect(parseNetcraftSubmissionResponse(
+		const limited = await parseNetcraftSubmissionResponse(
+			new Response("Too many URLs", { status: 429, headers: { "retry-after": "120" } }),
+			payload(),
+		).catch((error: unknown) => error);
+		expect(limited).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((limited as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(120_000);
+		const limitedDefault = await parseNetcraftSubmissionResponse(
 			new Response("Too many URLs", { status: 429 }),
 			payload(),
-		)).rejects.toBeInstanceOf(ProviderSubmissionRejectedError);
+		).catch((error: unknown) => error);
+		expect(limitedDefault).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((limitedDefault as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(15 * 60_000);
 	});
 
 	test("reads exactly Netcraft's duplicate answer as already reported, every other 4xx as a rejection", async () => {
@@ -176,5 +184,52 @@ describe("Netcraft v3 submission response", () => {
 			finalUrl: "https://report.netcraft.com/api/v3/submission/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 			submittedTargets: ["phishing.example.com"],
 		});
+	});
+
+	test("HTTP 429 releases the submission marker so the same run files on retry instead of dying as provider_rejected", async () => {
+		const request = await validateAbuseReportRequest({
+			targets: ["rate-limited.example.com"],
+			allegationCategory: "phishing",
+			reporterName: "Test Reporter",
+			reporterContactEmail: "reporter@example.org",
+			description: "The URL hosts a credential-harvesting page.",
+			observedUrls: [{ target: "rate-limited.example.com", urls: ["https://rate-limited.example.com/login"] }],
+		});
+		const created = await AbuseRepository.createReport({ request, reporter: { reporterIp: "8.8.8.8" } });
+		const [target] = await AbuseRepository.listTargets(created.reportId);
+		const route = await AbuseRepository.upsertResolvedRoute(target!.id, {
+			routeKey: "provider_submission:netcraft:supplemental",
+			providerRegistryKey: NETCRAFT_PROVIDER.key,
+			providerDisplayName: NETCRAFT_PROVIDER.displayName,
+			routeType: "provider_submission",
+			providerDefinitionVersion: NETCRAFT_PROVIDER.version,
+			providerDefinitionHash: NETCRAFT_PROVIDER.contentHash,
+			resolverProvenance: { source: "netcraft_submission_test" },
+			resolutionSnapshot: { source: "netcraft_submission_test" },
+			status: "verified",
+		});
+
+		let attempts = 0;
+		const provider = defineProvider({
+			definition: NETCRAFT_PROVIDER,
+			draft: netcraftDraft,
+			submit: (context) => submitNetcraftSubmission(context, {
+				fetch: async () => {
+					attempts += 1;
+					if (attempts === 1) return new Response("Rate limit exceeded", { status: 429, headers: { "retry-after": "60" } });
+					return new Response(JSON.stringify({ message: "Successfully reported", uuid: "cccccccccccccccccccccccccccccccc" }));
+				},
+			}),
+		});
+
+		const first = await executeProviderSubmission({ routeId: route.id, provider }).catch((error: unknown) => error);
+		expect(first).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((first as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(60_000);
+		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("running");
+		expect((await AbuseRepository.getLatestProviderRunForRoute(route.id))?.executionStatus).toBe("starting");
+
+		await expect(executeProviderSubmission({ routeId: route.id, provider })).resolves.toMatchObject({ outcome: "submitted" });
+		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("submitted");
+		expect(attempts).toBe(2);
 	});
 });

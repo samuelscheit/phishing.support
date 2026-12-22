@@ -9,7 +9,7 @@ import { BrowserFormError } from "../providers/kit/browser_form";
 import { ProviderSubmissionRetryLaterError } from "../providers/submission_contracts";
 import { LlmRateLimitedError } from "../../openai/rate_limit";
 import type { ProductionErrorInput } from "../../monitoring";
-import { ProviderLoginError } from "../providers/login_session/session";
+import { ProviderLoginError, ProviderLoginUnavailableError } from "../providers/login_session/session";
 import { AbuseRepository } from "../repository";
 import { replaceQueuedJob } from "../persistence/jobs";
 import { abuseEvents, jobs, type JobType } from "../schema";
@@ -212,6 +212,40 @@ describe("a job that finds no browser", () => {
 			jobType: "run_portal",
 			fingerprintKey: "run_portal:llm_rate_limited",
 		});
+	});
+
+	test("a provider login backoff defers both correspondence polls and submissions without spending retries (#81, #83)", async () => {
+		const loginUnavailable = (retryAfterMs: number) => () => new ProviderLoginUnavailableError("Cloudflare dashboard login failed: turnstile timeout.", retryAfterMs);
+
+		// Correspondence polls survive well past MAX_RETRIES deferrals without dying, and leave submitted routes intact after 24 h.
+		const poll = await routeWithJob("poll_provider_correspondence", "submitted");
+		for (let deferral = 0; deferral < MAX_RETRIES + 2; deferral++) {
+			await failOnce(poll.job.id, loginUnavailable(10 * 60_000));
+		}
+		expect(await jobRow(poll.job.id)).toMatchObject({ status: "queued", retryCount: 0 });
+		await setJob(poll.job.id, { waitingSince: new Date(Date.now() - JOB_WAIT_LIMIT_MS - 1_000) });
+		await failOnce(poll.job.id, loginUnavailable(10 * 60_000));
+		expect(await jobRow(poll.job.id)).toMatchObject({ status: "failed", retryCount: 0 });
+		expect((await jobRow(poll.job.id)).lastError).toContain("Provider login stayed unavailable for 24 h; a person must decide.");
+		expect(await AbuseRepository.getRoute(poll.route.id)).toMatchObject({ status: "submitted" });
+
+		// Submissions respect retryAfterMs bounded by browserWaitDelayMs(waitedMs) and MAX_RETRY_AFTER_MS, then hand off to needs_human.
+		const submit = await routeWithJob("submit_provider");
+		for (const [asked, expected] of [[10 * 60_000, 10 * 60_000], [5 * HOUR, HOUR], [0, 60_000], [Number.NaN, 60_000]] as const) {
+			const before = Date.now();
+			await failOnce(submit.job.id, loginUnavailable(asked));
+			const after = await jobRow(submit.job.id);
+			expect(after).toMatchObject({ status: "queued", retryCount: 0 });
+			expect(after.nextAttemptAt.getTime() - before).toBeGreaterThanOrEqual(expected - 1_000);
+			expect(after.nextAttemptAt.getTime() - before).toBeLessThanOrEqual(expected + 1_000);
+		}
+		await setJob(submit.job.id, { waitingSince: new Date(Date.now() - JOB_WAIT_LIMIT_MS - 1_000) });
+		await failOnce(submit.job.id, loginUnavailable(60_000));
+		expect(await AbuseRepository.getRoute(submit.route.id)).toMatchObject({ status: "needs_human" });
+		const db = await getDb();
+		const change = db.select().from(abuseEvents).where(eq(abuseEvents.routeId, submit.route.id)).all()
+			.find((event) => event.eventType === "route.status_changed" && (event.data as { to?: string }).to === "needs_human");
+		expect(change?.data).toMatchObject({ from: "running", to: "needs_human", reason: "provider_login_unavailable" });
 	});
 
 	test("any other error still spends attempts and fails the route once they are spent", async () => {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { BrowserFormError, openBrowserForm, type BrowserFormDependencies, type BrowserFormPage } from "./browser_form";
+import { BrowserFormError, openBrowserForm, type BrowserFormDependencies, type BrowserFormPage, type BrowserFormPageResponse } from "./browser_form";
 import { captchaTokenFromPage } from "./captcha";
 import { captchaGlobals } from "../../../browser/captcha_test_support";
 import { chromiumAvailable } from "../../../browser/task/test_helpers";
@@ -25,6 +25,7 @@ class FakePage implements BrowserFormPage {
 	formElements: FakeElement[] = [];
 	closed = false;
 	gotos: { url: string; timeout: number }[] = [];
+	gotoStatus: number | undefined;
 	gotoError: Error | undefined;
 	/** Called before each evaluate, to move the page along (the challenge passing, a token appearing). */
 	onEvaluate: (calls: number) => void = () => undefined;
@@ -36,6 +37,7 @@ class FakePage implements BrowserFormPage {
 	async goto(url: string, options: { waitUntil: "domcontentloaded"; timeout: number }) {
 		if (this.gotoError) throw this.gotoError;
 		this.gotos.push({ url, timeout: options.timeout });
+		return this.gotoStatus === undefined ? undefined : { status: () => this.gotoStatus! };
 	}
 
 	async evaluate<R, A>(pageFunction: (argument: A) => R | Promise<R>, argument: A, _options?: undefined, isolatedContext?: boolean): Promise<R> {
@@ -127,10 +129,64 @@ describe("openBrowserForm", () => {
 		expect(page.closed).toBeTrue();
 	});
 
-	test("a page past the challenge without the form is a different stage", async () => {
+	test("a page past the challenge without the form is a different stage and includes HTTP status and document title (#73)", async () => {
 		const { page, open } = harness();
 		page.title = "Not found";
-		await expect(open()).rejects.toMatchObject({ stage: "form", message: "PDR: the form (form.f) did not appear within 5 s" });
+		await expect(open()).rejects.toMatchObject({ stage: "form", message: 'PDR: the form (form.f) did not appear within 5 s (title: "Not found")' });
+
+		const errorPage = harness();
+		errorPage.page.gotoStatus = 503;
+		errorPage.page.title = "503 Service Temporarily Unavailable";
+		await expect(errorPage.open()).rejects.toMatchObject({
+			stage: "form",
+			message: 'PDR: the form (form.f) did not appear within 5 s (HTTP 503, title: "503 Service Temporarily Unavailable")',
+		});
+
+		const blank = harness();
+		blank.page.title = "";
+		await expect(blank.open()).rejects.toMatchObject({ stage: "form", message: "PDR: the form (form.f) did not appear within 5 s" });
+	});
+
+	test("tracks the latest main-frame document navigation status when a challenge clears into an origin 5xx error page", async () => {
+		const mainFrame = { name: "main" };
+		const listeners = new Set<(response: BrowserFormPageResponse) => void>();
+		const base = harness();
+		Object.assign(base.page, {
+			mainFrame: () => mainFrame,
+			on: (_event: "response", listener: (response: BrowserFormPageResponse) => void) => { listeners.add(listener); },
+			off: (_event: "response", listener: (response: BrowserFormPageResponse) => void) => { listeners.delete(listener); },
+		});
+		base.page.gotoStatus = 403;
+		base.page.onEvaluate = (calls) => {
+			if (calls === 2) {
+				// A background XHR 200 must not overwrite the document navigation status.
+				for (const listener of listeners) {
+					listener({
+						status: () => 502,
+						url: () => "https://example.test/form/",
+						headers: () => ({}),
+						text: async () => "Bad Gateway",
+						frame: () => mainFrame,
+						request: () => ({ method: () => "GET", isNavigationRequest: () => true, resourceType: () => "document" }),
+					});
+					listener({
+						status: () => 200,
+						url: () => "https://cdn.example/ping",
+						headers: () => ({}),
+						text: async () => "ok",
+						frame: () => mainFrame,
+						request: () => ({ method: () => "POST", isNavigationRequest: () => false, resourceType: () => "xhr" }),
+					});
+				}
+				base.page.title = "502 Bad Gateway";
+			}
+		};
+		await expect(base.open()).rejects.toMatchObject({
+			stage: "form",
+			message: 'PDR: the form (form.f) did not appear within 5 s (HTTP 502, title: "502 Bad Gateway")',
+		});
+		expect(listeners.size).toBe(0);
+		expect(base.page.closed).toBeTrue();
 	});
 
 	test("probes that throw while the page navigates are retried", async () => {
@@ -510,6 +566,94 @@ describe("clickAll and request (in-page controls and header-aware requests)", ()
 	});
 });
 
+describe("navigateSubmit response filtering (#70, #71)", () => {
+	function navigationHarness(emit: (listeners: Set<(response: BrowserFormPageResponse) => void>, mainFrame: unknown) => void) {
+		const mainFrame = { id: "main" };
+		const listeners = new Set<(response: BrowserFormPageResponse) => void>();
+		const page: BrowserFormPage = {
+			async goto() {},
+			async close() {},
+			url: () => "https://www.newfold.com/abuse",
+			mainFrame: () => mainFrame,
+			waitForLoadState: async () => {},
+			on: (_event, listener) => { listeners.add(listener); },
+			off: (_event, listener) => { listeners.delete(listener); },
+			async evaluate<R, A>(pageFunction: (argument: A) => R | Promise<R>, argument: A): Promise<R> {
+				if (pageFunction.name === "challengeProbe") return { challenge: false, form: true, title: "Report Abuse" } as R;
+				if (pageFunction.name === "submitFormProbe") {
+					queueMicrotask(() => emit(listeners, mainFrame));
+					return undefined as R;
+				}
+				return pageFunction(argument);
+			},
+		};
+		return openBrowserForm(
+			{ provider: "Newfold", operation: "newfold-report", url: "https://www.newfold.com/abuse", formSelector: "form" },
+			{ acquire: async () => ({ context: { newPage: async () => page } as never, release: async () => undefined, cancel: async () => undefined }), now: () => 0, sleep: async () => undefined },
+		);
+	}
+
+	test("ignores OneTrust background XHR POST (HTTP 201) and captures the document navigation to /thank-you", async () => {
+		const session = await navigationHarness((listeners, mainFrame) => {
+			const fire = (response: BrowserFormPageResponse) => { for (const listener of listeners) listener(response); };
+			// Background OneTrust XHR fires right as the page navigates.
+			fire({
+				status: () => 201,
+				url: () => "https://privacyportal.onetrust.com/request/v1/consentreceipts/anonymous",
+				headers: () => ({ "content-type": "application/json" }),
+				text: async () => '{"receiptId":"abc"}',
+				frame: () => mainFrame,
+				request: () => ({ method: () => "POST", isNavigationRequest: () => false, resourceType: () => "xhr" }),
+			});
+			// Subframe document navigation must also be ignored.
+			fire({
+				status: () => 200,
+				url: () => "https://www.google.com/recaptcha/api2/anchor",
+				headers: () => ({ "content-type": "text/html" }),
+				text: async () => "<html>iframe</html>",
+				frame: () => ({ id: "subframe" }),
+				request: () => ({ method: () => "GET", isNavigationRequest: () => true, resourceType: () => "document" }),
+			});
+			// Real form navigation: 302 redirect followed by 200 /thank-you document.
+			fire({
+				status: () => 302,
+				url: () => "https://www.newfold.com/bin/newfold/lead",
+				headers: () => ({ location: "https://www.newfold.com/thank-you" }),
+				text: async () => "",
+				frame: () => mainFrame,
+				request: () => ({ method: () => "POST", isNavigationRequest: () => true, resourceType: () => "document" }),
+			});
+			fire({
+				status: () => 200,
+				url: () => "https://www.newfold.com/thank-you",
+				headers: () => ({ "content-type": "text/html" }),
+				text: async () => "<html>Thank you</html>",
+				frame: () => mainFrame,
+				request: () => ({ method: () => "GET", isNavigationRequest: () => true, resourceType: () => "document" }),
+			});
+		});
+		const answer = await session.submitForm("https://www.newfold.com/bin/newfold/lead", [["brand", "800-bluehost"]], 5_000);
+		expect(answer).toMatchObject({ status: 200, url: "https://www.newfold.com/thank-you", text: "<html>Thank you</html>" });
+	});
+
+	test("still accepts minimal response test doubles that omit isNavigationRequest and resourceType", async () => {
+		const session = await navigationHarness((listeners, mainFrame) => {
+			for (const listener of listeners) {
+				listener({
+					status: () => 200,
+					url: () => "https://www.newfold.com/thank-you",
+					headers: () => ({}),
+					text: async () => "<html>OK</html>",
+					frame: () => mainFrame,
+					request: () => ({ method: () => "POST" }),
+				});
+			}
+		});
+		const answer = await session.submitForm("https://www.newfold.com/bin/newfold/lead", [["brand", "800-bluehost"]], 5_000);
+		expect(answer).toMatchObject({ status: 200, url: "https://www.newfold.com/thank-you", text: "<html>OK</html>" });
+	});
+});
+
 describe("captchaTokenFromPage (the Fabric preflight of a provider that files over HTTP)", () => {
 	const spec = { provider: "NameSilo", operation: "namesilo-report", url: "https://example.test/phishing-report", formSelector: "form.f", kind: "recaptcha" as const };
 	const rendered = () => {
@@ -749,6 +893,53 @@ Document.prototype.querySelector = function () { return null; };
 				await session.close();
 			}
 			expect(postCount).toBe(1);
+		} finally {
+			server.stop(true);
+			await browser.close();
+		}
+	});
+
+	test("submitForm ignores background XHR POSTs (e.g. OneTrust HTTP 201) fired while navigating to /thank-you", async () => {
+		const { launchTestPatchright } = await import("../../../browser/task/test_helpers");
+		const browser = await launchTestPatchright();
+		const context = await browser.newContext();
+		const server = Bun.serve({
+			port: 0,
+			async fetch(request) {
+				const url = new URL(request.url);
+				if (url.pathname === "/abuse") {
+					return new Response(
+						'<!doctype html><html><head><title>Report Abuse</title></head><body><form action="/bin/lead"></form><script>window.addEventListener("pagehide", () => { fetch("/consentreceipts", { method: "POST", body: "{}" }); }); setInterval(() => { fetch("/consentreceipts", { method: "POST", body: "{}" }); }, 20);</script></body></html>',
+						{ headers: { "content-type": "text/html" } },
+					);
+				}
+				if (url.pathname === "/consentreceipts") {
+					return new Response('{"receipt":"onetrust"}', { status: 201, headers: { "content-type": "application/json" } });
+				}
+				if (url.pathname === "/bin/lead" && request.method === "POST") {
+					await new Promise((resolve) => setTimeout(resolve, 100));
+					return new Response(null, { status: 302, headers: { location: "/thank-you" } });
+				}
+				if (url.pathname === "/thank-you") {
+					return new Response("<!doctype html><html><head><title>Thank you</title></head><body>Thank you</body></html>", { headers: { "content-type": "text/html" } });
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const origin = `http://127.0.0.1:${server.port}`;
+		try {
+			const session = await openBrowserForm(
+				{ provider: "Newfold", operation: "newfold-test", url: `${origin}/abuse`, formSelector: 'form[action="/bin/lead"]', challengeTimeoutMs: 10_000 },
+				{ acquire: async () => ({ context: context as never, release: async () => undefined, cancel: async () => undefined }) },
+			);
+			try {
+				const answer = await session.submitForm(`${origin}/bin/lead`, [["brand", "800-bluehost"]], 15_000);
+				expect(answer.status).toBe(200);
+				expect(answer.url).toBe(`${origin}/thank-you`);
+				expect(answer.text).toContain("Thank you");
+			} finally {
+				await session.close();
+			}
 		} finally {
 			server.stop(true);
 			await browser.close();

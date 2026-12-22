@@ -8,14 +8,22 @@ import { ProviderSubmissionRetryLaterError } from "../submission_contracts";
 import { X_DSA_PROVIDER } from "./definition";
 import type { XDsaReport } from "./payload";
 
+/** Structured outcome read from X's DSA form after pressing "Submit". */
+export type XDsaSubmitOutcome = {
+	confirmed: boolean;
+	toasts: string[];
+	refusedFields: string[];
+	mainText: string;
+};
+
 /** A browser on X's DSA notice form, driven one step at a time. */
 export type XDsaSession = {
 	/** Open the form and have X mail its code to `email`. */
 	requestCode(email: string): Promise<void>;
 	/** Verify the code and fill every field of the notice, up to "Submit". */
 	fill(code: string, report: XDsaReport): Promise<void>;
-	/** Press "Submit"; resolves with what the form then shows. */
-	submit(): Promise<string>;
+	/** Press "Submit"; resolves with the structured outcome the form then shows. */
+	submit(): Promise<XDsaSubmitOutcome>;
 	close(): Promise<void>;
 };
 
@@ -26,6 +34,7 @@ export type XDsaSessionOptions = {
 	sendCodeReactionMs?: number;
 	codeResponseTimeoutMs?: number;
 	declarationAttemptTimeoutMs?: number;
+	submitTimeoutMs?: number;
 };
 
 const FIELD = {
@@ -216,6 +225,7 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 	const sendCodeReactionMs = options.sendCodeReactionMs ?? 8_000;
 	const codeResponseTimeoutMs = options.codeResponseTimeoutMs ?? 90_000;
 	const declarationAttemptTimeoutMs = options.declarationAttemptTimeoutMs ?? 3_000;
+	const submitTimeoutMs = options.submitTimeoutMs ?? 120_000;
 	return {
 		requestCode: async (email) => {
 			await gotoWithTunnelRetry(page, reportUrl, options);
@@ -283,15 +293,58 @@ export function createXDsaSession(page: Page, close: () => Promise<void>, option
 		},
 		submit: async () => {
 			await view.clickText("Submit", "button");
-			// Filing passes the Turnstile again, then the form shows its answer or the fields it refused.
-			// A refused field is marked invalid; a failed request shows a toast.
-			await page.waitForFunction((success) => document.body.innerText.includes(success) || Boolean(document.querySelector('[aria-invalid="true"], [data-sonner-toast]')), { timeout: 120_000 }, form.success)
-				.catch(() => undefined);
-			const refused = await page.evaluate(() => [...document.querySelectorAll('[aria-invalid="true"]')].map((field) => {
-				const label = field.id ? document.querySelector(`label[for="${CSS.escape(field.id)}"]`)?.textContent?.trim() : undefined;
-				return `${label ?? field.getAttribute("name") ?? "field"} refused`;
-			}));
-			return [await view.text(), ...refused].join(" ");
+			// Filing passes the Turnstile again, then the form shows its confirmation, a refused field, or an alert/toast.
+			await page.waitForFunction(
+				(success: string) => {
+					const bodyText = document.body?.innerText ?? "";
+					const straight = success.replace(/’/g, "'");
+					if (bodyText.includes(success) || bodyText.includes(straight)) return true;
+					if (document.querySelector('[aria-invalid="true"]')) return true;
+					return [...document.querySelectorAll('[data-sonner-toast], [role="alert"]')]
+						.some((element) => Boolean(element.textContent?.trim()));
+				},
+				{ timeout: submitTimeoutMs },
+				form.success,
+			).catch(() => undefined);
+			return page.evaluate((success: string): XDsaSubmitOutcome => {
+				const collapse = (raw: string | null | undefined) => (raw ?? "").replace(/\s+/g, " ").trim();
+				const bodyText = document.body?.innerText ?? "";
+				const straight = success.replace(/’/g, "'");
+				const confirmed = bodyText.includes(success) || bodyText.includes(straight);
+
+				const toasts: string[] = [];
+				const seenToasts = new Set<string>();
+				for (const element of document.querySelectorAll('[data-sonner-toast], [role="alert"]')) {
+					if (element.parentElement?.closest('[data-sonner-toast], [role="alert"]')) continue;
+					const text = collapse((element as HTMLElement).innerText || element.textContent);
+					if (!text || seenToasts.has(text)) continue;
+					seenToasts.add(text);
+					toasts.push(text);
+				}
+
+				const refusedFields: string[] = [];
+				const seenFields = new Set<string>();
+				for (const field of document.querySelectorAll('[aria-invalid="true"]')) {
+					const label = field.id
+						? collapse(document.querySelector(`label[for="${CSS.escape(field.id)}"]`)?.textContent)
+						: "";
+					const name = label || collapse(field.getAttribute("aria-label")) || collapse(field.getAttribute("name")) || "field";
+					const describedBy = (field.getAttribute("aria-describedby") ?? "")
+						.split(/\s+/)
+						.filter(Boolean)
+						.map((id) => collapse(document.getElementById(id)?.textContent))
+						.filter(Boolean)
+						.join("; ");
+					const entry = describedBy ? `${name} (${describedBy})` : name;
+					if (seenFields.has(entry)) continue;
+					seenFields.add(entry);
+					refusedFields.push(entry);
+				}
+
+				const main = document.querySelector("main") as HTMLElement | null;
+				const mainText = collapse(main ? (main.innerText || main.textContent) : bodyText);
+				return { confirmed, toasts, refusedFields, mainText };
+			}, form.success);
 		},
 		close,
 	};

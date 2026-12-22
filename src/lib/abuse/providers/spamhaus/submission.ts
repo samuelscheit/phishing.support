@@ -10,12 +10,13 @@ import {
 	type ProviderSubmissionSuccess,
 } from "../submission_contracts";
 import { type FetchLike } from "../../../http/fetch";
-import { findSpamhausListedSubmission, postSpamhausSubmission, requireSpamhausApiKey, spamhausApiKey } from "./api";
+import { findSpamhausListedSubmission, postSpamhausSubmission, requireSpamhausApiKey, spamhausApiKey, SpamhausInvalidDomainError } from "./api";
 import { SPAMHAUS_PROVIDER } from "./definition";
 import {
 	buildSpamhausSubmissionPayload,
 	spamhausAllegationRefusal,
 	spamhausMessageText,
+	spamhausObservedUrl,
 	spamhausSameObject,
 	spamhausSourceKey,
 	spamhausSourceLabel,
@@ -69,7 +70,7 @@ export const spamhausDraft = createDraft({
 	targetOf: (payload) => payload.target.normalizedTarget,
 });
 
-type SpamhausPreflight = { apiKey: string; object: string };
+type SpamhausPreflight = { apiKey: string; object: string; fallbackUrl?: string };
 
 /**
  * Before the marker: the API key (a route pinned while it was set outlives
@@ -82,39 +83,73 @@ export async function prepareSpamhausExternalSubmission(
 	dependencies: SpamhausDependencies = {},
 ): Promise<ProviderSubmissionPreflight> {
 	const apiKey = requireSpamhausApiKey(dependencies.environment);
-	if (payload.source.kind !== "email") return { state: { apiKey, object: payload.source.object } satisfies SpamhausPreflight };
+	if (payload.source.kind !== "email") {
+		const fallbackUrl = payload.source.kind === "domain"
+			? (payload.fallbackUrl ?? spamhausObservedUrl(payload.target.normalizedTarget, data.target.observedUrls))
+			: undefined;
+		return { state: { apiKey, object: payload.source.object, ...(fallbackUrl ? { fallbackUrl } : {}) } satisfies SpamhausPreflight };
+	}
 	const artifact = reportedMessageArtifact(data.evidenceArtifacts, payload.source);
 	const message = artifact && spamhausMessageText(artifact.blob);
 	if (!message || message.sha256 !== payload.source.sha256) throw new Error("The reported message no longer matches the Spamhaus draft.");
 	return { state: { apiKey, object: message.text } satisfies SpamhausPreflight };
 }
 
-function spamhausDuplicate(payload: SpamhausSubmissionPayload): ProviderSubmissionDuplicateError {
-	return new ProviderSubmissionDuplicateError([spamhausSourceKey(payload.source)], {
-		confirmationText: `Spamhaus already had a submission of ${spamhausSourceLabel(payload.source)} ("submission already reported").`,
-		submittedTargets: [payload.target.normalizedTarget],
+function spamhausDuplicate(source: SpamhausSubmissionPayload["source"], normalizedTarget: string): ProviderSubmissionDuplicateError {
+	return new ProviderSubmissionDuplicateError([spamhausSourceKey(source)], {
+		confirmationText: `Spamhaus already had a submission of ${spamhausSourceLabel(source)} ("submission already reported").`,
+		submittedTargets: [normalizedTarget],
 	});
 }
 
-const accepted = (payload: SpamhausSubmissionPayload, id: string): ProviderSubmissionSuccess => ({
+const accepted = (source: SpamhausSubmissionPayload["source"], threatType: string, normalizedTarget: string, id: string): ProviderSubmissionSuccess => ({
 	confirmationId: id,
-	confirmationText: `Spamhaus accepted the submission of ${spamhausSourceLabel(payload.source)} as "${payload.report.threatType}".`,
-	submittedTargets: [payload.target.normalizedTarget],
+	confirmationText: `Spamhaus accepted the submission of ${spamhausSourceLabel(source)} as "${threatType}".`,
+	submittedTargets: [normalizedTarget],
 });
 
-/** The one irreversible request. */
+/**
+ * The irreversible submission call. When `submissions/add/domain` is explicitly
+ * refused with HTTP 400 "invalid domain" (e.g. a subdomain whose apex has no
+ * DNS A/AAAA/MX records, #72) and a sanitized observed URL is available, fall
+ * back once to `submissions/add/url`: the domain POST provably filed nothing.
+ */
 export async function submitSpamhausSubmission(
 	context: ProviderSubmissionContext,
 	preflight: ProviderSubmissionPreflight,
 	dependencies: SpamhausDependencies = {},
 ): Promise<ProviderSubmissionSuccess> {
 	const payload = spamhausDraft.stored(context);
-	const { apiKey, object } = preparedState<SpamhausPreflight>(preflight, (state) => typeof state.apiKey === "string" && typeof state.object === "string", "Spamhaus submission requires its prepared key and object.");
-	const { id } = await postSpamhausSubmission(
-		{ kind: payload.source.kind, threatType: payload.report.threatType, reason: payload.report.reason, object },
-		{ apiKey, ...(context.signal ? { signal: context.signal } : {}), ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}), duplicate: () => spamhausDuplicate(payload) },
+	const { apiKey, object, fallbackUrl } = preparedState<SpamhausPreflight>(
+		preflight,
+		(state) => typeof state.apiKey === "string" && typeof state.object === "string" && (state.fallbackUrl === undefined || typeof state.fallbackUrl === "string"),
+		"Spamhaus submission requires its prepared key and object.",
 	);
-	return accepted(payload, id);
+	const requestOptions = {
+		apiKey,
+		...(context.signal ? { signal: context.signal } : {}),
+		...(dependencies.fetch ? { fetch: dependencies.fetch } : {}),
+	};
+	try {
+		const { id } = await postSpamhausSubmission(
+			{ kind: payload.source.kind, threatType: payload.report.threatType, reason: payload.report.reason, object },
+			{ ...requestOptions, duplicate: () => spamhausDuplicate(payload.source, payload.target.normalizedTarget) },
+		);
+		return accepted(payload.source, payload.report.threatType, payload.target.normalizedTarget, id);
+	} catch (error) {
+		const url = fallbackUrl ?? payload.fallbackUrl;
+		const canFallbackToUrl = error instanceof SpamhausInvalidDomainError
+			&& payload.source.kind === "domain"
+			&& typeof url === "string"
+			&& Object.values<string>(SPAMHAUS_PROVIDER.threatTypes.url).includes(payload.report.threatType);
+		if (!canFallbackToUrl) throw error;
+		const urlSource = { kind: "url" as const, object: url };
+		const { id } = await postSpamhausSubmission(
+			{ kind: "url", threatType: payload.report.threatType, reason: payload.report.reason, object: url },
+			{ ...requestOptions, duplicate: () => spamhausDuplicate(urlSource, payload.target.normalizedTarget) },
+		);
+		return accepted(urlSource, payload.report.threatType, payload.target.normalizedTarget, id);
+	}
 }
 
 /**
@@ -130,15 +165,25 @@ export async function findSpamhausSubmission(
 	const apiKey = spamhausApiKey(dependencies.environment);
 	if (!payload || !apiKey) return undefined;
 	const since = context.sentAt.getTime() - LIST_CLOCK_SKEW_MS;
+	const fallbackSource = payload.source.kind === "domain" && payload.fallbackUrl
+		? { kind: "url" as const, object: payload.fallbackUrl }
+		: undefined;
 	const match = await findSpamhausListedSubmission(
-		(entry) => entry.kind === payload.source.kind && entry.submittedAt !== undefined && entry.submittedAt.getTime() >= since && spamhausSameObject(payload.source, entry.object),
-		{ apiKey, ...(context.signal ? { signal: context.signal } : {}), ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}) },
+		(entry) => {
+			if (entry.submittedAt === undefined || entry.submittedAt.getTime() < since) return false;
+			if (entry.kind === payload.source.kind && spamhausSameObject(payload.source, entry.object)) return true;
+			return Boolean(fallbackSource && entry.kind === "url" && spamhausSameObject(fallbackSource, entry.object));
+		},
+		{ apiKey, fresh: true, ...(context.signal ? { signal: context.signal } : {}), ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}) },
 	);
-	return match ? accepted(payload, match.id) : undefined;
+	if (!match) return undefined;
+	const matchedSource = fallbackSource && match.kind === "url" ? fallbackSource : payload.source;
+	return accepted(matchedSource, payload.report.threatType, payload.target.normalizedTarget, match.id);
 }
 
-/** The submission's reported object, for duplicate adoption. */
+/** The submission's reported object(s), for duplicate adoption. */
 export function spamhausReportedObjects(payload: Record<string, unknown>): string[] {
 	const stored = storedSpamhausSubmissionPayload(payload);
-	return stored ? [spamhausSourceKey(stored.source)] : [];
+	if (!stored) return [];
+	return stored.fallbackUrl ? [spamhausSourceKey(stored.source), stored.fallbackUrl] : [spamhausSourceKey(stored.source)];
 }

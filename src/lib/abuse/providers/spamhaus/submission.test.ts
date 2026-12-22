@@ -165,7 +165,7 @@ describe("Spamhaus submissions", () => {
 
 	test("a named refusal settles without retrying: an invalid object is rejected, a revoked key or a stale threat type goes to a person", async () => {
 		for (const [status, body, expected, reason] of [
-			[400, { status: 400, message: "invalid domain address provided" }, "provider_rejected", "invalid domain address provided"],
+			[400, { status: 400, message: "invalid object provided" }, "provider_rejected", "invalid object provided"],
 			[400, { status: 400, message: "threat_type invalid" }, "needs_human", 'pinned threat type "phish"'],
 			[401, { status: 401, message: "user is not authorized" }, "needs_human", "Renew SPAMHAUS_SUBMISSION_API_KEY"],
 			[403, { status: 403, message: "forbidden" }, "needs_human", "Renew SPAMHAUS_SUBMISSION_API_KEY"],
@@ -178,6 +178,70 @@ describe("Spamhaus submissions", () => {
 			expect(result.failureReason).toContain(reason);
 			expect(api.posts()).toHaveLength(1);
 		}
+	});
+
+	test("falls back to submissions/add/url when submissions/add/domain returns HTTP 400 invalid domain (#72)", async () => {
+		// Subdomain whose apex has no DNS A/AAAA/MX records: domain fails with 400 invalid domain, URL succeeds.
+		const { route } = await webRoute("pep.greenvitality.ru", ["https://pep.greenvitality.ru/login?email=victim%40example.com"]);
+		const api = spamhausApi((request) => {
+			if (request.url.endsWith("/submissions/add/domain")) {
+				return jsonResponse({ status: 400, message: "invalid domain" }, 400);
+			}
+			return echo(UUID)(request);
+		});
+		await expect(executeProviderSubmission({ routeId: route.id, provider: providerWith(api.fetch) })).resolves.toMatchObject({ outcome: "submitted" });
+		expect(api.posts().map((request) => [request.url.split("/").pop(), request.body?.source.object])).toEqual([
+			["domain", "greenvitality.ru"],
+			["url", "https://pep.greenvitality.ru/login"],
+		]);
+		const result = await settled(route.id);
+		expect(result).toMatchObject({ status: "submitted", confirmationId: UUID });
+		const run = await AbuseRepository.getLatestProviderRunForRoute(route.id);
+		expect(run?.confirmationText).toBe('Spamhaus accepted the submission of url https://pep.greenvitality.ru/login as "phish".');
+
+		// If the URL fallback is also refused with 400, the route settles as provider_rejected after 2 POSTs total.
+		const bothRefused = await webRoute("pep.bad-both.ru", ["https://pep.bad-both.ru/login"]);
+		const refusingApi = spamhausApi((request) => jsonResponse(
+			{ status: 400, message: request.url.endsWith("/domain") ? "invalid domain address provided" : "invalid url provided" },
+			400,
+		));
+		await expect(executeProviderSubmission({ routeId: bothRefused.route.id, provider: providerWith(refusingApi.fetch) }))
+			.resolves.toMatchObject({ outcome: "provider_rejected" });
+		expect(refusingApi.posts()).toHaveLength(2);
+		expect((await settled(bothRefused.route.id)).failureReason).toContain("invalid url provided");
+
+		// If the URL fallback returns 208 duplicate, it adopts our earlier receipt for that URL.
+		const dup = await webRoute("pep.greenvitality.ru", ["https://pep.greenvitality.ru/login"]);
+		const dupApi = spamhausApi((request) => request.url.endsWith("/domain")
+			? jsonResponse({ status: 400, message: "Invalid domain" }, 400)
+			: new Response(JSON.stringify({ status: 208, message: "submission already reported" }), { status: 208 }));
+		await expect(executeProviderSubmission({ routeId: dup.route.id, provider: providerWith(dupApi.fetch) }))
+			.resolves.toMatchObject({ outcome: "submitted" });
+		expect(await settled(dup.route.id)).toMatchObject({ status: "submitted", confirmationId: UUID });
+
+		// If the URL fallback hits HTTP 429, the pre-call marker is released and the job defers.
+		const limited = await webRoute("pep.limited-apex.ru", ["https://pep.limited-apex.ru/login"]);
+		const limitedApi = spamhausApi((request) => request.url.endsWith("/domain")
+			? jsonResponse({ status: 400, message: "invalid domain" }, 400)
+			: new Response(JSON.stringify({ status: 429, message: "too many requests" }), { status: 429, headers: { "retry-after": "90" } }));
+		const caught = await executeProviderSubmission({ routeId: limited.route.id, provider: providerWith(limitedApi.fetch) }).catch((error: unknown) => error);
+		expect(caught).toBeInstanceOf(ProviderSubmissionRetryLaterError);
+		expect((caught as ProviderSubmissionRetryLaterError).retryAfterMs).toBe(90_000);
+		expect((await settled(limited.route.id)).status).toBe("running");
+
+		// If the URL fallback answer is lost (502), findSpamhausSubmission recovers the URL submission from submissions/list.
+		const lost = await webRoute("pep.lost-fallback.ru", ["https://pep.lost-fallback.ru/login"]);
+		const now = new Date().toISOString();
+		const lostApi = spamhausApi((request) => {
+			if (request.method === "POST" && request.url.endsWith("/domain")) return jsonResponse({ status: 400, message: "invalid domain" }, 400);
+			if (request.method === "POST" && request.url.endsWith("/url")) return new Response("bad gateway", { status: 502 });
+			return jsonResponse([{ threat_type: "phish", reason: "r", id: ID("6"), submission_type: "url", source: { object: "pep.lost-fallback.ru/login" }, listed: null, last_check: null, submission_ts: now }]);
+		});
+		const lostProvider = providerWith(lostApi.fetch);
+		await expect(executeProviderSubmission({ routeId: lost.route.id, provider: lostProvider })).rejects.toThrow("HTTP 502");
+		const lostRun = await AbuseRepository.getLatestProviderRunForRoute(lost.route.id);
+		await findProviderReceipt({ runId: lostRun!.id, jobId: 9n, providerFor: () => lostProvider });
+		expect(await settled(lost.route.id)).toMatchObject({ status: "submitted", confirmationId: ID("6") });
 	});
 
 	test("a rate limit files the same run later, after Spamhaus's Retry-After", async () => {
@@ -304,6 +368,7 @@ describe("Spamhaus submissions", () => {
 		// A web target nobody saw serve a page is no submission.
 		expect(listSupplementalProviderSubmissionProvidersForTarget({ targetType: "domain", observedUrls: [] }).map((provider) => provider.definition.key)).not.toContain("spamhaus");
 		// Malware and other unsupported allegations are skipped at resolution instead of creating dead insufficient_evidence routes.
+		expect(getProviderSubmissionProvider("spamhaus")?.allegationCategories).toEqual(["phishing", "impersonation", "fraud"]);
 		expect(listSupplementalProviderSubmissionProvidersForTarget({ targetType: "domain", observedUrls: ["https://macmole.fit/"], allegationCategory: "malware" }).map((provider) => provider.definition.key)).not.toContain("spamhaus");
 		expect(listSupplementalProviderSubmissionProvidersForTarget({ targetType: "domain", observedUrls: ["https://kit.onrender.com/"], allegationCategory: "phishing" }).map((provider) => provider.definition.key)).toContain("spamhaus");
 		expect(listSupplementalProviderSubmissionProvidersForTarget({ targetType: "email", observedUrls: [], allegationCategory: "fraud" }).map((provider) => provider.definition.key)).not.toContain("spamhaus");

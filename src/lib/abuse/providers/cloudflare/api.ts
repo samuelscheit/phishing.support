@@ -1,6 +1,6 @@
 
 import type { ProviderCorrespondence, ProviderCorrespondenceMessage, ProviderSubmissionSuccess } from "../submission_contracts";
-import { ProviderSubmissionDuplicateError, ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionDuplicateError, ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, ProviderSubmissionRetryLaterError } from "../submission_contracts";
 
 import { CLOUDFLARE_PROVIDER } from "./definition";
 import type { CloudflareReportPayload } from "./report";
@@ -11,11 +11,14 @@ import { snippet } from "../../../util/text";
 import { unescapeHtml } from "../../../util/html";
 import { deadline } from "../../../util/async";
 import { fetchAs, type FetchLike } from "../../../http/fetch";
+import { retryAfterMs } from "../../../network/bounded_fetch";
 import { browserUserAgent } from "../../../network/service_identity";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_CHARS = 100_000;
 const ACCOUNT_ID_PATTERN = /^[a-f0-9]{32}$/i;
+/** Cooldown when Cloudflare answers HTTP 429 without a Retry-After header. */
+const DEFAULT_RETRY_AFTER_MS = 15 * 60_000;
 
 export type CloudflareApiConfig = CloudflareLoginConfig;
 export type CloudflareSessionProvider = typeof getCloudflareSession;
@@ -89,13 +92,15 @@ export function cloudflareDuplicateOfRejection(failureReason: string, context: {
 }
 
 /**
- * 4xx is a known rejection, except Cloudflare's duplicate answer: the URL is
- * reported. Server errors and missing receipts remain ambiguous.
+ * 4xx is a known rejection, except Cloudflare's duplicate answer (the URL is
+ * reported) and HTTP 429 (rate-limited, to be retried later). Server errors
+ * and missing receipts remain ambiguous.
  */
 export function parseCloudflareApiResponse(
 	status: number,
 	rawBody: string,
 	context: { accountId: string; target: string },
+	headers?: Headers,
 ): ProviderSubmissionSuccess {
 	const body = rawBody.slice(0, MAX_RESPONSE_CHARS);
 	const json = parseJsonRecord(body);
@@ -105,6 +110,12 @@ export function parseCloudflareApiResponse(
 	}
 	const problemDetail = [text(json?.title), text(json?.detail)].filter(Boolean).join(": ");
 	const detail = text(json?.msg) ?? (errors.map((error) => text(error?.message)).filter(Boolean).join("; ") || problemDetail || snippet(body, 500));
+	if (status === 429) {
+		throw new ProviderSubmissionRetryLaterError(
+			`Cloudflare refused the abuse report at its rate limit (HTTP 429), to be filed later: ${detail}`,
+			(headers ? retryAfterMs(headers) : undefined) ?? DEFAULT_RETRY_AFTER_MS,
+		);
+	}
 	if (status >= 400 && status < 500) {
 		const duplicate = duplicateUrl(status, detail);
 		if (duplicate) throw cloudflareDuplicate(context.accountId, context.target, duplicate);
@@ -145,7 +156,7 @@ type CloudflareRequestContext = {
 async function cloudflareDashboardRequest<T>(
 	context: CloudflareRequestContext,
 	request: { url: string; method: "GET" | "POST"; body?: unknown },
-	parse: (status: number, rawBody: string) => T,
+	parse: (status: number, rawBody: string, headers: Headers) => T,
 ): Promise<T> {
 	// The dashboard's own API with the dashboard's login session, so it goes out as that page's browser.
 	const fetchImplementation = fetchAs(browserUserAgent, context.fetch);
@@ -165,7 +176,7 @@ async function cloudflareDashboardRequest<T>(
 			},
 			...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
 		});
-		return parse(response.status, await response.text());
+		return parse(response.status, await response.text(), response.headers);
 	};
 	try {
 		return await send(context.session);
@@ -284,7 +295,7 @@ export async function submitCloudflareAbuseReport(params: CloudflareRequestConte
 		return await cloudflareDashboardRequest(
 			params,
 			{ url: cloudflareReportsUrl(params.config.accountId), method: "POST", body: buildCloudflareApiBody(params.report) },
-			(status, rawBody) => parseCloudflareApiResponse(status, rawBody, { accountId: params.config.accountId, target: params.target }),
+			(status, rawBody, headers) => parseCloudflareApiResponse(status, rawBody, { accountId: params.config.accountId, target: params.target }, headers),
 		);
 	} catch (error) {
 		if (error instanceof ProviderSubmissionDuplicateError) {
@@ -300,7 +311,12 @@ export async function submitCloudflareAbuseReport(params: CloudflareRequestConte
 				confirmationText: `${error.receipt.confirmationText} Its report ${earlier} in the account's submitted reports is this route's receipt.`,
 			};
 		}
-		if (error instanceof ProviderSubmissionRejectedError || error instanceof ProviderSubmissionNeedsHumanError || error instanceof CloudflareSessionExpiredError) throw error;
+		if (
+			error instanceof ProviderSubmissionRejectedError
+			|| error instanceof ProviderSubmissionRetryLaterError
+			|| error instanceof ProviderSubmissionNeedsHumanError
+			|| error instanceof CloudflareSessionExpiredError
+		) throw error;
 		const receipt = await findSubmittedCloudflareReport({ ...params, sentAt }).catch((lookupError: unknown) => {
 			console.warn(`Cloudflare submitted-report lookup after a failed POST for ${params.target} failed:`, lookupError);
 			return undefined;
@@ -341,10 +357,17 @@ class CloudflareReportGoneError extends Error {
 }
 
 /** A successful read of Cloudflare's documented submitted-report API. */
-function parseCloudflareRead(status: number, rawBody: string): Record<string, unknown> {
+function parseCloudflareRead(status: number, rawBody: string, headers: Headers): Record<string, unknown> {
 	const json = parseJsonRecord(rawBody.slice(0, MAX_RESPONSE_CHARS));
 	const errors = Array.isArray(json?.errors) ? json.errors.map(asRecord) : [];
 	if (status === 403 && (String(json?.err_code) === "9300" || errors.some((error) => String(error?.code) === "9300"))) throw new CloudflareSessionExpiredError();
+	if (status === 429) {
+		const detail = errors.map((error) => text(error?.message)).filter(Boolean).join("; ") || snippet(rawBody);
+		throw new ProviderSubmissionRetryLaterError(
+			`Cloudflare rate-limited the submitted-report read (HTTP 429): ${detail}`,
+			retryAfterMs(headers) ?? DEFAULT_RETRY_AFTER_MS,
+		);
+	}
 	if (status < 200 || status >= 300 || json?.success !== true) {
 		const detail = errors.map((error) => text(error?.message)).filter(Boolean).join("; ") || snippet(rawBody);
 		if (status === 404) throw new CloudflareReportGoneError(detail);

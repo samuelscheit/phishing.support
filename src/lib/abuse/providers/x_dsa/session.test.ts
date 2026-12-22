@@ -22,8 +22,10 @@ const REPORT: XDsaReport = {
  * - A hidden [role=checkbox] sits before the visible good-faith declaration checkbox
  * - The good-faith declaration drops its first click while the details field settles
  */
-function xFormHtml(mode: "normal" | "drop-send" | "refuse-straight-apostrophe" = "normal"): string {
-	return `<main>
+function xFormHtml(mode: "normal" | "drop-send" | "refuse-straight-apostrophe" | "submit-toast" | "submit-refused" | "submit-timeout" = "normal"): string {
+	return `<header><nav>Skip to main content Help Center Home Using X Managing your account Safety and security Rules and policies Resources ${"Navigation menu link ".repeat(20)}</nav></header>
+<div role="alert" aria-live="assertive"></div>
+<main>
 <h1>European Union (EU) Reporting</h1>
 <div id="email-step">
 	<input name="f-email@Form_Email__c" type="email">
@@ -40,7 +42,9 @@ function xFormHtml(mode: "normal" | "drop-send" | "refuse-straight-apostrophe" =
 	<input name="f-name@name">
 	<div><span role="radio" aria-checked="false" style="display:inline-block;width:16px;height:16px;border:1px solid #000"></span>Ad</div>
 	<div><span role="radio" aria-checked="false" style="display:inline-block;width:16px;height:16px;border:1px solid #000"></span>Post</div>
-	<input name="f-reported-screen-name@Reported_Screen_Name__c">
+	<label for="acct-input">Username of the account you are reporting</label>
+	<input id="acct-input" name="f-reported-screen-name@Reported_Screen_Name__c" aria-describedby="acct-err">
+	<span id="acct-err"></span>
 	<textarea name="f-reported-content@DSA_Report_reported_content__c"></textarea>
 	<button id="x-f-countries@DSA_Report_Countries__c" type="button">Select country</button>
 	<div id="country-popup" style="display:none"><div role="option">Germany</div></div>
@@ -58,6 +62,7 @@ function xFormHtml(mode: "normal" | "drop-send" | "refuse-straight-apostrophe" =
 	<p id="result"></p>
 </div>
 </main>
+<div id="toast-root"></div>
 <script>
 const mode = ${JSON.stringify(mode)};
 const email = document.querySelector('input[name="f-email@Form_Email__c"]');
@@ -105,6 +110,16 @@ decl.addEventListener('click', () => {
 	decl.setAttribute('aria-checked', 'true');
 });
 document.getElementById('submit').addEventListener('click', () => {
+	if (mode === 'submit-toast') {
+		document.getElementById('toast-root').innerHTML = '<div data-sonner-toast><div role="alert">Something went wrong. Please try again later.</div></div>';
+		return;
+	}
+	if (mode === 'submit-refused') {
+		document.getElementById('acct-input').setAttribute('aria-invalid', 'true');
+		document.getElementById('acct-err').textContent = 'Account could not be found';
+		return;
+	}
+	if (mode === 'submit-timeout') return;
 	document.getElementById('result').textContent = "We’ve received your report";
 });
 </script>`;
@@ -121,6 +136,9 @@ beforeAll(async () => {
 			const { pathname } = new URL(request.url);
 			if (pathname === "/drop-send") return html(xFormHtml("drop-send"), "Report Illegal Content");
 			if (pathname === "/refuse") return html(xFormHtml("refuse-straight-apostrophe"), "Report Illegal Content");
+			if (pathname === "/submit-toast") return html(xFormHtml("submit-toast"), "Report Illegal Content");
+			if (pathname === "/submit-refused") return html(xFormHtml("submit-refused"), "Report Illegal Content");
+			if (pathname === "/submit-timeout") return html(xFormHtml("submit-timeout"), "Report Illegal Content");
 			return html(xFormHtml("normal"), "Report Illegal Content");
 		},
 	});
@@ -279,6 +297,90 @@ describe("X DSA session unit behavior (no browser required)", () => {
 		expect(declClicks).toBe(2);
 		expect(domDeclClicks).toBe(1);
 	});
+
+	test("submit() extracts structured toasts, refused fields, and main text without Help Center header nav (#80)", async () => {
+		const runSubmit = async (dom: {
+			bodyText: string;
+			mainText: string;
+			toasts?: Array<{ text: string; nested?: boolean }>;
+			invalid?: Array<{ id?: string; label?: string; name?: string; ariaLabel?: string; describedBy?: Record<string, string> }>;
+		}) => {
+			const fakePage = {
+				click: async () => {},
+				waitForFunction: async () => true,
+				evaluate: async (fn: (...args: unknown[]) => unknown, ...args: unknown[]) => {
+					const source = fn.toString();
+					if (source.includes("data-ps-click")) return true;
+					const scoped = globalThis as unknown as Record<string, unknown>;
+					const saved = { document: scoped.document, CSS: scoped.CSS };
+					const toastNodes = (dom.toasts ?? []).map((toast) => ({
+						innerText: toast.text,
+						textContent: toast.text,
+						parentElement: toast.nested ? { closest: () => ({}) } : { closest: () => null },
+					}));
+					const invalidNodes = (dom.invalid ?? []).map((field) => ({
+						id: field.id ?? "",
+						getAttribute: (attr: string) => {
+							if (attr === "name") return field.name ?? null;
+							if (attr === "aria-label") return field.ariaLabel ?? null;
+							if (attr === "aria-describedby") return field.describedBy ? Object.keys(field.describedBy).join(" ") : null;
+							return null;
+						},
+					}));
+					const describedByMap = Object.assign({}, ...(dom.invalid ?? []).map((field) => field.describedBy ?? {}));
+					scoped.CSS = { escape: (value: string) => value };
+					scoped.document = {
+						body: { innerText: dom.bodyText },
+						querySelector: (selector: string) => {
+							if (selector === "main") return { innerText: dom.mainText, textContent: dom.mainText };
+							const match = /^label\[for="(.+)"\]$/.exec(selector);
+							if (match) {
+								const found = (dom.invalid ?? []).find((field) => field.id === match[1]);
+								return found?.label ? { textContent: found.label } : null;
+							}
+							return null;
+						},
+						querySelectorAll: (selector: string) => {
+							if (selector.includes("data-sonner-toast")) return toastNodes;
+							if (selector.includes("aria-invalid")) return invalidNodes;
+							return [];
+						},
+						getElementById: (id: string) => (describedByMap[id] ? { textContent: describedByMap[id] } : null),
+					};
+					try {
+						return fn(...args);
+					} finally {
+						scoped.document = saved.document;
+						scoped.CSS = saved.CSS;
+					}
+				},
+			} as unknown as Page;
+			const session = createXDsaSession(fakePage, async () => {}, { submitTimeoutMs: 20 });
+			return session.submit();
+		};
+
+		expect(await runSubmit({
+			bodyText: "Skip to main content Help Center Home Something went wrong. Please try again later.",
+			mainText: "European Union (EU) Reporting Submit",
+			toasts: [{ text: "Something went wrong. Please try again later." }, { text: "Something went wrong. Please try again later.", nested: true }],
+			invalid: [{ id: "acct", label: "Username", describedBy: { "acct-err": "Invalid account" } }],
+		})).toEqual({
+			confirmed: false,
+			toasts: ["Something went wrong. Please try again later."],
+			refusedFields: ["Username (Invalid account)"],
+			mainText: "European Union (EU) Reporting Submit",
+		});
+
+		expect(await runSubmit({
+			bodyText: "We've received your report",
+			mainText: "We've received your report",
+		})).toEqual({
+			confirmed: true,
+			toasts: [],
+			refusedFields: [],
+			mainText: "We've received your report",
+		});
+	});
 });
 
 describe.skipIf(!chromiumAvailable)("X DSA browser session", () => {
@@ -293,9 +395,36 @@ describe.skipIf(!chromiumAvailable)("X DSA browser session", () => {
 			});
 			await session.requestCode("support@phishing.support");
 			await session.fill("594136", REPORT);
-			expect(await session.submit()).toContain("We’ve received your report");
+			expect(await session.submit()).toMatchObject({ confirmed: true });
 		} finally {
 			await page.close();
+		}
+	}, 60_000);
+
+	test("submit() captures toasts, refused fields with descriptions, and timeouts without Help Center nav chrome (#80)", async () => {
+		for (const [path, expected] of [
+			["/submit-toast", { confirmed: false, toasts: ["Something went wrong. Please try again later."], refusedFields: [] }],
+			["/submit-refused", { confirmed: false, toasts: [], refusedFields: ["Username of the account you are reporting (Account could not be found)"] }],
+			["/submit-timeout", { confirmed: false, toasts: [], refusedFields: [] }],
+		] as const) {
+			const page = await browser.newPage();
+			try {
+				const session = createXDsaSession(page, async () => {}, {
+					reportUrl: `http://127.0.0.1:${server.port}${path}`,
+					sendCodeReactionMs: 300,
+					codeResponseTimeoutMs: 5_000,
+					declarationAttemptTimeoutMs: 300,
+					submitTimeoutMs: 250,
+				});
+				await session.requestCode("support@phishing.support");
+				await session.fill("594136", REPORT);
+				const outcome = await session.submit();
+				expect(outcome, path).toMatchObject(expected);
+				expect(outcome.mainText, path).not.toContain("Skip to main content");
+				expect(outcome.mainText, path).toContain("European Union (EU) Reporting");
+			} finally {
+				await page.close();
+			}
 		}
 	}, 60_000);
 

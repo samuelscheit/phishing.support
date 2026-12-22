@@ -1,6 +1,8 @@
 import type { Browser, Page } from "rebrowser-puppeteer-core";
 
 import { getBrowser } from "../browser";
+import { errorSummary } from "../util/error_text";
+import { snippet } from "../util/text";
 import { asRecord } from "../util/values";
 
 /**
@@ -144,13 +146,33 @@ async function pageHtml(page: Page, url: string): Promise<string> {
 	return answer.text;
 }
 
-export async function openRepositorySession(): Promise<RepositorySession> {
-	const browser: Browser = await getBrowser("reporting");
+const REPOSITORY_READY_TIMEOUT_MS = 60_000;
+
+export type OpenRepositorySessionDependencies = {
+	openBrowser?: () => Promise<Browser>;
+	readyTimeoutMs?: number;
+};
+
+export async function openRepositorySession(dependencies: OpenRepositorySessionDependencies = {}): Promise<RepositorySession> {
+	const browser: Browser = await (dependencies.openBrowser ?? (() => getBrowser("reporting")))();
+	const readyTimeoutMs = dependencies.readyTimeoutMs ?? REPOSITORY_READY_TIMEOUT_MS;
 	try {
 		const page = await browser.defaultBrowserContext().newPage();
 		await page.goto(X_ADS_REPOSITORY_URL, { waitUntil: "networkidle2", timeout: 60_000 });
-		// The Cloudflare check passes in the browser; the repository's own page then renders its search field.
-		await page.waitForFunction(() => document.title.includes("Ads Repository"), { timeout: 60_000 });
+		// The repository's own page renders its title once ready.
+		try {
+			await page.waitForFunction(() => document.title.includes("Ads Repository"), { timeout: readyTimeoutMs });
+		} catch (cause) {
+			const title = await page.evaluate(() => document.title).catch(() => page.title().catch(() => ""));
+			const url = (() => { try { return page.url(); } catch { return ""; } })();
+			const cleanTitle = snippet(title, 120) || "(empty)";
+			const cleanUrl = url || "(unknown)";
+			const isTimeout = cause instanceof Error && (cause.name === "TimeoutError" || /timed? ?out|exceeded/i.test(cause.message));
+			const reason = isTimeout
+				? `did not become ready within ${Math.round(readyTimeoutMs / 1000)} s`
+				: `failed while waiting to load (${errorSummary(cause)})`;
+			throw new Error(`X Ads Repository ${reason} (url: ${cleanUrl}, title: "${cleanTitle}")`, { cause });
+		}
 		return {
 			search: async (query, number = 1) => repositoryAdsOf(await pageHtml(page, repositorySearchUrl(query, number))),
 			close: () => browser.close().catch(() => undefined),

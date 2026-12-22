@@ -32,6 +32,8 @@ const payloadSchema = z.object({
 	...envelope.shape,
 	target: z.object({ normalizedTarget: z.string().min(1) }),
 	source: sourceSchema,
+	/** Sanitized observed URL for a domain submission, used if Spamhaus refuses the apex domain as invalid (#72). */
+	fallbackUrl: field.url(URL_MAXIMUM_LENGTH).optional(),
 	report: z.object({ threatType: z.string().min(1), reason: field.text(SPAMHAUS_PROVIDER.maximumReasonLength) }),
 }).refine(({ source, report }) => Object.values<string>(SPAMHAUS_PROVIDER.threatTypes[source.kind]).includes(report.threatType));
 
@@ -69,6 +71,13 @@ function spamhausUrls(host: string, observedUrls: readonly string[]): string[] {
 	}))];
 }
 
+/** The first sanitized public observed URL for a web target within Spamhaus's length bound. */
+export function spamhausObservedUrl(target: string, observedUrls: readonly string[]): string | undefined {
+	const host = normalizePublicHost(target);
+	if (!host || isOnionHost(host)) return undefined;
+	return spamhausUrls(host, observedUrls).find((value) => !isOnionUrl(value) && value.length <= URL_MAXIMUM_LENGTH);
+}
+
 /**
  * What a web target is submitted as. A domain listing (DBL) blocks every
  * host under the domain, so only a domain the attacker registered goes as a
@@ -81,7 +90,7 @@ function spamhausUrls(host: string, observedUrls: readonly string[]): string[] {
 export function spamhausWebSource(target: string, observedUrls: readonly string[], popular: boolean): SpamhausWebSource | undefined {
 	const host = normalizePublicHost(target);
 	if (!host || isOnionHost(host)) return undefined;
-	const url = spamhausUrls(host, observedUrls).find((value) => !isOnionUrl(value) && value.length <= URL_MAXIMUM_LENGTH);
+	const url = spamhausObservedUrl(target, observedUrls);
 	if (!url) return undefined;
 	// `hostRegistration` names a domain only for an operator's registration: never a platform or its tenant.
 	const registration = isIP(host) || popular ? undefined : hostRegistration(host);
@@ -146,7 +155,10 @@ export function buildSpamhausSubmissionPayload(input: SpamhausBuildInput): Spamh
 	const threatType = source && spamhausThreatType(source.kind, input.allegationCategory);
 	const reason = spamhausReason(input);
 	if (!source || !threatType || !reason) return undefined;
-	return { ...envelope.stamp, target: { normalizedTarget: input.target }, source, report: { threatType, reason } };
+	const fallbackUrl = source.kind === "domain" && spamhausThreatType("url", input.allegationCategory)
+		? spamhausObservedUrl(input.target, input.observedUrls)
+		: undefined;
+	return { ...envelope.stamp, target: { normalizedTarget: input.target }, source, ...(fallbackUrl ? { fallbackUrl } : {}), report: { threatType, reason } };
 }
 
 /** Why a report's allegation is not submitted: Spamhaus has no code for it as this kind of submission. */

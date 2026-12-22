@@ -2,6 +2,7 @@ import { CaptchaError, waitForCaptchaToken, type CaptchaKind } from "../../../br
 import { acquireFabricPatchrightSession, type FabricEgress, type FabricPatchrightSession } from "../../../browser/fabric";
 import { errorSummary } from "../../../util/error_text";
 import { sleep, type Sleep } from "../../../util/sleep";
+import { snippet } from "../../../util/text";
 import { OperationCanceledError, raceAbort, throwIfOperationCanceled } from "../../worker/cancellation";
 import { boundedCleanup } from "../login_session/session";
 import { parseJson } from "../../../util/values";
@@ -33,7 +34,11 @@ export interface BrowserFormPageResponse {
 	headers(): Record<string, string>;
 	text(): Promise<string>;
 	frame(): unknown;
-	request(): { method(): string };
+	request(): {
+		method(): string;
+		isNavigationRequest?(): boolean;
+		resourceType?(): string;
+	};
 }
 
 /**
@@ -161,10 +166,11 @@ const PAGE_WORLD = false;
 
 // The functions below run inside the page: no closures, one serializable argument.
 
-function challengeProbe(selectors: { form: string }): { challenge: boolean; form: boolean } {
-	const challenge = /just a moment|attention required|checking your browser/i.test(document.title)
+function challengeProbe(selectors: { form: string }): { challenge: boolean; form: boolean; title: string } {
+	const title = (document.title ?? "").replace(/\s+/g, " ").trim();
+	const challenge = /just a moment|attention required|checking your browser/i.test(title)
 		|| document.querySelector("#challenge-running, #challenge-stage, #challenge-form, #cf-challenge-running, .cf-browser-verification") !== null;
-	return { challenge, form: document.querySelector(selectors.form) !== null };
+	return { challenge, form: document.querySelector(selectors.form) !== null, title };
 }
 
 function formFieldsProbe(argument: { form: string; pattern: string }): [string, string][] {
@@ -248,6 +254,23 @@ function lowerCaseHeaders(raw: Record<string, string>): Record<string, string> {
 	return headers;
 }
 
+/** Whether a page `response` event belongs to a main-frame document navigation (never background XHR/fetch/subresources). */
+function isMainFrameDocumentNavigation(response: BrowserFormPageResponse, mainFrame: unknown): boolean {
+	if (response.frame() !== mainFrame) return false;
+	const request = response.request();
+	if (typeof request.isNavigationRequest === "function" && !request.isNavigationRequest()) return false;
+	if (typeof request.resourceType === "function" && request.resourceType() !== "document") return false;
+	return true;
+}
+
+function responseStatusOf(response: unknown): number | undefined {
+	if (response && typeof (response as { status?: unknown }).status === "function") {
+		const code = (response as { status(): unknown }).status();
+		if (typeof code === "number" && Number.isFinite(code)) return code;
+	}
+	return undefined;
+}
+
 async function acquireSession(options: BrowserFormOptions): Promise<Pick<FabricPatchrightSession, "context" | "release" | "cancel">> {
 	const launch = acquireFabricPatchrightSession({ operation: options.operation }, { egress: options.egress ?? "reporting", leaseMode: "clone" });
 	return raceAbort(launch, options.signal, () => {
@@ -300,19 +323,40 @@ export async function openBrowserForm(options: BrowserFormOptions, dependencies:
 	};
 	try {
 		page = await run("browser", "the browser opened no page", fabric.context.newPage() as Promise<BrowserFormPage>);
-		await run("load", "the form page did not load", page.goto(options.url, { waitUntil: "domcontentloaded", timeout: options.loadTimeoutMs ?? BROWSER_FORM_DEFAULTS.loadTimeoutMs }));
-		const challengeTimeoutMs = options.challengeTimeoutMs ?? BROWSER_FORM_DEFAULTS.challengeTimeoutMs;
-		let last: { challenge: boolean; form: boolean } | undefined;
-		const open = page;
-		const passed = await until(async () => {
-			last = await open.evaluate(challengeProbe, { form: options.formSelector });
-			return !last.challenge && last.form ? true : undefined;
-		}, challengeTimeoutMs);
-		if (passed.timedOut) {
-			const seconds = `${Math.round(challengeTimeoutMs / 1000)} s`;
-			throw last?.challenge === false
-				? new BrowserFormError("form", `${provider}: the form (${options.formSelector}) did not appear within ${seconds}`)
-				: new BrowserFormError("challenge", `${provider}: the Cloudflare challenge was not passed within ${seconds}`);
+		let lastStatus: number | undefined;
+		const mainFrame = page.mainFrame?.();
+		const onLoadResponse = page.on && page.off && mainFrame !== undefined
+			? (response: BrowserFormPageResponse) => {
+				if (!isMainFrameDocumentNavigation(response, mainFrame)) return;
+				const status = responseStatusOf(response);
+				if (status !== undefined) lastStatus = status;
+			}
+			: undefined;
+		if (onLoadResponse) page.on?.("response", onLoadResponse);
+		try {
+			const gotoResponse = await run("load", "the form page did not load", page.goto(options.url, { waitUntil: "domcontentloaded", timeout: options.loadTimeoutMs ?? BROWSER_FORM_DEFAULTS.loadTimeoutMs }));
+			lastStatus = responseStatusOf(gotoResponse) ?? lastStatus;
+			const challengeTimeoutMs = options.challengeTimeoutMs ?? BROWSER_FORM_DEFAULTS.challengeTimeoutMs;
+			let last: { challenge: boolean; form: boolean; title: string } | undefined;
+			const open = page;
+			const passed = await until(async () => {
+				last = await open.evaluate(challengeProbe, { form: options.formSelector });
+				return !last.challenge && last.form ? true : undefined;
+			}, challengeTimeoutMs);
+			if (passed.timedOut) {
+				const seconds = `${Math.round(challengeTimeoutMs / 1000)} s`;
+				if (last?.challenge === false) {
+					const diagnostics = [
+						lastStatus !== undefined ? `HTTP ${lastStatus}` : undefined,
+						last.title ? `title: "${snippet(last.title, 120)}"` : undefined,
+					].filter(Boolean);
+					const detail = diagnostics.length > 0 ? ` (${diagnostics.join(", ")})` : "";
+					throw new BrowserFormError("form", `${provider}: the form (${options.formSelector}) did not appear within ${seconds}${detail}`);
+				}
+				throw new BrowserFormError("challenge", `${provider}: the Cloudflare challenge was not passed within ${seconds}`);
+			}
+		} finally {
+			if (onLoadResponse) page.off?.("response", onLoadResponse);
 		}
 	} catch (error) {
 		await close();
@@ -351,7 +395,7 @@ export async function openBrowserForm(options: BrowserFormOptions, dependencies:
 		let resolveFinal!: (response: BrowserFormPageResponse) => void;
 		const finalReady = new Promise<BrowserFormPageResponse>((resolve) => { resolveFinal = resolve; });
 		const onResponse = (response: BrowserFormPageResponse) => {
-			if (response.frame() !== mainFrame) return;
+			if (!isMainFrameDocumentNavigation(response, mainFrame)) return;
 			const status = response.status();
 			if (!postResponse && response.request().method().toUpperCase() === "POST") postResponse = response;
 			if (status >= 300 && status < 400) return;

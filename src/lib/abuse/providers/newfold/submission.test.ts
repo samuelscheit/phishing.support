@@ -9,7 +9,7 @@ import { ProviderSubmissionNeedsHumanError, ProviderSubmissionNotSentError, Prov
 import { NEWFOLD_PROVIDER as PROVIDER } from "./definition";
 import { newfoldProvider } from "./index";
 import { storedNewfoldSubmissionPayload } from "./payload";
-import { leadFields, newfoldFormOpener, prepareNewfoldExternalSubmission as rawPrepareNewfoldExternalSubmission, newfoldDraft, submitNewfoldSubmission, type NewfoldDependencies, type NewfoldPreflightState } from "./submission";
+import { dismissCookieBanner, leadFields, newfoldFormOpener, prepareNewfoldExternalSubmission as rawPrepareNewfoldExternalSubmission, newfoldDraft, submitNewfoldSubmission, type NewfoldDependencies, type NewfoldPreflightState } from "./submission";
 
 const prepareNewfoldExternalSubmission = verifiedPrepare(newfoldDraft, rawPrepareNewfoldExternalSubmission);
 
@@ -139,6 +139,38 @@ describe("prepareNewfoldExternalSubmission", () => {
 		expect(fake.closed()).toBe(0);
 		await preflight.dispose!();
 		expect(fake.closed()).toBe(1);
+	});
+
+	test("dismissCookieBanner removes #onetrust-consent-sdk and hides it without clicking accept (no OneTrust consent XHR, #70/#71)", () => {
+		const scoped = globalThis as unknown as Record<string, unknown>;
+		const savedDocument = scoped.document;
+		let removed = 0;
+		let clicked = 0;
+		const styles: Array<{ textContent: string }> = [];
+		const makeDoc = (hasContainer: boolean) => ({
+			querySelector: (selector: string) => {
+				if (selector === PROVIDER.cookieBanner.container) return hasContainer ? { remove: () => { removed++; } } : null;
+				if (selector === PROVIDER.cookieBanner.accept) return { click: () => { clicked++; } };
+				return null;
+			},
+			createElement: () => ({ textContent: "" }),
+			head: { append: (node: { textContent: string }) => { styles.push(node); } },
+		});
+		try {
+			scoped.document = makeDoc(true);
+			expect(dismissCookieBanner(PROVIDER.cookieBanner)).toBeTrue();
+			expect(removed).toBe(1);
+			expect(clicked).toBe(0);
+			expect(styles[0]!.textContent).toBe("#onetrust-consent-sdk { display: none !important; }");
+
+			scoped.document = makeDoc(false);
+			expect(dismissCookieBanner(PROVIDER.cookieBanner)).toBeFalse();
+			expect(removed).toBe(1);
+			expect(clicked).toBe(0);
+			expect(styles).toHaveLength(2);
+		} finally {
+			scoped.document = savedDocument;
+		}
 	});
 
 	test("without a screenshot there is no file", async () => {
