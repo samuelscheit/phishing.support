@@ -38,6 +38,19 @@ export function sentenceContaining(text: string, pattern: RegExp): string | unde
 	return text.split(/\n\s*\n/).flatMap((paragraph) => squash(paragraph).split(/(?<=[.!?])\s+/)).find((sentence) => pattern.test(sentence));
 }
 
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder();
+
+/**
+ * Copy a substring into a standalone string so long-lived caches (e.g. NRD/CZDS
+ * sets, Tranco domains) never retain the parent 64 KiB stream chunk or multi-MB
+ * document via JSC/V8 `SlicedString` references.
+ */
+export function detachString(value: string): string {
+	if (value.length === 0) return "";
+	return UTF8_DECODER.decode(UTF8_ENCODER.encode(value));
+}
+
 /** "a", "a and b", "a, b and c". */
 export function andList(values: readonly string[]): string {
 	return values.length <= 1 ? values.join("") : `${values.slice(0, -1).join(", ")} and ${values.at(-1)}`;

@@ -1,3 +1,4 @@
+import { inArray, sql } from "drizzle-orm";
 import { parse as parseHtml } from "node-html-parser";
 import { getDomain, parse } from "tldts";
 
@@ -7,8 +8,10 @@ import { isDistinctiveKitStylesheet } from "../abuse/origin/siblings";
 import { AbuseRepository } from "../abuse/repository";
 import { normalizeDomain, normalizePublicHttpUrl } from "../abuse/security/security";
 import { throwIfAborted } from "../abuse/worker/shared";
+import { getDb } from "../db";
 import { SubmissionsEntity } from "../db/entities/submissions";
-import type { SubmissionData } from "../db/schema";
+import { submissions, type SubmissionData } from "../db/schema";
+import type { WhoISInfo } from "../website/info/info";
 import type { FetchLike } from "../http/fetch";
 import { readResponseBody } from "../network/bounded_fetch";
 import { isMultiTenantHost, isPlatformHost, isSameOwnedSite } from "../network/registered_domain";
@@ -65,6 +68,8 @@ export type ActiveCampaignWatch = {
 
 export type LoadWatchListDependencies = {
 	now?: () => Date;
+	/** Set to `false` by callers that only use SLD labels (e.g. CT tailer) to avoid loading WHOIS NS pairs. */
+	includeNsPairs?: boolean;
 	loadPopularDomains?: () => Promise<PopularDomains>;
 	listCampaignIdsSeenSince?: (since: Date) => Promise<bigint[]>;
 	listMembersOf?: (campaignIds: readonly bigint[]) => Promise<Map<bigint, CampaignMemberView[]>>;
@@ -234,6 +239,33 @@ async function seedReportId(members: readonly CampaignMemberView[], checkSeed: t
 	return members[0]?.reportId;
 }
 
+async function loadCloudflareNsPairsBySubmissionId(ids: readonly bigint[]): Promise<Map<bigint, string>> {
+	if (ids.length === 0) return new Map();
+	const db = await getDb();
+	// Extract only the stored WHOIS sub-object in SQLite rather than deserializing
+	// the entire multi-hundred-KB `submissions.data` JSON row for every active member.
+	const rows = db
+		.select({
+			id: submissions.id,
+			whoisJson: sql<string | null>`json_extract(${submissions.data}, '$.website.whois')`,
+		})
+		.from(submissions)
+		.where(inArray(submissions.id, [...ids]))
+		.all();
+	const pairs = new Map<bigint, string>();
+	for (const row of rows) {
+		if (!row.whoisJson) continue;
+		try {
+			const whois = JSON.parse(row.whoisJson) as WhoISInfo;
+			const nsPair = extractSubmissionCloudflareNsPair({ whois });
+			if (nsPair) pairs.set(row.id, nsPair);
+		} catch {
+			// Ignore malformed WHOIS JSON rows.
+		}
+	}
+	return pairs;
+}
+
 /**
  * Build the active campaign watch-list: non-merged campaigns with a confirmed
  * member seen within `CAMPAIGN_ACTIVE_FOR_MS` (14 days) and at least one
@@ -242,10 +274,9 @@ async function seedReportId(members: readonly CampaignMemberView[], checkSeed: t
 export async function loadActiveCampaignWatches(dependencies: LoadWatchListDependencies = {}): Promise<ActiveCampaignWatch[]> {
 	const now = (dependencies.now ?? (() => new Date()))();
 	const since = new Date(now.getTime() - CAMPAIGN_ACTIVE_FOR_MS);
+	const includeNsPairs = dependencies.includeNsPairs !== false;
 	const listCampaignIds = dependencies.listCampaignIdsSeenSince ?? ((d: Date) => CampaignRepository.listCampaignIdsSeenSince(d));
 	const listMembersOf = dependencies.listMembersOf ?? ((ids: readonly bigint[]) => CampaignRepository.listMembersOf(ids));
-	const getSubmissionsByIds = dependencies.getSubmissionsByIds
-		?? ((ids: readonly bigint[]) => (ids.length ? SubmissionsEntity.getMany(ids) : Promise.resolve([])));
 	const getFingerprints = dependencies.searchableKitFingerprints ?? searchableKitFingerprints;
 	const checkSeed = dependencies.isKitSiblingSeed ?? isKitSiblingSeed;
 
@@ -257,20 +288,33 @@ export async function loadActiveCampaignWatches(dependencies: LoadWatchListDepen
 		(dependencies.loadPopularDomains ?? loadPopularDomains)(),
 	]);
 
-	// Batch-load confirmed member submissions once to extract stored WHOIS DNS/RDAP NS pairs.
-	const confirmedSubmissionIds = new Set<bigint>();
-	for (const campaignId of campaignIds) {
-		const members = membersByCampaign.get(campaignId) ?? [];
-		for (const member of members) {
-			if (CONFIRMED_MEMBER_STATUSES.has(member.status)) {
-				confirmedSubmissionIds.add(member.submissionId);
+	// Only load WHOIS NS pairs when requested (NRD/CZDS watcher needs them; CT tailer does not).
+	const nsPairsBySubmissionId = new Map<bigint, string>();
+	if (includeNsPairs) {
+		const confirmedSubmissionIds = new Set<bigint>();
+		for (const campaignId of campaignIds) {
+			const members = membersByCampaign.get(campaignId) ?? [];
+			for (const member of members) {
+				if (CONFIRMED_MEMBER_STATUSES.has(member.status)) {
+					confirmedSubmissionIds.add(member.submissionId);
+				}
+			}
+		}
+		if (confirmedSubmissionIds.size > 0) {
+			if (dependencies.getSubmissionsByIds) {
+				const loaded = await dependencies.getSubmissionsByIds([...confirmedSubmissionIds]);
+				for (const sub of loaded) {
+					if (sub.data.kind !== "website") continue;
+					const nsPair = extractSubmissionCloudflareNsPair(sub.data.website);
+					if (nsPair) nsPairsBySubmissionId.set(sub.id, nsPair);
+				}
+			} else {
+				for (const [id, pair] of await loadCloudflareNsPairsBySubmissionId([...confirmedSubmissionIds])) {
+					nsPairsBySubmissionId.set(id, pair);
+				}
 			}
 		}
 	}
-	const loadedSubmissions = confirmedSubmissionIds.size > 0
-		? await getSubmissionsByIds([...confirmedSubmissionIds])
-		: [];
-	const submissionsById = new Map(loadedSubmissions.map((sub) => [sub.id, sub]));
 
 	const watches: ActiveCampaignWatch[] = [];
 	for (const campaignId of campaignIds) {
@@ -304,11 +348,8 @@ export async function loadActiveCampaignWatches(dependencies: LoadWatchListDepen
 				const tld = extractObservedTld(host);
 				if (tld) tldSet.add(tld);
 			}
-			const submission = submissionsById.get(member.submissionId);
-			if (submission?.data.kind === "website") {
-				const nsPair = extractSubmissionCloudflareNsPair(submission.data.website);
-				if (nsPair) nsPairSet.add(nsPair);
-			}
+			const nsPair = nsPairsBySubmissionId.get(member.submissionId);
+			if (nsPair) nsPairSet.add(nsPair);
 		}
 
 		const fingerprints: KitAssetProbeTarget[] = rawFingerprints.map((fp) => ({

@@ -54,4 +54,24 @@ describe("bounded network requests", () => {
 			.rejects.toThrow("was not valid JSON");
 		expect(calls).toBe(3);
 	});
+
+	test("cancels unconsumed response bodies on 404, non-2xx, and content-length overflow", async () => {
+		const cancelled: string[] = [];
+		const makeResponse = (label: string, status: number, headers?: Record<string, string>) => {
+			const body = new ReadableStream<Uint8Array>({
+				pull() {
+					return new Promise(() => undefined);
+				},
+				cancel() {
+					cancelled.push(label);
+				},
+			});
+			return new Response(body, { status, headers });
+		};
+
+		expect(await fetchText("https://example.test/missing", {}, { attempts: 1, fetch: async () => makeResponse("404", 404) })).toBeUndefined();
+		await expect(fetchText("https://example.test/err", {}, { attempts: 1, fetch: async () => makeResponse("503", 503) })).rejects.toBeInstanceOf(RequestStatusError);
+		await expect(fetchText("https://example.test/huge", {}, { attempts: 1, maxResponseBytes: 16, fetch: async () => makeResponse("huge", 200, { "content-length": "9999" }) })).rejects.toThrow("size limit");
+		expect(cancelled).toEqual(["404", "503", "huge"]);
+	});
 });

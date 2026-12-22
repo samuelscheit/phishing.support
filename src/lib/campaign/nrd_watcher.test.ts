@@ -9,6 +9,7 @@ import {
 	parseNrdLine,
 	parseZoneFileNsRecords,
 	startNrdWatcher,
+	streamResponseLines,
 	type ZoneDomainNsRecord,
 } from "./nrd_watcher";
 import type { ActiveCampaignWatch, VerifyCandidateResult } from "./proactive_discovery";
@@ -361,8 +362,8 @@ describe("NrdWatcher — ICANN CZDS streaming zone-file client", () => {
 
 		const first = await watcher.pollOnce();
 		expect(authPayload).toEqual({ username: "analyst@example.org", password: "secret-password" });
-		expect(linksAuthHeader).toBe("Bearer czds-jwt-token");
-		expect(zoneAuthHeader).toBe("Bearer czds-jwt-token");
+		expect(linksAuthHeader as string | null).toBe("Bearer czds-jwt-token");
+		expect(zoneAuthHeader as string | null).toBe("Bearer czds-jwt-token");
 		expect(nsHookRecords).toEqual([
 			{
 				zoneUrl: "https://czds.icann.test/czds/downloads/xyz.zone",
@@ -772,5 +773,58 @@ describe("NrdWatcher — Cloudflare NS-pair delta pivoting", () => {
 		expect(summary.nrd.status).toBe("ok");
 		expect(summary.nrd.nsLookups).toBeUndefined();
 		expect(dnsCalls).toBe(0);
+	});
+
+	test("streamResponseLines handles multi-chunk CRLF splits and detaches retained domains from large chunks", async () => {
+		const encoder = new TextEncoder();
+		const chunks = [
+			encoder.encode("alpha.cc\r\nbe"),
+			encoder.encode("ta.cc\ngamma"),
+			encoder.encode(".cc\r\ndelta.cc"),
+		];
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (const chunk of chunks) controller.enqueue(chunk);
+				controller.close();
+			},
+		});
+		const lines = await collectAsync(streamResponseLines(new Response(stream)));
+		expect(lines).toEqual(["alpha.cc", "beta.cc", "gamma.cc", "delta.cc"]);
+
+		// Verify NrdWatcher retains detached strings (not 64 KiB JSC SlicedStrings) when tier1 fills late.
+		const feedChunks: Uint8Array[] = [];
+		for (let i = 0; i < 40; i++) {
+			const filler = `filler-${i}-${"a".repeat(40)}.example\n`.repeat(1_000);
+			feedChunks.push(encoder.encode(`${filler}target-${i}.cc\n`));
+		}
+		const bigResponse = () =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						for (const chunk of feedChunks) controller.enqueue(chunk);
+						controller.close();
+					},
+				}),
+				{ status: 200 },
+			);
+
+		const lookedUp: string[] = [];
+		const watcher = new NrdWatcher(
+			{
+				fetch: async () => bigResponse(),
+				feedUrls: ["https://nrd.example.test/big.txt"],
+				nsPivotMaxLookups: 40,
+				nsLookupConcurrency: 10,
+				resolveNs: async (domain) => {
+					lookedUp.push(domain);
+					return [];
+				},
+				loadWatches: async () => [sampleWatch([], 92n, { cloudflareNsPairs: [CF_PAIR], observedTlds: ["cc"] })],
+			},
+			{},
+		);
+		const summary = await watcher.pollOnce();
+		expect(summary.nrd.nsLookups).toBe(40);
+		expect(lookedUp.every((d) => d.endsWith(".cc"))).toBe(true);
 	});
 });

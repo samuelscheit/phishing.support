@@ -5,6 +5,7 @@ import { siteOf } from "../../network/registered_domain";
 import { hasPathTenants } from "../../website/info/site";
 import { normalizeDomain } from "../security/security";
 import { DAY_MS } from "../../util/date_time";
+import { detachString } from "../../util/text";
 import { type FetchLike } from "../../http/fetch";
 
 /**
@@ -36,9 +37,18 @@ async function downloadPopularDomains(dependencies: PopularDomainsDependencies):
 	if (!latest.success || !latest.data.available) throw new Error("Tranco did not name an available latest list.");
 	const csv = await fetchText(trancoDownloadUrl(latest.data.list_id, POPULAR_DOMAIN_COUNT), { headers: { Accept: "text/csv" } }, { ...options, maxResponseBytes: MAX_LIST_BYTES });
 	const domains = new Set<string>();
-	for (const line of csv?.split("\n") ?? []) {
-		const domain = normalizeDomain(line.slice(line.indexOf(",") + 1).trim());
-		if (domain) domains.add(domain);
+	if (csv) {
+		let start = 0;
+		while (start < csv.length) {
+			let end = csv.indexOf("\n", start);
+			if (end === -1) end = csv.length;
+			const comma = csv.indexOf(",", start);
+			const fieldStart = comma !== -1 && comma < end ? comma + 1 : start;
+			const domain = normalizeDomain(csv.slice(fieldStart, end).trim());
+			// Detach from the multi-MB CSV string so the 24h Set never retains the raw document.
+			if (domain) domains.add(detachString(domain));
+			start = end + 1;
+		}
 	}
 	// A truncated or empty answer would quietly let every brand back in.
 	if (domains.size < POPULAR_DOMAIN_COUNT / 2) throw new Error(`Tranco list ${latest.data.list_id} held only ${domains.size} domains.`);

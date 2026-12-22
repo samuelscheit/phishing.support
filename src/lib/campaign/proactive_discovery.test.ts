@@ -213,6 +213,22 @@ describe("loadActiveCampaignWatches", () => {
 		const nsIndex = buildNsPairWatchIndex(watches);
 		expect(nsIndex.get("jobs.ns.cloudflare.com,sima.ns.cloudflare.com")?.map((w) => w.campaignId)).toEqual([first.campaignId]);
 		expect(nsIndex.get("ada.ns.cloudflare.com,bob.ns.cloudflare.com")?.map((w) => w.campaignId)).toEqual([first.campaignId]);
+
+		// CT tailer opts out of NS-pair loading while keeping SLD watches and kit fingerprints intact.
+		let submissionsLoaded = false;
+		const sldOnly = await loadActiveCampaignWatches({
+			now: () => now,
+			includeNsPairs: false,
+			loadPopularDomains: async () => new Set(),
+			getSubmissionsByIds: async () => {
+				submissionsLoaded = true;
+				return [];
+			},
+		});
+		const sldWatch = sldOnly.find((w) => w.campaignId === first.campaignId);
+		expect(submissionsLoaded).toBe(false);
+		expect(sldWatch?.sldLabels).toEqual(["notchy"]);
+		expect(sldWatch?.cloudflareNsPairs).toEqual([]);
 	});
 });
 

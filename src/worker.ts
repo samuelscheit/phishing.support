@@ -1,8 +1,21 @@
+import sharp from "sharp";
+
+import { getDb } from "./lib/db";
 import { SubmissionsEntity } from "./lib/db/entities/submissions";
+import { setEventHistoryEnabled } from "./lib/event/event_transport";
 import { startAbuseWorker, stopAbuseWorker } from "./lib/abuse/worker";
 import { startMailboxListener, stopMailboxListener } from "./lib/imap/listener";
 import { startRelayBounceIntake, stopRelayBounceIntake } from "./lib/imap/maildir";
 import { flushProductionErrors, reportProductionError, stopProductionErrorReporter } from "./lib/monitoring";
+import { startWorkerMemoryMonitor } from "./lib/monitoring/memory";
+
+// The standalone worker serves no SSE streams; do not retain streaming LLM chunks
+// or full completed responses in the in-process event replay buffer.
+setEventHistoryEnabled(false);
+// Disable libvips's native operation cache and cap its thread pool so glibc
+// malloc arenas and decoded image buffers do not accumulate in worker VmRSS.
+sharp.cache(false);
+sharp.concurrency(2);
 
 let fatalExceptionHandling = false;
 process.on("unhandledRejection", (reason) => {
@@ -16,6 +29,12 @@ process.on("uncaughtException", (error) => {
 	void reportProductionError({ source: "worker", category: "uncaught_exception", error })
 		.then(() => flushProductionErrors(3_000))
 		.finally(() => process.exit(1));
+});
+
+const stopMemoryMonitor = startWorkerMemoryMonitor({
+	onHighRss: () => {
+		void getDb().then((db) => db.$client.exec("PRAGMA shrink_memory")).catch(() => undefined);
+	},
 });
 
 // An email analysis the last process died in is marked failed. Website visits
@@ -51,6 +70,7 @@ const shutdown = async (signal: string) => {
 	if (shuttingDown) return;
 	shuttingDown = true;
 	console.log(`Worker received ${signal}, shutting down...`);
+	stopMemoryMonitor();
 	await stopMailboxListener();
 	await stopRelayBounceIntake();
 	await stopAbuseWorker();

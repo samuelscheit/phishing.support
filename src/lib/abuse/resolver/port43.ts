@@ -14,8 +14,24 @@ const MAX_WHOIS_BYTES = 1024 * 1024;
 const WHOIS_TIMEOUT_MS = 12_000;
 const WHOIS_ATTEMPTS = 2;
 const REFERRAL_CACHE_TTL_MS = DAY_MS;
+const MAX_REFERRAL_CACHE_ENTRIES = 2_000;
 
 const tldWhoisCache = new Map<string, { at: number; server: string | undefined }>();
+
+function cacheTldWhoisServer(tld: string, server: string | undefined, now: number): void {
+	if (tldWhoisCache.has(tld)) tldWhoisCache.delete(tld);
+	if (tldWhoisCache.size >= MAX_REFERRAL_CACHE_ENTRIES) {
+		for (const [key, entry] of tldWhoisCache) {
+			if (now - entry.at >= REFERRAL_CACHE_TTL_MS) tldWhoisCache.delete(key);
+		}
+		while (tldWhoisCache.size >= MAX_REFERRAL_CACHE_ENTRIES) {
+			const oldest = tldWhoisCache.keys().next().value;
+			if (oldest === undefined) break;
+			tldWhoisCache.delete(oldest);
+		}
+	}
+	tldWhoisCache.set(tld, { at: now, server });
+}
 
 async function defaultPort43Query(server: string, query: string): Promise<string> {
 	if (!/^[a-z0-9.-]+$/i.test(server) || !/^[a-z0-9:.\-]+$/i.test(query)) {
@@ -107,6 +123,6 @@ export async function resolveTldWhoisServer(domain: string, dependencies: Resolv
 	const referral = await queryPort43(IANA_WHOIS_SERVER, tld, dependencies);
 	if (referral.error) return { error: referral.error };
 	const server = referral.raw?.match(/^\s*whois\s*:\s*([a-z0-9.-]+)\s*$/im)?.[1]?.toLowerCase();
-	if (useCache) tldWhoisCache.set(tld, { at: Date.now(), server });
+	if (useCache) cacheTldWhoisServer(tld, server, Date.now());
 	return { server };
 }

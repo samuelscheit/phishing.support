@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 
-import { publishEvent, subscribeToEvents } from "./event_transport";
+import { publishEvent, setEventHistoryEnabled, subscribeToEvents } from "./event_transport";
 
 const unique = () => `test:${crypto.randomUUID()}`;
 
@@ -23,7 +23,10 @@ async function keptHistory(topic: string): Promise<boolean> {
 	return first;
 }
 
-afterEach(() => { (Date.now as unknown as { mockRestore?: () => void }).mockRestore?.(); });
+afterEach(() => {
+	setEventHistoryEnabled(true);
+	(Date.now as unknown as { mockRestore?: () => void }).mockRestore?.();
+});
 
 describe("event transport", () => {
 	test("a subscriber that connects late is replayed what the topic published, and then gets what follows", async () => {
@@ -81,5 +84,44 @@ describe("event transport", () => {
 		const last = unique();
 		await publishEvent(last, 1);
 		expect(await keptHistory(last)).toBeTrue();
+	});
+
+	test("visit.control ended marks a topic finished, and abandoned topics expire after the idle TTL", async () => {
+		const visitTopic = unique();
+		const abandoned = unique();
+		let now = Date.now();
+		spyOn(Date, "now").mockImplementation(() => now);
+		await publishEvent(visitTopic, { type: "run.completed" });
+		await publishEvent(visitTopic, { type: "visit.control", mode: "ended" });
+		await publishEvent(abandoned, { type: "run.started" });
+
+		now += 11 * 60_000;
+		await publishEvent(unique(), { type: "run.started" });
+		expect(await keptHistory(visitTopic)).toBeFalse();
+		expect(await keptHistory(abandoned)).toBeTrue();
+
+		now += 2 * 60 * 60_000;
+		await publishEvent(unique(), { type: "run.started" });
+		expect(await keptHistory(abandoned)).toBeFalse();
+	});
+
+	test("disabling event history prevents buffering while still delivering live events", async () => {
+		const beforeDisable = unique();
+		await publishEvent(beforeDisable, { type: "run.started" });
+		expect(await keptHistory(beforeDisable)).toBeTrue();
+
+		setEventHistoryEnabled(false);
+		expect(await keptHistory(beforeDisable)).toBeFalse();
+
+		const topic = unique();
+		await publishEvent(topic, { type: "response.output_text.delta", delta: "big" });
+		expect(await keptHistory(topic)).toBeFalse();
+
+		const sub = await subscribeToEvents(topic);
+		const iter = sub[Symbol.asyncIterator]();
+		const next = iter.next();
+		await publishEvent(topic, { type: "live" });
+		expect(await next).toEqual({ done: false, value: { type: "live" } });
+		sub.close();
 	});
 });

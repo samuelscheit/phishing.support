@@ -7,6 +7,7 @@ import { normalizeDomain } from "../abuse/security/security";
 import { throwIfAborted } from "../abuse/worker/shared";
 import type { FetchLike } from "../http/fetch";
 import { serviceUserAgent } from "../network/service_identity";
+import { detachString } from "../util/text";
 import { BoundedTtlCache } from "./ct_tailer";
 import { CzdsNsPairDeltaTracker, normalizeCloudflareNsPair } from "./ns_pair";
 import {
@@ -70,6 +71,7 @@ const DEFAULT_FEED_TIMEOUT_MS = 60_000;
 const DEFAULT_CZDS_API_TIMEOUT_MS = 30_000;
 const DEFAULT_NS_LOOKUP_CONCURRENCY = 20;
 const DEFAULT_NS_LOOKUP_TIMEOUT_MS = 2_500;
+const MAX_ETAG_ENTRIES = 2_000;
 
 export type NrdWatcherDiscoverySource = "nrd_feed" | "czds_zone" | "ns_pair_czds" | "ns_pair_nrd";
 
@@ -291,19 +293,23 @@ export async function* streamResponseLines(
 
 		for await (const chunk of byteStream) {
 			throwIfAborted(options.signal);
-			carry += decoder.decode(chunk, { stream: true });
-			let newlineIndex = carry.indexOf("\n");
+			const decoded = decoder.decode(chunk, { stream: true });
+			const text = carry.length > 0 ? carry + decoded : decoded;
+			let start = 0;
+			let newlineIndex = text.indexOf("\n", start);
 			while (newlineIndex !== -1) {
-				const line = carry.slice(0, newlineIndex).replace(/\r$/, "");
-				carry = carry.slice(newlineIndex + 1);
-				yield line;
-				newlineIndex = carry.indexOf("\n");
+				const end = newlineIndex > start && text.charCodeAt(newlineIndex - 1) === 13 ? newlineIndex - 1 : newlineIndex;
+				yield text.slice(start, end);
+				start = newlineIndex + 1;
+				newlineIndex = text.indexOf("\n", start);
 			}
+			// Detach the trailing partial line so `carry` never pins the 64 KiB decoded chunk.
+			carry = start < text.length ? detachString(text.slice(start)) : "";
 		}
 
 		carry += decoder.decode();
 		if (carry.length > 0) {
-			yield carry.replace(/\r$/, "");
+			yield carry.endsWith("\r") ? carry.slice(0, -1) : carry;
 		}
 	} finally {
 		options.signal?.removeEventListener("abort", onAbort);
@@ -485,10 +491,10 @@ export async function* parseZoneFileNsRecords(lines: AsyncIterable<string>): Asy
 		if (!normalizedNs) continue;
 
 		if (currentDomain === undefined) {
-			currentDomain = normalizedOwner;
+			currentDomain = detachString(normalizedOwner);
 			currentNs = new Set<string>();
 		}
-		currentNs.add(normalizedNs);
+		currentNs.add(detachString(normalizedNs));
 	}
 
 	if (currentDomain !== undefined && currentNs.size > 0) {
@@ -697,6 +703,18 @@ export class NrdWatcher {
 		this.onError = options.onError ?? ((context, error) => console.warn(`[nrd-watcher] ${context}:`, error));
 	}
 
+	private setEtag(url: string, etag: string): void {
+		const detachedUrl = detachString(url);
+		const detachedEtag = detachString(etag);
+		if (this.etags.has(detachedUrl)) this.etags.delete(detachedUrl);
+		while (this.etags.size >= MAX_ETAG_ENTRIES) {
+			const oldest = this.etags.keys().next().value;
+			if (oldest === undefined) break;
+			this.etags.delete(oldest);
+		}
+		this.etags.set(detachedUrl, detachedEtag);
+	}
+
 	/** Run one full NRD feed pass against the provided SLD and optional Cloudflare NS-pair watch indexes. */
 	async pollNrdFeed(
 		watchIndex: Map<string, ActiveCampaignWatch[]>,
@@ -784,26 +802,51 @@ export class NrdWatcher {
 						const tld = extractDomainTld(domain);
 						if (tld && observedTlds.has(tld)) {
 							if (tier1.length < maxLookups && !tier1Set.has(domain)) {
-								tier1Set.add(domain);
-								tier1.push(domain);
+								// Detach before storing so queued domains do not pin 64 KiB stream chunks in JSC.
+								const owned = detachString(domain);
+								tier1Set.add(owned);
+								tier1.push(owned);
+								if (tier1.length >= maxLookups) {
+									tier2.length = 0;
+									tier3.length = 0;
+									tier2Set.clear();
+									tier3Set.clear();
+								} else if (tier1.length + tier2.length >= maxLookups && tier3.length > 0) {
+									tier3.length = 0;
+									tier3Set.clear();
+								}
 							}
 						} else if (tld && COMMON_ABUSE_TLDS.has(tld)) {
 							if (tier1.length + tier2.length < maxLookups && !tier2Set.has(domain)) {
-								tier2Set.add(domain);
-								tier2.push(domain);
+								const owned = detachString(domain);
+								tier2Set.add(owned);
+								tier2.push(owned);
+								if (tier1.length + tier2.length >= maxLookups && tier3.length > 0) {
+									tier3.length = 0;
+									tier3Set.clear();
+								}
 							}
 						} else if (tier1.length + tier2.length + tier3.length < maxLookups && !tier3Set.has(domain)) {
-							tier3Set.add(domain);
-							tier3.push(domain);
+							const owned = detachString(domain);
+							tier3Set.add(owned);
+							tier3.push(owned);
 						}
 					}
 				}
 
+				const lookupQueue = runNsPivot && !pool.isCapped ? [...tier1, ...tier2, ...tier3].slice(0, maxLookups) : [];
+				// Release temporary priority collectors before async DNS lookups and verification drain.
+				tier1.length = 0;
+				tier2.length = 0;
+				tier3.length = 0;
+				tier1Set.clear();
+				tier2Set.clear();
+				tier3Set.clear();
+
 				let nsLookups = 0;
 				let nsPairMatches = 0;
 
-				if (runNsPivot && !pool.isCapped) {
-					const lookupQueue = [...tier1, ...tier2, ...tier3].slice(0, maxLookups);
+				if (lookupQueue.length > 0) {
 					let cursor = 0;
 					const workerCount = Math.min(this.nsLookupConcurrency, lookupQueue.length);
 
@@ -811,7 +854,9 @@ export class NrdWatcher {
 						while (cursor < lookupQueue.length) {
 							throwIfAborted(signal);
 							if (pool.isCapped) break;
-							const domain = lookupQueue[cursor++]!;
+							const idx = cursor++;
+							const domain = lookupQueue[idx]!;
+							lookupQueue[idx] = "";
 							this.nsLookupCache.add(domain);
 							nsLookups += 1;
 
@@ -838,7 +883,7 @@ export class NrdWatcher {
 				await pool.drain();
 
 				const nextEtag = response.headers.get("etag")?.trim();
-				if (nextEtag) this.etags.set(feedUrl, nextEtag);
+				if (nextEtag) this.setEtag(feedUrl, nextEtag);
 
 				return {
 					feedUrl,
@@ -1028,7 +1073,7 @@ export class NrdWatcher {
 				}
 
 				const nextEtag = response.headers.get("etag")?.trim();
-				if (nextEtag) this.etags.set(zoneUrl, nextEtag);
+				if (nextEtag) this.setEtag(zoneUrl, nextEtag);
 				zonesProcessed += 1;
 			} catch (error) {
 				if (signal?.aborted) throw error;

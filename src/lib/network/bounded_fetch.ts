@@ -107,12 +107,13 @@ async function withAttemptDeadline<T>(
 export async function readResponseBody(response: Response, maxBytes: number): Promise<Buffer> {
 	const lengthHeader = Number(response.headers.get("content-length"));
 	if (Number.isFinite(lengthHeader) && lengthHeader > maxBytes) {
+		void response.body?.cancel().catch(() => undefined);
 		throw new Error("Response exceeded its size limit.");
 	}
 	if (!response.body) return Buffer.alloc(0);
 
 	const reader = response.body.getReader();
-	const chunks: Buffer[] = [];
+	const chunks: Uint8Array[] = [];
 	let byteLength = 0;
 	try {
 		while (true) {
@@ -121,10 +122,10 @@ export async function readResponseBody(response: Response, maxBytes: number): Pr
 			if (!value) continue;
 			byteLength += value.byteLength;
 			if (byteLength > maxBytes) {
-				void reader.cancel();
+				void reader.cancel().catch(() => undefined);
 				throw new Error("Response exceeded its size limit.");
 			}
-			chunks.push(Buffer.from(value));
+			chunks.push(value);
 		}
 	} finally {
 		reader.releaseLock();
@@ -148,8 +149,14 @@ async function fetchDecoded<T>(url: string, init: RequestInit, options: BoundedR
 			return await withAttemptDeadline(async (signal) => {
 				// The caller's own signal (a whole check's deadline) ends the attempt too.
 				const response = await fetchImplementation(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, signal]) : signal });
-				if (response.status === 404) return undefined;
-				if (!response.ok) throw new RequestStatusError(response.status, url, retryAfterMs(response.headers));
+				if (response.status === 404) {
+					void response.body?.cancel().catch(() => undefined);
+					return undefined;
+				}
+				if (!response.ok) {
+					void response.body?.cancel().catch(() => undefined);
+					throw new RequestStatusError(response.status, url, retryAfterMs(response.headers));
+				}
 				return decode(await readResponseBody(response, config.maxResponseBytes));
 			}, config.timeoutMs, `Request to ${new URL(url).hostname}`);
 		} catch (error) {

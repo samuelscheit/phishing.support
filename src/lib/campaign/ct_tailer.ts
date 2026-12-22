@@ -8,6 +8,7 @@ import { fetchJson } from "../network/bounded_fetch";
 import { isSameOwnedSite } from "../network/registered_domain";
 import { browserRequestHeaders, isOwnServiceHost } from "../network/service_identity";
 import { createWebsiteSubmission, websiteSubmissionDedupeKey } from "../submissions/website";
+import { detachString } from "../util/text";
 import { loadConfirmedXRedirectorSuffixes } from "../x_ads/sweep";
 import {
 	buildSldWatchIndex,
@@ -36,7 +37,7 @@ const MAX_ALLOWED_LOGS = 32;
 const DEFAULT_POLL_INTERVAL_MS = 15_000;
 const DEFAULT_WATCH_REFRESH_MS = 5 * 60_000;
 const DEFAULT_MAX_ENTRIES_PER_POLL = 512;
-const DEFAULT_CHUNK_SIZE = 256;
+const DEFAULT_CHUNK_SIZE = 64;
 const DEFAULT_CACHE_MAX_ENTRIES = 10_000;
 const DEFAULT_CACHE_TTL_MS = 6 * 60 * 60_000;
 const CT_REQUEST_TIMEOUT_MS = 10_000;
@@ -186,8 +187,9 @@ export class BoundedTtlCache {
 	}
 
 	add(key: string): void {
+		const detachedKey = detachString(key);
 		const currentTime = this.now();
-		if (this.entries.has(key)) this.entries.delete(key);
+		if (this.entries.has(detachedKey)) this.entries.delete(detachedKey);
 		if (this.entries.size >= this.maxEntries) {
 			for (const [existingKey, expiresAt] of this.entries) {
 				if (expiresAt <= currentTime) this.entries.delete(existingKey);
@@ -198,7 +200,7 @@ export class BoundedTtlCache {
 				this.entries.delete(oldest);
 			}
 		}
-		this.entries.set(key, currentTime + this.ttlMs);
+		this.entries.set(detachedKey, currentTime + this.ttlMs);
 	}
 
 	get size(): number {
@@ -655,7 +657,7 @@ export class CtTailer {
 			options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS,
 			this.now,
 		);
-		this.loadWatches = options.loadWatches ?? (() => loadActiveCampaignWatches());
+		this.loadWatches = options.loadWatches ?? (() => loadActiveCampaignWatches({ includeNsPairs: false }));
 		this.loadRedirectorSuffixes = options.loadRedirectorSuffixes
 			?? (options.loadWatches ? (async () => []) : (() => loadConfirmedXRedirectorSuffixes()));
 		this.verifyCandidate = options.verifyCandidate ?? verifyAndEnqueueCandidate;
@@ -728,12 +730,16 @@ export class CtTailer {
 		);
 	}
 
-	private async fetchEntries(logUrl: string, start: number, end: number, signal?: AbortSignal): Promise<CtEntriesResponse | undefined> {
-		return fetchJson<CtEntriesResponse>(
+	private async fetchLeafInputs(logUrl: string, start: number, end: number, signal?: AbortSignal): Promise<Array<string | undefined> | undefined> {
+		const response = await fetchJson<CtEntriesResponse>(
 			`${logUrl}/ct/v1/get-entries?start=${start}&end=${end}`,
 			{ headers: { Accept: "application/json" }, signal },
 			{ fetch: this.fetchImpl, timeoutMs: CT_REQUEST_TIMEOUT_MS, attempts: 1, maxResponseBytes: CT_MAX_RESPONSE_BYTES },
 		);
+		const entries = response?.entries;
+		if (!entries || entries.length === 0) return undefined;
+		// Discard unused `extra_data` cert chains immediately so multi-MB chains are not retained across async probes.
+		return entries.map((entry) => entry.leaf_input);
 	}
 
 	/** Poll a single CT log from its cursor, with bounded skip-ahead and error isolation. */
@@ -768,15 +774,16 @@ export class CtTailer {
 		while (start < targetEnd && entriesProcessed < this.maxEntriesPerPoll) {
 			throwIfAborted(signal);
 			const end = Math.min(targetEnd - 1, start + this.chunkSize - 1);
-			const response = await this.fetchEntries(cursor.log.url, start, end, signal);
-			const entries = response?.entries;
-			if (!entries || entries.length === 0) break;
+			const leafInputs = await this.fetchLeafInputs(cursor.log.url, start, end, signal);
+			if (!leafInputs || leafInputs.length === 0) break;
 
-			for (const entry of entries) {
+			for (let i = 0; i < leafInputs.length; i++) {
 				throwIfAborted(signal);
 				entriesProcessed += 1;
-				if (!entry.leaf_input) continue;
-				const domains = parseMerkleTreeLeafDomains(entry.leaf_input);
+				const leafInput = leafInputs[i];
+				leafInputs[i] = undefined;
+				if (!leafInput) continue;
+				const domains = parseMerkleTreeLeafDomains(leafInput);
 				for (const domain of domains) {
 					if (this.redirectorSuffixes.size > 0 && redirectorProbes < this.maxRedirectorProbesPerPoll && matchedRedirectorSuffix(domain, this.redirectorSuffixes)) {
 						const redirectorCacheKey = `redirector:${domain}`;
@@ -820,7 +827,7 @@ export class CtTailer {
 				}
 			}
 
-			start += entries.length;
+			start += leafInputs.length;
 		}
 
 		cursor.nextIndex = Math.max(cursor.nextIndex, start);

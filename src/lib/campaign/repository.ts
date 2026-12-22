@@ -1,4 +1,5 @@
 import type { CapturePage } from "../website/visit/capture_files";
+import type { WebsiteRoute } from "../website/types";
 import { and, asc, desc, eq, gt, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 
 import { getDb, type DbExecutor, type Transaction } from "../db";
@@ -351,9 +352,22 @@ export const CampaignRepository = {
 
 	/** The members of each of these campaigns, as listMembers gives them, read in one pass. */
 	async listMembersOf(campaignIds: readonly bigint[]): Promise<Map<bigint, CampaignMemberView[]>> {
+		if (!campaignIds.length) return new Map();
 		const db = await getDb();
+		// Project only the chain fields needed by `judgedSitePage` instead of
+		// loading and JSON-parsing full `submissions.data` blobs (WHOIS, kits,
+		// emails, etc.) on every 5-minute watch refresh.
 		const rows = db
-			.select({ member: campaignMembers, submission: submissions })
+			.select({
+				member: campaignMembers,
+				status: submissions.status,
+				createdAt: submissions.createdAt,
+				kind: submissions.kind,
+				websiteUrl: sql<string | null>`CASE WHEN ${submissions.kind} = 'website' THEN json_extract(${submissions.data}, '$.website.url') END`,
+				archiveUrl: sql<string | null>`CASE WHEN ${submissions.kind} = 'website' THEN json_extract(${submissions.data}, '$.website.archiveUrl') END`,
+				analyzedRoute: sql<number | bigint | null>`CASE WHEN ${submissions.kind} = 'website' THEN json_extract(${submissions.data}, '$.website.analyzedRoute') END`,
+				routesJson: sql<string | null>`CASE WHEN ${submissions.kind} = 'website' THEN json_extract(${submissions.data}, '$.website.routes') END`,
+			})
 			.from(campaignMembers)
 			.innerJoin(submissions, eq(submissions.id, campaignMembers.submissionId))
 			.where(inArray(campaignMembers.campaignId, [...campaignIds]))
@@ -369,20 +383,46 @@ export const CampaignRepository = {
 		const sites = reportSites(db, rows.map((row) => row.member.reportId));
 		const indicatorsOf = Map.groupBy(indicators, memberKey);
 		const members = new Map<bigint, CampaignMemberView[]>();
-		for (const { member, submission } of rows) {
+		for (const row of rows) {
+			const { member } = row;
 			const reported = sites.get(member.reportId) ?? { site: "", url: "" };
-			const page = submission.data.kind === "website" ? judgedSitePage(submission.data.website, reported.site) : undefined;
-			members.set(member.campaignId, [...(members.get(member.campaignId) ?? []), {
+			let page: ReturnType<typeof judgedSitePage>;
+			if (row.kind === "website") {
+				let routes: WebsiteRoute[] | undefined;
+				if (row.routesJson) {
+					try {
+						const parsed = JSON.parse(row.routesJson) as unknown;
+						if (Array.isArray(parsed)) routes = parsed as WebsiteRoute[];
+					} catch {
+						routes = undefined;
+					}
+				}
+				page = judgedSitePage(
+					{
+						url: row.websiteUrl ?? "",
+						...(row.archiveUrl ? { archiveUrl: row.archiveUrl } : {}),
+						...(routes ? { routes } : {}),
+						...(row.analyzedRoute !== null ? { analyzedRoute: Number(row.analyzedRoute) } : {}),
+					},
+					reported.site,
+				);
+			}
+			let list = members.get(member.campaignId);
+			if (!list) {
+				list = [];
+				members.set(member.campaignId, list);
+			}
+			list.push({
 				submissionId: member.submissionId,
 				reportId: member.reportId,
 				site: reported.site,
 				joinedAt: member.joinedAt,
 				url: page?.url ?? reported.url,
 				...(page ? { page: { route: page.route, step: page.step } } : {}),
-				status: submission.status,
-				createdAt: submission.createdAt,
+				status: row.status,
+				createdAt: row.createdAt,
 				indicators: indicatorsOf.get(memberKey(member)) ?? [],
-			}]);
+			});
 		}
 		return members;
 	},

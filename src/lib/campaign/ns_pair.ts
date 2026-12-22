@@ -1,3 +1,4 @@
+import { detachString } from "../util/text";
 import type { WhoISInfo } from "../website/info/info";
 
 /**
@@ -133,8 +134,8 @@ export class CzdsNsPairDeltaTracker {
 			if (evicted) this._totalDomains -= evicted.domains.size;
 		}
 		const created: DeltaBucket = {
-			zoneKey,
-			nsPair,
+			zoneKey: detachString(zoneKey),
+			nsPair: detachString(nsPair),
 			seeded: false,
 			domains: new Set<string>(),
 		};
@@ -192,7 +193,7 @@ export class CzdsNsPairDeltaTracker {
 			if (!this.evictOldestDomain(key)) break;
 		}
 
-		bucket.domains.add(normalizedDomain);
+		bucket.domains.add(detachString(normalizedDomain));
 		this._totalDomains += 1;
 
 		return bucket.seeded;
