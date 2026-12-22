@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import type { WebsiteNavigationHop } from "../types";
 import { buildWebsiteClassificationInput } from "../analysis/classification";
-import { capturedArchiveHop, reportableWebsiteHop } from "./report_hops";
+import { canonicalCapturedHop, capturedArchiveHop, reportableWebsiteHop } from "./report_hops";
 
 const hop = (index: number, url: string, overrides: Partial<WebsiteNavigationHop> = {}): WebsiteNavigationHop => ({
 	index,
@@ -34,8 +34,8 @@ describe("capturedArchiveHop", () => {
 		expect(capturedArchiveHop({ url: URL_, navigationHops: hops })).toEqual(hops[2]!);
 	});
 
-	test("falls back safely to the actual hop reference when contentCaptured matches 0 hops for archive.url", () => {
-		// Same URL present, but contentCaptured was cleared on every hop.
+	test("falls back only to a same-URL non-redirect hop and refuses unrelated cross-origin or uncaptured redirect hops", () => {
+		// Same URL present with contentCaptured=false (non-redirect): binds deterministically to the last matching hop.
 		const sameUrlOnly = [
 			hop(0, "https://short.example/go", { status: 302, redirectTo: URL_ }),
 			hop(1, URL_, { contentCaptured: false }),
@@ -43,24 +43,27 @@ describe("capturedArchiveHop", () => {
 		];
 		expect(capturedArchiveHop({ url: URL_, navigationHops: sameUrlOnly })).toBe(sameUrlOnly[2]!);
 
-		// SPA changed document URL (e.g. fragment/pushState) after network load of root hop.
-		const capturedOtherUrl = [
-			hop(0, URL_, { contentCaptured: true }),
-		];
-		expect(capturedArchiveHop({ url: `${URL_}#play`, navigationHops: capturedOtherUrl })).toBe(capturedOtherUrl[0]!);
+		// Different-URL / cross-origin hop must NEVER be bound to another site's archive.
+		const crossOrigin = [hop(0, "https://other-site.example/", { contentCaptured: true })];
+		expect(canonicalCapturedHop(crossOrigin, URL_)).toBeUndefined();
+		expect(() => capturedArchiveHop({ url: URL_, navigationHops: crossOrigin })).toThrow(`matching ${URL_}`);
 
-		// Neither captured nor exact URL match, but non-empty chain.
-		const uncapturedOther = [hop(0, "https://back4blood2.com/init", { status: 200, contentCaptured: false })];
-		expect(capturedArchiveHop({ url: URL_, navigationHops: uncapturedOther })).toBe(uncapturedOther[0]!);
+		// Uncaptured 302 redirect hop (even with matching URL) must NEVER be bound as the captured document.
+		const uncapturedRedirect = [
+			hop(0, URL_, { status: 302, redirectTo: "https://elsewhere.example/", contentCaptured: false }),
+			hop(1, "https://elsewhere.example/", { contentCaptured: true }),
+		];
+		expect(canonicalCapturedHop(uncapturedRedirect, URL_)).toBeUndefined();
+		expect(() => capturedArchiveHop({ url: URL_, navigationHops: uncapturedRedirect })).toThrow(`matching ${URL_}`);
 	});
 
-	test("throws only when navigationHops is empty", () => {
-		expect(() => capturedArchiveHop({ url: URL_, navigationHops: [] })).toThrow("at least one navigation hop");
+	test("throws when navigationHops is empty", () => {
+		expect(() => capturedArchiveHop({ url: URL_, navigationHops: [] })).toThrow(`matching ${URL_}`);
 	});
 });
 
 describe("reportableWebsiteHop and full classification/reporting binding chain", () => {
-	test("capturedArchiveHop -> buildWebsiteClassificationInput -> reportableWebsiteHop agree across duplicate, uncaptured, and fragment-normalized hops", () => {
+	test("capturedArchiveHop -> buildWebsiteClassificationInput -> reportableWebsiteHop agree across duplicate and uncaptured same-URL hops, and reject non-canonical duplicates", () => {
 		const url = "https://back4blood2.com/download";
 		const cases = [
 			{
@@ -70,16 +73,10 @@ describe("reportableWebsiteHop and full classification/reporting binding chain",
 				expectedIndex: 1,
 			},
 			{
-				label: "uncaptured same-URL hop",
+				label: "uncaptured same-URL non-redirect hop",
 				archiveUrl: url,
 				hops: [hop(0, "https://short.example/go", { status: 302, redirectTo: url }), hop(1, url, { contentCaptured: false })],
 				expectedIndex: 1,
-			},
-			{
-				label: "fragment-normalized archive URL",
-				archiveUrl: `${url}#start`,
-				hops: [hop(0, url, { contentCaptured: true })],
-				expectedIndex: 0,
 			},
 		];
 
@@ -94,7 +91,7 @@ describe("reportableWebsiteHop and full classification/reporting binding chain",
 			};
 			const boundHop = capturedArchiveHop(archive);
 			expect(boundHop).toBe(item.hops[item.expectedIndex]!);
-			// Classification accepts the exact hop chosen by `capturedArchiveHop`.
+			// Classification accepts the exact canonical hop chosen by `capturedArchiveHop`.
 			expect(() => buildWebsiteClassificationInput(boundHop, archive)).not.toThrow();
 			// Reporting resolves the exact same hop.
 			const assessments = item.hops.map((h) => ({
@@ -106,7 +103,22 @@ describe("reportableWebsiteHop and full classification/reporting binding chain",
 			expect(reportableWebsiteHop(item.hops, assessments, archive)).toBe(boundHop);
 		}
 
-		// A non-canonical redirect hop is still rejected by classification.
+		// Non-canonical duplicate captured hop (index 0 when index 1 is canonical) is rejected by classification.
+		const duplicateHops = [
+			hop(0, url, { contentCaptured: true }),
+			hop(1, url, { contentCaptured: true }),
+		];
+		const duplicateArchive = {
+			requestedUrl: url,
+			url,
+			hostname: new URL(url).hostname,
+			navigationHops: duplicateHops,
+			html: Buffer.from("<html><body><h1>Download installer</h1></body></html>"),
+			text: Buffer.from("Download installer"),
+		};
+		expect(() => buildWebsiteClassificationInput(duplicateHops[0]!, duplicateArchive)).toThrow("exact navigation hop");
+
+		// A non-canonical redirect hop and an unrelated cross-origin archive are rejected by both classification and reporting.
 		const redirectHops = [
 			hop(0, "https://short.example/go", { status: 302, redirectTo: url, contentCaptured: false }),
 			hop(1, url, { contentCaptured: true }),
@@ -120,5 +132,6 @@ describe("reportableWebsiteHop and full classification/reporting binding chain",
 			text: Buffer.from("Download installer"),
 		};
 		expect(() => buildWebsiteClassificationInput(redirectHops[0]!, redirectArchive)).toThrow("exact navigation hop");
+		expect(reportableWebsiteHop(redirectHops, [{ hopIndex: 0, judgedHopIndex: 0, finding: "malware", evidenceQuote: "Download installer" }], { url: "https://short.example/go", text: Buffer.from("Download installer") })).toBeUndefined();
 	});
 });

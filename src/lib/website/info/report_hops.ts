@@ -45,19 +45,13 @@ export function reportableFinding(classification: WebsiteSiteClassification): Re
 /**
  * Canonical navigation hop an archive's captured document binds to:
  * 1. The last hop with `contentCaptured && hop.url === archiveUrl` (handles same-URL revisit/redirect chains with ≥2 matches).
- * 2. Else the last non-redirect hop at `archiveUrl` (when `contentCaptured` was left false on the matching destination hop).
- * 3. Else the last hop with `contentCaptured` (when minor URL normalization such as a fragment changed `archiveUrl`).
- * 4. Else the last hop at `archiveUrl`, else the last recorded hop.
- * Always returns the actual hop reference from `hops` (never a detached copy), so
- * `capturedArchiveHop`, `buildWebsiteClassificationInput`, and `reportableWebsiteHop`
- * agree on the exact same hop.
+ * 2. Else the last non-redirect hop with `hop.url === archiveUrl` (when `contentCaptured` was left false on the destination hop).
+ * Never falls back to an unrelated cross-origin/different-URL hop or an uncaptured redirect hop,
+ * and always returns the actual hop reference from `hops` (never a detached copy).
  */
 export function canonicalCapturedHop(hops: readonly WebsiteNavigationHop[], archiveUrl: string): WebsiteNavigationHop | undefined {
 	return hops.findLast((hop) => hop.contentCaptured && hop.url === archiveUrl)
-		?? hops.findLast((hop) => hop.url === archiveUrl && !hop.redirectTo)
-		?? hops.findLast((hop) => hop.contentCaptured)
-		?? hops.findLast((hop) => hop.url === archiveUrl)
-		?? hops.at(-1);
+		?? hops.findLast((hop) => hop.url === archiveUrl && !hop.redirectTo);
 }
 
 export function reportableWebsiteHop(
@@ -81,7 +75,7 @@ export function reportableWebsiteHop(
 export function capturedArchiveHop(archive: Pick<WebsiteEvidenceArchive, "url" | "navigationHops">): WebsiteNavigationHop {
 	const hop = canonicalCapturedHop(archive.navigationHops, archive.url);
 	if (hop) return hop;
-	throw new Error("Website archive must bind its content to at least one navigation hop.");
+	throw new Error(`Website archive must bind its content to a navigation hop matching ${archive.url}.`);
 }
 
 export const isReportable = (classification: Pick<WebsiteSiteClassification, "finding">) => classification.finding === "phishing" || classification.finding === "malware";

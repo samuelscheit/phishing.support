@@ -64,10 +64,11 @@ export function isRetryableAnalysisError(error: unknown): boolean {
 	const candidate = asRecord(error);
 	if (!candidate) return error instanceof TypeError;
 
-	const message = describeAnalysisError(error).toLowerCase();
-	// Transient Codex upstream websocket 401 blips can arrive with or without status 401.
-	if (CODEX_WEBSOCKET_401_RE.test(message)) return true;
 	if (hasPermanentClientHttpStatus(error)) return false;
+
+	const message = describeAnalysisError(error).toLowerCase();
+	// Transient Codex upstream websocket 401 blips (status undefined or 401) are retryable.
+	if (CODEX_WEBSOCKET_401_RE.test(message)) return true;
 
 	const nested = asRecord(candidate.error);
 	const cause = asRecord(candidate.cause);

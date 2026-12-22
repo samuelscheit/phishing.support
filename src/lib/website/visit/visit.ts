@@ -184,17 +184,11 @@ function isHtmlSuccessHop(hop: WebsiteNavigationHop): boolean {
 	return isWebPage(hop.contentType) && (hop.status === null || (hop.status >= 200 && hop.status < 400));
 }
 
-/** A non-HTML HTTP 4xx/5xx error response (e.g. `403 application/json`) that carries no web page. */
-function isNonHtmlErrorHop(hop: WebsiteNavigationHop): boolean {
-	return !isWebPage(hop.contentType) && hop.status !== null && hop.status >= 400;
-}
-
-/** Whether a non-reportable 4xx/5xx revisit/step response would degrade an earlier `200..399 text/html` capture. */
+/** Whether a non-reportable degraded revisit/step response (4xx/5xx or non-HTML content like `200 application/json`) would overwrite an earlier `200..399 text/html` capture. */
 function isDegradedErrorRevisit(earlierHop: WebsiteNavigationHop, laterHop: WebsiteNavigationHop, laterClassification: WebsiteSiteClassification): boolean {
 	return !isReportable(laterClassification)
 		&& isHtmlSuccessHop(earlierHop)
-		&& laterHop.status !== null
-		&& laterHop.status >= 400;
+		&& (!isWebPage(laterHop.contentType) || (laterHop.status !== null && laterHop.status >= 400));
 }
 
 /**
@@ -213,14 +207,21 @@ function isPlainNotFoundPage(archive: WebsiteCapture, capturedHop: WebsiteNaviga
 	return classifyBareErrorPage({ html: archive.html.toString("utf-8"), text: archive.text.toString("utf-8") }) === "not_found";
 }
 
-const CHALLENGE_MARKUP_RE = /\/cdn-cgi\/challenge-platform|cf-turnstile|challenges\.cloudflare\.com|challenge-running|challenge-stage|challenge-form|challenge-success-text|_cf_chl_opt|cf-chl-|captcha-delivery\.com|px-captcha|ddg-captcha|vercel-challenge|g-recaptcha|h-captcha|awswaf|_incapsula_resource/i;
+const VENDOR_CHALLENGE_TAG_PATTERNS: readonly RegExp[] = [
+	// Anti-bot challenge scripts and iframes loaded from vendor endpoints.
+	/<(?:script|iframe)\b[^>]*\bsrc\s*=\s*["'][^"']*(?:challenges\.cloudflare\.com|\/cdn-cgi\/challenge-platform|hcaptcha\.com|recaptcha|captcha-delivery\.com|px-captcha|awswaf|_incapsula_resource)/i,
+	// Anti-bot challenge widget containers, forms, or inputs identified by vendor class/id/name attributes.
+	/<(?:div|form|input|section|span)\b[^>]*\b(?:class|id|name)\s*=\s*["'][^"']*(?:cf-turnstile|cf-chl|challenge-running|challenge-stage|challenge-form|challenge-success-text|g-recaptcha|h-captcha|px-captcha|ddg-captcha|vercel-challenge)/i,
+	// Inline Cloudflare challenge bootstrap script.
+	/<script\b[^>]*>[\s\S]*?\b_cf_chl_opt\b[\s\S]*?<\/script>/i,
+];
 const CLICKFIX_INSTRUCTION_RE = /windows\s*\+\s*r|win\s*\+\s*r|ctrl\s*\+\s*v|cmd\s*\+\s*space|\bpowershell\b|\bosascript\b|\bterminal\b/i;
 
 /**
  * Whether a single captured page from a challenge-blocked walk carries actual
- * vendor anti-bot challenge markup (Cloudflare Turnstile / challenge-platform,
- * hCaptcha, reCAPTCHA, DataDome, AWS WAF, Imperva, etc.) rather than a lure
- * page that merely says "Verify you are human" or uses ClickFix instructions.
+ * vendor anti-bot challenge HTML tags/attributes (Cloudflare Turnstile /
+ * challenge-platform, hCaptcha, reCAPTCHA, DataDome, AWS WAF, Imperva, etc.)
+ * rather than plain body prose mentioning a challenge domain or a ClickFix lure.
  */
 function isCapturedChallengePage(archive: WebsiteCapture): boolean {
 	if (archive.hiddenFrames?.length || archive.offeredDownload || archive.clipboardWrites?.length || archive.dataSent?.length) return false;
@@ -229,7 +230,7 @@ function isCapturedChallengePage(archive: WebsiteCapture): boolean {
 	if (text.length > 2_500) return false;
 	if (extractWebsiteDataEntryFields(archive.html.toString("utf-8")).length > 0) return false;
 	if (extractPasteCommands(text).length > 0 || CLICKFIX_INSTRUCTION_RE.test(text)) return false;
-	return CHALLENGE_MARKUP_RE.test(html);
+	return VENDOR_CHALLENGE_TAG_PATTERNS.some((pattern) => pattern.test(html));
 }
 
 /** What each live visit of a walk presents and where it comes from, given what the walk asks for: a phone, a network. */
@@ -263,6 +264,11 @@ type WalkParams = {
 	 * AI rate-limit deferral or retrying a failed case with its archived page).
 	 */
 	reuseStoredCapture?: boolean;
+	/**
+	 * The persisted visit record of `stored` (including `accessSteps` and actions)
+	 * so resuming from a stored capture never loses prior interaction history.
+	 */
+	storedVisit?: WebsiteVisitRecord;
 	/**
 	 * Snapshot classification cache shared across the entire revisit chain
 	 * (desktop -> macOS -> iPhone -> network retries) so identical pages are
@@ -478,7 +484,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	}
 
 	const pages = visitPages<WebsiteCapture>(first, recording, canaries);
-	const record = visitRecord(recording, pages);
+	const record = walk.reusedStored && params.storedVisit ? params.storedVisit : visitRecord(recording, pages);
 	// A visit that walked the live site is evidence of how the values were entered and where they went.
 	if (walk.recording) {
 		await saveVisitEvidence({ submissionId, route: params.route, url, device: first.device, ...(first.userAgent ? { userAgent: first.userAgent } : {}), egress: walk.egress ?? first.egress, ...(first.egressCountry ? { egressCountry: first.egressCountry } : {}), recording, pages, canaries, dependencies });
@@ -557,7 +563,8 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	// lure's site goes on being judged, since a later page of it may be the step that collects the data. A reportable
 	// verdict reached without a screenshot also keeps checking later hops on the same site that do have a screenshot,
 	// so visual branding is seen (and reports get a screenshot).
-	const staticLanding = pages.length === 1 && record.accessSteps.length === 0;
+	const walkInteracted = pages.length > 1 || record.accessSteps.length > 0 || Boolean(record.pages?.length);
+	const staticLanding = !walkInteracted && (Boolean(walk.recording) || Boolean(walk.reusedStored && params.storedVisit));
 	const pageVerdicts = new Map<string, { position: number; capturedHop: WebsiteNavigationHop; classification: WebsiteSiteClassification; snapshotKey?: string }>();
 	const hasScreenshotAt = (position: number) => Boolean(archives[position]?.screenshotPng?.byteLength);
 	const judge = (site: string, verdict: { position: number; capturedHop: WebsiteNavigationHop; classification: WebsiteSiteClassification; snapshotKey?: string }) => {
@@ -604,7 +611,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		const snapshotKey = snapshotCacheKey(capturedHop, archive);
 		const cached = seenSnapshots.get(snapshotKey);
 		if (cached) {
-			if (!staticLanding) cached.staticLanding = false;
+			if (walkInteracted) cached.staticLanding = false;
 			asksForPhone ||= cached.mobileHandoff;
 			judge(site, { position, capturedHop, classification: cached.classification, snapshotKey });
 			continue;
@@ -682,8 +689,9 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	}
 
 	// Nothing reportable: keep the last real web page with content so a trailing
-	// DOM-wiped snapshot or non-HTML 4xx/5xx response does not replace it.
-	const archive = archives.findLast((candidate) => hasCapturedContent(candidate) && !isNonHtmlErrorHop(capturedArchiveHop(candidate)))
+	// DOM-wiped snapshot or non-HTML/error response does not replace it.
+	const archive = archives.findLast((candidate) => hasCapturedContent(candidate) && isHtmlSuccessHop(capturedArchiveHop(candidate)))
+		?? archives.findLast((candidate) => hasCapturedContent(candidate) && isWebPage(capturedArchiveHop(candidate).contentType))
 		?? archives.findLast(hasCapturedContent)
 		?? archives.at(-1)!;
 	const capturedHop = capturedArchiveHop(archive);
@@ -691,7 +699,7 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	// A destination that answered empty and sent the visit back turned this network away:
 	// the whole flow is walked again through the others, the gate passed again in each.
 	// Every walk again starts where this one did, as this one's browser and device, its first page and live view its own.
-	const walkAgain = (next: Partial<WalkParams>): WalkParams => ({ ...params, stored: undefined, reuseStoredCapture: undefined, onInitialPage: undefined, onCompletedSinglePageWalk: undefined, control: undefined, start: first.url, device: first.device, seenSnapshots, ...next });
+	const walkAgain = (next: Partial<WalkParams>): WalkParams => ({ ...params, stored: undefined, reuseStoredCapture: undefined, storedVisit: undefined, onInitialPage: undefined, onCompletedSinglePageWalk: undefined, control: undefined, start: first.url, device: first.device, seenSnapshots, ...next });
 	// Reconciles any revisit walk (explicit phone/macOS/desktop/challenge handoff or generic device fallback)
 	// against this walk so a degraded 4xx/5xx revisit (e.g. `403 application/json` or intermediate `404`)
 	// never overwrites an earlier `200..399 text/html` capture or verdict.

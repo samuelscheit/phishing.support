@@ -23,6 +23,7 @@ describe("analysis stream retry policy", () => {
 		expect(isRetryableAnalysisError(new Error("Analysis stream failed: HTTP 400 Invalid input: rate limit"))).toBeFalse();
 		expect(isRetryableAnalysisError({ status: 401, code: "invalid_api_key" })).toBeFalse();
 		expect(isRetryableAnalysisError({ status: 403, message: "Our servers are currently overloaded" })).toBeFalse();
+		expect(isRetryableAnalysisError({ status: 403, message: "Codex websocket rejected the request with HTTP 401" })).toBeFalse();
 		expect(isRetryableAnalysisError({ status: 422, code: "invalid_schema" })).toBeFalse();
 		expect(isRetryableAnalysisError(new Error("Your input exceeds the context window of this model"))).toBeFalse();
 	});

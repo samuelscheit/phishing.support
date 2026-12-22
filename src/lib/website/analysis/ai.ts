@@ -23,7 +23,7 @@ import { accessGateOf, checkBareVisit, type BareVisitDependencies } from "../vis
 import { abuseEmailCaseUrl } from "../../abuse/mail/draft";
 import { buildWebsiteAnalysisInput } from "./narrative";
 import { buildWebsiteReportEvidence, classifiedHiddenFrame, copiedTexts, hiddenCopiedCommands } from "./classification";
-import type { ReportableWebsiteFinding, WebsiteDevice, WebsiteFunnel, WebsiteHiddenFrame, WebsiteKitResource, WebsiteNavigationHop, WebsiteRoute, WebsiteRouteVisitor } from "../types";
+import type { ReportableWebsiteFinding, WebsiteDevice, WebsiteFunnel, WebsiteHiddenFrame, WebsiteKitResource, WebsiteNavigationHop, WebsiteRoute, WebsiteRouteVisitor, WebsiteVisitRecord } from "../types";
 import { emitStep } from "../visit/progress";
 import { collectSiblingsOf } from "../visit_queue/collect";
 import { capturedArchiveHop, reportableFinding, reportableWebsiteHop, unreportedVerdict, websiteReportUrls } from "../info/report_hops";
@@ -71,6 +71,8 @@ export type AnalyzeWebsiteOptions = {
 	 * when the stored capture comes from an already-completed walk.
 	 */
 	reuseStoredCapture?: boolean;
+	/** Persisted visit record for `mhtmlSnapshot` so `accessSteps` and actions survive 429 wakeups. */
+	storedVisit?: WebsiteVisitRecord;
 	/**
 	 * Skip `device_cloaked` fallback walks on a resumed stored capture whose
 	 * route already completed full device-cloaking assessment before deferral.
@@ -173,7 +175,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		};
 
 		// Every walk of the link, the first one's as route 0: a link that rotates offers per click takes each walk down another.
-		const walkRoute = async (route: number, browser: RotationBrowser, walk: Pick<Parameters<typeof visitWebsite>[0], "browser" | "networks" | "egress" | "stored" | "reuseStoredCapture" | "onInitialPage" | "onCompletedSinglePageWalk" | "control" | "keepsDevice">): Promise<WalkedRoute | undefined> => {
+		const walkRoute = async (route: number, browser: RotationBrowser, walk: Pick<Parameters<typeof visitWebsite>[0], "browser" | "networks" | "egress" | "stored" | "reuseStoredCapture" | "storedVisit" | "onInitialPage" | "onCompletedSinglePageWalk" | "control" | "keepsDevice">): Promise<WalkedRoute | undefined> => {
 			const visited = await visitWebsite({ submissionId, route, url, ...(instructions ? { instructions } : {}), dependencies, ...walk });
 			if (!visited) return undefined;
 			const confirmed = visited.reportable.flatMap((site) => {
@@ -216,6 +218,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			browser: (wanted) => ({ ...wanted, ...(visitor && !wanted.device ? { visitor } : {}), ...(geoTorCountry ? { egressCountry: geoTorCountry } : {}), backoffMs }),
 			...(stored ? { stored } : {}),
 			...(reuseStoredCapture ? { reuseStoredCapture: true } : {}),
+			...(reuseStoredCapture && options.storedVisit ? { storedVisit: options.storedVisit } : {}),
 			...(reuseStoredCapture && options.skipDeviceCloakingFallback ? { keepsDevice: true } : {}),
 			onInitialPage: recordFirstPage,
 			onCompletedSinglePageWalk: recordCompletedSinglePageWalk,

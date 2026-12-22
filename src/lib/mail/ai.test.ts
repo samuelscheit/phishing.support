@@ -222,8 +222,12 @@ describe("email LLM prompt bounding and rate-limit deferral", () => {
 			},
 		});
 
-		expect(sleeps).toEqual([15 * 60_000]);
-		expect(statusesWhileSleeping).toEqual([{ status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO }]);
+		expect(sleeps).toEqual([5 * 60_000, 5 * 60_000, 5 * 60_000]);
+		expect(statusesWhileSleeping).toEqual([
+			{ status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO },
+			{ status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO },
+			{ status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO },
+		]);
 		expect((await SubmissionsEntity.get(id))?.status).toBe("invalid");
 		// Evidence artifacts were saved once before the LLM calls and never duplicated across the retry.
 		const artifacts = await ArtifactsEntity.listForSubmission(id);
@@ -253,12 +257,17 @@ describe("email LLM prompt bounding and rate-limit deferral", () => {
 		expect(submission?.status).toBe("queued");
 		expect(submission?.info).toBe(WAITING_FOR_AI_RATE_LIMIT_INFO);
 
-		// Startup recovery leaves freshly queued emails untouched (another process may be sleeping on them),
-		// and only cleans up queued emails once they pass the stale threshold.
+		// Startup recovery leaves freshly queued emails untouched (live sleepers heartbeat every ≤5m),
+		// and recovers stale queued emails once they pass the 10-minute default threshold.
 		expect((await SubmissionsEntity.failRunningEmails()).map((row) => row.id)).not.toContain(id);
 		expect((await SubmissionsEntity.get(id))?.status).toBe("queued");
 
-		const staleCleaned = await SubmissionsEntity.failRunningEmails({ staleQueuedMs: -1_000 });
+		// Simulate a SIGKILL'd sleeper whose heartbeat went stale 11 minutes ago.
+		const { getDb } = await import("../db");
+		const { submissions } = await import("../db/schema");
+		const { eq } = await import("drizzle-orm");
+		await (await getDb()).update(submissions).set({ updatedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(submissions.id, id));
+		const staleCleaned = await SubmissionsEntity.failRunningEmails();
 		expect(staleCleaned.map((row) => row.id)).toContain(id);
 		expect((await SubmissionsEntity.get(id))?.status).toBe("failed");
 	});
@@ -287,7 +296,7 @@ describe("email LLM prompt bounding and rate-limit deferral", () => {
 		expect((await SubmissionsEntity.get(id))?.status).toBe("failed");
 	});
 
-	test("aborts cooldown wait cleanly on signal without marking the submission failed", async () => {
+	test("aborts cooldown wait cleanly on signal and CAS-transitions queued to failed so restarts never strand it", async () => {
 		const abortId = 392_345_927_421_005_916n;
 		const eml = ["From: a@example.test", "To: b@example.test", "Subject: Test", "", "Body"].join("\r\n");
 		await SubmissionsEntity.create({ id: abortId, kind: "email", data: { kind: "email" }, dedupeKey: `email:abort-test-${abortId}`, status: "running" });
@@ -308,7 +317,9 @@ describe("email LLM prompt bounding and rate-limit deferral", () => {
 			sleep: async () => { controller.abort(); },
 		});
 		expect(abortCalls).toBe(3); // 1 streamed run (3 retries), no post-abort retry.
-		expect((await SubmissionsEntity.get(abortId))?.status).toBe("queued");
+		const aborted = await SubmissionsEntity.get(abortId);
+		expect(aborted?.status).toBe("failed");
+		expect(aborted?.info).toContain("interrupted while waiting for AI capacity");
 	});
 
 	test("refuses to clobber a queued email row superseded by a manual retry while sleeping", async () => {

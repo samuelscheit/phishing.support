@@ -103,6 +103,7 @@ async function loadSavedCapture(submission: WebsiteCase, options: { requireCompl
 	const screenshotArtifact = pairedScreenshotArtifact(artifactList, mhtmlArtifact, names.screenshot);
 	const screenshotBlob = screenshotArtifact ? (await ArtifactsEntity.get(screenshotArtifact.id))?.blob : undefined;
 	const screenshotSnapshot = screenshotBlob?.byteLength ? screenshotBlob : undefined;
+	const routeVisit = websiteData.routes?.[analyzed.page.route]?.visit;
 	return {
 		mhtmlSnapshot,
 		archivedUrl: analyzed.hop.url,
@@ -115,6 +116,7 @@ async function loadSavedCapture(submission: WebsiteCase, options: { requireCompl
 		screenshotSnapshot,
 		reuseEvidenceArtifacts: true as const,
 		...(walkState.completed ? { reuseStoredCapture: true as const } : {}),
+		...(walkState.completed && routeVisit ? { storedVisit: routeVisit } : {}),
 		...(walkState.completed && walkState.assessed ? { skipDeviceCloakingFallback: true as const } : {}),
 	};
 }
@@ -182,6 +184,7 @@ export async function retryAnalysisOptions(submission: WebsiteCase, fromStatus: 
 		...reporterOf(submission),
 		reuseEvidenceArtifacts: Boolean(saved),
 		...(saved?.reuseStoredCapture ? { reuseStoredCapture: true } : {}),
+		...(saved?.storedVisit ? { storedVisit: saved.storedVisit } : {}),
 		...(saved?.skipDeviceCloakingFallback ? { skipDeviceCloakingFallback: true } : {}),
 	};
 }

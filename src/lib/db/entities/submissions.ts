@@ -155,15 +155,15 @@ export class SubmissionsEntity {
 
     /**
      * Fail the email analyses a restart cut off (`running` emails, plus `queued`
-     * emails whose wait has gone stale past `staleQueuedMs`), with their runs.
-     * Actively-queued emails waiting out a live cooldown in another process are
-     * left untouched. Website cases are not touched: their visit jobs resume
-     * them (website/visit_queue).
+     * emails whose heartbeat has gone stale past `staleQueuedMs`, default 10 min),
+     * with their runs. Actively-queued emails that heartbeat every ≤5 min in
+     * another process are left untouched, while SIGKILL'd sleepers are recovered.
+     * Website cases are not touched: their visit jobs resume them (website/visit_queue).
      */
     static async failRunningEmails(params?: { info?: string; staleQueuedMs?: number }) {
         const db = await getDb();
         const info = params?.info ?? "Marked as failed (previous run did not complete).";
-        const staleQueuedBefore = new Date(Date.now() - (params?.staleQueuedMs ?? 25 * 60 * 60_000));
+        const staleQueuedBefore = new Date(Date.now() - (params?.staleQueuedMs ?? 10 * 60_000));
         const rows = await db
             .update(submissions)
             .set({ status: "failed", info, reportedAs: null, updatedAt: new Date() })
@@ -177,6 +177,37 @@ export class SubmissionsEntity {
             .returning({ id: submissions.id });
         for (const { id } of rows) await SubmissionsEntity.failRunningAnalysisRuns(id, info);
         return rows;
+    }
+
+    /**
+     * Refreshes `updatedAt` while a submission is still waiting in `queued`
+     * with `expectedInfo` so live sleepers stay fresh past `failRunningEmails`'s
+     * stale threshold. Returns false if the row was superseded.
+     */
+    static async touchQueuedWait(id: bigint, expectedInfo: string): Promise<boolean> {
+        const db = await getDb();
+        const rows = await db
+            .update(submissions)
+            .set({ updatedAt: new Date() })
+            .where(and(eq(submissions.id, id), eq(submissions.status, "queued"), eq(submissions.info, expectedInfo)))
+            .returning({ id: submissions.id });
+        return rows.length > 0;
+    }
+
+    /**
+     * Atomically transitions an interrupted queued wait to `failed` only if it
+     * still holds `status === "queued"` and `expectedInfo`. Prevents graceful
+     * restarts from stranding queued email analyses without clobbering a retry.
+     */
+    static async failQueuedWait(id: bigint, expectedInfo: string, failureInfo: string): Promise<boolean> {
+        const db = await getDb();
+        const rows = await db
+            .update(submissions)
+            .set({ status: "failed", info: failureInfo, updatedAt: new Date() })
+            .where(and(eq(submissions.id, id), eq(submissions.status, "queued"), eq(submissions.info, expectedInfo)))
+            .returning({ id: submissions.id });
+        for (const { id: failedId } of rows) await SubmissionsEntity.failRunningAnalysisRuns(failedId, failureInfo);
+        return rows.length > 0;
     }
 
     /**

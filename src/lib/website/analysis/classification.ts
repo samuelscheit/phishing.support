@@ -252,9 +252,7 @@ export function websiteClassificationFingerprint(hop: WebsiteNavigationHop, arch
 }
 
 function isBoundArchiveHop(hop: WebsiteNavigationHop, archive: WebsiteEvidenceArchive): boolean {
-	if (hop.contentCaptured && hop.url === archive.url) return true;
-	const canonical = canonicalCapturedHop(archive.navigationHops, archive.url);
-	return Boolean(canonical && canonical.index === hop.index && canonical.url === hop.url);
+	return canonicalCapturedHop(archive.navigationHops, archive.url) === hop;
 }
 
 export function buildWebsiteClassificationInput(hop: WebsiteNavigationHop, archive: WebsiteEvidenceArchive, registration?: DomainRegistration, analysisInstructions?: string) {

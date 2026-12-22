@@ -723,6 +723,32 @@ describe("a site that serves its phishing page only to phones (device cloaking, 
 		expect(website?.routes?.[0]?.analyzedHopIndex).toBe(0);
 		expect(website?.routes?.[0]?.siteAssessments?.every((entry) => entry.finding === "benign")).toBe(true);
 	});
+
+	test("a non-HTML 200 application/json revisit does not overwrite an earlier 200 text/html benign capture or verdict", async () => {
+		const jsonBody = '{"ok":true,"status":"redirect"}';
+		const { calls, submission, website } = await analyze({
+			desktop: "decoy",
+			iphone: "decoy",
+			answers: { decoy: BENIGN },
+			pageFor: (options) => {
+				if (options.device === "iphone") {
+					return {
+						...page("decoy", options),
+						navigationHops: [{ index: 0, url: options.url, hostname: new URL(options.url).hostname, status: 200, contentType: "application/json", contentCaptured: true }],
+						mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${options.url}\r\n\r\n${jsonBody}`, "utf8"),
+						html: Buffer.from(`<html><body><pre>${jsonBody}</pre></body></html>`, "utf8"),
+						text: Buffer.from(jsonBody, "utf8"),
+					};
+				}
+				return page("decoy", options);
+			},
+		});
+		expect(devices(calls)).toEqual([undefined, "macos", "iphone"]);
+		expect(submission?.status).toBe("invalid");
+		expect(website?.device).not.toBe("iphone");
+		expect(website?.routes?.[0]?.siteAssessments?.every((entry) => entry.finding === "benign")).toBe(true);
+		expect(website?.routes?.[0]?.siteAssessments?.every((entry) => entry.rejectedClaim === undefined)).toBe(true);
+	});
 });
 
 describe("the report of a page captured as a phone", () => {

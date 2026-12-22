@@ -17,6 +17,7 @@ import { createWebsiteSubmission, retryWebsiteAnalysis } from "@/lib/submissions
 import { claimRetry } from "@/lib/submissions/retry";
 import { SubmissionRetriesEntity } from "@/lib/db/entities/submission_retries";
 import { scriptedSiteVisit } from "@/lib/site_visit/test_helpers";
+import type { SiteWalk } from "@/lib/website/archive/types";
 import { WAITING_FOR_AI_RATE_LIMIT_INFO } from "@/lib/openai/rate_limit";
 import { analyzeWebsite } from "@/lib/website/analysis/ai";
 import { enqueueWebsiteVisit, fairKeyOf } from "./queue";
@@ -444,5 +445,108 @@ describe("retryAnalysisOptions", () => {
 		expect(observed).toHaveLength(2);
 		expect(observed[1]!.mhtmlSnapshot).toBeUndefined();
 		expect(observed[1]!.reuseStoredCapture).toBeUndefined();
+	});
+
+	test("resuming after a macOS agent 429 preserves desktop accessSteps so macOS and iPhone agents still walk interactive landings", async () => {
+		const png = await sharp({ create: { width: 32, height: 24, channels: 3, background: "#ffffff" } })
+			.composite([{ input: { create: { width: 16, height: 8, channels: 3, background: "#202124" } }, top: 8, left: 8 }])
+			.png().toBuffer();
+		const landingUrl = "https://preserved-steps.example.com/";
+		const kitUrl = "https://preserved-steps.example.com/signin";
+		const landingHtml = '<html><body><h1>Welcome</h1><button>Continue</button></body></html>';
+		const kitHtml = '<html><body><h1>Sign In</h1><input type="email" name="email"><input type="password" name="password"><button>Sign In</button></body></html>';
+		const buildMhtml = (url: string, body: string) => Buffer.from(
+			`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${url}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; type="text/html"; boundary="b"\r\n\r\n--b\r\nContent-Type: text/html\r\nContent-Location: ${url}\r\n\r\n${body}\r\n--b--`,
+			"utf8",
+		);
+		const id = await website(205n, "queued", { url: landingUrl });
+		let macosFailWith429 = true;
+		const visitedDevices: Array<string | undefined> = [];
+		const walkedDevices: Array<string | undefined> = [];
+		const analysisClient = {
+			responses: {
+				create: async (options: { input: unknown; text?: unknown }) => {
+					const prompt = JSON.stringify(options.input);
+					const answer = prompt.includes("Sign In")
+						? { finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign In", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false }
+						: { finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
+					const outputText = options.text ? JSON.stringify(answer) : "The iPhone flow reached a credential phishing page.";
+					return (async function* () {
+						yield { type: "response.completed", response: { id: "r-steps", status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: outputText }] }], usage: { total_tokens: 10 } } };
+					})();
+				},
+			},
+		} as unknown as AnalysisClient;
+		const walks: SiteWalk[] = [];
+		const deps = {
+			getInfo: async () => ({ ip_rdaps: [] }),
+			analysisClient,
+			domainRegistration: async () => undefined,
+			brandAffiliation: async () => undefined,
+			timestampEvidence: async () => undefined,
+			browserBackoffMs: [1],
+			visitSite: scriptedSiteVisit((options) => {
+				visitedDevices.push(options.device);
+				const base = {
+					requestedUrl: options.url,
+					url: landingUrl,
+					hostname: "preserved-steps.example.com",
+					navigationHops: [{ index: 0, url: landingUrl, hostname: "preserved-steps.example.com", status: 200, contentType: "text/html", contentCaptured: true }],
+					archivedAt: new Date("2026-12-22T10:00:00Z"),
+					route: "Tor exit",
+					screenshotPng: png,
+					mhtml: buildMhtml(landingUrl, landingHtml),
+					html: Buffer.from(landingHtml, "utf8"),
+					text: Buffer.from("Welcome\nContinue", "utf8"),
+					...(options.device ? { device: options.device } : {}),
+				};
+				if (!options.device) {
+					return {
+						...base,
+						walk: {
+							agent: {
+								actions: [{ id: "1.1", kind: "click", text: 'clicked button "Continue"', actor: "agent", selector: 'button "Continue"', page: landingUrl, at: "2026-12-22T10:00:01.000Z" }],
+							},
+						},
+					};
+				}
+				if (options.device === "macos" && macosFailWith429) {
+					return { ...base, walk: { agent: { outcome: "failed", failure: 'HTTP 429: {"detail":"all adapters are in cooldown; retry in 60s"}' } } };
+				}
+				if (options.device === "iphone") {
+					walkedDevices.push(options.device);
+					return {
+						...base,
+						walk: {
+							steps: [{
+								...base,
+								url: kitUrl,
+								navigationHops: [{ index: 0, url: kitUrl, hostname: "preserved-steps.example.com", status: 200, contentType: "text/html", contentCaptured: true }],
+								mhtml: buildMhtml(kitUrl, kitHtml),
+								html: Buffer.from(kitHtml, "utf8"),
+								text: Buffer.from("Sign In\nEmail\nPassword", "utf8"),
+							}],
+						},
+					};
+				}
+				walkedDevices.push(options.device);
+				return base;
+			}, { walks }),
+		};
+		const payload = { submissionId: id.toString(), trigger: "initial" };
+
+		// Attempt 1: desktop completes with a recorded click, macOS agent hits 429 -> deferred.
+		await expect(runWebsiteVisit({ payload }, { analyzeWebsite: (opts, runDeps) => analyzeWebsite(opts, { ...deps, ...runDeps }) })).rejects.toThrow("429");
+		expect(visitedDevices).toEqual([undefined, "macos"]);
+
+		// Attempt 2: desktop reuses stored capture (0 new desktop browser visit), preserves desktop's click accessStep,
+		// so macOS and iPhone MUST still run the interactive agent (not skipped as static!) and report the iPhone kit.
+		macosFailWith429 = false;
+		await runWebsiteVisit({ payload }, { analyzeWebsite: (opts, runDeps) => analyzeWebsite(opts, { ...deps, ...runDeps }) });
+		expect(visitedDevices).toEqual([undefined, "macos", "macos", "iphone"]);
+		// Walks ran for: Attempt 1 desktop + Attempt 1 macOS + Attempt 2 macOS + Attempt 2 iPhone = 4 total walks (neither macOS nor iPhone skipped on resume).
+		expect(walks).toHaveLength(4);
+		expect(walkedDevices).toEqual(["macos", "iphone"]);
+		expect((await SubmissionsEntity.get(id))?.status).toBe("reported");
 	});
 });

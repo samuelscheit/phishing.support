@@ -34,6 +34,9 @@ const MAX_MAIL_WHOIS_CHARS = 8_000;
 export const MAX_MAIL_PROMPT_CHARS = 80_000;
 /** How long an email analysis waits out LLM rate limits before giving up (matches worker `JOB_WAIT_LIMIT_MS`). */
 const EMAIL_RATE_LIMIT_WAIT_LIMIT_MS = DAY_MS;
+/** Heartbeat cadence while sleeping out an email LLM cooldown so live sleepers stay under `failRunningEmails`'s 10m stale threshold. */
+export const EMAIL_COOLDOWN_HEARTBEAT_MS = 5 * 60_000;
+const EMAIL_WAIT_INTERRUPTED_INFO = "Email analysis was interrupted while waiting for AI capacity; retry to analyze again.";
 
 function truncateText(value: string, maxChars: number): string {
 	if (value.length <= maxChars) return value;
@@ -254,6 +257,8 @@ export type MailAnalysisDependencies = {
 	now?: () => number;
 	/** Maximum cumulative time to wait out LLM rate limits (0 defers by rethrowing immediately). */
 	rateLimitWaitLimitMs?: number;
+	/** Heartbeat interval for refreshing `updatedAt` during long cooldown waits (defaults to 5m). */
+	cooldownHeartbeatMs?: number;
 };
 
 type ReporterNotification = { subject: string; body: string };
@@ -514,8 +519,13 @@ async function withEmailLlmRateLimitWait<T>(
 ): Promise<T> {
 	const now = dependencies.now ?? Date.now;
 	const waitLimitMs = dependencies.rateLimitWaitLimitMs ?? EMAIL_RATE_LIMIT_WAIT_LIMIT_MS;
+	const heartbeatMs = Math.max(1, dependencies.cooldownHeartbeatMs ?? EMAIL_COOLDOWN_HEARTBEAT_MS);
+	const handleAbort = async () => {
+		await SubmissionsEntity.failQueuedWait(submissionId, WAITING_FOR_AI_RATE_LIMIT_INFO, EMAIL_WAIT_INTERRUPTED_INFO);
+		throw new EmailWaitStoppedError(`Email analysis ${submissionId.toString()} aborted during cooldown wait.`);
+	};
 	for (;;) {
-		if (dependencies.signal?.aborted) throw new EmailWaitStoppedError("Email analysis aborted.");
+		if (dependencies.signal?.aborted) await handleAbort();
 		try {
 			return await operation();
 		} catch (error) {
@@ -536,12 +546,23 @@ async function withEmailLlmRateLimitWait<T>(
 			const delayMs = Math.min(retryAfterMs, waitLimitMs - waitedMs);
 			console.warn(`Email analysis ${submissionId.toString()} waits ${Math.round(delayMs / 1_000)}s for AI capacity: ${errorText(error)}`);
 			await SubmissionsEntity.update(submissionId, { status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO });
-			if (dependencies.sleep) {
-				await dependencies.sleep(delayMs, dependencies.signal);
-				if (dependencies.signal?.aborted) throw new EmailWaitStoppedError("Email analysis aborted during cooldown wait.");
-			} else {
-				const waited = await sleepForEmailCooldown(delayMs, dependencies.signal);
-				if (waited.aborted) throw new EmailWaitStoppedError("Email analysis aborted during cooldown wait.");
+			let remainingMs = delayMs;
+			while (remainingMs > 0) {
+				const chunkMs = Math.min(remainingMs, heartbeatMs);
+				if (dependencies.sleep) {
+					await dependencies.sleep(chunkMs, dependencies.signal);
+					if (dependencies.signal?.aborted) await handleAbort();
+				} else {
+					const waited = await sleepForEmailCooldown(chunkMs, dependencies.signal);
+					if (waited.aborted) await handleAbort();
+				}
+				remainingMs -= chunkMs;
+				if (remainingMs > 0) {
+					const stillWaiting = await SubmissionsEntity.touchQueuedWait(submissionId, WAITING_FOR_AI_RATE_LIMIT_INFO);
+					if (!stillWaiting) {
+						throw new EmailWaitStoppedError(`Email analysis ${submissionId.toString()} was superseded while waiting for AI capacity.`);
+					}
+				}
 			}
 			const claimed = await SubmissionsEntity.claimQueuedResume(submissionId, WAITING_FOR_AI_RATE_LIMIT_INFO);
 			if (!claimed) {

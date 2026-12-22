@@ -71,10 +71,11 @@ describe("llmRateLimitRetryAfterMs", () => {
 		const wrapped400 = new Error("Analysis stream failed: The usage limit has been reached", { cause: permanent400 });
 		const permanent401 = Object.assign(new Error("Rate limit reached"), { status: 401 });
 		const permanent403 = Object.assign(new Error("Our servers are currently overloaded"), { status: 403 });
+		const permanent403CodexText = Object.assign(new Error("Codex websocket rejected the request with HTTP 401"), { status: 403 });
 		const permanent404 = Object.assign(new Error("all adapters are in cooldown"), { status: 404 });
 		const permanent422 = Object.assign(new Error("usage limit reached"), { status: 422 });
 
-		for (const error of [permanent400, message400, wrapped400, permanent401, permanent403, permanent404, permanent422]) {
+		for (const error of [permanent400, message400, wrapped400, permanent401, permanent403, permanent403CodexText, permanent404, permanent422]) {
 			expect(llmRateLimitRetryAfterMs(error, NOW)).toBeUndefined();
 			expect(isLlmRateLimited(error)).toBeFalse();
 		}
