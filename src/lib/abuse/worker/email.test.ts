@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import sharp from "sharp";
 
 import { useTemporaryDatabase } from "../../db/test_helpers";
 import { validateAbuseReportRequest } from "../contracts";
@@ -15,7 +17,13 @@ import {
 	licenseVerificationEvidenceAttachment,
 } from "../../license_verification/report";
 import type { LicenseVerificationResult } from "../../license_verification/types";
-import { EMAIL_DRAFT_INTEGRITY_FAILURE, requeueEmailRoutesWithUnreadableDraft, sendEmail } from "./email";
+import {
+	EMAIL_DRAFT_INTEGRITY_FAILURE,
+	PermanentDeliveryError,
+	readSendEmailPayload,
+	requeueEmailRoutesWithUnreadableDraft,
+	sendEmail,
+} from "./email";
 import { getDb } from "../../db";
 import { jobs } from "../schema";
 import { eq } from "drizzle-orm";
@@ -668,5 +676,193 @@ describe("durable email draft allowlist parity", () => {
 			send: async () => { throw new Error("should never reach SMTP"); },
 		})).rejects.toThrow(EMAIL_DRAFT_INTEGRITY_FAILURE);
 		expect(markedUnknown).toBe(true);
+	});
+});
+
+describe("outbound attachment byte budget and permanent 5xx handling (#76)", () => {
+	async function routeWithEvidence(evidence: Array<{ filename: string; mimeType: string; buffer: Buffer }>, recipient = "abuse@size-limit.example.com") {
+		const request = await validateAbuseReportRequest({
+			targets: ["oversized.example.com"],
+			allegationCategory: "phishing",
+			description: "Confirmed credential phishing on oversized.example.com.",
+			observedUrls: [{ target: "oversized.example.com", urls: ["https://oversized.example.com/login"] }],
+		});
+		const created = await AbuseRepository.createReport({ request, reporter: {} });
+		for (const item of evidence) {
+			await AbuseRepository.saveArtifact({
+				reportId: created.reportId,
+				name: item.filename,
+				kind: "user_evidence_original",
+				mimeType: item.mimeType,
+				buffer: item.buffer,
+			});
+		}
+		const [target] = await AbuseRepository.listTargets(created.reportId);
+		const route = await AbuseRepository.upsertResolvedRoute(target!.id, {
+			routeKey: `email:${recipient}`,
+			providerRegistryKey: `email:${recipient.split("@")[1]}`,
+			providerDisplayName: "Size Limit Provider",
+			routeType: "email",
+			verifiedEmail: recipient,
+			resolverProvenance: { source: "domain_rdap", email: recipient },
+			resolutionSnapshot: {},
+			status: "verified",
+		});
+		return { reportId: created.reportId, route };
+	}
+
+	async function noisyPng(width: number, height: number): Promise<Buffer> {
+		const raw = crypto.randomBytes(width * height * 3);
+		return sharp(raw, { raw: { width, height, channels: 3 } }).png({ compressionLevel: 0 }).toBuffer();
+	}
+
+	test("compresses oversized PNG screenshots to JPEG and drops excess step screenshots before drafting", async () => {
+		const landing = await noisyPng(360, 260);
+		const step1 = await noisyPng(360, 260);
+		const step2 = await noisyPng(360, 260);
+		const eml = Buffer.from("From: phish@oversized.example.com\r\nSubject: Verify\r\n\r\nVerify now.");
+		const { route } = await routeWithEvidence([
+			{ filename: "phishing-email.eml", mimeType: "message/rfc822", buffer: eml },
+			{ filename: "landing.png", mimeType: "image/png", buffer: landing },
+			{ filename: "step-1.png", mimeType: "image/png", buffer: step1 },
+			{ filename: "step-2.png", mimeType: "image/png", buffer: step2 },
+		]);
+
+		let draftedNames: string[] = [];
+		let sentAttachments: Array<{ filename: string; mimeType: string; content: Buffer }> = [];
+		await sendEmail(route.id, {
+			maxAttachmentsRawBytes: 90_000,
+			markUnknownExternal: async () => { throw new Error("unexpected markUnknownExternal"); },
+			createDraft: async (input) => {
+				draftedNames = [...(input.attachmentNames ?? [])];
+				return createAbuseEmailDraft(input, { generateSummary: async () => "Credential phishing on oversized.example.com." });
+			},
+			send: async (params) => {
+				sentAttachments = [...(params.attachments ?? [])];
+				return { messageId: 1n, status: "sent", rfcMessageId: "<budgeted@phishing.support>" };
+			},
+		});
+
+		expect(draftedNames).toContain("phishing-email.eml");
+		expect(draftedNames).toContain("landing.jpg");
+		expect(draftedNames.length).toBeLessThan(4);
+		const nonXarfSent = sentAttachments.filter((att) => att.filename !== "xarf.json");
+		expect(nonXarfSent.map((att) => att.filename)).toEqual(draftedNames);
+		expect(nonXarfSent.reduce((sum, att) => sum + att.content.byteLength, 0)).toBeLessThanOrEqual(90_000);
+	});
+
+	test("on permanent 552 5.3.4 size rejection with screenshots, queues one screenshot-free resend instead of retrying blindly", async () => {
+		const { route } = await routeWithEvidence([
+			{ filename: "evidence.json", mimeType: "application/json", buffer: Buffer.from('{"ok":true}') },
+			{ filename: "landing.png", mimeType: "image/png", buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]) },
+		]);
+		const draft = async (input: Parameters<typeof createAbuseEmailDraft>[0]) =>
+			createAbuseEmailDraft(input, { generateSummary: async () => "Credential phishing on oversized.example.com." });
+
+		// First attempt hits 552 5.3.4 permanent rejection -> settles delivery_failed, enqueues ONE `size-resend` job, does NOT throw.
+		await sendEmail(route.id, {
+			markUnknownExternal: async () => { throw new Error("unexpected markUnknownExternal"); },
+			createDraft: draft,
+			send: async (params) => {
+				const rawArtifactId = await AbuseRepository.saveArtifact({
+					reportId: params.reportId,
+					routeId: params.routeId,
+					runId: params.runId,
+					name: "outbound-too-big.eml",
+					kind: "outbound_mail_mime",
+					mimeType: "message/rfc822",
+					buffer: Buffer.from("raw"),
+				});
+				const messageId = await AbuseRepository.createOutboundMail({
+					reportId: params.reportId,
+					routeId: params.routeId,
+					runId: params.runId,
+					fromAddress: "support@phishing.support",
+					toAddresses: [params.recipient],
+					subject: params.subject,
+					textBody: params.body,
+					messageId: "<too-big-1@phishing.support>",
+					replyAddress: "abuse-size@phishing.support",
+					correlationKey: params.correlationKey,
+					rawArtifactId,
+					attachmentArtifactIds: [],
+				});
+				await AbuseRepository.settleOutboundMail({ messageId, status: "failed", error: "552 5.3.4 Error: message file too big" });
+				return {
+					messageId,
+					status: "failed",
+					error: "552 5.3.4 Error: message file too big",
+					rfcMessageId: "<too-big-1@phishing.support>",
+					rejection: "permanent",
+				};
+			},
+		});
+
+		const queued = (await getDb()).select().from(jobs).where(eq(jobs.routeId, route.id)).all().filter((job) => job.jobType === "send_email");
+		expect(queued).toHaveLength(1);
+		expect(queued[0]).toMatchObject({ dedupeKey: `size-resend:${route.id.toString()}`, payload: { retryReason: "message_too_big" } });
+		const retryOptions = readSendEmailPayload(queued[0]!.payload);
+		expect(retryOptions).toEqual({ redraft: true, omitScreenshots: true });
+
+		// Running the screenshot-free resend sheds all images while retaining JSON/XARF evidence.
+		let resentFiles: string[] = [];
+		await sendEmail(route.id, {
+			markUnknownExternal: async () => { throw new Error("unexpected markUnknownExternal"); },
+			createDraft: draft,
+			send: async (params) => {
+				resentFiles = (params.attachments ?? []).map((att) => att.filename);
+				return { messageId: 2n, status: "sent", rfcMessageId: "<too-big-2@phishing.support>" };
+			},
+		}, retryOptions);
+		expect(resentFiles).toEqual(["evidence.json", "xarf.json"]);
+	});
+
+	test("stops immediately with non-retryable PermanentDeliveryError on permanent 5xx rejection (and after screenshot-free retry)", async () => {
+		const { route } = await routeWithEvidence([
+			{ filename: "evidence.json", mimeType: "application/json", buffer: Buffer.from('{"ok":true}') },
+		], "abuse@permanent-550.example.com");
+
+		const caught = await sendEmail(route.id, {
+			markUnknownExternal: async () => { throw new Error("unexpected markUnknownExternal"); },
+			createDraft: (input) => createAbuseEmailDraft(input, { generateSummary: async () => "Credential phishing on oversized.example.com." }),
+			send: async (params) => {
+				const rawArtifactId = await AbuseRepository.saveArtifact({
+					reportId: params.reportId,
+					routeId: params.routeId,
+					runId: params.runId,
+					name: "outbound-perm-550.eml",
+					kind: "outbound_mail_mime",
+					mimeType: "message/rfc822",
+					buffer: Buffer.from("raw"),
+				});
+				const messageId = await AbuseRepository.createOutboundMail({
+					reportId: params.reportId,
+					routeId: params.routeId,
+					runId: params.runId,
+					fromAddress: "support@phishing.support",
+					toAddresses: [params.recipient],
+					subject: params.subject,
+					textBody: params.body,
+					messageId: "<perm-550@phishing.support>",
+					replyAddress: "abuse-perm@phishing.support",
+					correlationKey: params.correlationKey,
+					rawArtifactId,
+					attachmentArtifactIds: [],
+				});
+				await AbuseRepository.settleOutboundMail({ messageId, status: "failed", error: "550 5.1.1 User unknown" });
+				return {
+					messageId,
+					status: "failed",
+					error: "550 5.1.1 User unknown",
+					rfcMessageId: "<perm-550@phishing.support>",
+					rejection: "permanent",
+				};
+			},
+		}).catch((error: unknown) => error);
+
+		expect(caught).toBeInstanceOf(PermanentDeliveryError);
+		expect((caught as PermanentDeliveryError).retryable).toBe(false);
+		const queued = (await getDb()).select().from(jobs).where(eq(jobs.routeId, route.id)).all().filter((job) => job.jobType === "send_email");
+		expect(queued).toEqual([]);
 	});
 });

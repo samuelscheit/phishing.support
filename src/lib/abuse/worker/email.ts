@@ -2,7 +2,17 @@ import { abuseEmailCaseUrl, allowedAbuseEmailDraftUrls, createAbuseEmailDraft, h
 import { isSafeEmailDeliveryFailure, ROUTE_MAIL_ATTACHMENT_KINDS } from "../mail/types";
 import { buildXarfReport, xarfAttachment, xarfMessageOf } from "../mail/xarf";
 import { getProviderSubmissionProviderForMailbox } from "../providers";
-import { attachmentsAsText, isFilteredFile, refusesAttachedFiles } from "../mail/attachment_policy";
+import {
+	attachmentsAsText,
+	fitAttachmentsToBudget,
+	isFilteredFile,
+	isImageAttachment,
+	isMessageSizeRejection,
+	MAX_EMAIL_ATTACHMENTS_RAW_BYTES,
+	MAX_XARF_ONLY_ATTACHMENTS_RAW_BYTES,
+	refusesAttachedFiles,
+	XARF_ATTACHMENT_RESERVE_BYTES,
+} from "../mail/attachment_policy";
 import { unlinkedDraft } from "../mail/content_refusal";
 import { sendAbuseEmailRoute } from "../mail/send";
 import { smtpRelay } from "../../mail/config";
@@ -55,11 +65,23 @@ export function requeueEmailRoutesWithUnreadableDraft(routeIds: readonly bigint[
 	return AbuseRepository.requeueNeverSentEmailRuns({ routeIds, neverSentFailure: EMAIL_DRAFT_INTEGRITY_FAILURE, reason });
 }
 
+/** A permanent 5xx SMTP refusal: retrying the same message will fail again (`worker/index.ts` fails immediately). */
+export class PermanentDeliveryError extends Error {
+	readonly retryable = false;
+
+	constructor(message: string) {
+		super(message);
+		this.name = "PermanentDeliveryError";
+	}
+}
+
 type EmailWorkerServices = Pick<WorkerServices, "markUnknownExternal"> & {
 	/** Injectable for deterministic worker tests; production uses the canonical draft builder. */
 	createDraft?: typeof createAbuseEmailDraft;
 	/** Injectable for deterministic worker tests; production uses the canonical SMTP boundary. */
 	send?: typeof sendAbuseEmailRoute;
+	/** Injectable raw attachment byte budget override for deterministic tests. */
+	maxAttachmentsRawBytes?: number;
 };
 
 /**
@@ -68,14 +90,17 @@ type EmailWorkerServices = Pick<WorkerServices, "markUnknownExternal"> & {
  * recipient's server refused an attached file (mail/attachment_policy.ts),
  * `hostsUnlinked` the redrafted resend after its spam filter refused the
  * report (mail/content_refusal.ts): the reported hosts unlinked, and none of
- * the files that hold them as links (the phishing mail, xarf.json).
+ * the files that hold them as links (the phishing mail, xarf.json),
+ * `omitScreenshots` the single redrafted resend after a `552 5.3.4` size
+ * rejection, shedding optional screenshot attachments.
  */
-export type SendEmailOptions = { redraft?: boolean; attachmentsAsText?: boolean; hostsUnlinked?: boolean };
+export type SendEmailOptions = { redraft?: boolean; attachmentsAsText?: boolean; hostsUnlinked?: boolean; omitScreenshots?: boolean };
 
 export function readSendEmailPayload(payload: Record<string, unknown> | null | undefined): SendEmailOptions {
 	if (payload?.retryReason === "relay_refused") return { redraft: true };
 	if (payload?.retryReason === "attachment_refused") return { attachmentsAsText: true };
 	if (payload?.retryReason === "content_refused") return { redraft: true, hostsUnlinked: true };
+	if (payload?.retryReason === "message_too_big") return { redraft: true, omitScreenshots: true };
 	return {};
 }
 
@@ -99,16 +124,24 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 	// Once unlinked, a route's report stays so: a plain retry of the resend (a temporary failure, our relay) must not bring the refused links back.
 	const hostsUnlinked = options.hostsUnlinked || asRecord(existing?.providerPayload)?.hostsUnlinked === true;
 	const routeArtifacts = await AbuseRepository.listRouteArtifacts(route.id, ROUTE_MAIL_ATTACHMENT_KINDS);
-	const evidence = [...routeArtifacts, ...evidenceArtifacts]
+	const rawEvidence = [...routeArtifacts, ...evidenceArtifacts]
 		.filter((artifact, index, all) => all.findIndex((candidate) => candidate.id === artifact.id) === index)
 		.slice(0, 15)
 		.map((artifact) => ({ filename: artifact.name, mimeType: artifact.mimeType, content: artifact.blob }))
-		.filter((file) => !hostsUnlinked || !isFilteredFile(file));
+		.filter((file) => !hostsUnlinked || !isFilteredFile(file))
+		.filter((file) => !options.omitScreenshots || !isImageAttachment(file));
+	const xarfOnly = getProviderSubmissionProviderForMailbox(route.verifiedEmail)?.definition.emailFallback?.format === "xarf";
+	const defaultBudget = xarfOnly
+		? MAX_XARF_ONLY_ATTACHMENTS_RAW_BYTES
+		: Math.max(0, MAX_EMAIL_ATTACHMENTS_RAW_BYTES - (hostsUnlinked ? 0 : XARF_ATTACHMENT_RESERVE_BYTES));
+	const { attachments: evidence } = await fitAttachmentsToBudget(rawEvidence, {
+		maxRawBytes: worker.maxAttachmentsRawBytes ?? defaultBudget,
+	});
 	const allowedDraftUrls = await allowedAbuseEmailDraftUrls({
 		report,
 		target,
 		route,
-		evidence,
+		evidence: rawEvidence,
 		...(accessSteps ? { accessSteps } : {}),
 	});
 	const asText = options.attachmentsAsText || refusesAttachedFiles(route.verifiedEmail);
@@ -155,7 +188,6 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 	// Every report with an XARF type carries it as xarf.json beside its files, for desks
 	// whose tooling reads XARF. A mailbox whose provider names XARF as its mail format is
 	// run by tooling that reads nothing else: its mail is the XARF report, files inside.
-	const xarfOnly = getProviderSubmissionProviderForMailbox(route.verifiedEmail)?.definition.emailFallback?.format === "xarf";
 	const sourceIp = hostingAddress(route, target);
 	const message = await xarfMessageOf(evidence);
 	const xarf = hostsUnlinked ? undefined : buildXarfReport({
@@ -286,6 +318,27 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 			await worker.markUnknownExternal({ routeId: route.id, runId: run.id, error: message, reason: "email_delivery_settlement_conflict" });
 			throw new UnknownExternalStateError(message);
 		}
-		throw new RetryableDeliveryError(result.error ?? "SMTP delivery was rejected before provider acceptance.");
+		const failure = result.error ?? "SMTP delivery was rejected before provider acceptance.";
+		if (result.rejection === "permanent") {
+			if (isMessageSizeRejection(failure) && !options.omitScreenshots && evidence.some(isImageAttachment)) {
+				await AbuseRepository.enqueueJobOnce({
+					jobType: "send_email",
+					reportId: report.id,
+					routeId: route.id,
+					payload: { retryReason: "message_too_big" },
+					dedupeKey: `size-resend:${route.id.toString()}`,
+				});
+				await AbuseRepository.appendEvent({
+					reportId: report.id,
+					routeId: route.id,
+					runId: run.id,
+					eventType: "email.size_refusal_retry_queued",
+					data: { error: failure, omittedScreenshots: true },
+				});
+				return;
+			}
+			throw new PermanentDeliveryError(failure);
+		}
+		throw new RetryableDeliveryError(failure);
 	}
 }

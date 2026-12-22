@@ -13,6 +13,7 @@ import { classifyBareErrorPage } from "../../network/error_page";
 import { fetchThroughPublicRedirects, PublicRedirectError, type PublicRedirectDependencies } from "../../network/public_redirects";
 import { createWebsiteSubmission, rotationVisit, websiteSubmissionDedupeKey } from "../../submissions/website";
 import { isVisitPending, WebsiteVisitPendingError } from "../../website/visit_queue/queue";
+import { siteGroupOf } from "../../network/registered_domain";
 import { websiteSite } from "../../website/info/site";
 import type { WebsiteNavigationHop, WebsiteRoute, WebsiteSiteAssessment } from "../../website/types";
 import { reportedSiteRoute, websiteRoutes } from "../../website/routes";
@@ -410,6 +411,20 @@ async function watchedSites(url: string): Promise<string[]> {
  * never left the redirector's site, or the redirector leads where the case
  * went or to a site its watch saw without keeping a case for it (a decoy).
  */
+/**
+ * Canonical site group of a site name or URL: collapses wildcard subdomains of
+ * the same registrable domain (e.g. `s1.rbxmulti.pw` and `s2.rbxmulti.pw` ->
+ * `rbxmulti.pw`) while keeping distinct platform tenants (`a.pages.dev` vs
+ * `b.pages.dev`) separate.
+ */
+function watchSiteGroup(siteOrUrl: string): string {
+	try {
+		return siteGroupOf(siteOrUrl.includes("://") ? siteOrUrl : `https://${siteOrUrl}/`).key;
+	} catch {
+		return siteOrUrl.toLowerCase();
+	}
+}
+
 export async function redirectorRotation(
 	existing: Submission,
 	url: string,
@@ -420,12 +435,15 @@ export async function redirectorRotation(
 	if (!chainDestination(website, website.url)) return undefined;
 	const chain = checkedSites(await (dependencies.checkRedirector ?? checkRedirector)(url, {}), url);
 	for (const site of chain) {
-		if (await SubmissionsEntity.findIdByDedupeKey(websiteSubmissionDedupeKey(url, rotationVisit(site))) !== undefined) return site;
+		const group = watchSiteGroup(site);
+		if (await SubmissionsEntity.findIdByDedupeKey(websiteSubmissionDedupeKey(url, rotationVisit(group))) !== undefined) return group;
+		if (group !== site && await SubmissionsEntity.findIdByDedupeKey(websiteSubmissionDedupeKey(url, rotationVisit(site))) !== undefined) return site;
 	}
 	const reached = websiteRoutes(website).flatMap((route) => route.hops.map((hop) => websiteSite(hop.url)));
 	const watched = await Promise.all([...new Set([url, website.url])].map(watchedSites));
-	const known = new Set([...reached, ...watched.flat()]);
-	return chain.find((site) => !known.has(site));
+	const knownGroups = new Set([...reached, ...watched.flat()].map(watchSiteGroup));
+	const rotated = chain.find((site) => !knownGroups.has(watchSiteGroup(site)));
+	return rotated ? watchSiteGroup(rotated) : undefined;
 }
 
 /**
@@ -632,10 +650,11 @@ export async function cleanupUnproductiveWatchSubmissions(): Promise<number> {
 			const sourceIdText = candidate.source?.slice(WATCH_SOURCE_PREFIX.length);
 			if (!sourceIdText || !/^\d+$/.test(sourceIdText)) continue;
 			const knownSites = await knownSitesOf(BigInt(sourceIdText));
+			const knownGroups = new Set([...knownSites].map(watchSiteGroup));
 			const destUrl = chainDestination(candidate.data.website, candidate.data.website.url);
 			const destSite = destUrl ? websiteSite(destUrl) : undefined;
-			// Keep confirmed rotations to a new destination site.
-			if (destSite && (!knownSites.size || !knownSites.has(destSite))) continue;
+			// Keep confirmed rotations to a new destination site group.
+			if (destSite && (!knownGroups.size || !knownGroups.has(watchSiteGroup(destSite)))) continue;
 		}
 
 		if (await discardUnproductiveWatchSubmission(candidate.id)) removed++;
@@ -725,8 +744,12 @@ export async function watchRedirector(
 	throwIfAborted(signal);
 	const chainSites = checkedSites(check, state.url);
 	const checkedSite = check.kind === "destination" ? websiteSite(check.url) : undefined;
-	// The first site of the chain the watch has not seen: the redirector's new host, ahead of any decoy it sends a plain client on to.
-	const newSite = chainSites.find((site) => !state.sites.includes(site));
+	const knownGroups = new Set(state.sites.map(watchSiteGroup));
+	// The first site of the chain whose site group the watch has not seen: the
+	// redirector's new host, ahead of any decoy it sends a plain client on to,
+	// while ignoring subdomain churn within an already-known destination domain.
+	const newSite = chainSites.find((site) => !knownGroups.has(watchSiteGroup(site)));
+	const newSiteGroup = newSite ? watchSiteGroup(newSite) : undefined;
 	const pageSha256 = check.page?.html ? sha256Hex(check.page.html) : undefined;
 	const pageUnchanged = Boolean(
 		check.kind === "stays"
@@ -743,11 +766,12 @@ export async function watchRedirector(
 	const skipBrowser = !state.forceBrowser
 		&& !periodicBrowserDue
 		&& ((check.kind === "destination" && !newSite) || pageUnchanged || browserInCooldown);
-	// A new site the cheap check sees has one case, whether this watch or a reporter's submission opens it.
-	const rotation = newSite ? rotationVisit(newSite) : undefined;
+	// A new destination site group the cheap check sees has one case, whether this watch or a reporter's submission opens it.
+	const rotation = newSiteGroup ? rotationVisit(newSiteGroup) : undefined;
 	// A check that already opened its visit (it waited for it) reads that visit, whatever the cheap check says now.
 	const opened = await SubmissionsEntity.findIdByDedupeKey(redirectorVisitKey(job, state))
-		?? (newSite ? await SubmissionsEntity.findIdByDedupeKey(rotationVisitKey(state, newSite)) : undefined);
+		?? (newSiteGroup ? await SubmissionsEntity.findIdByDedupeKey(rotationVisitKey(state, newSiteGroup)) : undefined)
+		?? (newSite && newSite !== newSiteGroup ? await SubmissionsEntity.findIdByDedupeKey(rotationVisitKey(state, newSite)) : undefined);
 	const visit = opened !== undefined
 		? await readRedirectorVisit(opened, state)
 		: skipBrowser
@@ -756,7 +780,12 @@ export async function watchRedirector(
 	throwIfAborted(signal);
 
 	const reached = [...chainSites, ...(visit?.destination ? [websiteSite(visit.destination)] : [])];
-	const found = [...new Set(reached.filter((site) => !state.sites.includes(site)))];
+	const unseenSites = [...new Set(reached.filter((site) => !state.sites.includes(site)))];
+	const foundNewGroup = unseenSites.some((site) => !knownGroups.has(watchSiteGroup(site)));
+	// Only treat a check as having found a new destination when at least one
+	// reached host belongs to an unseen site group (prevents subdomain rotation
+	// on an already-known domain from resetting browser backoff / active cadence).
+	const found = foundNewGroup ? unseenSites : [];
 	// The browser reaching the redirector at all (its own page, a decoy) is an answer; its server's bare not-found or error page is none.
 	const answered = check.kind !== "unreachable" || (visit !== undefined && visit.status !== "failed" && !visit.bareError);
 	const misses = answered ? 0 : state.misses + 1;
@@ -843,7 +872,7 @@ export async function watchRedirector(
 	}
 	if (visit) {
 		const visitSite = visit.destination ? websiteSite(visit.destination) : undefined;
-		const keepVisit = visit.status === "reported" && Boolean(visitSite && !state.sites.includes(visitSite));
+		const keepVisit = visit.status === "reported" && Boolean(visitSite && !knownGroups.has(watchSiteGroup(visitSite)));
 		if (!keepVisit) await discardUnproductiveWatchSubmission(visit.submissionId);
 	}
 }

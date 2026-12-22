@@ -13,6 +13,7 @@ import type { WebsiteNavigationHop } from "../../website/types";
 import { validateAbuseReportRequest } from "../contracts";
 import { AbuseRepository } from "../repository";
 import { abuseReportCases, abuseReports, jobs, type Job } from "../schema";
+import { siteChecks } from "../../liveness/schema";
 import { sha256Hex } from "../../util/hash";
 import {
 	addManualRedirectorWatch,
@@ -1161,6 +1162,144 @@ describe("a daily redirector check", () => {
 		// 12h later (inside 24h cooldown): skips browser.
 		await watch({ job: current }, { checkRedirector: unreachable, analyzeWebsite, now: () => new Date(t0 + 18 * hour) });
 		expect(visits).toHaveLength(2);
+	});
+
+	test("treats rotating subdomains of an already-known destination domain as the same site group and keeps platform tenants distinct", async () => {
+		const report = await confirmedDestination();
+		const rotator = "https://rbxmulti.pro/";
+		const t0 = CHECKED_AT.getTime();
+		const { analyzeWebsite, visits } = browser({ reaches: "https://s2.rbxmulti.pw/" });
+
+		// Watch already knows s1.rbxmulti.pw: plain HTTP rotating to s2.rbxmulti.pw and s3.rbxmulti.pw
+		// must NOT launch browser visits or reset lastNewAt.
+		const job = await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			reportId: report.reportId,
+			payload: {
+				url: rotator,
+				sites: ["s1.rbxmulti.pw"],
+				checks: 1,
+				misses: 0,
+				lastNewAt: "2026-11-11T12:00:00.000Z",
+				lastBrowserCheckAt: new Date(t0).toISOString(),
+			},
+			dedupeKey: `watch-redirector:${rotator}`,
+		});
+		await watch(
+			{ job },
+			{ checkRedirector: checkFinds({ kind: "destination", url: "https://s2.rbxmulti.pw/", urls: [rotator, "https://s2.rbxmulti.pw/"] }), analyzeWebsite, now: () => new Date(t0 + REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS) },
+		);
+		expect(visits).toHaveLength(0);
+		const next = (await successor(job))!;
+		expect(next.payload).toMatchObject({ sites: ["s1.rbxmulti.pw"], lastNewAt: "2026-11-11T12:00:00.000Z" });
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, job.id)).run();
+
+		// Even on a cloaked `stays` visit that lands on s3.rbxmulti.pw, unproductiveBrowserChecks increments instead of resetting to 0.
+		const staysBrowser = browser({ reaches: "https://s3.rbxmulti.pw/" });
+		await watch(
+			{ job: next },
+			{ checkRedirector: checkFinds({ kind: "stays", urls: [rotator], page: { url: rotator, status: 200, html: "<html>nonce-1</html>" } }), analyzeWebsite: staysBrowser.analyzeWebsite, now: () => new Date(t0 + 2 * REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS) },
+		);
+		expect(staysBrowser.visits).toHaveLength(1);
+		const afterStays = (await watchJobs()).find((j) => j.status === "queued" && j.id !== next.id)!;
+		expect(afterStays.payload).toMatchObject({ sites: ["s1.rbxmulti.pw"], unproductiveBrowserChecks: 1 });
+		// Unproductive same-group probe submission is discarded cleanly.
+		expect(await SubmissionsEntity.get(staysBrowser.visits[0]!.submissionId)).toBeUndefined();
+		(await getDb()).update(jobs).set({ status: "completed" }).where(eq(jobs.id, next.id)).run();
+
+		// Platform tenants on pages.dev remain distinct destinations and DO trigger a rotation visit.
+		const tenantJob = await AbuseRepository.enqueueJob({
+			jobType: "watch_redirector",
+			reportId: report.reportId,
+			payload: {
+				url: "https://tenant-rotator.example/",
+				sites: ["kit-one.pages.dev"],
+				checks: 1,
+				misses: 0,
+				lastNewAt: "2026-11-11T12:00:00.000Z",
+				lastBrowserCheckAt: new Date(t0).toISOString(),
+			},
+			dedupeKey: "watch-redirector:https://tenant-rotator.example/",
+		});
+		const tenantBrowser = browser({ reaches: "https://kit-two.pages.dev/" });
+		await watch(
+			{ job: tenantJob },
+			{
+				checkRedirector: checkFinds({ kind: "destination", url: "https://kit-two.pages.dev/", urls: ["https://tenant-rotator.example/", "https://kit-two.pages.dev/"] }),
+				analyzeWebsite: tenantBrowser.analyzeWebsite,
+				now: () => new Date(t0 + 3 * REDIRECTOR_WATCH_ACTIVE_INTERVAL_MS),
+			},
+		);
+		expect(tenantBrowser.visits).toHaveLength(1);
+	});
+
+	test("prevents redirector-watch probes from filing duplicate non-canceled reports for the same destination within 24h (needs_human / takenDown)", async () => {
+		const db = await getDb();
+		const parent = await confirmedDestination();
+		const watchSource = `redirector-watch:${parent.reportId.toString()}`;
+
+		// First watch submission reports rbxmulti.pw -> report enters `needs_human`.
+		await SubmissionsEntity.create({
+			id: 7001n,
+			kind: "website",
+			source: watchSource,
+			siteGroup: "rbxmulti.pro",
+			dedupeKey: "website-rbxmulti.pro#rotation-rbxmulti.pw",
+			status: "reported",
+			data: { kind: "website", website: { url: "https://rbxmulti.pro/" } },
+		});
+		const mkReq = (host: string) => validateAbuseReportRequest({
+			targets: [host],
+			allegationCategory: "phishing",
+			description: "Roblox phishing site.",
+			observedUrls: [{ target: host, urls: [`https://${host}/login`] }],
+		});
+		const first = await AbuseRepository.createReport({
+			request: await mkReq("rbxmulti.pw"),
+			reporter: {},
+			submissionId: 7001n,
+			subject: websiteReportSubject("https://rbxmulti.pw/login"),
+		});
+		expect(first.created).toBe(true);
+		db.update(abuseReports).set({ status: "needs_human" }).where(eq(abuseReports.id, first.reportId)).run();
+
+		// Subsequent watch probe submission hitting rbxmulti.pw (or a subdomain) MUST join instead of creating a 2nd report.
+		await SubmissionsEntity.create({
+			id: 7002n,
+			kind: "website",
+			source: watchSource,
+			siteGroup: "rbxmulti.pro",
+			dedupeKey: "website-rbxmulti.pro#watch-2",
+			status: "reported",
+			data: { kind: "website", website: { url: "https://rbxmulti.pro/" } },
+		});
+		const second = await AbuseRepository.createReport({
+			request: await mkReq("a2.rbxmulti.pw"),
+			reporter: {},
+			submissionId: 7002n,
+			subject: websiteReportSubject("https://a2.rbxmulti.pw/login"),
+		});
+		expect(second).toMatchObject({ reportId: first.reportId, created: false, joined: { submissionId: 7001n } });
+
+		// Even if a transient liveness check marks the report `takenDown` within 24h, a watch probe still joins within the 24h cooldown.
+		const [target] = await AbuseRepository.listTargets(first.reportId);
+		db.insert(siteChecks).values({ id: 99001n, reportId: first.reportId, targetId: target!.id, url: "https://rbxmulti.pw/login", state: "host_suspended", checkedAt: new Date() }).run();
+		await SubmissionsEntity.create({
+			id: 7003n,
+			kind: "website",
+			source: watchSource,
+			siteGroup: "rbxmulti.pro",
+			dedupeKey: "website-rbxmulti.pro#watch-3",
+			status: "reported",
+			data: { kind: "website", website: { url: "https://rbxmulti.pro/" } },
+		});
+		const third = await AbuseRepository.createReport({
+			request: await mkReq("rbxmulti.pw"),
+			reporter: {},
+			submissionId: 7003n,
+			subject: websiteReportSubject("https://rbxmulti.pw/login"),
+		});
+		expect(third).toMatchObject({ reportId: first.reportId, created: false, joined: { submissionId: 7001n } });
 	});
 });
 

@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { browserUserAgent } from "../../../network/service_identity";
 
-import { fetchEranetCorrespondence } from "./correspondence";
+import { eranetDecision, fetchEranetCorrespondence } from "./correspondence";
+import { providerApiCorrelationKey } from "../../mail/correlation";
+import { providerVerdict } from "../message_decision";
+import { ERANET_PROVIDER } from "./definition";
 import { type FetchLike } from "../../../http/fetch";
 
 const RECEIPT = "900c40f7-944e-4944-a327-4b039439b8e4";
@@ -64,5 +67,40 @@ describe("Eranet correspondence", () => {
 		await expect(fetchEranetCorrespondence({ confirmationId: RECEIPT }, { fetch: portal(record({ order_no: "another" })).fetch })).rejects.toThrow("another complaint");
 		await expect(fetchEranetCorrespondence({ confirmationId: RECEIPT }, { fetch: portal(record(), 502).fetch })).rejects.toThrow("HTTP 502");
 		await expect(fetchEranetCorrespondence({ confirmationId: RECEIPT }, { fetch: async () => new Response("<html>") })).rejects.toThrow("HTTP 200");
+	});
+
+	test("classifies process completed outcomes from process_result instead of hardcoding acknowledged", () => {
+		const verdictFor = (state: string, detail?: string) => providerVerdict(
+			{ providerRegistryKey: ERANET_PROVIDER.key },
+			{
+				direction: "inbound",
+				correlationKey: providerApiCorrelationKey(ERANET_PROVIDER.key, `status:${state}`),
+				subject: `Report status: ${state}`,
+				textBody: detail ?? null,
+			},
+		);
+
+		expect(eranetDecision({ state: "process completed", detail: "Hello, this domain has been suspended." })).toEqual({
+			outcome: "action_taken",
+			label: "Domain suspended",
+			sentence: "Hello, this domain has been suspended.",
+		});
+		expect(verdictFor("process completed", "Hello, this domain has been suspended.")).toBe("action_taken");
+		expect(verdictFor("process completed", "The domain has been hold.")).toBe("action_taken");
+		expect(verdictFor("process completed", "Domain disabled and blocked for phishing.")).toBe("action_taken");
+
+		expect(verdictFor("process completed", "Your report was rejected: no phishing violation found.")).toBe("rejected");
+		expect(verdictFor("process completed", "The domain is not found in our registrar system.")).toBe("rejected");
+		expect(verdictFor("process completed", "The domain has not been suspended due to insufficient evidence.")).toBe("rejected");
+		expect(verdictFor("process completed", "Invalid complaint materials.")).toBe("rejected");
+
+		// Neutral or missing process_result falls back to acknowledged via reviewVerdicts.
+		expect(eranetDecision({ state: "process completed", detail: "Completed." })).toBeUndefined();
+		expect(verdictFor("process completed", "Completed.")).toBe("acknowledged");
+		expect(verdictFor("process completed")).toBe("acknowledged");
+
+		// Earlier workflow stages retain their existing classifications.
+		expect(verdictFor("processing")).toBe("acknowledged");
+		expect(verdictFor("supplement required", "Need screenshot")).toBe("needs_more_information");
 	});
 });

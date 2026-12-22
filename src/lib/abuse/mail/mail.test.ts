@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { LlmRateLimitedError } from "../../openai/rate_limit";
 import { browserUserAgent } from "../../network/service_identity";
+import { verifiedDomainsForEmailRoute } from "../providers/email";
 
-import { classifyProviderReply, resolveVerifiedProviderLink } from "./reply";
+import {
+	classifyProviderReply,
+	deterministicProviderReplyClassification,
+	resolveVerifiedProviderLink,
+} from "./reply";
 import { extractUnambiguousVerificationCode } from "./shared";
 
 function response(status: number, location?: string): Response {
@@ -35,6 +41,73 @@ describe("abuse provider reply classification", () => {
 				confidence: 0,
 			});
 		}
+	});
+
+	test("re-throws transient rate-limit and retryable LLM errors instead of swallowing them as ambiguous", async () => {
+		const rateLimited = new LlmRateLimitedError("HTTP 429 all adapters are in cooldown", 30_000);
+		await expect(classifyProviderReply({
+			text: "Thank you, the domain has been suspended.",
+			classifier: async () => { throw rateLimited; },
+		})).rejects.toBe(rateLimited);
+
+		const http429 = Object.assign(new Error("429 Too Many Requests"), { status: 429 });
+		await expect(classifyProviderReply({
+			text: "Thank you, the domain has been suspended.",
+			classifier: async () => { throw http429; },
+		})).rejects.toBe(http429);
+
+		const serviceUnavailable = Object.assign(new Error("503 Service Unavailable"), { status: 503 });
+		await expect(classifyProviderReply({
+			text: "Thank you, the domain has been suspended.",
+			classifier: async () => { throw serviceUnavailable; },
+		})).rejects.toBe(serviceUnavailable);
+
+		const networkError = new TypeError("fetch failed");
+		await expect(classifyProviderReply({
+			text: "Thank you, the domain has been suspended.",
+			classifier: async () => { throw networkError; },
+		})).rejects.toBe(networkError);
+	});
+
+	test("classifies templated GNAME status notifications deterministically without invoking an LLM", async () => {
+		const tokenUrl = "https://www.gname.com/abuse/token/NjE4YTJWY2hPbWxscEI4YXU1ZjNqNmdWWmdyK25odUJNdkJ6SWs4ZUovNDM4Y1ZNVlRJSzJyaDBwZVhiVDUwZ3EwNysyaHR2S1E=";
+
+		expect(deterministicProviderReplyClassification({
+			from: "gname@gname.net",
+			text: "Dear reporter, the reported domain evil.example has been placed on Client Hold.",
+		})).toMatchObject({ classification: "action_taken" });
+
+		expect(deterministicProviderReplyClassification({
+			from: "complaint@gname.com",
+			text: "Your abuse complaint GW2026120620097055 was not supplemented in time and has been automatically closed by the system.",
+		})).toMatchObject({ classification: "rejected" });
+
+		expect(deterministicProviderReplyClassification({
+			from: "gname@gname.net",
+			text: `Please provide supporting evidence at ${tokenUrl} within 48 hours.`,
+		})).toMatchObject({ classification: "needs_more_information" });
+
+		// Also works end-to-end through classifyProviderReply without any OpenAI client configured.
+		const previousKey = process.env.OPENAI_API_KEY;
+		delete process.env.OPENAI_API_KEY;
+		try {
+			await expect(classifyProviderReply({
+				from: "gname@gname.net",
+				text: "Your complaint has been processed: the domain is now in Client Hold status.",
+			})).resolves.toMatchObject({ classification: "action_taken" });
+		} finally {
+			if (previousKey !== undefined) process.env.OPENAI_API_KEY = previousKey;
+		}
+
+		// Negated Client Hold or non-GNAME sender spoofing does not trigger deterministic GNAME rules.
+		expect(deterministicProviderReplyClassification({
+			from: "complaint@gname.com",
+			text: "We could not place the domain on Client Hold due to insufficient evidence.",
+		})).toBeUndefined();
+		expect(deterministicProviderReplyClassification({
+			from: "spoof@evil.example",
+			text: `Domain placed on Client Hold. ${tokenUrl}`,
+		})).toBeUndefined();
 	});
 
 	test("accepts exactly one conventional code and rejects ambiguous code text", () => {
@@ -137,5 +210,34 @@ describe("verified provider-link resolution", () => {
 		});
 		expect(tooManyRedirects).toBeUndefined();
 		expect(requests).toBe(3);
+	});
+
+	test("allows Openprovider's known cross-domain abuse form for registrar.eu routes", async () => {
+		expect(verifiedDomainsForEmailRoute("abuse@registrar.eu")).toEqual(["registrar.eu", "openprovider.com"]);
+		const openproviderForm = "https://www.openprovider.com/company/contact-us/report-abuse";
+		const resolvedFromExpanded = await resolveVerifiedProviderLink({
+			candidate: openproviderForm,
+			verifiedDomains: verifiedDomainsForEmailRoute("abuse@registrar.eu"),
+			fetch: async () => response(200),
+			assertHost: async () => {},
+		});
+		expect(resolvedFromExpanded).toBe(openproviderForm);
+
+		// Also works when a caller passes only ["registrar.eu"] directly.
+		const resolvedFromDirect = await resolveVerifiedProviderLink({
+			candidate: openproviderForm,
+			verifiedDomains: ["registrar.eu"],
+			fetch: async () => response(200),
+			assertHost: async () => {},
+		});
+		expect(resolvedFromDirect).toBe(openproviderForm);
+
+		// Unrelated domains remain blocked for registrar.eu.
+		expect(await resolveVerifiedProviderLink({
+			candidate: "https://evil.example/report-abuse",
+			verifiedDomains: verifiedDomainsForEmailRoute("abuse@registrar.eu"),
+			fetch: async () => response(200),
+			assertHost: async () => {},
+		})).toBeUndefined();
 	});
 });

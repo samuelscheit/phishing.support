@@ -15,14 +15,14 @@ import type { AbuseEmailDraft } from "./draft";
  */
 export function isContentRefusal(diagnostic: string): boolean {
 	if (/\b(?:sender|client|your (?:IP|domain|server)|IP address|source IP)\b/i.test(diagnostic)) return false;
-	return /\b(?:spam|suspicious)\b|\b(?:DBL|SURBL|URIBL)\b|\b(?:block|black)[- ]?listed\b[^;\n]{0,60}?\b(?:URL|URI|link|domain)s?\b|\b(?:URL|URI|link|domain)s?\b[^;\n]{0,60}?\b(?:block|black)[- ]?listed\b/i.test(diagnostic);
+	return /\b(?:spam|suspicious|rspamd)\b|\b(?:DBL|SURBL|URIBL)\b|support\.google\.com\/mail\/\?p=BlockedMessage|\bcontent\s+presents\s+a\s+potential\s+security\s+issue\b|\b(?:block|black)[- ]?listed\b[^;\n]{0,60}?\b(?:URL|URI|link|domain)s?\b|\b(?:URL|URI|link|domain)s?\b[^;\n]{0,60}?\b(?:block|black)[- ]?listed\b/i.test(diagnostic);
 }
 
 const REPLY_CONTENT_REFUSAL_PATTERNS = [
 	// Ticket systems / mail gateways replying that our message was evaluated/flagged/rejected as suspicious or spam
 	// (e.g. Gransy / regtons.com: "your meessage was evaluated as suspicious and closed", case 389393374173466696).
 	/\b(?:evaluated|flagged|marked|classified|detected|identified|rejected|blocked|filtered|quarantined|treated|categorized|categorised)\b[^.\n]{0,40}?\bas\s+(?:a\s+)?(?:suspicious|spam|junk|malicious|unsafe)\b/i,
-	/\b(?:rejected|blocked|filtered|quarantined|flagged|caught|stopped|dropped|closed|refused)\b[^.\n]{0,40}?\bby\b[^.\n]{0,30}?\b(?:spam|phishing|malware|content|security)\s+filter\b/i,
+	/\b(?:rejected|blocked|filtered|quarantined|flagged|caught|stopped|dropped|closed|refused)\b[^.\n]{0,40}?\bby\b[^.\n]{0,30}?\b(?:spam|phishing|malware|content|security|rspamd)\s+filter\b/i,
 	/\b(?:message|meessage|e-?mail|mail|report)\b[^.\n]{0,40}?\bcontains?\b[^.\n]{0,30}?\b(?:a\s+)?(?:suspicious|malicious|block[- ]?listed|black[- ]?listed|unsafe)\s+(?:URL|URI|link|domain|content|attachment)s?\b/i,
 	// Non-English equivalents when the reply body itself is checked without an English classifier rationale.
 	/vyhodnocen[ao]?\s+jako\s+podezřel/i,

@@ -19,8 +19,8 @@ export function submissionTitle(data: SubmissionData, dedupeKey: string): string
 }
 
 /** What a case would be reported for, by what its data found (`caseReportedAs`); stored as `reported_as`. */
-export function submissionReportedAs(data: SubmissionData): ReportedAs | null {
-	return caseReportedAs(data) ?? null;
+export function submissionReportedAs(data: SubmissionData, status?: SubmissionStatus): ReportedAs | null {
+	return caseReportedAs(data, status) ?? null;
 }
 
 /**
@@ -127,6 +127,7 @@ export class SubmissionsEntity {
             }
         }
 
+        const status = params.status ?? "running";
         const [row] = await db
             .insert(submissions)
             .values([
@@ -137,14 +138,14 @@ export class SubmissionsEntity {
                     data: params.data,
                     dedupeKey: params.dedupeKey,
                     // Analysis starts right after insertion; a restart fails what is still running.
-                    status: params.status ?? "running",
+                    status,
                     info: params.info,
                     reporterIp: params.reporterIp,
                     reporterCountry: params.reporterCountry,
                     reporterHeaders: params.reporterHeaders,
                     siteGroup: params.siteGroup,
                     title: submissionTitle(params.data, params.dedupeKey),
-                    reportedAs: submissionReportedAs(params.data),
+                    reportedAs: submissionReportedAs(params.data, status),
                     updatedAt: new Date(),
                 },
             ])
@@ -161,7 +162,7 @@ export class SubmissionsEntity {
         const info = params?.info ?? "Marked as failed (previous run did not complete).";
         const rows = await db
             .update(submissions)
-            .set({ status: "failed", info, updatedAt: new Date() })
+            .set({ status: "failed", info, reportedAs: null, updatedAt: new Date() })
             .where(and(eq(submissions.kind, "email"), eq(submissions.status, "running")))
             .returning({ id: submissions.id });
         for (const { id } of rows) await SubmissionsEntity.failRunningAnalysisRuns(id, info);
@@ -177,11 +178,22 @@ export class SubmissionsEntity {
             .where(and(eq(analysisRuns.submissionId, submissionId), eq(analysisRuns.status, "running")));
     }
 
-    /** Update a case; a new `data` or `dedupeKey` brings its `title` and `reportedAs` along. */
+    /** Update a case; a new `data`, `status` (for emails), or `dedupeKey` brings its `title` and `reportedAs` along. */
     static async update(id: bigint, values: Partial<typeof submissions.$inferInsert>) {
         const db = await getDb();
         const derived: SQLiteUpdateSetSource<typeof submissions> = {};
-        if (values.data && !("reportedAs" in values)) derived.reportedAs = submissionReportedAs(values.data);
+        if (!("reportedAs" in values)) {
+            if (values.data && values.status !== undefined) {
+                derived.reportedAs = submissionReportedAs(values.data, values.status);
+            } else if (values.data) {
+                derived.reportedAs = values.data.kind === "email"
+                    ? sql`CASE WHEN ${submissions.status} = 'reported' THEN 'phishing' ELSE NULL END`
+                    : submissionReportedAs(values.data);
+            } else if (values.status !== undefined) {
+                const emailReportedAs = values.status === "reported" ? "phishing" : null;
+                derived.reportedAs = sql`CASE WHEN ${submissions.kind} = 'email' THEN ${emailReportedAs} ELSE ${submissions.reportedAs} END`;
+            }
+        }
         if ((values.data || values.dedupeKey) && !("title" in values)) {
             const dedupeKey: SQL | string = values.dedupeKey ?? sql`${submissions.dedupeKey}`;
             // A new dedupe key alone renames only a case named by its key: read its stored URL or subject.

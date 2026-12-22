@@ -17,6 +17,10 @@ describe("isContentRefusal", () => {
 			"550 5.7.1 URIBL listed URL in message body",
 			"550 5.7.1 Message evaluated as suspicious and rejected",
 			"554 5.7.1 Suspicious content detected",
+			// Google Workspace BlockedMessage (abuse@cosmotown.com, abuse@kalada.net)
+			"552-5.7.0 This message was blocked because its content presents a potential security issue. To review our message content and attachment content guidelines, go to https://support.google.com/mail/?p=BlockedMessage",
+			// Rspamd content filter rejection (abuse@blatant.host)
+			"554 5.7.1 rejected by rspamd filter",
 		]) expect(isContentRefusal(diagnostic)).toBe(true);
 	});
 
@@ -30,6 +34,7 @@ describe("isContentRefusal", () => {
 			"550 5.7.1 Your IP is listed as spam source",
 			"550 5.7.1 Your IP had suspicious activity",
 			"554 5.7.1 Sender domain blacklisted",
+			"554 5.7.1 Your IP is blocked by rspamd",
 		]) expect(isContentRefusal(diagnostic)).toBe(false);
 	});
 });
@@ -42,6 +47,7 @@ describe("isReplyContentRefusal", () => {
 			"Vážený zákazníku, tato zpráva byla vyhodnocena jako podezřelá a uzavřena.",
 			"Your message was flagged as suspicious and closed.",
 			"Your email was blocked by our spam filter.",
+			"Your email was rejected by rspamd filter.",
 			"This email contains a suspicious link and could not be processed.",
 			"Ihre Nachricht wurde als verdächtig eingestuft und geschlossen.",
 			"Votre message a été classé comme suspect et fermé.",

@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
 import { submissionStatusLabel } from "@/components/SubmissionStatus";
+import { SubmissionsEntity } from "@/lib/db/entities/submissions";
 import type { SubmissionData } from "@/lib/db/schema";
+import { useTemporaryDatabase } from "@/lib/db/test_helpers";
 import type { WebsiteRoute, WebsiteSiteFinding } from "@/lib/website/types";
 import { caseFinding, caseReportedAs, reportedAsOf } from "./finding";
 
@@ -26,12 +28,73 @@ describe("what a reported case was reported for", () => {
 		expect(caseReportedAs(website([{ ...route("malware"), funnel: FUNNEL }]))).toBe("malware");
 	});
 
-	test("an email is reported as phishing; a case without kept verdicts has no label of its own", () => {
+	test("an email is reported as phishing only when reported (never running, failed, invalid, or collected)", () => {
+		expect(caseReportedAs({ kind: "email" }, "reported")).toBe("phishing");
 		expect(caseReportedAs({ kind: "email" })).toBe("phishing");
+		expect(reportedAsOf("email", { phishing: false, malware: false, deceptiveFunnel: false }, "reported")).toBe("phishing");
+		for (const status of ["queued", "running", "failed", "invalid", "collected", "retracted"] as const) {
+			expect(caseReportedAs({ kind: "email" }, status), status).toBeUndefined();
+			expect(reportedAsOf("email", { phishing: false, malware: false, deceptiveFunnel: false }, status), status).toBeUndefined();
+		}
 		expect(caseReportedAs(website([]))).toBeUndefined();
 		expect(caseReportedAs({ kind: "website", website: { url: "https://legacy.example/" } })).toBeUndefined();
 		expect(reportedAsOf("website", { phishing: false, malware: false, deceptiveFunnel: false })).toBeUndefined();
-		expect(reportedAsOf("email", { phishing: false, malware: false, deceptiveFunnel: false })).toBe("phishing");
+	});
+});
+
+describe("stored reported_as for email submissions", () => {
+	useTemporaryDatabase();
+
+	test("keeps reported_as null for running, failed, invalid, and collected takedown-request emails and sets phishing only when reported", async () => {
+		// Newly created email starts as `running` with reportedAs = null.
+		const id = await SubmissionsEntity.create({
+			id: 5001n,
+			kind: "email",
+			data: { kind: "email" },
+			dedupeKey: "email:running-case",
+		});
+		expect((await SubmissionsEntity.get(id))?.reportedAs).toBeNull();
+
+		// Takedown-request email collected into linked website cases stays reportedAs = null.
+		await SubmissionsEntity.update(id, {
+			status: "collected",
+			data: { kind: "email", email: { subject: "Please take down evil.example", linkedWebsites: [{ url: "https://evil.example/", submissionId: "99" }] } as never },
+		});
+		expect((await SubmissionsEntity.get(id))?.reportedAs).toBeNull();
+
+		// Metadata-only update on a collected email keeps reportedAs = null.
+		await SubmissionsEntity.update(id, {
+			data: { kind: "email", email: { subject: "Updated subject" } as never },
+		});
+		expect((await SubmissionsEntity.get(id))?.reportedAs).toBeNull();
+
+		// Confirmed phishing email transitions to `reported` -> reportedAs = "phishing".
+		await SubmissionsEntity.update(id, {
+			status: "reported",
+			data: { kind: "email", email: { subject: "Account suspended" } as never },
+		});
+		expect((await SubmissionsEntity.get(id))?.reportedAs).toBe("phishing");
+
+		// Metadata-only update on an already-reported email preserves reportedAs = "phishing".
+		await SubmissionsEntity.update(id, {
+			data: { kind: "email", email: { subject: "Account suspended (edited)" } as never },
+		});
+		expect((await SubmissionsEntity.get(id))?.reportedAs).toBe("phishing");
+
+		// Status-only transition away from `reported` (e.g. failed / invalid / retracted) clears reportedAs.
+		await SubmissionsEntity.update(id, { status: "failed", info: "Timeout" });
+		expect((await SubmissionsEntity.get(id))?.reportedAs).toBeNull();
+
+		// Running email failed on restart via failRunningEmails also clears/keeps reportedAs = null.
+		const restartId = await SubmissionsEntity.create({
+			id: 5002n,
+			kind: "email",
+			data: { kind: "email" },
+			dedupeKey: "email:restart-case",
+			status: "running",
+		});
+		await SubmissionsEntity.failRunningEmails();
+		expect(await SubmissionsEntity.get(restartId)).toMatchObject({ status: "failed", reportedAs: null });
 	});
 });
 

@@ -58,11 +58,24 @@ describe("registry", () => {
 		}
 	});
 
-	test("its mail is read as replies, matched by our reference", () => {
+	test("its mail is read as replies, matched by our reference, and contested replies follow up in-thread", () => {
 		expect(awsProvider.inboundMail).toMatchObject({ senderDomains: ["aws.com"], messageKind: "reply" });
 		expect(awsProvider.inboundMail!.confirmationIds!("Reference: PS-8fc84cc01019-R7")).toEqual(["PS-8fc84cc01019-R7"]);
 		expect(awsProvider.findSubmission).toBeUndefined();
 		expect(awsProvider.fetchCorrespondence).toBeUndefined();
+		expect(awsProvider.decisionFollowUp).toEqual({
+			contestedStates: ["needs_more_information", "rejected"],
+			addressee: "AWS",
+		});
+		expect(awsProvider.noticeChannel).toMatchObject({
+			kind: "email",
+			replyAddress: "trustandsafety@support.aws.com",
+			threadInbound: true,
+		});
+		const channel = awsProvider.noticeChannel as Extract<NonNullable<typeof awsProvider.noticeChannel>, { kind: "email" }>;
+		expect(channel.subject("P01M7ABCDE")).toBe("Re: Your AWS Abuse Report [P01M7ABCDE]");
+		expect(channel.available?.({ inboundMessages: [] })).toBe(false);
+		expect(channel.available?.({ inboundMessages: ["Please provide more details."] })).toBe(true);
 	});
 
 });

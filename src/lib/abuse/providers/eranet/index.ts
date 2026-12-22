@@ -1,5 +1,5 @@
 import { defineProvider } from "../kit/provider";
-import { fetchEranetCorrespondence } from "./correspondence";
+import { eranetDecision, fetchEranetCorrespondence } from "./correspondence";
 import { submitEranetSupplement } from "./supplement";
 import { ERANET_PROVIDER } from "./definition";
 import { makeEranetDescription } from "./payload";
@@ -23,11 +23,10 @@ export const eranetProvider = defineProvider({
 	// Eranet answers in its portal; its mails only say that the status changed.
 	inbound: { senderDomains: ["eranet.com"], confirmationIds: null },
 	fetchCorrespondence: fetchEranetCorrespondence,
-	// "Submitted" and "material auditing" are its queue; "processing" means it confirmed the abuse.
+	// "Submitted" and "material auditing" are its queue; "processing" means it confirmed the abuse;
+	// "process completed" falls back to acknowledged when `process_result` carries no suspension/rejection text.
 	reviewVerdicts: { "supplement required": "needs_more_information", processing: "acknowledged", "process completed": "acknowledged" },
-	decisionOf: ({ state }) => state === "processing" ? { outcome: "received", label: "Abuse confirmed, in progress" }
-		: state === "submitted" || state === "material auditing" ? { outcome: "received", label: "Under review" }
-		: undefined,
+	decisionOf: eranetDecision,
 	channel: "web form",
 	noticeChannel: {
 		kind: "form",

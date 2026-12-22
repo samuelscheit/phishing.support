@@ -7,7 +7,7 @@ import { SubmissionsEntity } from "../db/entities/submissions";
 import { useTemporaryDatabase } from "../db/test_helpers";
 import { validateAbuseReportRequest } from "../abuse/contracts";
 import { sendAbuseEmailRoute } from "../abuse/mail/send";
-import { abuseCaseTag, authenticatedSender, canonicalSubject, subjectRepeats } from "../abuse/mail/correlation";
+import { abuseCaseTag, authenticatedSender, canonicalSubject, isReplyOrForwardSubject, subjectRepeats } from "../abuse/mail/correlation";
 import { deliveryFailure } from "../abuse/mail/delivery_report";
 import { AbuseRepository } from "../abuse/repository";
 import { jobs, abuseMailMessages, abuseProviderRoutes } from "../abuse/schema";
@@ -234,6 +234,87 @@ describe("helpdesk replies without threading headers", () => {
 		}, config, { createIntakeSubmission: noIntake });
 		expect(result).toMatchObject({ route: "reply" });
 		expect(await inboundMail(sent.reportId)).toMatchObject([{ kind: "reply" }]);
+	});
+
+	test("subject-only fallback ignores outbound follow-ups echoing a provider's generic auto-reply subject (Google Cloud regression)", async () => {
+		expect(isReplyOrForwardSubject("Re: Thank you for reporting abuse on Google Cloud Platform")).toBe(true);
+		expect(isReplyOrForwardSubject("RE[2]: Thank you for reporting abuse on Google Cloud Platform")).toBe(true);
+		expect(isReplyOrForwardSubject("[External] Fwd: Abuse update")).toBe(true);
+		expect(isReplyOrForwardSubject("Aw: Rückmeldung")).toBe(true);
+		expect(isReplyOrForwardSubject("[Phishing Support] [PS-0123456789ab] Abuse report for evil.example")).toBe(false);
+
+		const oldReport = await sentReport("old-gcp-phish.example.com", "abuse@google.com");
+		const dummyArtifactId = await AbuseRepository.saveArtifact({
+			reportId: oldReport.reportId,
+			routeId: oldReport.route.id,
+			name: "follow-up.eml",
+			kind: "outbound_mail_mime",
+			mimeType: "message/rfc822",
+			buffer: Buffer.from("Subject: Re: Thank you for reporting abuse on Google Cloud Platform\r\n\r\nFollow-up."),
+		});
+		const run = (await AbuseRepository.getLatestProviderRunForRoute(oldReport.route.id))!;
+		// Simulate follow-up emails on that old report echoing Google's generic auto-reply subject:
+		// both threaded (with In-Reply-To/References) and unthreaded (Re: subject only).
+		const threadedFollowUpId = await AbuseRepository.createOutboundMail({
+			reportId: oldReport.reportId,
+			routeId: oldReport.route.id,
+			runId: run.id,
+			fromAddress: "support@phishing.support",
+			toAddresses: ["google-cloud-compliance-reply+oldcase@google.com"],
+			subject: "Re: Thank you for reporting abuse on Google Cloud Platform",
+			textBody: "Additional evidence for the old report.",
+			messageId: "<follow-up-threaded@phishing.support>",
+			inReplyTo: "<gcp-ack-old@google.com>",
+			references: ["<gcp-ack-old@google.com>"],
+			replyAddress: oldReport.outbound.replyAddress!,
+			correlationKey: "decision-follow-up:old-threaded",
+			rawArtifactId: dummyArtifactId,
+			attachmentArtifactIds: [],
+		});
+		await AbuseRepository.settleOutboundMail({ messageId: threadedFollowUpId, status: "sent" });
+		const unthreadedFollowUpId = await AbuseRepository.createOutboundMail({
+			reportId: oldReport.reportId,
+			routeId: oldReport.route.id,
+			runId: run.id,
+			fromAddress: "support@phishing.support",
+			toAddresses: ["abuse@google.com"],
+			subject: "Re: Thank you for reporting abuse on Google Cloud Platform",
+			textBody: "Second follow-up.",
+			messageId: "<follow-up-re-only@phishing.support>",
+			replyAddress: oldReport.outbound.replyAddress!,
+			correlationKey: "decision-follow-up:old-re-only",
+			rawArtifactId: dummyArtifactId,
+			attachmentArtifactIds: [],
+		});
+		await AbuseRepository.settleOutboundMail({ messageId: unthreadedFollowUpId, status: "sent" });
+
+		// An unrelated Google Cloud compliance reply with the same generic subject must NOT attach to the old report.
+		const unrelated = await ingestFetchedMail({
+			uid: 620,
+			source: eml([
+				...icloudReceived("google.com"),
+				"From: Google Cloud Compliance <google-cloud-compliance-reply+unrelated999@google.com>",
+				"To: support@phishing.support",
+				"Subject: Thank you for reporting abuse on Google Cloud Platform",
+				"Message-Id: <gcp-unrelated-999@google.com>",
+			], "Thank you for reporting abuse on Google Cloud Platform. We have reviewed your report."),
+		}, config, { createIntakeSubmission: noIntake });
+		expect(unrelated).toEqual({ disposition: "terminal", route: "ignored", reason: "no_report_match" });
+		expect(await inboundMail(oldReport.reportId)).toEqual([]);
+
+		// A reply that DOES repeat our own authored initial report subject still correlates cleanly.
+		const authoredReply = await ingestFetchedMail({
+			uid: 621,
+			source: eml([
+				...icloudReceived("google.com"),
+				"From: Google Cloud Compliance <google-cloud-compliance-reply+oldcase@google.com>",
+				"To: support@phishing.support",
+				"Subject: Re: Abuse report for old-gcp-phish.example.com",
+				"Message-Id: <gcp-old-match@google.com>",
+			], "We have reviewed your report for old-gcp-phish.example.com."),
+		}, config, { createIntakeSubmission: noIntake });
+		expect(authoredReply).toMatchObject({ route: "reply", reason: "stored_provider_reply" });
+		expect(await inboundMail(oldReport.reportId)).toHaveLength(1);
 	});
 });
 

@@ -1,3 +1,5 @@
+import sharp from "sharp";
+
 import { registrableDomain } from "../security/security";
 import type { AbuseMailAttachment } from "./types";
 
@@ -10,7 +12,23 @@ import type { AbuseMailAttachment } from "./types";
 const REFUSE_ATTACHED_FILES = new Set([
 	// 2026-11-19: "550 Attached file 'phishing-email.eml' has disallowed extension".
 	"hostzealot.com",
+	// 2026-12: "550 Attached file 'phishing-email.eml' has disallowed extension".
+	"m247.ro",
 ]);
+
+/**
+ * Default raw attachment byte budget before base64 MIME encoding (~1.33x).
+ * 9 MiB raw yields <= ~12.5 MB MIME, safely under common 20-25 MB MX limits
+ * and Postfix's 50 MiB limit.
+ */
+export const MAX_EMAIL_ATTACHMENTS_RAW_BYTES = 9 * 1024 * 1024;
+/** Tighter raw budget for XARF-only reports whose embedded files are base64-encoded twice (~1.78x). */
+export const MAX_XARF_ONLY_ATTACHMENTS_RAW_BYTES = 6 * 1024 * 1024;
+/** Headroom reserved for attaching `xarf.json` alongside regular attachments. */
+export const XARF_ATTACHMENT_RESERVE_BYTES = 64 * 1024;
+
+const MIN_SCREENSHOT_BUDGET_BYTES = 16 * 1024;
+const SHARP_LIMIT_INPUT_PIXELS = 40_000_000;
 
 export function refusesAttachedFiles(recipient: string): boolean {
 	const domain = registrableDomain(recipient.slice(recipient.lastIndexOf("@") + 1));
@@ -26,11 +44,169 @@ export function isAttachmentRefusal(diagnostic: string): boolean {
 		|| /\b(?:disallowed|prohibited|forbidden|blocked|banned)\b[^;\n]{0,40}?\b(?:attach(?:ed|ment)s?|file ?(?:name|type|extension)|extension)\b/i.test(diagnostic);
 }
 
+/**
+ * An SMTP size-limit rejection (`552 5.3.4 Error: message file too big`,
+ * `552 5.2.3 Message size exceeds fixed maximum message size`, etc.). Does not
+ * match quota/mailbox-full (`552 5.2.2`) or policy/content blocks (`552-5.7.0`).
+ */
+export function isMessageSizeRejection(diagnostic: string): boolean {
+	return /\b5\.3\.4\b|\b5\.2\.3\b|\bmessage\s+(?:file\s+)?(?:is\s+)?too\s+(?:big|large)\b|\b(?:message|mail|email)\s+(?:size|length)\s+exceeds\b|\bexceeds\s+(?:the\s+)?(?:fixed\s+)?(?:max(?:imum)?\s+)?(?:message|mail|email)\s+size\b/i.test(diagnostic);
+}
+
 /** An attached message or a JSON file: what a server's filter refuses where it lets images through. */
 export function isFilteredFile(attachment: AbuseMailAttachment): boolean {
 	const mimeType = attachment.mimeType.toLowerCase();
 	const filename = attachment.filename.toLowerCase();
 	return mimeType === "message/rfc822" || mimeType === "application/json" || filename.endsWith(".eml") || filename.endsWith(".json");
+}
+
+/** Whether an attachment is a screenshot or other image file. */
+export function isImageAttachment(attachment: Pick<AbuseMailAttachment, "filename" | "mimeType">): boolean {
+	const mimeType = attachment.mimeType.toLowerCase();
+	const filename = attachment.filename.toLowerCase();
+	return mimeType.startsWith("image/") || /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(filename);
+}
+
+function isPngAttachment(attachment: Pick<AbuseMailAttachment, "filename" | "mimeType">): boolean {
+	return attachment.mimeType.toLowerCase() === "image/png" || attachment.filename.toLowerCase().endsWith(".png");
+}
+
+function asJpegFilename(filename: string): string {
+	return /\.png$/i.test(filename) ? filename.replace(/\.png$/i, ".jpg") : `${filename}.jpg`;
+}
+
+async function compressImageToJpeg(content: Buffer, pass: "standard" | "compact"): Promise<Buffer> {
+	const pipeline = sharp(content, { limitInputPixels: SHARP_LIMIT_INPUT_PIXELS })
+		.flatten({ background: "#ffffff" });
+	if (pass === "compact") {
+		return pipeline
+			.resize({ width: 1280, withoutEnlargement: true })
+			.jpeg({ quality: 65, mozjpeg: true })
+			.toBuffer();
+	}
+	return pipeline
+		.jpeg({ quality: 80, mozjpeg: true })
+		.toBuffer();
+}
+
+export type AttachmentBudgetOptions = {
+	maxRawBytes?: number;
+	/** Injectable for deterministic unit tests; production compresses via sharp. */
+	compressImage?: (content: Buffer, pass: "standard" | "compact") => Promise<Buffer>;
+};
+
+export type BudgetedAttachments = {
+	attachments: AbuseMailAttachment[];
+	compressedCount: number;
+	droppedCount: number;
+};
+
+/**
+ * Fit outbound email attachments within a raw byte budget so the base64 MIME
+ * stays well under remote MX (20-25 MB) and Postfix (50 MiB) limits.
+ *
+ * Priority order:
+ * 1. Non-image critical evidence (`.eml`, JSON, text, PDF).
+ * 2. Primary landing screenshot (first image).
+ * 3. Remaining step screenshots.
+ *
+ * When total size already fits, attachments are returned untouched. When over
+ * budget, large PNG screenshots are compressed to JPEG (with a compact resize
+ * pass for the primary screenshot if still needed) and excess step screenshots
+ * are dropped.
+ */
+export async function fitAttachmentsToBudget(
+	attachments: readonly AbuseMailAttachment[],
+	options: AttachmentBudgetOptions = {},
+): Promise<BudgetedAttachments> {
+	const maxRawBytes = options.maxRawBytes ?? MAX_EMAIL_ATTACHMENTS_RAW_BYTES;
+	const totalBytes = attachments.reduce((sum, item) => sum + item.content.byteLength, 0);
+	if (totalBytes <= maxRawBytes) {
+		return { attachments: [...attachments], compressedCount: 0, droppedCount: 0 };
+	}
+
+	const compress = options.compressImage ?? compressImageToJpeg;
+	const indexed = attachments.map((attachment, index) => ({ attachment, index }));
+	const nonImages = indexed.filter(({ attachment }) => !isImageAttachment(attachment));
+	const images = indexed.filter(({ attachment }) => isImageAttachment(attachment));
+
+	const kept: Array<{ attachment: AbuseMailAttachment; index: number }> = [];
+	let usedBytes = 0;
+	let compressedCount = 0;
+	let droppedCount = 0;
+
+	// Tier 0: critical non-image evidence (.eml, JSON, text, PDF).
+	for (const item of nonImages) {
+		if (usedBytes + item.attachment.content.byteLength <= maxRawBytes) {
+			kept.push(item);
+			usedBytes += item.attachment.content.byteLength;
+		} else {
+			droppedCount++;
+		}
+	}
+
+	const tryCompress = async (attachment: AbuseMailAttachment, pass: "standard" | "compact"): Promise<AbuseMailAttachment | undefined> => {
+		try {
+			const jpeg = await compress(attachment.content, pass);
+			if (jpeg.byteLength > 0 && jpeg.byteLength < attachment.content.byteLength) {
+				return {
+					...attachment,
+					filename: isPngAttachment(attachment) ? asJpegFilename(attachment.filename) : attachment.filename,
+					mimeType: "image/jpeg",
+					content: jpeg,
+				};
+			}
+		} catch {
+			// Fall back to original bytes if sharp cannot decode the image.
+		}
+		return undefined;
+	};
+
+	// Tier 1 (first image = landing screenshot) then Tier 2 (additional step screenshots).
+	for (const [imagePos, item] of images.entries()) {
+		const isPrimary = imagePos === 0;
+		const remaining = maxRawBytes - usedBytes;
+		if (remaining < MIN_SCREENSHOT_BUDGET_BYTES && item.attachment.content.byteLength > remaining) {
+			droppedCount++;
+			continue;
+		}
+
+		let candidate = item.attachment;
+		let compressed = false;
+		if (isPngAttachment(candidate)) {
+			const standard = await tryCompress(candidate, "standard");
+			if (standard) {
+				candidate = standard;
+				compressed = true;
+			}
+		}
+
+		if (candidate.content.byteLength <= remaining) {
+			kept.push({ attachment: candidate, index: item.index });
+			usedBytes += candidate.content.byteLength;
+			if (compressed) compressedCount++;
+			continue;
+		}
+
+		if (isPrimary) {
+			const compact = await tryCompress(item.attachment, "compact");
+			if (compact && compact.content.byteLength <= remaining) {
+				kept.push({ attachment: compact, index: item.index });
+				usedBytes += compact.content.byteLength;
+				compressedCount++;
+				continue;
+			}
+		}
+
+		droppedCount++;
+	}
+
+	kept.sort((a, b) => a.index - b.index);
+	return {
+		attachments: kept.map(({ attachment }) => attachment),
+		compressedCount,
+		droppedCount,
+	};
 }
 
 /** Attached messages and JSON files as plain text: the same bytes as `<name>.txt`, text/plain. */

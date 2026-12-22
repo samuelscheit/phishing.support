@@ -1,7 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 
+import { getDb } from "../db";
+import { SubmissionsEntity } from "../db/entities/submissions";
+import { useTemporaryDatabase } from "../db/test_helpers";
 import { AbuseInputError } from "../abuse/security/security";
-import { buildExfiltrationBackendRequest } from "./reporting";
+import { abuseReportCases } from "../abuse/schema";
+import { buildExfiltrationBackendRequest, exfiltrationBackendSubject, reportExfiltrationBackend } from "./reporting";
 import type { ExfiltrationBackend } from "./types";
 import { sha256Hex } from "../util/hash";
 
@@ -72,5 +77,147 @@ describe("exfiltration backend reports", () => {
 			const backend: ExfiltrationBackend = { kind: "domain", key: `domain:${hostname}`, endpointUrl: url, hostname, method: "POST", matchedCanaries: ["email"], request: { timestamp: "now", method: "POST", url } };
 			expect(() => buildExfiltrationBackendRequest({ submissionId: 1n, sourceReportId: 2n, backend, pageUrl: "https://phish.example/", observedAt: new Date() })).toThrow(AbuseInputError);
 		}
+	});
+});
+
+describe("exfiltration backend deduplication across submissions", () => {
+	useTemporaryDatabase();
+
+	const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
+	beforeAll(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "exfiltration-dedupe-test-secret-32-bytes!"; });
+	afterAll(() => {
+		if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
+		else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
+	});
+
+	async function makeSubmission(id: bigint, url: string) {
+		await SubmissionsEntity.create({
+			id,
+			kind: "website",
+			data: { kind: "website", website: { url } },
+			dedupeKey: `exfil-dedupe-${id.toString()}`,
+			status: "reported",
+		});
+	}
+
+	test("joins repeated submissions hitting the same collector domain or subdomain into one open report", async () => {
+		await makeSubmission(101n, "https://lure-1.example/");
+		await makeSubmission(102n, "https://lure-2.example/");
+		await makeSubmission(103n, "https://lure-3.example/");
+
+		const backend1: ExfiltrationBackend = {
+			kind: "domain",
+			key: "domain:checklanding.pepelac.online",
+			endpointUrl: "https://checklanding.pepelac.online/api/submit",
+			hostname: "checklanding.pepelac.online",
+			method: "POST",
+			matchedCanaries: ["email", "password"],
+			request: { timestamp: "2026-12-20T00:00:00.000Z", method: "POST", url: "https://checklanding.pepelac.online/api/submit" },
+		};
+		const backendSubdomain: ExfiltrationBackend = {
+			...backend1,
+			key: "domain:api.checklanding.pepelac.online",
+			endpointUrl: "https://api.checklanding.pepelac.online/collect",
+			hostname: "api.checklanding.pepelac.online",
+			request: { timestamp: "2026-12-20T01:00:00.000Z", method: "POST", url: "https://api.checklanding.pepelac.online/collect" },
+		};
+
+		expect(exfiltrationBackendSubject(backend1)).toMatchObject({ keyPrefix: "exfil", group: "pepelac.online" });
+
+		const first = await reportExfiltrationBackend({
+			submissionId: 101n,
+			sourceReportId: 1n,
+			backend: backend1,
+			pageUrl: "https://lure-1.example/",
+			observedAt: new Date("2026-12-20T00:00:00Z"),
+			reporter: {},
+		});
+		expect(first.created).toBe(true);
+		expect(first.joined).toBeUndefined();
+
+		// Replay on the same submission is idempotent (not treated as a join).
+		const replay = await reportExfiltrationBackend({
+			submissionId: 101n,
+			sourceReportId: 1n,
+			backend: backend1,
+			pageUrl: "https://lure-1.example/",
+			observedAt: new Date("2026-12-20T00:05:00Z"),
+			reporter: {},
+		});
+		expect(replay).toMatchObject({ reportId: first.reportId, created: false });
+		expect(replay.joined).toBeUndefined();
+
+		// A second submission hitting the exact same collector host joins the existing open report.
+		const second = await reportExfiltrationBackend({
+			submissionId: 102n,
+			sourceReportId: 2n,
+			backend: backend1,
+			pageUrl: "https://lure-2.example/",
+			observedAt: new Date("2026-12-20T01:00:00Z"),
+			reporter: {},
+		});
+		expect(second).toMatchObject({ reportId: first.reportId, created: false, joined: { submissionId: 101n } });
+
+		// A third submission hitting a sibling subdomain of the same collector domain also joins.
+		const third = await reportExfiltrationBackend({
+			submissionId: 103n,
+			sourceReportId: 3n,
+			backend: backendSubdomain,
+			pageUrl: "https://lure-3.example/",
+			observedAt: new Date("2026-12-20T02:00:00Z"),
+			reporter: {},
+		});
+		expect(third).toMatchObject({ reportId: first.reportId, created: false, joined: { submissionId: 101n } });
+
+		const joinedRows = (await getDb()).select().from(abuseReportCases).where(eq(abuseReportCases.reportId, first.reportId)).all();
+		expect(joinedRows.map((row) => row.submissionId).sort()).toEqual([102n, 103n]);
+	});
+
+	test("deduplicates Telegram bots by bot ID while keeping distinct multi-tenant platform collectors separate", async () => {
+		await makeSubmission(201n, "https://lure-a.example/");
+		await makeSubmission(202n, "https://lure-b.example/");
+
+		const bot1: ExfiltrationBackend = {
+			kind: "telegram_bot",
+			key: "telegram-token:999888:tokenA",
+			endpointUrl: "https://api.telegram.org/bot999888:tokenA/sendMessage",
+			hostname: "api.telegram.org",
+			method: "POST",
+			matchedCanaries: ["password"],
+			request: { timestamp: "2026-12-20T00:00:00.000Z", method: "POST", url: "https://api.telegram.org/bot999888:tokenA/sendMessage" },
+			telegram: { token: "999888:tokenA", botId: "999888" },
+		};
+		const bot1RotatedToken: ExfiltrationBackend = {
+			...bot1,
+			key: "telegram-token:999888:tokenB",
+			endpointUrl: "https://api.telegram.org/bot999888:tokenB/sendMessage",
+			telegram: { token: "999888:tokenB", botId: "999888" },
+		};
+		const r1 = await reportExfiltrationBackend({ submissionId: 201n, sourceReportId: 10n, backend: bot1, pageUrl: "https://lure-a.example/", observedAt: new Date(), reporter: {} });
+		const r2 = await reportExfiltrationBackend({ submissionId: 202n, sourceReportId: 11n, backend: bot1RotatedToken, pageUrl: "https://lure-b.example/", observedAt: new Date(), reporter: {} });
+		expect(r1.created).toBe(true);
+		expect(r2).toMatchObject({ reportId: r1.reportId, created: false, joined: { submissionId: 201n } });
+
+		// Distinct workers.dev tenants stay separate reports.
+		const workerA: ExfiltrationBackend = {
+			kind: "domain",
+			key: "domain:drop-a.workers.dev",
+			endpointUrl: "https://drop-a.workers.dev/collect",
+			hostname: "drop-a.workers.dev",
+			method: "POST",
+			matchedCanaries: ["email"],
+			request: { timestamp: "2026-12-20T00:00:00.000Z", method: "POST", url: "https://drop-a.workers.dev/collect" },
+		};
+		const workerB: ExfiltrationBackend = {
+			...workerA,
+			key: "domain:drop-b.workers.dev",
+			endpointUrl: "https://drop-b.workers.dev/collect",
+			hostname: "drop-b.workers.dev",
+		};
+		const w1 = await reportExfiltrationBackend({ submissionId: 201n, sourceReportId: 10n, backend: workerA, pageUrl: "https://lure-a.example/", observedAt: new Date(), reporter: {} });
+		const w2 = await reportExfiltrationBackend({ submissionId: 202n, sourceReportId: 11n, backend: workerB, pageUrl: "https://lure-b.example/", observedAt: new Date(), reporter: {} });
+		expect(w1.created).toBe(true);
+		expect(w2.created).toBe(true);
+		expect(w2.reportId).not.toBe(w1.reportId);
 	});
 });

@@ -1,5 +1,5 @@
 
-import type { ProviderCorrespondence } from "../submission_contracts";
+import type { ProviderCorrespondence, ProviderDecision } from "../submission_contracts";
 import { ERANET_PROVIDER } from "./definition";
 import { asRecord, parseJsonRecord } from "../../../util/values";
 import { snippet } from "../../../util/text";
@@ -11,6 +11,26 @@ import { browserUserAgent } from "../../../network/service_identity";
  * (`status` 1–5; labels from its web bundle, 2026-11-16).
  */
 const ERANET_STATES = ["submitted", "material auditing", "supplement required", "processing", "process completed"] as const;
+
+const ERANET_DECLINED = /\b(?:rejected|denied|refused|invalid|not\s+(?:found|registered|managed|hosted)|no\s+(?:abuse|violation|evidence|phishing|malware|threat)|does\s+not\s+violate|insufficient|(?:cannot|unable\s+to)\s+(?:confirm|verify|suspend|take\s+action)|not\s+(?:been\s+)?(?:suspended|blocked|disabled|removed|on\s+hold|held))\b/i;
+const ERANET_ACTION_TAKEN = /\b(?:suspended|(?:client\s*)?hold|held|disabled|blocked|removed|deactivated|terminated|taken\s+down|locked|deleted)\b/i;
+
+/**
+ * Interpret Eranet's portal review state and `process_result` text:
+ * `"process completed"` is often a suspension (`"Hello, this domain has been
+ * suspended."`, `"The domain has been hold."`) or a rejection, rather than a
+ * bare acknowledgement.
+ */
+export function eranetDecision(input: { state?: string; detail?: string }): ProviderDecision | undefined {
+	if (input.state === "processing") return { outcome: "received", label: "Abuse confirmed, in progress" };
+	if (input.state === "submitted" || input.state === "material auditing") return { outcome: "received", label: "Under review" };
+	if (input.state !== "process completed") return undefined;
+	const detail = input.detail?.trim();
+	if (!detail) return undefined;
+	if (ERANET_DECLINED.test(detail)) return { outcome: "declined", label: "Declined", sentence: detail };
+	if (ERANET_ACTION_TAKEN.test(detail)) return { outcome: "action_taken", label: "Domain suspended", sentence: detail };
+	return undefined;
+}
 
 /**
  * Read a filed complaint's record by its receipt. Eranet answers in its own

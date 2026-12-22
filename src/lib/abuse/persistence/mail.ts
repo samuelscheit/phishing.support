@@ -3,8 +3,8 @@ import { and, asc, desc, eq, gte, inArray, sql } from "drizzle-orm";
 import { serviceIdentity } from "../../network/service_identity";
 import { getDb, type Transaction } from "../../db";
 import { generateId, idList } from "../../db/ids";
-import { abuseCaseTag, providerApiCorrelationKey, subjectRepeats } from "../mail/correlation";
-import { jobs, abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReports, type AbuseMailClassification, type AbuseProviderRoute } from "../schema";
+import { abuseCaseTag, isReplyOrForwardSubject, providerApiCorrelationKey, subjectRepeats } from "../mail/correlation";
+import { jobs, abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReports, type AbuseMailClassification, type AbuseMailMessage, type AbuseProviderRoute } from "../schema";
 import { registrableDomain } from "../security/security";
 import { insertQueuedJob } from "./jobs";
 import { insertArtifact, now, recordEvent } from "./shared";
@@ -213,6 +213,29 @@ export async function findCorrelatedInboundRoute(params: { recipients: string[];
 	};
 }
 
+type OutboundRouteMail = {
+	routeId: bigint;
+	reportId: bigint;
+	kind: AbuseMailMessage["kind"];
+	subject: string | null;
+	inReplyTo: string | null;
+	references: string[];
+	toAddresses: string[];
+};
+
+/**
+ * Only an outbound message whose subject we originally authored (an initial
+ * report, never a follow-up reply echoing a provider's generic auto-reply
+ * subject like `"Re: Thank you for reporting abuse on Google Cloud Platform"`)
+ * is safe to match on subject alone.
+ */
+function isAuthoredOutboundSubject(message: Pick<OutboundRouteMail, "kind" | "inReplyTo" | "references" | "subject">): boolean {
+	return message.kind === "report"
+		&& !message.inReplyTo
+		&& message.references.length === 0
+		&& !isReplyOrForwardSubject(message.subject);
+}
+
 /**
  * Routes whose outbound abuse email went to `sender`'s mailbox or, for
  * helpdesks that answer from another address, its registrable domain, or
@@ -221,15 +244,28 @@ export async function findCorrelatedInboundRoute(params: { recipients: string[];
  * actually received our mail are candidates; the reply must still name the
  * report by case tag, case URL or our exact subject.
  */
-function emailedRoutesForSender(tx: Transaction, sender: string, reportIds?: bigint[]) {
+function emailedRoutesForSender(
+	tx: Transaction,
+	sender: string,
+	options: { reportIds?: bigint[]; authoredSubjectOnly?: boolean } = {},
+): OutboundRouteMail[] {
 	const domain = registrableDomain(sender.slice(sender.lastIndexOf("@") + 1));
 	const filters = [eq(abuseMailMessages.direction, "outbound"), inArray(abuseMailMessages.status, ["sent", "failed"])];
-	if (reportIds) filters.push(inArray(abuseMailMessages.reportId, reportIds));
-	const outbound: Array<{ routeId: bigint; reportId: bigint; subject: string | null; toAddresses: string[] }> = tx
-		.select({ routeId: abuseMailMessages.routeId, reportId: abuseMailMessages.reportId, subject: abuseMailMessages.subject, toAddresses: abuseMailMessages.toAddresses })
+	if (options.reportIds) filters.push(inArray(abuseMailMessages.reportId, options.reportIds));
+	let outbound: OutboundRouteMail[] = tx
+		.select({
+			routeId: abuseMailMessages.routeId,
+			reportId: abuseMailMessages.reportId,
+			kind: abuseMailMessages.kind,
+			subject: abuseMailMessages.subject,
+			inReplyTo: abuseMailMessages.inReplyTo,
+			references: abuseMailMessages.references,
+			toAddresses: abuseMailMessages.toAddresses,
+		})
 		.from(abuseMailMessages)
 		.where(and(...filters))
 		.all();
+	if (options.authoredSubjectOnly) outbound = outbound.filter(isAuthoredOutboundSubject);
 	const exact = outbound.filter((message) => message.toAddresses.includes(sender));
 	if (exact.length > 0) return exact;
 	if (!domain) return [];
@@ -277,13 +313,15 @@ export async function findReplyRouteForSender(params: {
 			}
 		}
 		if (reportIds.size > 0) {
-			const named = emailedRoutesForSender(tx, params.sender, [...reportIds]);
+			const named = emailedRoutesForSender(tx, params.sender, { reportIds: [...reportIds] });
 			// A report that mailed the sender several times (a campaign mail and its supplements) is narrowed by the subject the reply repeats.
 			const answered = new Set(named.map((message) => message.routeId)).size > 1 ? named.filter((message) => subjectRepeats(params.subject, message.subject)) : named;
 			return { route: soleRoute(tx, answered.map((message) => message.routeId)), matched: true };
 		}
 		if (!params.subject) return { route: undefined, matched: false };
-		const bySubject = emailedRoutesForSender(tx, params.sender).filter((message) => subjectRepeats(params.subject, message.subject));
+		const bySubject = emailedRoutesForSender(tx, params.sender, { authoredSubjectOnly: true }).filter((message) =>
+			subjectRepeats(params.subject, message.subject),
+		);
 		return { route: soleRoute(tx, bySubject.map((message) => message.routeId)), matched: bySubject.length > 0 };
 	});
 }

@@ -14,6 +14,17 @@ const CASE_TAG_LENGTH = 12;
 const CASE_TAG = /\[PS-([0-9a-f]{12})\]/gi;
 const CASE_URL = /phishing\.support\/submissions\/(\d{1,20})/gi;
 const REPLY_PREFIX = /^\s*(?:(?:re|aw|sv|vs|fw|fwd|wg|tr|odp|res|antw|auto-reply|automatic reply)\s*(?:\[\d+\])?\s*:\s*|\[[^\]]{1,80}\]\s*|\([^)]{1,40}\)\s*)+/i;
+const LEADING_REPLY_OR_FORWARD_PREFIX = /^\s*(?:(?:\[[^\]]{1,80}\]|\([^)]{1,40}\))\s*)*(?:re|aw|sv|vs|fw|fwd|wg|tr|odp|res|antw)\s*(?:\[\d+\])?\s*:/i;
+
+/**
+ * Whether a subject starts with a reply or forward prefix (`Re:`, `Fwd:`,
+ * `Aw:`, optionally after bracketed gateway tags). Outbound follow-ups echo
+ * a provider's generic auto-reply subject with `Re:`, so subject-only inbound
+ * correlation must exclude them.
+ */
+export function isReplyOrForwardSubject(subject: string | undefined | null): boolean {
+	return LEADING_REPLY_OR_FORWARD_PREFIX.test(subject ?? "");
+}
 
 /**
  * The case tag carried in every abuse email subject. Helpdesks that answer

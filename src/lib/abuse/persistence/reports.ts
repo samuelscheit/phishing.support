@@ -77,7 +77,13 @@ export type ReportSubject =
 	 */
 	| { site: string; group: string }
 	/** A subject its reports name in their idempotency keys, `<key>:<submission id>`: a deceptive funnel's business and affiliate. */
-	| { key: string; windowMs: number };
+	| { key: string; windowMs: number }
+	/**
+	 * A derived report family whose idempotency keys share `<keyPrefix>:` (such as
+	 * `exfil:<submissionId>:<hash>`), deduplicated by canonical target or site group
+	 * across cases within `windowMs`.
+	 */
+	| { keyPrefix: string; target: string; group?: string; windowMs: number };
 
 /** A website report's subject: the site its first URL names, and that site's group. */
 export function websiteReportSubject(url: string): ReportSubject {
@@ -134,6 +140,31 @@ function siteGroupReports(tx: DbExecutor, group: string): SubjectReport[] {
 		.map((candidate) => ({ ...candidate, site: targetSite(candidate) }));
 }
 
+/**
+ * Derived reports in `keyPrefix:*` (such as `exfil:*`) targeting the same
+ * canonical service account (`target`) or domain/IP site group (`group`),
+ * oldest first.
+ */
+function prefixedTargetReports(tx: DbExecutor, subject: { keyPrefix: string; target: string; group?: string }): SubjectReport[] {
+	const host = subject.group?.split("/")[0];
+	const targetFilter = host
+		? or(eq(abuseTargets.normalizedTarget, host), like(abuseTargets.normalizedTarget, `%.${host}`))
+		: eq(abuseTargets.normalizedTarget, subject.target);
+	return tx
+		.select({ ...reportColumns(tx), normalizedTarget: abuseTargets.normalizedTarget, observedUrls: abuseTargets.observedUrls })
+		.from(abuseReports)
+		.innerJoin(abuseTargets, eq(abuseTargets.reportId, abuseReports.id))
+		.where(and(
+			targetFilter,
+			eq(abuseTargets.ordinal, 0),
+			like(abuseReports.idempotencyKey, `${subject.keyPrefix}:%`),
+			isNotNull(abuseReports.submissionId),
+		))
+		.orderBy(asc(abuseReports.createdAt))
+		.all()
+		.filter((candidate) => (subject.group ? targetGroup(candidate) === subject.group : candidate.normalizedTarget === subject.target));
+}
+
 /** The case reports of a subject, oldest first, each with whether a check of ours confirmed its target's takedown. */
 function subjectReports(tx: Transaction, subject: ReportSubject): SubjectReport[] {
 	if ("key" in subject) {
@@ -142,6 +173,7 @@ function subjectReports(tx: Transaction, subject: ReportSubject): SubjectReport[
 			.orderBy(asc(abuseReports.createdAt))
 			.all();
 	}
+	if ("keyPrefix" in subject) return prefixedTargetReports(tx, subject);
 	return siteGroupReports(tx, subject.group);
 }
 
@@ -224,6 +256,20 @@ export async function siteGroupReport(group: string, at = new Date()): Promise<{
 }
 
 /**
+ * Minimum cooldown before a `redirector-watch:*` probe submission may file a
+ * new primary website report for a site group that already has a non-canceled
+ * report (even if that report ended `no_route`/`failed` or tripped a transient
+ * liveness `takenDown` check). Stops 30-minute watch probes from filing dozens
+ * of duplicate reports against the same destination domain within 24 hours.
+ */
+const WATCH_REOPEN_COOLDOWN_MS = DAY_MS;
+
+function isRedirectorWatchSubmission(tx: Transaction, submissionId: bigint): boolean {
+	const row = tx.select({ source: submissions.source }).from(submissions).where(eq(submissions.id, submissionId)).get();
+	return Boolean(row?.source?.startsWith("redirector-watch:"));
+}
+
+/**
  * The case report this one would duplicate: the case's own report of the
  * subject (a replayed analysis), or another case's open report of it within
  * the subject's window (another lure of the same kit, another link of the
@@ -236,11 +282,24 @@ function existingCaseReport(tx: Transaction, submissionId: bigint, request: Vali
 	}
 	const candidates = subjectReports(tx, subject);
 	// The case's own report of this very site; another site of its group it reported itself is a report of its own.
-	const owned = candidates.find((candidate) => candidate.submissionId === submissionId && ("key" in subject || candidate.site === subject.site));
+	const owned = candidates.find((candidate) => candidate.submissionId === submissionId && ("key" in subject || "keyPrefix" in subject || candidate.site === subject.site));
 	if (owned) return { reportId: owned.id, ownerId: submissionId };
-	const windowMs = "key" in subject ? subject.windowMs : REPORT_JOIN_WINDOW_MS;
+	const windowMs = "windowMs" in subject ? subject.windowMs : REPORT_JOIN_WINDOW_MS;
 	const open = candidates.find((candidate) => candidate.submissionId !== submissionId && joinable(candidate, at, windowMs));
-	return open && { reportId: open.id, ownerId: open.submissionId! };
+	if (open) return { reportId: open.id, ownerId: open.submissionId! };
+	// Redirector-watch probes exist to catch rotations to NEW sites, never to file
+	// repeated reports against a destination group that already has a standing
+	// `needs_human` report or any non-canceled report created within 24 hours.
+	if (!("key" in subject) && !("keyPrefix" in subject) && isRedirectorWatchSubmission(tx, submissionId)) {
+		const watchCovered = candidates.find((candidate) =>
+			candidate.submissionId !== submissionId
+			&& candidate.status !== "canceled"
+			&& (standing(candidate, at, windowMs, ENDED_REPORT_STATUSES)
+				|| at.getTime() - candidate.createdAt.getTime() < WATCH_REOPEN_COOLDOWN_MS),
+		);
+		if (watchCovered) return { reportId: watchCovered.id, ownerId: watchCovered.submissionId! };
+	}
+	return undefined;
 }
 
 export async function createReport(params: {

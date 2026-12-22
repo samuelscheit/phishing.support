@@ -25,4 +25,18 @@ export const awsProvider = defineProvider({
 	submit: submitAwsSubmission,
 	// support.aws.com: "Your AWS Abuse Report [P01M7…]" from trustandsafety@support.aws.com.
 	inbound: { messageKind: "reply", senderDomains: ["aws.com"] },
+	// AWS Trust & Safety replies from trustandsafety@support.aws.com once a case
+	// opens and accepts in-thread email replies to the same address. Guarded on an
+	// existing inbound case email so cold notices never hit the auto-reply form redirect.
+	noticeChannel: {
+		kind: "email",
+		replyAddress: "trustandsafety@support.aws.com",
+		subject: (confirmationId) => `Re: Your AWS Abuse Report [${confirmationId}]`,
+		threadInbound: true,
+		available: ({ inboundMessages }) => inboundMessages.length > 0,
+	},
+	decisionFollowUp: {
+		contestedStates: ["needs_more_information", "rejected"],
+		addressee: "AWS",
+	},
 });

@@ -50,6 +50,19 @@ function createMessageId(): string {
 	return `<abuse-${crypto.randomBytes(24).toString("hex")}@${replyDomain()}>`;
 }
 
+/**
+ * Use quoted-printable for text and JSON attachments without NUL bytes so
+ * nodemailer does not force `Content-Transfer-Encoding: base64` on 7-bit text
+ * (which triggers rspamd's `MIME_BASE64_TEXT_BOGUS`). `message/rfc822` stays on
+ * nodemailer's RFC 2046 `7bit` default and binary attachments stay `base64`.
+ */
+function attachmentTransferEncoding(contentType: string, content: Buffer): "quoted-printable" | undefined {
+	const mediaType = contentType.split(";", 1)[0]!.trim().toLowerCase();
+	const isTextOrJson = mediaType.startsWith("text/") || mediaType === "application/json" || mediaType.endsWith("+json");
+	if (!isTextOrJson || content.includes(0)) return undefined;
+	return "quoted-printable";
+}
+
 /** Build the exact MIME bytes that will be handed to SMTP. */
 async function buildCanonicalAbuseMail(params: {
 	to: string[];
@@ -92,14 +105,19 @@ async function buildCanonicalAbuseMail(params: {
 		headers: {
 			"X-Abuse-Report-Correlation": correlationKey,
 		},
-		attachments: params.xarf ? xarfMailParts(params.xarf) : (params.attachments ?? []).map((attachment) => ({
-			filename: attachmentFilename(attachment.filename),
-			content: attachment.content,
-			contentType: safeHeader("Attachment MIME type", attachment.mimeType),
-			// Nodemailer shows a message/rfc822 part inline, inside the report's text;
-			// the reported mail is forwarded as an attachment, as abuse desks ask.
-			contentDisposition: "attachment" as const,
-		})),
+		attachments: params.xarf ? xarfMailParts(params.xarf) : (params.attachments ?? []).map((attachment) => {
+			const contentType = safeHeader("Attachment MIME type", attachment.mimeType);
+			const contentTransferEncoding = attachmentTransferEncoding(contentType, attachment.content);
+			return {
+				filename: attachmentFilename(attachment.filename),
+				content: attachment.content,
+				contentType,
+				...(contentTransferEncoding ? { contentTransferEncoding } : {}),
+				// Nodemailer shows a message/rfc822 part inline, inside the report's text;
+				// the reported mail is forwarded as an attachment, as abuse desks ask.
+				contentDisposition: "attachment" as const,
+			};
+		}),
 		disableFileAccess: true,
 		disableUrlAccess: true,
 	});

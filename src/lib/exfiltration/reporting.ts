@@ -1,8 +1,10 @@
 import type { ReporterMetadata } from "../http/reporter_headers";
 import { AbuseRepository, type CreatedAbuseReport } from "../abuse/repository";
+import { REPORT_JOIN_WINDOW_MS, type ReportSubject } from "../abuse/persistence/reports";
 import { normalizeAbuseTarget, normalizeObservedUrl, type NormalizedAbuseTarget, type ValidatedAbuseReportRequest } from "../abuse/contracts";
 import { AbuseInputError } from "../abuse/security/security";
 import { pageScreenshotEvidence, type LinkedBrand, type PageScreenshot } from "../abuse/linked_host_report";
+import { siteGroupOf } from "../network/registered_domain";
 import { thirdPartyServiceOf, thirdPartyServicePhrase } from "../network/third_party_services";
 import type { ExfiltrationBackend } from "./types";
 import { hashStableJson, sha256Hex, stableJson } from "../util/hash";
@@ -90,6 +92,25 @@ export function buildExfiltrationBackendRequest(params: {
 	};
 }
 
+/**
+ * Deduplication subject for an exfiltration backend across submissions within
+ * `REPORT_JOIN_WINDOW_MS`: repeated cases hitting the same Telegram bot,
+ * Discord webhook, or collector site group join the existing open report
+ * instead of filing duplicate reports.
+ */
+export function exfiltrationBackendSubject(backend: ExfiltrationBackend): Extract<ReportSubject, { keyPrefix: string }> {
+	const target = backendTarget(backend);
+	const group = target.targetType === "service_account"
+		? undefined
+		: siteGroupOf(target.observedUrls[0] ?? `https://${target.normalizedTarget}/`).key;
+	return {
+		keyPrefix: "exfil",
+		target: target.normalizedTarget,
+		...(group ? { group } : {}),
+		windowMs: REPORT_JOIN_WINDOW_MS,
+	};
+}
+
 export async function reportExfiltrationBackend(params: {
 	submissionId: bigint;
 	sourceReportId: bigint;
@@ -103,5 +124,6 @@ export async function reportExfiltrationBackend(params: {
 		request: buildExfiltrationBackendRequest(params),
 		reporter: params.reporter,
 		submissionId: params.submissionId,
+		subject: exfiltrationBackendSubject(params.backend),
 	});
 }
