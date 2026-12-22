@@ -210,7 +210,7 @@ describe("email LLM prompt bounding and rate-limit deferral", () => {
 			},
 		} as unknown as AnalysisClient;
 
-		await analyzeMail(eml, id, {}, {
+		await analyzeMail(eml, id, { reporterToldNotPhishing: true }, {
 			analysisClient,
 			renderMail: async () => Buffer.from("fake-png"),
 			now: () => fakeNow,
@@ -262,14 +262,29 @@ describe("email LLM prompt bounding and rate-limit deferral", () => {
 		expect((await SubmissionsEntity.failRunningEmails()).map((row) => row.id)).not.toContain(id);
 		expect((await SubmissionsEntity.get(id))?.status).toBe("queued");
 
-		// Simulate a SIGKILL'd sleeper whose heartbeat went stale 11 minutes ago.
+		// Simulate a SIGKILL'd sleeper whose heartbeat went stale 11 minutes ago, alongside a live running email and a fresh queued email.
+		const liveRunningId = id + 100n;
+		const freshQueuedId = id + 101n;
+		await SubmissionsEntity.create({ id: liveRunningId, kind: "email", data: { kind: "email" }, dedupeKey: `email:live-running-${liveRunningId}`, status: "running" });
+		await SubmissionsEntity.create({ id: freshQueuedId, kind: "email", data: { kind: "email" }, dedupeKey: `email:fresh-queued-${freshQueuedId}`, status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO });
 		const { getDb } = await import("../db");
 		const { submissions } = await import("../db/schema");
 		const { eq } = await import("drizzle-orm");
 		await (await getDb()).update(submissions).set({ updatedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(submissions.id, id));
-		const staleCleaned = await SubmissionsEntity.failRunningEmails();
-		expect(staleCleaned.map((row) => row.id)).toContain(id);
+		// Periodic worker sweep fails only the stale queued row and leaves active running + fresh queued rows untouched.
+		const periodicCleaned = await SubmissionsEntity.failStaleQueuedEmails();
+		expect(periodicCleaned.map((row) => row.id)).toEqual([id]);
 		expect((await SubmissionsEntity.get(id))?.status).toBe("failed");
+		expect((await SubmissionsEntity.get(liveRunningId))?.status).toBe("running");
+		expect((await SubmissionsEntity.get(freshQueuedId))?.status).toBe("queued");
+
+		// Startup recovery still sweeps running rows and stale queued rows.
+		await (await getDb()).update(submissions).set({ updatedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(submissions.id, freshQueuedId));
+		const startupCleaned = await SubmissionsEntity.failRunningEmails();
+		expect(startupCleaned.map((row) => row.id)).toContain(liveRunningId);
+		expect(startupCleaned.map((row) => row.id)).toContain(freshQueuedId);
+		expect((await SubmissionsEntity.get(liveRunningId))?.status).toBe("failed");
+		expect((await SubmissionsEntity.get(freshQueuedId))?.status).toBe("failed");
 	});
 
 	test("permanent HTTP 400 errors mentioning usage limits fail immediately without sleeping", async () => {

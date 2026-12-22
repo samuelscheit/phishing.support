@@ -47,6 +47,19 @@ try {
 	void reportProductionError({ source: "worker", category: "startup", error: err, context: { step: "failRunningEmails" } });
 }
 
+const STALE_QUEUED_EMAIL_SWEEP_MS = 5 * 60_000;
+const staleQueuedEmailSweep = setInterval(() => {
+	void SubmissionsEntity.failStaleQueuedEmails()
+		.then((failed) => {
+			if (failed.length > 0) console.warn(`Marked ${failed.length} stale queued email analyses as failed.`);
+		})
+		.catch((err) => {
+			console.error("Failed to sweep stale queued email analyses:", err);
+			void reportProductionError({ source: "worker", category: "stale_email_sweep", error: err });
+		});
+}, STALE_QUEUED_EMAIL_SWEEP_MS);
+staleQueuedEmailSweep.unref?.();
+
 // The durable reporting worker files every confirmed report; the mailbox
 // listener turns forwarded phishing mail into submissions and records provider
 // replies. A misconfigured mailbox must not prevent the worker from booting.
@@ -70,6 +83,7 @@ const shutdown = async (signal: string) => {
 	if (shuttingDown) return;
 	shuttingDown = true;
 	console.log(`Worker received ${signal}, shutting down...`);
+	clearInterval(staleQueuedEmailSweep);
 	stopMemoryMonitor();
 	await stopMailboxListener();
 	await stopRelayBounceIntake();

@@ -50,7 +50,7 @@ export function reportableFinding(classification: WebsiteSiteClassification): Re
  * and always returns the actual hop reference from `hops` (never a detached copy).
  */
 export function canonicalCapturedHop(hops: readonly WebsiteNavigationHop[], archiveUrl: string): WebsiteNavigationHop | undefined {
-	return hops.findLast((hop) => hop.contentCaptured && hop.url === archiveUrl)
+	return hops.findLast((hop) => hop.contentCaptured && hop.url === archiveUrl && !hop.redirectTo)
 		?? hops.findLast((hop) => hop.url === archiveUrl && !hop.redirectTo);
 }
 

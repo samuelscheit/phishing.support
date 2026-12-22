@@ -324,4 +324,40 @@ describe("a visit a CAPTCHA or browser check blocked", () => {
 		expect(classifications).toHaveLength(1);
 		expect((await SubmissionsEntity.get(id))?.status).toBe("reported");
 	});
+
+	for (const [label, offset, html] of [
+		["prose mentioning _cf_chl_opt between script tags", 1n, "<html><body><script></script><p>_cf_chl_opt Sign in to view the shared document</p><script></script></body></html>"],
+		["data-src and data-class attributes with vendor challenge strings", 2n, '<html><body><div data-class="cf-turnstile" data-src="https://challenges.cloudflare.com/turnstile/v0/api.js"><script data-src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script><p>Sign in to view the shared document</p></div></body></html>'],
+	] as const) {
+		test(`${label} is NOT skipped`, async () => {
+			const id = 381535952033550440n + offset;
+			const inputs: Array<Array<{ role: string; content: unknown }>> = [];
+			await SubmissionsEntity.create({ id, kind: "website", data: { kind: "website", website: { url: PAGE } }, dedupeKey: websiteSubmissionDedupeKey(`${PAGE}#${id}`), status: "running", source: PAGE });
+			await analyzeWebsite({ submissionId: id, url: PAGE }, {
+				getInfo: async () => ({ ip_rdaps: [] }),
+				analysisClient: model([], inputs),
+				domainRegistration: async () => undefined,
+				brandAffiliation: async () => undefined,
+				timestampEvidence: async () => undefined,
+				browserBackoffMs: [1],
+				visitSite: scriptedSiteVisit((options) => ({
+					requestedUrl: options.url,
+					url: options.url,
+					hostname: new URL(options.url).hostname,
+					navigationHops: [{ index: 0, url: options.url, hostname: new URL(options.url).hostname, status: 200, contentType: "text/html", contentCaptured: true }],
+					archivedAt: new Date("2026-11-18T20:08:31Z"),
+					route: FABRIC_EGRESS_LABEL.residential,
+					egress: "residential",
+					mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${options.url}\r\n\r\n${html}`, "utf8"),
+					html: Buffer.from(html, "utf8"),
+					text: Buffer.from("Sign in to view the shared document", "utf8"),
+					walk: { agent: { report: { asksForPhone: false, blockedByChallenge: true, stoppedReason: "Gate did not advance." } } },
+				})),
+			});
+			const text = (content: unknown) => typeof content === "string" ? content : JSON.stringify(content);
+			const classifications = inputs.filter((input) => text(input[0]!.content).startsWith("Classify only the captured page"));
+			expect(classifications).toHaveLength(1);
+			expect((await SubmissionsEntity.get(id))?.status).toBe("reported");
+		});
+	}
 });

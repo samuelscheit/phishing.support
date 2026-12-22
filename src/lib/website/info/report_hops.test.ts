@@ -55,6 +55,16 @@ describe("capturedArchiveHop", () => {
 		];
 		expect(canonicalCapturedHop(uncapturedRedirect, URL_)).toBeUndefined();
 		expect(() => capturedArchiveHop({ url: URL_, navigationHops: uncapturedRedirect })).toThrow(`matching ${URL_}`);
+		// A captured redirect hop (with redirectTo set) must NEVER win over a non-redirect destination hop or bind on its own.
+		const capturedRedirectAndDest = [
+			hop(0, URL_, { status: 200, contentCaptured: false }),
+			hop(1, URL_, { status: 302, redirectTo: "https://elsewhere.example/", contentCaptured: true }),
+		];
+		expect(canonicalCapturedHop(capturedRedirectAndDest, URL_)).toBe(capturedRedirectAndDest[0]!);
+		const capturedRedirectOnly = [
+			hop(0, URL_, { status: 302, redirectTo: "https://elsewhere.example/", contentCaptured: true }),
+		];
+		expect(canonicalCapturedHop(capturedRedirectOnly, URL_)).toBeUndefined();
 	});
 
 	test("throws when navigationHops is empty", () => {

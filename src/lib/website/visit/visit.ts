@@ -208,12 +208,12 @@ function isPlainNotFoundPage(archive: WebsiteCapture, capturedHop: WebsiteNaviga
 }
 
 const VENDOR_CHALLENGE_TAG_PATTERNS: readonly RegExp[] = [
-	// Anti-bot challenge scripts and iframes loaded from vendor endpoints.
-	/<(?:script|iframe)\b[^>]*\bsrc\s*=\s*["'][^"']*(?:challenges\.cloudflare\.com|\/cdn-cgi\/challenge-platform|hcaptcha\.com|recaptcha|captcha-delivery\.com|px-captcha|awswaf|_incapsula_resource)/i,
-	// Anti-bot challenge widget containers, forms, or inputs identified by vendor class/id/name attributes.
-	/<(?:div|form|input|section|span)\b[^>]*\b(?:class|id|name)\s*=\s*["'][^"']*(?:cf-turnstile|cf-chl|challenge-running|challenge-stage|challenge-form|challenge-success-text|g-recaptcha|h-captcha|px-captcha|ddg-captcha|vercel-challenge)/i,
-	// Inline Cloudflare challenge bootstrap script.
-	/<script\b[^>]*>[\s\S]*?\b_cf_chl_opt\b[\s\S]*?<\/script>/i,
+	// Anti-bot challenge scripts and iframes loaded from vendor endpoints (require whitespace before `src` so `data-src` never matches).
+	/<(?:script|iframe)\b[^>]*\ssrc\s*=\s*["'][^"']*(?:challenges\.cloudflare\.com|\/cdn-cgi\/challenge-platform|hcaptcha\.com|recaptcha|captcha-delivery\.com|px-captcha|awswaf|_incapsula_resource)/i,
+	// Anti-bot challenge widget containers, forms, or inputs identified by real class/id/name attributes (never `data-class`, `data-id`, etc.).
+	/<(?:div|form|input|section|span)\b[^>]*\s(?:class|id|name)\s*=\s*["'][^"']*(?:cf-turnstile|cf-chl|challenge-running|challenge-stage|challenge-form|challenge-success-text|g-recaptcha|h-captcha|px-captcha|ddg-captcha|vercel-challenge)/i,
+	// Inline Cloudflare challenge bootstrap script (bounded to one <script> element so body prose between scripts never matches).
+	/<script\b[^>]*>(?:(?!<\/script\b)[\s\S])*?\b_cf_chl_opt\b(?:(?!<\/script\b)[\s\S])*?<\/script>/i,
 ];
 const CLICKFIX_INSTRUCTION_RE = /windows\s*\+\s*r|win\s*\+\s*r|ctrl\s*\+\s*v|cmd\s*\+\s*space|\bpowershell\b|\bosascript\b|\bterminal\b/i;
 

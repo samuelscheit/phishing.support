@@ -180,6 +180,30 @@ export class SubmissionsEntity {
     }
 
     /**
+     * Fail only `queued` email analyses whose heartbeat has gone stale past
+     * `staleQueuedMs` (default 10 min), leaving active `running` HTTP uploads
+     * and fresh `queued` sleepers untouched. Called periodically by the worker
+     * so a SIGKILL'd sleeper whose heartbeat was fresh on immediate restart is
+     * still recovered once its heartbeat ages out.
+     */
+    static async failStaleQueuedEmails(params?: { info?: string; staleQueuedMs?: number }) {
+        const db = await getDb();
+        const info = params?.info ?? "Marked as failed (previous run did not complete).";
+        const staleQueuedBefore = new Date(Date.now() - (params?.staleQueuedMs ?? 10 * 60_000));
+        const rows = await db
+            .update(submissions)
+            .set({ status: "failed", info, reportedAs: null, updatedAt: new Date() })
+            .where(and(
+                eq(submissions.kind, "email"),
+                eq(submissions.status, "queued"),
+                lt(submissions.updatedAt, staleQueuedBefore),
+            ))
+            .returning({ id: submissions.id });
+        for (const { id } of rows) await SubmissionsEntity.failRunningAnalysisRuns(id, info);
+        return rows;
+    }
+
+    /**
      * Refreshes `updatedAt` while a submission is still waiting in `queued`
      * with `expectedInfo` so live sleepers stay fresh past `failRunningEmails`'s
      * stale threshold. Returns false if the row was superseded.
