@@ -14,7 +14,21 @@ export class BrowserInfrastructureError extends Error {
 	}
 }
 
-const BROWSER_INFRASTRUCTURE_FAILURE = /Expected 101 status code|Unexpected server response: (?:502|503|504)|ECONNREFUSED|ECONNRESET|socket hang up|Target closed|Session closed|Connection closed|Protocol error|browser has disconnected|Navigating frame was detached|Attempted to use detached Frame|Execution context was destroyed|Browser Fabric (?:transport request failed|session ended)/i;
+/**
+ * Messages indicating the browser/CDP session died or detached underneath an
+ * active capture or visiting-agent walk. Shared between capture backoff and
+ * the visiting agent so dead CDP sessions are never mistaken for completed walks.
+ */
+export const BROWSER_SESSION_FAILURE = /CDP connection (?:is )?closed|Target(?: with given id)? (?:not found|closed|detached)|Session(?: with given id)? (?:not found|closed|detached)|Connection closed|Protocol error|browser has disconnected|WebSocket is not open|Navigating frame was detached|Attempted to use detached Frame|Browser Fabric (?:transport request failed|session ended)/i;
+
+export function isBrowserSessionFailure(text: string): boolean {
+	return BROWSER_SESSION_FAILURE.test(text);
+}
+
+const BROWSER_INFRASTRUCTURE_FAILURE = new RegExp(
+	`${BROWSER_SESSION_FAILURE.source}|Expected 101 status code|Unexpected server response: (?:502|503|504)|ECONNREFUSED|ECONNRESET|socket hang up|Execution context was destroyed`,
+	"i",
+);
 
 /** Every route failed to reach the site; its reasons may quote a route's own browser trouble. */
 export class WebsiteCaptureFailedError extends Error {

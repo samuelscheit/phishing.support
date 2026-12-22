@@ -488,7 +488,7 @@ describe("a visit through a multi-page kit", () => {
 		expect(started[0]!.archivedUrl).toBe(RECOVERY);
 		expect(started[0]!.mhtmlSnapshot?.toString("utf8")).toContain(`Snapshot-Content-Location: ${RECOVERY}`);
 		expect(started[0]!.reuseEvidenceArtifacts).toBe(true);
-		expect(started[0]!.navigationHops?.filter((hop) => hop.visitorStep)).toHaveLength(6); // the Windows, macOS, and iPhone walks' two moves each
+		expect(started[0]!.navigationHops?.filter((hop) => hop.visitorStep)).toHaveLength(2); // the Windows walk's two moves; macOS and iPhone short-circuited the unchanged landing page
 	});
 
 	test("a visit whose flow reaches another site before anything reportable reports that site in the same case", async () => {
@@ -598,7 +598,7 @@ describe("the raw answers of a chain across the pages of a visit", () => {
 			capture: () => visited(samePage, { steps: [liveCapture(CONSENT), liveCapture(CONSENT), changedPage, liveCapture(GET_STARTED)] }).archive,
 		}));
 
-		expect(calls.filter((call) => call.kind === "classification").map((call) => call.url)).toEqual([CONSENT, GET_STARTED, CONSENT, GET_STARTED]);
+		expect(calls.filter((call) => call.kind === "classification").map((call) => call.url)).toEqual([CONSENT, GET_STARTED]);
 	});
 
 	test("a later DOM-wiped blank snapshot on the same site does not overwrite an earlier non-empty capture or verdict", async () => {
@@ -635,16 +635,16 @@ describe("the raw answers of a chain across the pages of a visit", () => {
 			capture: () => visited(intact, { steps: [wiped] }).archive,
 		}));
 
-		// The blank wiped step 2 was neither re-classified nor chosen over step 1.
-		expect(calls.filter((call) => call.kind === "classification").map((call) => call.url)).toEqual([TARGET, TARGET]);
+		// The blank wiped step 2 was neither re-classified nor chosen over step 1, and shared snapshots dedupe across profiles.
+		expect(calls.filter((call) => call.kind === "classification").map((call) => call.url)).toEqual([TARGET]);
 		const submission = await SubmissionsEntity.get(id);
 		const website = websiteData(submission);
-		// The iPhone revisit (hops 2 and 3) is the case's walk: its intact first page (hop 2) is the one judged, never the blank hop 3.
+		// Every hop keeps an intact judged page (never the blank hop 1).
 		expect(website?.routes?.[0]?.siteAssessments?.map(({ hopIndex, judgedHopIndex }) => ({ hopIndex, judgedHopIndex }))).toEqual([
-			{ hopIndex: 0, judgedHopIndex: 2 },
-			{ hopIndex: 1, judgedHopIndex: 2 },
-			{ hopIndex: 2, judgedHopIndex: 2 },
-			{ hopIndex: 3, judgedHopIndex: 2 },
+			{ hopIndex: 0, judgedHopIndex: 3 },
+			{ hopIndex: 1, judgedHopIndex: 3 },
+			{ hopIndex: 2, judgedHopIndex: 3 },
+			{ hopIndex: 3, judgedHopIndex: 3 },
 		]);
 		// Step 1's real page text and documentHtml anti-DevTools evasion signal reach the analysis narrative.
 		const analysisPrompt = prompts.find((entry) => entry.kind === "analysis")?.prompt ?? "";
@@ -762,10 +762,10 @@ describe("a page that poses as a brand and only links to signing up elsewhere", 
 		const submission = await SubmissionsEntity.get(id);
 		expect(submission?.status).toBe("invalid");
 		expect(await AbuseRepository.listReportsForSubmission(id)).toEqual([]);
-		// Nothing reportable on a desktop: the iPhone walked it again (hops 4 to 7), found the same, and its verdicts are the case's.
-		expect(await assessments(id)).toEqual([0, 4].flatMap((walk) => [
-			...[0, 1, 2].map((hop) => ({ hopIndex: walk + hop, finding: "insufficient_evidence", judgedHopIndex: 4, rejectedClaim: UNPROVEN_LURE_CLAIM })),
-			{ hopIndex: walk + 3, finding: "benign", judgedHopIndex: 7 },
+		// Nothing reportable on a desktop: macOS (hops 4 to 7) and iPhone (hops 8 to 11) walked the lure again, found the same, and iPhone's verdicts are the case's.
+		expect(await assessments(id)).toEqual([0, 4, 8].flatMap((walk) => [
+			...[0, 1, 2].map((hop) => ({ hopIndex: walk + hop, finding: "insufficient_evidence", judgedHopIndex: 8, rejectedClaim: UNPROVEN_LURE_CLAIM })),
+			{ hopIndex: walk + 3, finding: "benign", judgedHopIndex: 11 },
 		]));
 		// The classifier saw where the doorway's buttons go.
 		const doorwayPrompt = prompts.find(({ kind, url }) => kind === "classification" && url === DOORWAY)!.prompt;
@@ -810,8 +810,8 @@ describe("a page that poses as a brand and only links to signing up elsewhere", 
 		}, { answers: { ...ANSWERS, [OWN_SIGN_IN]: BLANK } });
 
 		expect((await SubmissionsEntity.get(id))?.status).toBe("invalid");
-		// The iPhone's walk (hops 4 to 7) found the same; its verdict is the case's.
-		expect(await assessments(id)).toEqual([0, 1, 2, 3, 4, 5, 6, 7].map((hopIndex) => ({ hopIndex, finding: "insufficient_evidence", judgedHopIndex: 4, rejectedClaim: UNPROVEN_LURE_CLAIM })));
+		// The macOS (4..7) and iPhone (8..11) walks found the same; iPhone's verdict is the case's.
+		expect(await assessments(id)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((hopIndex) => ({ hopIndex, finding: "insufficient_evidence", judgedHopIndex: 8, rejectedClaim: UNPROVEN_LURE_CLAIM })));
 	});
 
 	test("is reported when the visit saw its own page send the made-up sign-in off", async () => {

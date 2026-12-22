@@ -10,7 +10,7 @@ import { websiteSubmissionDedupeKey } from "../../submissions/website";
 import { analyzeWebsite } from "./ai";
 import { buildWebsiteReportEvidence } from "./classification";
 import { scriptedSiteVisit, type ScriptedPage, type ScriptedVisit } from "../../site_visit/test_helpers";
-import type { SiteVisitOptions } from "../archive/types";
+import type { SiteVisitOptions, SiteWalk } from "../archive/types";
 import type { WebsiteNavigationHop } from "../types";
 
 useTemporaryDatabase();
@@ -145,11 +145,22 @@ let nextId = 389_000_000_000_000_000n;
 async function analyze(scenario: Scenario) {
 	const id = nextId++;
 	const calls: SiteVisitOptions[] = [];
+	const walks: SiteWalk[] = [];
 	const prompts: string[] = [];
+	const classifyPrompts: string[] = [];
+	const client = model({ kit: PHISHING, decoy: NOTHING, offsite: BENIGN, ...scenario.answers }, prompts);
+	const analysisClient = {
+		responses: {
+			create: async (options: { input: unknown; text?: unknown }) => {
+				if (options.text) classifyPrompts.push(JSON.stringify(options.input));
+				return client.responses.create(options as never);
+			},
+		},
+	} as unknown as AnalysisClient;
 	await SubmissionsEntity.create({ id, kind: "website", data: { kind: "website", website: { url: PAGE } }, dedupeKey: websiteSubmissionDedupeKey(`${PAGE}#${id}`), status: "running", source: scenario.source ?? PAGE });
 	await analyzeWebsite({ submissionId: id, url: PAGE, ...(scenario.reporterUserAgent ? { reporterHeaders: { "user-agent": scenario.reporterUserAgent } } : {}) }, {
 		getInfo: async () => ({ ip_rdaps: [] }),
-		analysisClient: model({ kit: PHISHING, decoy: NOTHING, offsite: BENIGN, ...scenario.answers }, prompts),
+		analysisClient,
 		domainRegistration: async () => undefined,
 		brandAffiliation: async () => undefined,
 		timestampEvidence: async () => undefined,
@@ -171,12 +182,12 @@ async function analyze(scenario: Scenario) {
 				return page(scenario.windows, options, calls.length === 1 ? scenario.desktopWalk : undefined);
 			}
 			return page(scenario.desktop, options, calls.length === 1 ? scenario.desktopWalk : undefined);
-		}, { calls }),
+		}, { calls, walks }),
 	});
 	const submission = await SubmissionsEntity.get(id);
 	const website = submission?.data.kind === "website" ? submission.data.website : undefined;
 	const hops = website?.routes?.[0]?.hops?.map(({ index, url, status, redirectTo, revisit, contentCaptured }) => ({ index, url, status, redirectTo, revisit, contentCaptured }));
-	return { calls, prompts, submission, website, hops };
+	return { calls, walks, prompts, classifyPrompts, submission, website, hops };
 }
 
 const devices = (calls: SiteVisitOptions[]) => calls.map(({ device }) => device);
@@ -499,6 +510,65 @@ describe("a site that serves its phishing page only to phones (device cloaking, 
 		expect(submission?.status).toBe("invalid");
 		expect(website?.device).toBeUndefined();
 		expect(hops).toEqual([{ index: 0, url: PAGE, status: 200, redirectTo: undefined, revisit: undefined, contentCaptured: true }]);
+	});
+
+	test("identical benign landing snapshots across desktop, macOS, and iPhone run the agent once and classify once", async () => {
+		const { calls, walks, classifyPrompts, submission } = await analyze({ desktop: "decoy", iphone: "decoy", answers: { decoy: BENIGN } });
+		expect(devices(calls)).toEqual([undefined, "macos", "iphone"]);
+		// Only the initial desktop profile ran the interactive agent; unchanged macOS/iPhone revisits skipped walking and re-classifying.
+		expect(walks).toHaveLength(1);
+		expect(classifyPrompts).toHaveLength(1);
+		expect(submission?.status).toBe("invalid");
+	});
+
+	for (const status of [404, 410] as const) {
+		test(`a plain HTTP ${status} landing page on the submitted site skips macOS and iPhone fallback walks`, async () => {
+			const notFoundHtml = `<html><head><title>${status} Not Found</title></head><body><h1>${status} Not Found</h1><p>The requested URL was not found on this server.</p></body></html>`;
+			const { calls, walks, classifyPrompts, submission } = await analyze({
+				desktop: "decoy",
+				iphone: "kit",
+				pageFor: (options) => ({
+					...page("decoy", options),
+					navigationHops: [{ index: 0, url: options.url, hostname: new URL(options.url).hostname, status, contentType: "text/html", contentCaptured: true }],
+					mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${options.url}\r\n\r\n${notFoundHtml}`, "utf8"),
+					html: Buffer.from(notFoundHtml, "utf8"),
+					text: Buffer.from(`${status} Not Found\nThe requested URL was not found on this server.`, "utf8"),
+				}),
+			});
+			expect(devices(calls)).toEqual([undefined]);
+			expect(walks).toHaveLength(1);
+			expect(classifyPrompts).toHaveLength(1);
+			expect(submission?.status).toBe("invalid");
+		});
+	}
+
+	test("a non-HTML 403 JSON response on an iPhone revisit (a.buvotz.com) does not emit a bogus rejectedClaim or overwrite the desktop's 200 HTML verdict", async () => {
+		const jsonBody = '{"error":"Forbidden"}';
+		const { calls, submission, website } = await analyze({
+			desktop: "decoy",
+			iphone: "decoy",
+			answers: { decoy: BENIGN },
+			pageFor: (options) => {
+				if (options.device === "iphone") {
+					return {
+						...page("decoy", options),
+						navigationHops: [{ index: 0, url: options.url, hostname: new URL(options.url).hostname, status: 403, contentType: "application/json", contentCaptured: true }],
+						mhtml: Buffer.from(`From: <Saved by Blink>\r\nSnapshot-Content-Location: ${options.url}\r\n\r\n${jsonBody}`, "utf8"),
+						html: Buffer.from(`<html><body><pre>${jsonBody}</pre></body></html>`, "utf8"),
+						text: Buffer.from(jsonBody, "utf8"),
+					};
+				}
+				return page("decoy", options);
+			},
+		});
+		expect(devices(calls)).toEqual([undefined, "macos", "iphone"]);
+		expect(submission?.status).toBe("invalid");
+		expect(submission?.info).not.toContain("was not corroborated");
+		expect(website?.archiveUrl).toBe(PAGE);
+		expect(website?.device).not.toBe("iphone");
+		const assessments = website?.routes?.[0]?.siteAssessments ?? [];
+		expect(assessments.every((entry) => entry.rejectedClaim === undefined)).toBe(true);
+		expect(assessments.every((entry) => entry.finding === "benign")).toBe(true);
 	});
 });
 

@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 
+import sharp from "sharp";
 import { and, eq } from "drizzle-orm";
 
+import type { AnalysisClient } from "@/lib/analysis/run";
+import { AbuseRepository } from "@/lib/abuse/repository";
 import { claimNextJob, completeJob } from "@/lib/abuse/persistence/jobs";
 import { jobs } from "@/lib/abuse/schema";
 import { getDb } from "@/lib/db";
@@ -13,6 +16,9 @@ import { useTemporaryDatabase } from "@/lib/db/test_helpers";
 import { createWebsiteSubmission, retryWebsiteAnalysis } from "@/lib/submissions/website";
 import { claimRetry } from "@/lib/submissions/retry";
 import { SubmissionRetriesEntity } from "@/lib/db/entities/submission_retries";
+import { scriptedSiteVisit } from "@/lib/site_visit/test_helpers";
+import { WAITING_FOR_AI_RATE_LIMIT_INFO } from "@/lib/openai/rate_limit";
+import { analyzeWebsite } from "@/lib/website/analysis/ai";
 import { enqueueWebsiteVisit, fairKeyOf } from "./queue";
 import { ensureWebsiteVisitJobs, retryAnalysisOptions, runWebsiteVisit } from "./run";
 import { queuedVisits, runQueuedVisits } from "./test_helpers";
@@ -216,4 +222,101 @@ describe("retryAnalysisOptions", () => {
 		const [job] = await queuedVisits();
 		expect(job?.payload).toMatchObject({ submissionId: "100", trigger: "manual", fromStatus: "failed", freshVisit: true });
 	});
+
+	for (const mode of ["initial", "manual"] as const) {
+		test(`resuming a ${mode} visit after an AI 429 deferral reuses the saved capture without launching another browser or duplicating artifacts`, async () => {
+			const png = await sharp({ create: { width: 32, height: 24, channels: 3, background: "#ffffff" } })
+				.composite([{ input: { create: { width: 16, height: 8, channels: 3, background: "#202124" } }, top: 8, left: 8 }])
+				.png().toBuffer();
+			const html = '<html><head><title>Netflix</title></head><body><h1>Sign In</h1><input type="email" name="email" placeholder="Email"><input type="password" name="password" placeholder="Password"><button>Sign In</button></body></html>';
+			const text = "Netflix\nSign In\nEmail\nPassword\nSign In";
+			const phishing = JSON.stringify({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign In", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false });
+			const url = `https://resume-${mode}.example.com/login`;
+			const id = await website(mode === "initial" ? 201n : 202n, "queued", { url });
+			if (mode === "manual") {
+				await SubmissionsEntity.update(id, { status: "invalid", info: "Previous visit found nothing." });
+				await claimRetry({ id, status: "invalid" }, "manual", { to: "queued" });
+			}
+			let browserVisits = 0;
+			let failWith429 = true;
+			const analysisClient = {
+				responses: {
+					create: async (options: { text?: unknown }) => {
+						if (failWith429) {
+							throw Object.assign(new Error('HTTP 429: {"detail":"all adapters are in cooldown; retry in 60s"}'), { status: 429 });
+						}
+						const outputText = options.text ? phishing : "The captured page impersonates Netflix and asks for credentials.";
+						return (async function* () {
+							yield {
+								type: "response.completed",
+								response: { id: "resp-1", status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: outputText }] }], usage: { total_tokens: 10 } },
+							};
+						})();
+					},
+				},
+			} as unknown as AnalysisClient;
+			const deps = {
+				getInfo: async () => ({ ip_rdaps: [] }),
+				analysisClient,
+				domainRegistration: async () => undefined,
+				brandAffiliation: async () => undefined,
+				timestampEvidence: async () => undefined,
+				browserBackoffMs: [1],
+				visitSite: scriptedSiteVisit((options) => {
+					browserVisits++;
+					const boundary = "----MultipartBoundary--";
+					const mhtml = [
+						"From: <Saved by Blink>",
+						`Snapshot-Content-Location: ${options.url}`,
+						"MIME-Version: 1.0",
+						`Content-Type: multipart/related; type="text/html"; boundary="${boundary}"`,
+						"",
+						`--${boundary}`,
+						"Content-Type: text/html",
+						`Content-Location: ${options.url}`,
+						"",
+						html,
+						`--${boundary}--`,
+					].join("\r\n");
+					return {
+						requestedUrl: options.url,
+						url: options.url,
+						hostname: new URL(options.url).hostname,
+						navigationHops: [{ index: 0, url: options.url, hostname: new URL(options.url).hostname, status: 200, contentType: "text/html", contentCaptured: true }],
+						archivedAt: new Date("2026-12-22T10:00:00Z"),
+						route: "Tor exit",
+						screenshotPng: png,
+						mhtml: Buffer.from(mhtml, "utf8"),
+						html: Buffer.from(html, "utf8"),
+						text: Buffer.from(text, "utf8"),
+					};
+				}),
+			};
+			const payload = mode === "initial"
+				? { submissionId: id.toString(), trigger: "initial" }
+				: { submissionId: id.toString(), trigger: "manual", fromStatus: "invalid" };
+
+			// First attempt: captures the page, saves MHTML/PNG, then defers on HTTP 429 during classification.
+			await expect(runWebsiteVisit({ payload }, { analyzeWebsite: (opts, runDeps) => analyzeWebsite(opts, { ...deps, ...runDeps }) })).rejects.toThrow("429");
+			expect(browserVisits).toBe(1);
+			const deferred = await SubmissionsEntity.get(id);
+			expect(deferred?.status).toBe("queued");
+			expect(deferred?.info).toBe(WAITING_FOR_AI_RATE_LIMIT_INFO);
+			const artifactsAfterDefer = await ArtifactsEntity.listForSubmission(id);
+			expect(artifactsAfterDefer.filter((artifact) => artifact.name === "website.mhtml")).toHaveLength(1);
+			expect(artifactsAfterDefer.filter((artifact) => artifact.name === "website.png")).toHaveLength(1);
+
+			// Second attempt (wakeup after cooldown): reuses the stored capture without launching a browser or duplicating capture files.
+			failWith429 = false;
+			await runWebsiteVisit({ payload }, { analyzeWebsite: (opts, runDeps) => analyzeWebsite(opts, { ...deps, ...runDeps }) });
+			expect(browserVisits).toBe(1);
+			const finished = await SubmissionsEntity.get(id);
+			expect(finished?.status).toBe("reported");
+			expect(await AbuseRepository.getReportForSubmission(id)).toBeDefined();
+			const artifactsAfterResume = await ArtifactsEntity.listForSubmission(id);
+			expect(artifactsAfterResume.filter((artifact) => artifact.name === "website.mhtml")).toHaveLength(1);
+			expect(artifactsAfterResume.filter((artifact) => artifact.name === "website.png")).toHaveLength(1);
+			expect(artifactsAfterResume.filter((artifact) => artifact.name === "visit-record.json")).toHaveLength(1);
+		});
+	}
 });

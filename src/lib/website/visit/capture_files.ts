@@ -84,7 +84,7 @@ export function analyzedPage(website: { routes?: WebsiteRoute[]; analyzedRoute?:
 /** The navigation as it stood when a page of the chain was shown: every hop up to it, that page the captured one. */
 export function navigationToPage(hops: readonly WebsiteNavigationHop[], page: WebsiteNavigationHop): WebsiteNavigationHop[] {
 	return hops.filter((hop) => hop.index <= page.index).map((hop) => {
-		if (hop.index !== page.index) return hop;
+		if (hop.index !== page.index) return hop.contentCaptured ? { ...hop, contentCaptured: false } : hop;
 		const { redirectTo: _redirectTo, visitorStep: _visitorStep, revisit: _revisit, ...shown } = hop;
 		return { ...shown, contentCaptured: true };
 	});

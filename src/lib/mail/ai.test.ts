@@ -1,8 +1,15 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
-import { parseMail } from "./ai";
+import type { AnalysisClient } from "../analysis/run";
+import { ArtifactsEntity } from "../db/entities/artifacts";
+import { SubmissionsEntity } from "../db/entities/submissions";
+import { useTemporaryDatabase } from "../db/test_helpers";
+import { LlmRateLimitedError, WAITING_FOR_AI_RATE_LIMIT_INFO } from "../openai/rate_limit";
+import { analyzeMail, buildMailEvidence, MAX_MAIL_PROMPT_CHARS, parseMail } from "./ai";
 import { cleanPrivateInformation } from "./redaction";
 import type { WhoISInfo } from "../website/info/info";
+
+useTemporaryDatabase();
 
 const noOriginInfo: WhoISInfo = { ip_rdaps: [] };
 
@@ -119,4 +126,132 @@ test("looks up the SMTP origin only when a Received chain supplies one", async (
 	expect(mail.headers.routing.originatingIp).toBe("198.51.100.42");
 	expect(mail.headers.routing.originatingServer).toBe("mail.sender.test");
 	expect(mail.whois).toEqual(noOriginInfo);
+});
+
+describe("email LLM prompt bounding and rate-limit deferral", () => {
+	test("bounds oversized email text, inline base64 HTML, headers, URLs, and WHOIS within MAX_MAIL_PROMPT_CHARS", async () => {
+		const giantBase64 = "A".repeat(400_000);
+		const hugeText = `Urgent invoice https://phish.example/pay\n${"padding text ".repeat(40_000)}`;
+		const hugeHtml = `<html><head><style>${"body { color: red; }\n".repeat(1_000)}</style></head><body><img src="data:image/png;base64,${giantBase64}"><a href="https://phish.example/pay">Pay Now</a></body></html>`;
+		const hugeWhois = {
+			ip_rdaps: Array.from({ length: 100 }, (_, i) => ({
+				handle: `NET-${i}`,
+				remarks: Array.from({ length: 50 }, () => "R".repeat(5_000)),
+			})),
+		} as unknown as WhoISInfo;
+
+		const mail = await parseMail([
+			"From: Billing <billing@phish.example>",
+			"To: victim@example.test",
+			`Subject: ${"S".repeat(10_000)}`,
+			"MIME-Version: 1.0",
+			'Content-Type: multipart/alternative; boundary="b"',
+			"",
+			"--b",
+			"Content-Type: text/plain; charset=utf-8",
+			"",
+			hugeText,
+			"--b",
+			"Content-Type: text/html; charset=utf-8",
+			"",
+			hugeHtml,
+			"--b--",
+		].join("\r\n"), { getInfo: async () => hugeWhois });
+		mail.whois = hugeWhois;
+
+		const evidence = buildMailEvidence(mail, "B".repeat(100_000));
+		expect(evidence.length).toBeLessThanOrEqual(MAX_MAIL_PROMPT_CHARS);
+		expect(evidence).toContain("https://phish.example/pay");
+		expect(evidence).toContain("data:[base64-omitted]");
+		expect(evidence).toContain("<style>[omitted]</style>");
+		expect(evidence).not.toContain("A".repeat(500));
+		expect(evidence).not.toContain("B".repeat(30_000));
+	});
+
+	test("waits out transient LLM 429 cooldowns instead of failing the submission, without duplicating evidence artifacts", async () => {
+		const id = 392_345_927_421_005_913n;
+		const eml = [
+			"From: Alerts <alerts@example.test>",
+			"To: user@example.test",
+			"Subject: Regular newsletter",
+			"Content-Type: text/plain; charset=utf-8",
+			"",
+			"Hello, this is a benign newsletter.",
+		].join("\r\n");
+		await SubmissionsEntity.create({ id, kind: "email", data: { kind: "email" }, dedupeKey: `email:429-test-${id}`, status: "running" });
+
+		let call = 0;
+		const sleeps: number[] = [];
+		const statusesWhileSleeping: Array<{ status?: string; info?: string | null }> = [];
+		let fakeNow = Date.parse("2026-12-22T12:00:00Z");
+		const analysisClient = {
+			responses: {
+				create: async (options: { text?: unknown }) => {
+					call++;
+					// Fail the first analysis attempt with a gateway 429 cooldown, then succeed on both stages.
+					if (call <= 3) {
+						throw Object.assign(
+							new Error('HTTP 429: {"detail":"all adapters are in cooldown; retry in 60s; next reset at 2026-12-22T12:15:00Z"}'),
+							{ status: 429 },
+						);
+					}
+					const text = options.text ? JSON.stringify({ verdict: "benign", takedownSites: [] }) : "Benign newsletter.";
+					return (async function* () {
+						yield {
+							type: "response.completed",
+							response: { id: `resp-${call}`, status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage: { total_tokens: 10 } },
+						};
+					})();
+				},
+			},
+		} as unknown as AnalysisClient;
+
+		await analyzeMail(eml, id, {}, {
+			analysisClient,
+			renderMail: async () => Buffer.from("fake-png"),
+			now: () => fakeNow,
+			sleep: async (ms) => {
+				sleeps.push(ms);
+				const current = await SubmissionsEntity.get(id);
+				statusesWhileSleeping.push({ status: current?.status, info: current?.info });
+				fakeNow += ms;
+			},
+		});
+
+		expect(sleeps).toEqual([15 * 60_000]);
+		expect(statusesWhileSleeping).toEqual([{ status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO }]);
+		expect((await SubmissionsEntity.get(id))?.status).toBe("invalid");
+		// Evidence artifacts were saved once before the LLM calls and never duplicated across the retry.
+		const artifacts = await ArtifactsEntity.listForSubmission(id);
+		expect(artifacts.map((a) => a.name).sort()).toEqual(["mail.eml", "mail.png"]);
+	});
+
+	test("when rateLimitWaitLimitMs is 0, leaves the submission queued and propagates LlmRateLimitedError instead of marking failed", async () => {
+		const id = 392_345_927_421_005_914n;
+		const eml = ["From: a@example.test", "To: b@example.test", "Subject: Test", "", "Body"].join("\r\n");
+		await SubmissionsEntity.create({ id, kind: "email", data: { kind: "email" }, dedupeKey: `email:429-propagate-${id}`, status: "running" });
+
+		const analysisClient = {
+			responses: {
+				create: async () => {
+					throw new LlmRateLimitedError("all adapters are in cooldown", 120_000);
+				},
+			},
+		} as unknown as AnalysisClient;
+
+		await expect(analyzeMail(eml, id, {}, {
+			analysisClient,
+			renderMail: async () => { throw new Error("no browser"); },
+			rateLimitWaitLimitMs: 0,
+		})).rejects.toBeInstanceOf(LlmRateLimitedError);
+
+		const submission = await SubmissionsEntity.get(id);
+		expect(submission?.status).toBe("queued");
+		expect(submission?.info).toBe(WAITING_FOR_AI_RATE_LIMIT_INFO);
+
+		// Startup cleanup turns queued emails left behind by a restart into retryable failed cases.
+		const cleaned = await SubmissionsEntity.failRunningEmails();
+		expect(cleaned.map((row) => row.id)).toContain(id);
+		expect((await SubmissionsEntity.get(id))?.status).toBe("failed");
+	});
 });

@@ -46,6 +46,13 @@ function hostOf(url: string): string | undefined {
 	}
 }
 
+/** Whether two hostnames are the same host or an apex/`www.` pair (e.g. `bestdog.cfd` and `www.bestdog.cfd`). */
+function isWwwEquivalentHost(a: string | undefined, b: string | undefined): boolean {
+	if (!a || !b) return false;
+	const normalize = (host: string) => host.toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
+	return normalize(a) === normalize(b);
+}
+
 export type SiblingDecision =
 	| { kind: "visit" }
 	| { kind: "collect"; report: { reportId: bigint; submissionId: bigint } }
@@ -263,8 +270,12 @@ export async function probeCollectedHost(submissionId: bigint, dependencies: Col
 	const options = { maxTier: "fetch" as const, record: false, ...(signal ? { signal } : {}) };
 	const verify = dependencies.verify ?? verifyReportedContent;
 	const probe = await verify({ reportId, targetId: target.id, url: submission.data.website.url }, options);
-	let verdict: "same" | "gone" | "unknown" = probe.verdict === "served" ? "same" : probe.verdict === "gone" ? "gone" : "unknown";
-	if (verdict === "unknown") {
+	const redirectedToTarget = Boolean(probe.finalUrl && isWwwEquivalentHost(hostOf(probe.finalUrl), target.normalizedTarget));
+	let verdict: "same" | "gone" | "unknown" = probe.verdict === "served" || redirectedToTarget ? "same" : probe.verdict === "gone" ? "gone" : "unknown";
+	// An apex/`www.` alias of the already-reported host itself (e.g. `bestdog.cfd` under `www.bestdog.cfd`)
+	// is never un-collected into a separate visit just because its root path differed from the reported path.
+	const sameApexWww = isWwwEquivalentHost(hostOf(submission.data.website.url), target.normalizedTarget);
+	if (verdict === "unknown" && !sameApexWww) {
 		const reference = await verify({ reportId, targetId: target.id, url: target.observedUrls[0] ?? `https://${target.normalizedTarget}/` }, options);
 		if (reference.verdict === "served") {
 			const website = await releaseCollection(submission);

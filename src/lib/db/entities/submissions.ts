@@ -154,8 +154,9 @@ export class SubmissionsEntity {
     }
 
     /**
-     * Fail the email analyses a restart cut off, with their runs. Website
-     * cases are not touched: their visit jobs resume them (website/visit_queue).
+     * Fail the email analyses a restart cut off (running or waiting out an AI
+     * rate limit), with their runs. Website cases are not touched: their visit
+     * jobs resume them (website/visit_queue).
      */
     static async failRunningEmails(params?: { info?: string }) {
         const db = await getDb();
@@ -163,7 +164,7 @@ export class SubmissionsEntity {
         const rows = await db
             .update(submissions)
             .set({ status: "failed", info, reportedAs: null, updatedAt: new Date() })
-            .where(and(eq(submissions.kind, "email"), eq(submissions.status, "running")))
+            .where(and(eq(submissions.kind, "email"), inArray(submissions.status, ["running", "queued"])))
             .returning({ id: submissions.id });
         for (const { id } of rows) await SubmissionsEntity.failRunningAnalysisRuns(id, info);
         return rows;

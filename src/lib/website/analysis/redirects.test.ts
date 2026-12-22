@@ -75,13 +75,21 @@ function phishingModel(): AnalysisClient {
 /** Classifies the captured page as harmless, as the model did for the Wikipedia decoy of submission 376291398434951215. */
 function benignModel(): AnalysisClient {
 	const benign = JSON.stringify({ finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false });
-	// The desktop's classification, the macOS revisit's, the iPhone revisit's, then the narrative.
-	return scriptedModel([
-		benign,
-		benign,
-		benign,
-		"The page is a Wikipedia language and search landing page.",
-	]);
+	let call = 0;
+	return {
+		responses: {
+			create: async (options: { text?: unknown }) => {
+				const text = options.text ? benign : "The page is a Wikipedia language and search landing page.";
+				call++;
+				return (async function* () {
+					yield {
+						type: "response.completed",
+						response: { id: `response-${call}`, status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage: { total_tokens: 10 } },
+					};
+				})();
+			},
+		},
+	} as unknown as AnalysisClient;
 }
 
 function scriptedModel(outputs: string[]): AnalysisClient {
@@ -140,8 +148,8 @@ describe("a brand's own site on a domain other than its main one", () => {
 		expect(user.content[0]!.text).toContain("domain_registration:");
 		expect(user.content[0]!.text).toContain("registrant: \"Amazon Technologies, Inc.\"");
 		expect(user.content[0]!.text).toContain("brandProtectionRegistrar: true");
-		// The Windows desktop page, the macOS revisit's page, and the iPhone revisit's page are each looked up.
-		expect(lookups).toEqual(["signin.amazonaws-us-gov.com", "signin.amazonaws-us-gov.com", "signin.amazonaws-us-gov.com"]);
+		// Shared snapshot deduplication classifies the identical page once across desktop, macOS, and iPhone.
+		expect(lookups).toEqual(["signin.amazonaws-us-gov.com"]);
 		expect((await SubmissionsEntity.get(id))?.status).toBe("invalid");
 		expect(await AbuseRepository.getReportForSubmission(id)).toBeUndefined();
 	});
@@ -163,7 +171,8 @@ describe("a submitted address that serves a file, not a page", () => {
 
 		const submission = await SubmissionsEntity.get(id);
 		expect(submission?.status).toBe("invalid");
-		expect(submission?.info).toBe(`The classifier's finding for ${url} was not corroborated by the captured page: the captured address serves a file (text/javascript; charset=utf-8), not a web page a visitor is shown. No report was created.`);
+		expect(submission?.info).toBe(`No reportable phishing or malware evidence was found at the captured destination ${url}; no report was created.`);
+		expect(submission?.info).not.toContain("was not corroborated");
 		expect(requests.filter((request) => request.text?.format)).toEqual([]);
 		expect(await AbuseRepository.getReportForSubmission(id)).toBeUndefined();
 	});

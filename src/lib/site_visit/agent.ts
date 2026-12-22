@@ -1,9 +1,10 @@
-import { agentGaveUp, browserTaskModel, runTask, type ChatModel, type StepLog, type TaskSteering } from "../browser/task/agent";
+import { agentGaveUp, browserTaskModel, runTask, type ChatModel, type StepLog, type TaskResult, type TaskSteering } from "../browser/task/agent";
 import { redactedErrorText } from "../util/error_text";
 import type { ExfiltrationCanaries } from "../exfiltration/types";
 import type { SiteVisitTask } from "./visit_task";
 import { DAY_MS } from "../util/date_time";
 import { squash } from "../util/text";
+import { isBrowserSessionFailure } from "../website/archive/errors";
 
 /**
  * One thing the agent or a person who took the browser over did or
@@ -99,6 +100,43 @@ export function stepActions(step: StepLog, at: string): VisitAgentAction[] {
 	return actions;
 }
 
+const TERMINAL_AGENT_TOOLS = new Set(["done", "fail", "needs_input"]);
+
+/**
+ * Returns the failure text if the task ended because the browser/CDP session
+ * died underneath the agent (either named in the agent's final summary/report
+ * or as the last non-terminal browser action with no later recovery).
+ */
+function browserSessionDeathReason(result: Pick<TaskResult, "result" | "summary" | "question" | "steps">): string | undefined {
+	const stoppedReason = typeof (result.result as { stoppedReason?: unknown } | undefined)?.stoppedReason === "string"
+		? (result.result as { stoppedReason: string }).stoppedReason
+		: undefined;
+	for (const candidate of [result.summary, result.question, stoppedReason]) {
+		if (candidate && isBrowserSessionFailure(candidate)) return candidate;
+	}
+	const nonTerminal = result.steps.flatMap((step) => step.actions).filter((action) => !TERMINAL_AGENT_TOOLS.has(action.tool));
+	const lastAction = nonTerminal.at(-1);
+	if (lastAction && !lastAction.ok && isBrowserSessionFailure(lastAction.output)) {
+		return lastAction.output;
+	}
+	return undefined;
+}
+
+/** Translates a browser task-agent result into a `VisitAgentState`. Dead CDP/browser sessions always fail instead of completing. */
+export function interpretTaskResult(result: Pick<TaskResult, "status" | "result" | "summary" | "question" | "steps">): VisitAgentState {
+	const sessionDeath = browserSessionDeathReason(result);
+	if (sessionDeath) {
+		return { state: "failed", reason: redactedErrorText(sessionDeath).slice(0, 500) };
+	}
+	if (result.status === "done") return { state: "completed", output: result.result };
+	// The agent ending the walk itself (the flow ended, blocked the synthetic data, or asked
+	// for something it could not give) is a finished visit; its reason is its report.
+	if (agentGaveUp(result) || result.status === "needs_input") {
+		return { state: "completed", output: { asksForPhone: false, blockedByChallenge: false, stoppedReason: (result.question ?? result.summary).slice(0, 300) } };
+	}
+	return { state: "failed", reason: redactedErrorText(`${result.status}: ${result.summary}`).slice(0, 500) };
+}
+
 /**
  * The browser task agent, attached to the capture's browser. Its model is
  * made on the first walk, so a capture that never visits never needs one.
@@ -128,12 +166,6 @@ export function taskAgentVisit(model: () => ChatModel = () => browserTaskModel()
 		} catch (error) {
 			return { state: "failed", reason: redactedErrorText(error).slice(0, 500) };
 		}
-		if (result.status === "done") return { state: "completed", output: result.result };
-		// The agent ending the walk itself (the flow ended, blocked the synthetic data, or asked
-		// for something it could not give) is a finished visit; its reason is its report.
-		if (agentGaveUp(result) || result.status === "needs_input") {
-			return { state: "completed", output: { asksForPhone: false, blockedByChallenge: false, stoppedReason: (result.question ?? result.summary).slice(0, 300) } };
-		}
-		return { state: "failed", reason: redactedErrorText(`${result.status}: ${result.summary}`).slice(0, 500) };
+		return interpretTaskResult(result);
 	};
 }

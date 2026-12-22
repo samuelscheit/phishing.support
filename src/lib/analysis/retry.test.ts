@@ -10,12 +10,18 @@ describe("analysis stream retry policy", () => {
 		expect(isRetryableAnalysisError({ statusCode: "429" })).toBeTrue();
 		expect(isRetryableAnalysisError(new TypeError("fetch failed"))).toBeTrue();
 		expect(isRetryableAnalysisError(new Error("An error occurred while processing your request."))).toBeTrue();
+		expect(isRetryableAnalysisError(new Error("Analysis stream failed: The usage limit has been reached"))).toBeTrue();
+		expect(isRetryableAnalysisError(new Error("Analysis stream failed: Our servers are currently overloaded. Please try again later."))).toBeTrue();
+		expect(isRetryableAnalysisError(new Error("Analysis stream failed: Rate limit reached"))).toBeTrue();
+		expect(isRetryableAnalysisError(new Error("Codex websocket rejected the request with HTTP 401"))).toBeTrue();
+		expect(isRetryableAnalysisError({ status: 401, message: "Codex websocket rejected the request with HTTP 401" })).toBeTrue();
 	});
 
 	test("does not retry permanent request or authentication failures", () => {
 		expect(isRetryableAnalysisError({ status: 400, code: "invalid_request_error" })).toBeFalse();
 		expect(isRetryableAnalysisError({ status: 401, code: "invalid_api_key" })).toBeFalse();
 		expect(isRetryableAnalysisError({ status: 422, code: "invalid_schema" })).toBeFalse();
+		expect(isRetryableAnalysisError(new Error("Your input exceeds the context window of this model"))).toBeFalse();
 	});
 
 	test("uses capped exponential backoff with deterministic jitter", () => {

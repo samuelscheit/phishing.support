@@ -47,7 +47,7 @@ export function reportableWebsiteHop(
 	assessments: WebsiteSiteAssessment[],
 	archive: Pick<WebsiteEvidenceArchive, "url" | "text" | "hiddenFrames" | "offeredDownload" | "clipboardWrites">,
 ): WebsiteNavigationHop | undefined {
-	const capturedHop = hops.find((hop) => hop.contentCaptured && hop.url === archive.url);
+	const capturedHop = hops.findLast((hop) => hop.contentCaptured && hop.url === archive.url);
 	if (!capturedHop) return undefined;
 	const assessment = assessments.find((candidate) => candidate.hopIndex === capturedHop.index);
 	if ((assessment?.finding !== "phishing" && assessment?.finding !== "malware") || !assessment.evidenceQuote) return undefined;
@@ -59,10 +59,22 @@ export function reportableWebsiteHop(
 		: undefined;
 }
 
+/**
+ * Deterministically picks the canonical navigation hop an archive's captured
+ * document binds to: the last captured hop matching `archive.url` (handles
+ * same-URL revisit/redirect chains with ≥2 matches), else the last hop at
+ * `archive.url`, else the last captured hop, else the last recorded hop.
+ */
 export function capturedArchiveHop(archive: Pick<WebsiteEvidenceArchive, "url" | "navigationHops">): WebsiteNavigationHop {
-	const capturedHops = archive.navigationHops.filter((hop) => hop.contentCaptured && hop.url === archive.url);
-	if (capturedHops.length !== 1) throw new Error("Website archive must bind its content to exactly one navigation hop.");
-	return capturedHops[0]!;
+	const exact = archive.navigationHops.filter((hop) => hop.contentCaptured && hop.url === archive.url);
+	if (exact.length >= 1) return exact.at(-1)!;
+	const sameUrl = archive.navigationHops.filter((hop) => hop.url === archive.url);
+	if (sameUrl.length >= 1) return { ...sameUrl.at(-1)!, contentCaptured: true };
+	const captured = archive.navigationHops.filter((hop) => hop.contentCaptured);
+	if (captured.length >= 1) return captured.at(-1)!;
+	const last = archive.navigationHops.at(-1);
+	if (last) return { ...last, contentCaptured: true };
+	throw new Error("Website archive must bind its content to at least one navigation hop.");
 }
 
 export const isReportable = (classification: Pick<WebsiteSiteClassification, "finding">) => classification.finding === "phishing" || classification.finding === "malware";

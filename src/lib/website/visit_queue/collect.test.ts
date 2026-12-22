@@ -234,7 +234,7 @@ describe("the registrar mail", () => {
 });
 
 describe("the probe of a collected host", () => {
-	const verdict = (value: ContentVerification["verdict"]) => ({ url: "", checkedAt: new Date().toISOString(), state: "online", detail: null, verdict: value, tier: "fetch" }) as unknown as ContentVerification;
+	const verdict = (value: ContentVerification["verdict"], extra: Partial<ContentVerification> = {}) => ({ url: "", checkedAt: new Date().toISOString(), state: "online", detail: null, verdict: value, tier: "fetch", ...extra }) as unknown as ContentVerification;
 	const setup = async () => {
 		const anchor = await reported("https://a.slon10.to/login");
 		const sibling = await createWebsiteSubmission({ url: "https://b.slon10.to/", ...REPORTER });
@@ -281,6 +281,43 @@ describe("the probe of a collected host", () => {
 		await retryWebsiteAnalysis(sibling.id);
 		expect(await probeCollectedHost(sibling.id, { verify: async () => { throw new Error("must not fetch"); } })).toBeUndefined();
 		expect((await getDb()).select().from(jobs).where(and(eq(jobs.jobType, "visit_website"), eq(jobs.status, "queued"))).all()).toHaveLength(1);
+	});
+
+	test("apex and www. aliases (bestdog.cfd / www.bestdog.cfd) stay collected instead of un-collecting when plain fetch is unverified", async () => {
+		const anchor = await reported("https://www.bestdog.cfd/login");
+		const apex = await createWebsiteSubmission({ url: "https://bestdog.cfd/", ...REPORTER });
+		expect(apex.status).toBe("collected");
+
+		const urls: string[] = [];
+		await probeCollectedHost(apex.id, {
+			verify: async (target) => {
+				urls.push(target.url);
+				return verdict(target.url.includes("www.bestdog.cfd") ? "served" : "unverified");
+			},
+		});
+
+		expect(urls).toEqual(["https://bestdog.cfd/"]);
+		const stayed = await caseOf(apex.id);
+		expect(stayed.status).toBe("collected");
+		expect(stayed.data).toMatchObject({ website: { collected: { probe: { verdict: "unknown" } } } });
+		expect(await joinedCases(anchor.reportId)).toContain(apex.id);
+		expect(await queuedVisits()).toEqual([]);
+	});
+
+	test("a sibling host whose fetch redirects to the reported host (or its apex/www alias) is marked same and stays collected", async () => {
+		const anchor = await reported("https://www.bestdog.cfd/login");
+		const sibling = await createWebsiteSubmission({ url: "https://m.bestdog.cfd/", ...REPORTER });
+		expect(sibling.status).toBe("collected");
+
+		await probeCollectedHost(sibling.id, {
+			verify: async () => verdict("unverified", { finalUrl: "https://bestdog.cfd/login" }),
+		});
+
+		const stayed = await caseOf(sibling.id);
+		expect(stayed.status).toBe("collected");
+		expect(stayed.data).toMatchObject({ website: { collected: { probe: { verdict: "same" } } } });
+		expect(await joinedCases(anchor.reportId)).toContain(sibling.id);
+		expect(await queuedVisits()).toEqual([]);
 	});
 });
 

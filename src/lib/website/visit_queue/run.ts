@@ -6,6 +6,7 @@ import { ArtifactsEntity } from "@/lib/db/entities/artifacts";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
 import { SubmissionRetriesEntity } from "@/lib/db/entities/submission_retries";
 import type { Submission, SubmissionStatus, WebsiteSubmissionData } from "@/lib/db/schema";
+import { WAITING_FOR_AI_RATE_LIMIT_INFO } from "@/lib/openai/rate_limit";
 import { claimRetry, getRetryableSubmission, SubmissionRetryError } from "@/lib/submissions/retry";
 import { analyzeWebsite, type AnalyzeWebsiteOptions } from "../analysis/ai";
 import { failWebsiteAnalysis } from "../analysis/failure";
@@ -27,9 +28,66 @@ const reporterOf = (submission: Submission) => ({
 	reporterHeaders: submission.reporterHeaders ?? undefined,
 });
 
-/** A case's first visit: what its reporter submitted, the MHTML they sent along included. */
+const isAiRateLimitDeferred = (submission: Pick<Submission, "status" | "info">) =>
+	submission.status === "queued" && submission.info === WAITING_FOR_AI_RATE_LIMIT_INFO;
+
+/**
+ * Loads the case's already-saved route-0 capture (MHTML, optional screenshot,
+ * hops, and sidecar metadata) when it is safe to reuse without launching a
+ * fresh browser. Cloaked decoys, unfinished flows, and non-network error pages
+ * (`chrome-error://`) are never reused.
+ */
+async function loadSavedCapture(submission: WebsiteCase) {
+	const websiteData = submission.data.website;
+	const analyzed = analyzedPage(websiteData);
+	if (
+		!analyzed
+		|| analyzed.page.route !== 0
+		|| !isNetworkDocument(analyzed.hop.url)
+		|| websiteData.cloaking?.outcome === "unresolved"
+		|| websiteData.unfinishedFlow
+	) return undefined;
+	const artifactList = await ArtifactsEntity.listForSubmission(submission.id);
+	const names = websiteCaptureFileNames(analyzed.page);
+	const mhtmlArtifact = latestArtifactNamed(artifactList, names.mhtml);
+	if (!mhtmlArtifact) return undefined;
+	const mhtmlSnapshot = (await ArtifactsEntity.get(mhtmlArtifact.id))?.blob;
+	if (!mhtmlSnapshot?.byteLength) return undefined;
+	const screenshotArtifact = latestArtifactNamed(artifactList, names.screenshot);
+	const screenshotBlob = screenshotArtifact ? (await ArtifactsEntity.get(screenshotArtifact.id))?.blob : undefined;
+	const screenshotSnapshot = screenshotBlob?.byteLength ? screenshotBlob : undefined;
+	return {
+		mhtmlSnapshot,
+		archivedUrl: analyzed.hop.url,
+		navigationHops: navigationToPage(analyzed.hops, analyzed.hop),
+		trustMhtmlDocumentLocation: true as const,
+		verificationGate: websiteData.verificationGate,
+		kitResources: websiteData.kitResources,
+		hiddenFrames: websiteData.hiddenFrames,
+		device: websiteData.device,
+		screenshotSnapshot,
+		reuseEvidenceArtifacts: true as const,
+	};
+}
+
+/**
+ * A case's first visit: what its reporter submitted (with any uploaded MHTML).
+ * When an initial visit already saved its capture before deferring on an AI
+ * rate limit, resume from that stored archive instead of re-opening a browser
+ * and duplicating artifacts.
+ */
 async function initialAnalysisOptions(submission: WebsiteCase): Promise<AnalyzeWebsiteOptions> {
 	const { url, instructions } = submission.data.website;
+	const saved = submission.data.website.routes?.length ? await loadSavedCapture(submission) : undefined;
+	if (saved) {
+		return {
+			submissionId: submission.id,
+			url,
+			...(instructions ? { instructions } : {}),
+			...saved,
+			...reporterOf(submission),
+		};
+	}
 	const uploaded = latestArtifactNamed(await ArtifactsEntity.listForSubmission(submission.id), REPORTER_MHTML_NAME);
 	const mhtmlSnapshot = uploaded ? (await ArtifactsEntity.get(uploaded.id))?.blob : undefined;
 	return {
@@ -42,53 +100,34 @@ async function initialAnalysisOptions(submission: WebsiteCase): Promise<AnalyzeW
 }
 
 /**
- * A retry's visit. A failed case whose capture shows the site's first walk
- * keeps it: the retry analyzes the archive it holds instead of a new visit.
- * A cloaked capture holds only the decoy, and an unfinished flow only the
- * page before the step it could not take, often a one-time gate URL that no
- * longer loads; a retry must visit the site again from the submitted URL.
- * A page of a rotating link's later route is not where the link leads a
- * first walk, which a retry starts again as.
+ * A retry's visit. A failed case (or a visit deferred on an AI rate limit after
+ * saving its capture) whose capture shows the site's first walk keeps it: the
+ * retry analyzes the archive it holds instead of a new visit. A cloaked capture
+ * holds only the decoy, and an unfinished flow only the page before the step it
+ * could not take, often a one-time gate URL that no longer loads; a retry must
+ * visit the site again from the submitted URL. A page of a rotating link's
+ * later route is not where the link leads a first walk, which a retry starts
+ * again as.
  */
 export async function retryAnalysisOptions(submission: WebsiteCase, fromStatus: SubmissionStatus | undefined, freshVisit = false): Promise<AnalyzeWebsiteOptions> {
-	const websiteData = submission.data.website;
-	const { url, instructions } = websiteData;
-	const analyzed = analyzedPage(websiteData);
-	const artifactList = await ArtifactsEntity.listForSubmission(submission.id);
-	const names = websiteCaptureFileNames(analyzed?.page ?? { route: 0, step: 0 });
-	const mhtmlArtifact = latestArtifactNamed(artifactList, names.mhtml);
-	const screenshotArtifact = latestArtifactNamed(artifactList, names.screenshot);
-	const trusted = Boolean(
-		fromStatus === "failed"
-		&& !freshVisit
-		&& analyzed
-		&& analyzed.page.route === 0
-		&& isNetworkDocument(analyzed.hop.url)
-		&& websiteData.cloaking?.outcome !== "unresolved"
-		&& !websiteData.unfinishedFlow,
-	);
-	const blobOf = async (artifact: { id: bigint } | undefined) => {
-		if (!artifact || !trusted) return undefined;
-		const blob = (await ArtifactsEntity.get(artifact.id))?.blob;
-		return blob?.byteLength ? blob : undefined;
-	};
-	const mhtmlSnapshot = await blobOf(mhtmlArtifact);
-	const screenshotSnapshot = await blobOf(screenshotArtifact);
+	const { url, instructions } = submission.data.website;
+	const trusted = (fromStatus === "failed" && !freshVisit) || isAiRateLimitDeferred(submission);
+	const saved = trusted ? await loadSavedCapture(submission) : undefined;
 	return {
 		submissionId: submission.id,
 		url,
 		...(instructions ? { instructions } : {}),
-		mhtmlSnapshot,
-		archivedUrl: mhtmlSnapshot ? analyzed?.hop.url : undefined,
-		navigationHops: mhtmlSnapshot && analyzed ? navigationToPage(analyzed.hops, analyzed.hop) : undefined,
-		trustMhtmlDocumentLocation: Boolean(mhtmlSnapshot),
-		verificationGate: mhtmlSnapshot ? websiteData.verificationGate : undefined,
-		kitResources: mhtmlSnapshot ? websiteData.kitResources : undefined,
-		hiddenFrames: mhtmlSnapshot ? websiteData.hiddenFrames : undefined,
-		device: mhtmlSnapshot ? websiteData.device : undefined,
-		screenshotSnapshot,
+		mhtmlSnapshot: saved?.mhtmlSnapshot,
+		archivedUrl: saved?.archivedUrl,
+		navigationHops: saved?.navigationHops,
+		trustMhtmlDocumentLocation: Boolean(saved),
+		verificationGate: saved?.verificationGate,
+		kitResources: saved?.kitResources,
+		hiddenFrames: saved?.hiddenFrames,
+		device: saved?.device,
+		screenshotSnapshot: saved?.screenshotSnapshot,
 		...reporterOf(submission),
-		reuseEvidenceArtifacts: Boolean(mhtmlSnapshot && screenshotArtifact),
+		reuseEvidenceArtifacts: Boolean(saved),
 	};
 }
 
@@ -148,7 +187,7 @@ export async function runWebsiteVisit(job: Pick<Job, "payload">, dependencies: W
 	if (trigger !== "manual" && !revisit && !deferredRetry && (submission.status === "queued" || submission.status === "failed")) {
 		if (trigger === "automatic" && submission.status !== "failed") return;
 		if (await applySiblingDecision(submission, await decideSiblingVisit(submission))) return;
-		if (trigger === "initial") {
+		if (trigger === "initial" && !submission.data.website.routes?.length && !isAiRateLimitDeferred(submission)) {
 			const uploaded = latestArtifactNamed(await ArtifactsEntity.listForSubmission(submission.id), REPORTER_MHTML_NAME);
 			if (!uploaded) {
 				const redirectorMatch = await decideRedirectorCollection(submission, {

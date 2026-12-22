@@ -1,13 +1,17 @@
 /**
- * Detection and retry-after parsing for transient LLM gateway rate limits and
- * adapter cooldowns (HTTP 429). Used so both website visits and browser-agent
- * provider portal runs defer cleanly via `jobWaitOf` instead of failing for good.
+ * Detection and retry-after parsing for transient LLM gateway rate limits,
+ * adapter cooldowns (HTTP 429), and post-200 SSE stream capacity/auth blips.
+ * Used so website visits, email analyses, and browser-agent provider portal
+ * runs defer cleanly via `jobWaitOf` / backoff instead of failing for good.
  */
 import { MINUTE_MS } from "../util/date_time";
 
 const MIN_LLM_RETRY_AFTER_MS = 5_000;
 const DEFAULT_LLM_RETRY_AFTER_MS = MINUTE_MS;
 const MAX_LLM_RETRY_AFTER_MS = 60 * MINUTE_MS;
+
+/** User-facing status info stored on a submission while it waits out an AI rate limit or cooldown. */
+export const WAITING_FOR_AI_RATE_LIMIT_INFO = "Waiting for the AI service (rate limit).";
 
 export class LlmRateLimitedError extends Error {
 	readonly retryAfterMs: number;
@@ -47,45 +51,113 @@ function headerRetryAfterMs(headers: unknown, nowMs: number): number | undefined
 	return undefined;
 }
 
-function messageRetryAfterMs(message: string, nowMs: number): number | undefined {
-	const retryIn = message.match(/\bretry in\s+(\d+(?:\.\d+)?)\s*s\b/i);
-	if (retryIn) {
-		const seconds = Number(retryIn[1]);
-		if (Number.isFinite(seconds) && seconds > 0) return seconds * 1_000;
-	}
-	const until = message.match(/\buntil\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))/i);
-	if (until) {
-		const targetMs = Date.parse(until[1]!);
-		if (Number.isFinite(targetMs) && targetMs > nowMs) return targetMs - nowMs;
-	}
-	return undefined;
-}
-
-const LLM_429_HINT = /\b(?:all adapters are in cooldown|rate[ -]?limit(?:ed)?|usage limit|too many requests|quota exceeded)\b/i;
+const ISO_TIMESTAMP_PATTERN = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})";
+const RETRY_IN_RE = /\bretry in\s+(\d+(?:\.\d+)?)\s*s\b/gi;
+const TIMESTAMP_DELAY_RE = new RegExp(`\\b(?:until|next reset at)\\s+(${ISO_TIMESTAMP_PATTERN})`, "gi");
 
 /**
- * If `error` represents a transient LLM gateway rate limit or adapter cooldown
- * (HTTP 429), returns how long to wait before retrying (clamped to [5s, 60m]).
- * Returns `undefined` for all other errors.
+ * Parses every retry-after hint in a gateway/provider message (`retry in Ns`,
+ * `until <ISO>`, `next reset at <ISO>`) and returns the longest future delay
+ * so multi-hour outages sleep appropriately instead of hammering every 60s.
  */
-export function llmRateLimitRetryAfterMs(error: unknown, nowMs = Date.now()): number | undefined {
+function messageRetryAfterMs(message: string, nowMs: number): number | undefined {
+	let maxDelayMs: number | undefined;
+	const consider = (delayMs: number) => {
+		if (!Number.isFinite(delayMs) || delayMs <= 0) return;
+		maxDelayMs = maxDelayMs === undefined ? delayMs : Math.max(maxDelayMs, delayMs);
+	};
+	for (const match of message.matchAll(RETRY_IN_RE)) {
+		consider(Number(match[1]) * 1_000);
+	}
+	for (const match of message.matchAll(TIMESTAMP_DELAY_RE)) {
+		const targetMs = Date.parse(match[1]!);
+		if (Number.isFinite(targetMs) && targetMs > nowMs) consider(targetMs - nowMs);
+	}
+	return maxDelayMs;
+}
+
+const LLM_429_HINT = /\b(?:all adapters are in cooldown|rate[ -]?limit(?:ed)?|usage limit|too many requests|quota exceeded|overloaded)\b/i;
+
+/**
+ * Unmistakable LLM SSE / gateway / Codex transient capacity or websocket auth
+ * failures that arrive after HTTP 200 (with `status: undefined`) or as gateway
+ * detail strings without an HTTP 429 prefix.
+ */
+export const CODEX_WEBSOCKET_401_RE = /\bcodex websocket rejected the request with http 401\b/i;
+
+const LLM_SSE_TRANSIENT_MESSAGE = new RegExp(
+	[
+		"\\ball adapters are in cooldown\\b",
+		"\\b(?:the )?usage limit has been reached\\b",
+		"\\ball codex accounts have reached their usage limit\\b",
+		"\\bour servers are currently overloaded\\b",
+		"\\bcodex websocket rejected the request with http 401\\b",
+		"\\banalysis stream failed:.*\\b(?:rate[ -]?limit(?:ed)?|usage limit|overloaded|too many requests|quota exceeded)\\b",
+	].join("|"),
+	"i",
+);
+
+const LLM_LIMIT_CODES = new Set([
+	"overloaded",
+	"overloaded_error",
+	"rate_limit_error",
+	"rate_limit_exceeded",
+	"server_is_overloaded",
+	"usage_limit_reached",
+]);
+
+function hasLlmLimitCode(record: Record<string, unknown> | undefined): boolean {
+	if (!record) return false;
+	for (const field of [record.code, record.type]) {
+		if (typeof field === "string" && LLM_LIMIT_CODES.has(field.trim().toLowerCase())) return true;
+	}
+	return false;
+}
+
+function asStatusCode(value: unknown): number | undefined {
+	const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : Number.NaN;
+	return Number.isInteger(parsed) ? parsed : undefined;
+}
+
+function resolveRetryAfterMs(error: unknown, nowMs: number, seen: Set<unknown>): number | undefined {
 	if (error instanceof LlmRateLimitedError) return clampRetryAfterMs(error.retryAfterMs);
 	if (!error) return undefined;
+	if (typeof error === "object") {
+		if (seen.has(error)) return undefined;
+		seen.add(error);
+	}
 
-	const record = typeof error === "object" ? (error as { status?: unknown; headers?: unknown; message?: unknown; cause?: unknown }) : undefined;
+	const record = typeof error === "object"
+		? (error as Record<string, unknown> & { status?: unknown; statusCode?: unknown; headers?: unknown; message?: unknown; error?: unknown; cause?: unknown })
+		: undefined;
 	const message = typeof error === "string" ? error : typeof record?.message === "string" ? record.message : "";
-	const is429Status = record?.status === 429;
+	const status = asStatusCode(record?.status ?? record?.statusCode);
+	const is429Status = status === 429;
 	const is429Message = /\b(?:HTTP\s+)?429\b/i.test(message) && LLM_429_HINT.test(message);
+	const isTransientSseOrGateway = LLM_SSE_TRANSIENT_MESSAGE.test(message) || hasLlmLimitCode(record);
 
-	if (!is429Status && !is429Message) {
-		return record?.cause ? llmRateLimitRetryAfterMs(record.cause, nowMs) : undefined;
+	if (!is429Status && !is429Message && !isTransientSseOrGateway) {
+		const nested = record?.error ? resolveRetryAfterMs(record.error, nowMs, seen) : undefined;
+		if (nested !== undefined) return nested;
+		return record?.cause ? resolveRetryAfterMs(record.cause, nowMs, seen) : undefined;
 	}
 
 	const fromHeader = headerRetryAfterMs(record?.headers, nowMs);
-	if (fromHeader !== undefined) return clampRetryAfterMs(fromHeader);
 	const fromMessage = messageRetryAfterMs(message, nowMs);
-	if (fromMessage !== undefined) return clampRetryAfterMs(fromMessage);
+	const fromCause = record?.cause ? resolveRetryAfterMs(record.cause, nowMs, seen) : undefined;
+	const candidates = [fromHeader, fromMessage, fromCause].filter((value): value is number => value !== undefined);
+	if (candidates.length > 0) return clampRetryAfterMs(Math.max(...candidates));
 	return DEFAULT_LLM_RETRY_AFTER_MS;
+}
+
+/**
+ * If `error` represents a transient LLM gateway rate limit, adapter cooldown
+ * (HTTP 429), or post-200 SSE usage-limit / overloaded / Codex websocket 401
+ * failure, returns how long to wait before retrying (clamped to [5s, 60m]).
+ * Returns `undefined` for all other errors.
+ */
+export function llmRateLimitRetryAfterMs(error: unknown, nowMs = Date.now()): number | undefined {
+	return resolveRetryAfterMs(error, nowMs, new Set());
 }
 
 export function isLlmRateLimited(error: unknown): boolean {

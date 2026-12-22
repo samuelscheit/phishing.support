@@ -1,6 +1,6 @@
 import { reporterBrowserIdentity } from "../../browser/reporter_identity";
 import { isBrowserUnavailable } from "../../browser/fabric";
-import { isLlmRateLimited } from "../../openai/rate_limit";
+import { isLlmRateLimited, WAITING_FOR_AI_RATE_LIMIT_INFO } from "../../openai/rate_limit";
 import { parseMhtmlSnapshot } from "../archive/mhtml";
 import type { WebsiteVerificationGate } from "../archive/types";
 import { closeVisitControl, type VisitControl } from "../../site_visit/control";
@@ -97,8 +97,9 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		// `new`, a restart during the first lookup would leave it looking queued
 		// forever with no retry path.
 		await SubmissionsEntity.update(submissionId, { status: "running", info: "Visiting the site; collecting bounded WHOIS, RDAP, and regional DNS evidence meanwhile." });
-		// The lookups run beside the visit; the first record of the case's page waits for them.
-		const startedWhois = started((dependencies.getInfo ?? getInfo)(url));
+		// The lookups run beside the visit; a resumed stored capture reuses WHOIS it already collected.
+		const priorWhois = reuseEvidenceArtifacts && prior?.data.kind === "website" ? prior.data.website.whois : undefined;
+		const startedWhois = started(priorWhois ? Promise.resolve(priorWhois) : (dependencies.getInfo ?? getInfo)(url));
 		whois = startedWhois;
 		control = openLiveView(submissionId);
 		await step("archive_website", 5);
@@ -146,7 +147,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		};
 
 		// Every walk of the link, the first one's as route 0: a link that rotates offers per click takes each walk down another.
-		const walkRoute = async (route: number, browser: RotationBrowser, walk: Pick<Parameters<typeof visitWebsite>[0], "browser" | "networks" | "egress" | "stored" | "onInitialPage" | "control" | "keepsDevice">): Promise<WalkedRoute | undefined> => {
+		const walkRoute = async (route: number, browser: RotationBrowser, walk: Pick<Parameters<typeof visitWebsite>[0], "browser" | "networks" | "egress" | "stored" | "reuseStoredCapture" | "onInitialPage" | "control" | "keepsDevice">): Promise<WalkedRoute | undefined> => {
 			const visited = await visitWebsite({ submissionId, route, url, ...(instructions ? { instructions } : {}), dependencies, ...walk });
 			if (!visited) return undefined;
 			const confirmed = visited.reportable.flatMap((site) => {
@@ -184,9 +185,11 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		};
 		const geoTorCountry = targetCountryForGeoTor(url, reporterCountry);
 		const firstBrowser = firstWalkBrowser(visitor);
+		const reuseStoredCapture = Boolean(stored && reuseEvidenceArtifacts);
 		const firstRoute = await walkRoute(0, firstBrowser, {
 			browser: (wanted) => ({ ...wanted, ...(visitor && !wanted.device ? { visitor } : {}), ...(geoTorCountry ? { egressCountry: geoTorCountry } : {}), backoffMs }),
 			...(stored ? { stored } : {}),
+			...(reuseStoredCapture ? { reuseStoredCapture: true, keepsDevice: true } : {}),
 			onInitialPage: recordFirstPage,
 			control,
 		});
@@ -319,6 +322,18 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			},
 		});
 
+		if (!found && visited.inconclusive && inconclusive) {
+			// The visit did not finish (e.g. blocked by a challenge or dead browser session):
+			// skip the expensive narrative LLM stream and schedule an automatic retry.
+			await failWebsiteAnalysis(submissionId, {
+				info: inconclusive,
+				data: { unfinishedFlow: visited.inconclusive },
+				retry: { attempts: priorAttempts, reason: visited.inconclusive, exhausted: (visits: number) => `The visit stopped there ${visits} times; retry to visit the site again.` },
+			});
+			await step("failed", 100);
+			return submissionId;
+		}
+
 		await step("analysis_run", 75);
 		await runStreamedAnalysisRun({
 			submissionId,
@@ -373,15 +388,6 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 				// The other hosts of its domain still waiting for a visit join the report instead.
 				await collectSiblingsOf(submissionId);
 			}
-		} else if (visited.inconclusive && inconclusive) {
-			// The visit did not finish, so the last page it reached is no verdict on the site.
-			await failWebsiteAnalysis(submissionId, {
-				info: inconclusive,
-				data: { unfinishedFlow: visited.inconclusive },
-				retry: { attempts: priorAttempts, reason: visited.inconclusive, exhausted: (visits: number) => `The visit stopped there ${visits} times; retry to visit the site again.` },
-			});
-			await step("failed", 100);
-			return submissionId;
 		} else if (decoy) {
 			await SubmissionsEntity.update(submissionId, { status: "failed", info: caseFinding });
 			await step("failed", 100);
@@ -405,7 +411,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 		}
 		if (isLlmRateLimited(error)) {
 			console.warn(`Website analysis ${submissionId.toString()} waits for AI capacity: ${errorText(error)}`);
-			await SubmissionsEntity.update(submissionId, { status: "queued", info: "Waiting for the AI service (rate limit)." });
+			await SubmissionsEntity.update(submissionId, { status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO });
 			throw error;
 		}
 		if (error instanceof WebsiteTargetRefusedError) {

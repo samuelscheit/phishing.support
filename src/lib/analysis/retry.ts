@@ -1,3 +1,4 @@
+import { CODEX_WEBSOCKET_401_RE, isLlmRateLimited } from "../openai/rate_limit";
 import { asRecord } from "../util/values";
 
 /**
@@ -12,12 +13,16 @@ const RETRYABLE_CODES = new Set([
 	"bad_gateway",
 	"gateway_timeout",
 	"internal_error",
+	"overloaded",
+	"overloaded_error",
 	"rate_limit_exceeded",
 	"server_error",
+	"server_is_overloaded",
 	"service_unavailable",
 	"service_unavailable_error",
 	"timeout",
 	"timeout_error",
+	"usage_limit_reached",
 ]);
 
 const RETRYABLE_STATUSES = new Set([408, 409, 429, 500, 502, 503, 504]);
@@ -59,24 +64,32 @@ export function isRetryableAnalysisError(error: unknown): boolean {
 	const candidate = asRecord(error);
 	if (!candidate) return error instanceof TypeError;
 
+	const message = describeAnalysisError(error).toLowerCase();
+	// Transient Codex upstream websocket 401 blips can arrive with or without status 401.
+	if (CODEX_WEBSOCKET_401_RE.test(message)) return true;
+
 	const nested = asRecord(candidate.error);
 	const cause = asRecord(candidate.cause);
 	const status = asStatus(candidate.status ?? candidate.statusCode ?? nested?.status ?? nested?.statusCode ?? cause?.status ?? cause?.statusCode);
 	if (status !== undefined) return RETRYABLE_STATUSES.has(status) || status >= 500;
 
-	if (RETRYABLE_CODES.has(errorCode(candidate))) return true;
+	if (RETRYABLE_CODES.has(errorCode(candidate)) || isLlmRateLimited(error)) return true;
 
-	const message = describeAnalysisError(error).toLowerCase();
 	return (
 		message.includes("an error occurred while processing your request") ||
+		message.includes("overloaded") ||
+		message.includes("usage limit") ||
+		message.includes("rate limit") ||
+		message.includes("too many requests") ||
+		message.includes("all adapters are in cooldown") ||
 		message.includes("server error") ||
 		message.includes("service unavailable") ||
 		message.includes("gateway timeout") ||
 		message.includes("network error") ||
 		message.includes("fetch failed") ||
 		message.includes("socket hang up") ||
-		message.includes("connection reset")
-		|| message.includes("stream ended without completion")
+		message.includes("connection reset") ||
+		message.includes("stream ended without completion")
 	);
 }
 

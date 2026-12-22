@@ -224,16 +224,17 @@ const BRAND_OWN_SITE_INSTRUCTIONS = "A brand's own page is not phishing: its rea
 
 /**
  * Deterministic fingerprint of the evidence a classification call judges for
- * one captured page. Two visit steps of the same site with the same
- * fingerprint carry identical evidence, so re-classifying the second step only
- * wastes model calls and invites flip-flops. A textless page includes its
- * screenshot hash so visual-only changes (such as a canvas QR handoff) are
- * still judged.
+ * one captured page. Two visit steps (or two OS/device profiles in a revisit
+ * chain) showing the same page with identical status, content, fields, links,
+ * and signals carry identical evidence, so re-classifying only wastes model
+ * calls and invites flip-flops. A textless page includes its screenshot hash
+ * so visual-only changes (such as a canvas QR handoff) are still judged.
  */
 export function websiteClassificationFingerprint(hop: WebsiteNavigationHop, archive: WebsiteEvidenceArchive): string {
 	const text = normalizedEvidence(pageText(archive));
 	return JSON.stringify({
 		url: hop.url,
+		status: hop.status ?? null,
 		contentType: hop.contentType ?? "",
 		text,
 		fields: extractWebsiteDataEntryFields(archive.html.toString("utf-8")),
@@ -243,7 +244,6 @@ export function websiteClassificationFingerprint(hop: WebsiteNavigationHop, arch
 		download: archive.offeredDownload?.sha256 ?? "",
 		linkedExtensions: (archive.linkedExtensions ?? []).map((ext) => `${ext.store}:${ext.extensionId}:${ext.malExt?.verdict ?? ext.malExt?.reason ?? ""}`),
 		frames: (archive.hiddenFrames ?? []).map((frame) => frame.sha256),
-		device: archive.device ?? "",
 		providerWarning: archive.providerWarning?.warning ?? "",
 		// Gaining a screenshot on a previously screenshotless hop changes what the classifier can see.
 		hasScreenshot: Boolean(archive.screenshotPng?.byteLength),

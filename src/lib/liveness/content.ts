@@ -75,6 +75,8 @@ export type ContentVerification = ContentVerdict & {
 	/** The plain check's state and why. */
 	state: SiteCheckState;
 	detail: string | null;
+	/** Final URL reached by the plain check after following HTTP redirects, if any. */
+	finalUrl?: string | null;
 	/** The page the browser got, as the server sent it: once confirmed, a plain request that gets the same is the site serving it. */
 	observed?: PageFingerprints;
 };
@@ -340,7 +342,7 @@ export async function verifyReportedContent(
 	const submission = report?.submissionId ? await SubmissionsEntity.get(report.submissionId) : undefined;
 	const website = submission?.data.kind === "website" ? submission.data.website : undefined;
 	const check = dependencies.check ?? await checkReportedSite(target, site);
-	const base = { url: target.url, checkedAt: check.checkedAt.toISOString(), state: check.state, detail: check.detail ?? null };
+	const base = { url: target.url, checkedAt: check.checkedAt.toISOString(), state: check.state, detail: check.detail ?? null, ...(check.finalUrl ? { finalUrl: check.finalUrl } : {}) };
 	const record = async (verdict: ContentVerdict, observed?: PageFingerprints): Promise<ContentVerification> => {
 		const verification: ContentVerification = { ...base, ...verdict, ...(observed ? { observed } : {}) };
 		if (options.record !== false) await AbuseRepository.appendEvent({ reportId: target.reportId, targetId: target.targetId, eventType: CONTENT_VERIFIED_EVENT, data: verification });

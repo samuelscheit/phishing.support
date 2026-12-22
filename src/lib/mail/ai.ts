@@ -15,19 +15,106 @@ import { isOwnServiceUrl, serviceIdentity } from "../network/service_identity";
 import { errorText } from "../util/error_text";
 import type { EmailSubmissionData } from "../db/schema";
 import type { ReporterMetadata } from "../http/reporter_headers";
+import { isLlmRateLimited, llmRateLimitRetryAfterMs, WAITING_FOR_AI_RATE_LIMIT_INFO } from "../openai/rate_limit";
+import { DAY_MS } from "../util/date_time";
+import { sleep } from "../util/sleep";
 import { emitStep } from "../website/visit/progress";
 
-function buildMailEvidence(mail: MailData, analysisText?: string) {
-	return toon.encode({
-		from: mail.from,
-		subject: mail.subject,
-		text: mail.text,
-		html_excerpt: mail.html.slice(0, 12000),
-		urls: getMailWebsiteUrls(mail),
-		headers: mail.headers,
-		whois: mail.whois,
-		analysis: analysisText || undefined,
-	});
+const MAX_MAIL_HEADER_FIELD_CHARS = 2_000;
+const MAX_MAIL_TEXT_CHARS = 30_000;
+const MAX_MAIL_HTML_EXCERPT_CHARS = 12_000;
+const MAX_MAIL_URLS = 100;
+const MAX_MAIL_URL_CHARS = 500;
+const MAX_MAIL_ANALYSIS_CHARS = 24_000;
+const MAX_MAIL_METADATA_STRING_CHARS = 1_000;
+const MAX_MAIL_METADATA_ARRAY_ITEMS = 25;
+const MAX_MAIL_METADATA_DEPTH = 6;
+const MAX_MAIL_HEADERS_CHARS = 12_000;
+const MAX_MAIL_WHOIS_CHARS = 8_000;
+/** Hard upper bound on any serialized email LLM prompt so oversized messages never exceed the model context window. */
+export const MAX_MAIL_PROMPT_CHARS = 80_000;
+/** How long an email analysis waits out LLM rate limits before giving up (matches worker `JOB_WAIT_LIMIT_MS`). */
+const EMAIL_RATE_LIMIT_WAIT_LIMIT_MS = DAY_MS;
+
+function truncateText(value: string, maxChars: number): string {
+	if (value.length <= maxChars) return value;
+	const suffix = "\n...[truncated]";
+	return maxChars <= suffix.length ? value.slice(0, maxChars) : `${value.slice(0, maxChars - suffix.length)}${suffix}`;
+}
+
+/** Strips bulky inline base64 data URIs and giant `<style>` blocks before slicing HTML for the LLM. */
+function compactHtmlForPrompt(html: string): string {
+	return html
+		.replace(/data:[^;\s"'<>]+;base64,[A-Za-z0-9+/=\s]{64,}/gi, "data:[base64-omitted]")
+		.replace(/<style\b[\s\S]{500,}?<\/style>/gi, "<style>[omitted]</style>");
+}
+
+/** Recursively bounds strings, array lengths, and nesting depth of arbitrary header/WHOIS metadata. */
+function boundStructuredValue(value: unknown, options: { maxString: number; maxArray: number; maxDepth: number }, depth = 0): unknown {
+	if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number") return value;
+	if (typeof value === "string") return truncateText(value, options.maxString);
+	if (typeof value === "bigint") return value.toString();
+	if (value instanceof Date) return value.toISOString();
+	if (depth >= options.maxDepth) return "[truncated]";
+	if (Array.isArray(value)) {
+		const kept = value.slice(0, options.maxArray).map((item) => boundStructuredValue(item, options, depth + 1));
+		if (value.length > options.maxArray) kept.push(`[+${value.length - options.maxArray} more]`);
+		return kept;
+	}
+	if (typeof value === "object") {
+		const entries = Object.entries(value as Record<string, unknown>);
+		const bounded: Record<string, unknown> = {};
+		for (const [key, entry] of entries.slice(0, 60)) {
+			if (entry === undefined) continue;
+			bounded[key] = boundStructuredValue(entry, options, depth + 1);
+		}
+		if (entries.length > 60) bounded._truncated_keys = entries.length - 60;
+		return bounded;
+	}
+	return truncateText(String(value), options.maxString);
+}
+
+function boundEncodedSection(value: unknown, maxChars: number, options: { maxString: number; maxArray: number; maxDepth: number }): unknown {
+	if (value === undefined || value === null) return undefined;
+	const bounded = boundStructuredValue(value, options);
+	const encoded = toon.encode(bounded);
+	if (encoded.length <= maxChars) return bounded;
+	return truncateText(encoded, maxChars);
+}
+
+/**
+ * Bounded TOON representation of an email for both the free-form analysis and
+ * classification prompts. Caps headers, body text, HTML excerpt, URL list,
+ * WHOIS metadata, prior analysis, and total prompt length so giant emails
+ * (e.g. inline base64 attachments or huge Received/RDAP chains) never overflow
+ * the model's context window.
+ */
+export function buildMailEvidence(mail: MailData, analysisText?: string): string {
+	const urls = getMailWebsiteUrls(mail);
+	const payload = {
+		date: mail.date,
+		from: truncateText(mail.from, MAX_MAIL_HEADER_FIELD_CHARS),
+		to: mail.to ? truncateText(mail.to, MAX_MAIL_HEADER_FIELD_CHARS) : undefined,
+		cc: mail.cc ? truncateText(mail.cc, MAX_MAIL_HEADER_FIELD_CHARS) : undefined,
+		bcc: mail.bcc ? truncateText(mail.bcc, MAX_MAIL_HEADER_FIELD_CHARS) : undefined,
+		subject: truncateText(mail.subject, MAX_MAIL_HEADER_FIELD_CHARS),
+		text: truncateText(mail.text, MAX_MAIL_TEXT_CHARS),
+		html_excerpt: truncateText(compactHtmlForPrompt(mail.html), MAX_MAIL_HTML_EXCERPT_CHARS),
+		urls: urls.slice(0, MAX_MAIL_URLS).map((url) => truncateText(url, MAX_MAIL_URL_CHARS)),
+		...(urls.length > MAX_MAIL_URLS ? { urls_omitted: urls.length - MAX_MAIL_URLS } : {}),
+		headers: boundEncodedSection(mail.headers, MAX_MAIL_HEADERS_CHARS, {
+			maxString: MAX_MAIL_METADATA_STRING_CHARS,
+			maxArray: MAX_MAIL_METADATA_ARRAY_ITEMS,
+			maxDepth: MAX_MAIL_METADATA_DEPTH,
+		}),
+		whois: boundEncodedSection(mail.whois, MAX_MAIL_WHOIS_CHARS, {
+			maxString: 500,
+			maxArray: 20,
+			maxDepth: 5,
+		}),
+		analysis: analysisText ? truncateText(analysisText, MAX_MAIL_ANALYSIS_CHARS) : undefined,
+	};
+	return truncateText(toon.encode(payload), MAX_MAIL_PROMPT_CHARS);
 }
 
 export type ParseMailDependencies = {
@@ -160,6 +247,12 @@ export type MailAnalysisDependencies = {
 	/** Renders the mail for its screenshot. */
 	renderMail?: typeof getMailImage;
 	createWebsite?: typeof createWebsiteSubmission;
+	/** Test/runtime seam for sleeping out LLM rate-limit cooldowns. */
+	sleep?: (ms: number) => Promise<void>;
+	/** Clock seam for deterministic wait-budget enforcement. */
+	now?: () => number;
+	/** Maximum cumulative time to wait out LLM rate limits (0 defers by rethrowing immediately). */
+	rateLimitWaitLimitMs?: number;
 };
 
 type ReporterNotification = { subject: string; body: string };
@@ -209,7 +302,7 @@ async function runMailAnalysis(submissionId: bigint, mail: MailData, client: Ana
 			model: defaultResponseModel,
 			input: [
 				{ role: "system", content: ANALYSIS_SYSTEM_PROMPT },
-				{ role: "user", content: `analyze this email:\n${toon.encode({ ...mail, eml: undefined })}` },
+				{ role: "user", content: `analyze this email:\n${buildMailEvidence(mail)}` },
 			],
 			reasoning: defaultReasoning,
 			tools: [{ type: "web_search" }],
@@ -368,6 +461,49 @@ async function notifyReporter(submissionId: bigint, to: string | undefined, { su
 	}
 }
 
+/**
+ * Waits out transient LLM gateway cooldowns / rate limits instead of failing
+ * an email submission outright. Updates the submission to `queued` while
+ * sleeping so operators see it is waiting for AI capacity, then resumes.
+ * When `rateLimitWaitLimitMs === 0`, leaves the submission `queued` and
+ * rethrows so an external queue can defer it.
+ */
+async function withEmailLlmRateLimitWait<T>(
+	submissionId: bigint,
+	state: { waitingSince?: number },
+	operation: () => Promise<T>,
+	dependencies: MailAnalysisDependencies,
+): Promise<T> {
+	const now = dependencies.now ?? Date.now;
+	const sleepFn = dependencies.sleep ?? ((ms: number) => sleep(ms));
+	const waitLimitMs = dependencies.rateLimitWaitLimitMs ?? EMAIL_RATE_LIMIT_WAIT_LIMIT_MS;
+	for (;;) {
+		try {
+			return await operation();
+		} catch (error) {
+			const retryAfterMs = llmRateLimitRetryAfterMs(error, now());
+			if (retryAfterMs === undefined) throw error;
+			if (waitLimitMs <= 0) {
+				console.warn(`Email analysis ${submissionId.toString()} waits for AI capacity: ${errorText(error)}`);
+				await SubmissionsEntity.update(submissionId, { status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO });
+				throw error;
+			}
+			const currentMs = now();
+			state.waitingSince ??= currentMs;
+			const waitedMs = Math.max(0, currentMs - state.waitingSince);
+			if (waitedMs >= waitLimitMs) {
+				const waitedHours = Math.max(1, Math.round(waitedMs / (60 * 60_000)));
+				throw new Error(`The AI service stayed rate-limited for ${waitedHours} h: ${errorText(error)}`, { cause: error });
+			}
+			const delayMs = Math.min(retryAfterMs, waitLimitMs - waitedMs);
+			console.warn(`Email analysis ${submissionId.toString()} waits ${Math.round(delayMs / 1_000)}s for AI capacity: ${errorText(error)}`);
+			await SubmissionsEntity.update(submissionId, { status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO });
+			await sleepFn(delayMs);
+			await SubmissionsEntity.update(submissionId, { status: "running", info: null });
+		}
+	}
+}
+
 export async function analyzeMail(emlContent: string, stream_id: bigint, options: {
 	reuseEvidenceArtifacts?: boolean;
 	/** A retry of a case judged not phishing: the reporter heard that verdict already, so only a changed one is sent. */
@@ -378,15 +514,26 @@ export async function analyzeMail(emlContent: string, stream_id: bigint, options
 		const mail = cleanPrivateInformation(originalMail);
 
 		await emitStep(stream_id, "start", 0);
-		await SubmissionsEntity.update(stream_id, { status: "running", data: { kind: "email", email: mail } });
+		await SubmissionsEntity.update(stream_id, { status: "running", info: null, data: { kind: "email", email: mail } });
 
 		const screenshotPng = await collectEvidenceArtifacts(stream_id, mail, options.reuseEvidenceArtifacts ?? false, dependencies.renderMail ?? getMailImage);
+		const rateLimitState: { waitingSince?: number } = {};
 
 		await emitStep(stream_id, "analysis_run", 30);
-		const analysisText = await runMailAnalysis(stream_id, mail, dependencies.analysisClient);
+		const analysisText = await withEmailLlmRateLimitWait(
+			stream_id,
+			rateLimitState,
+			() => runMailAnalysis(stream_id, mail, dependencies.analysisClient),
+			dependencies,
+		);
 
 		await emitStep(stream_id, "structured_response", 70);
-		const classified = await classifyMail(stream_id, mail, analysisText, dependencies.analysisClient);
+		const classified = await withEmailLlmRateLimitWait(
+			stream_id,
+			rateLimitState,
+			() => classifyMail(stream_id, mail, analysisText, dependencies.analysisClient),
+			dependencies,
+		);
 		const createWebsite = dependencies.createWebsite ? { createWebsite: dependencies.createWebsite } : {};
 
 		// A takedown request naming no site we can visit is judged as the mail it is.
@@ -410,6 +557,9 @@ export async function analyzeMail(emlContent: string, stream_id: bigint, options
 
 		await emitStep(stream_id, "completed", 100);
 	} catch (error) {
+		if ((dependencies.rateLimitWaitLimitMs ?? EMAIL_RATE_LIMIT_WAIT_LIMIT_MS) <= 0 && isLlmRateLimited(error)) {
+			throw error;
+		}
 		console.error("Email analysis failed:", error);
 		await SubmissionsEntity.update(stream_id, { status: "failed", info: errorText(error) });
 		await emitStep(stream_id, "failed", 100);
