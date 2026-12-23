@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 
 import { isRetryableAnalysisError } from "../../analysis/retry";
-import { defaultResponseModel, optionalOpenAIClient } from "../../openai/client";
+import { defaultResponseModel, optionalOpenAIClient, SHORT_ANSWER_MAX_OUTPUT_TOKENS } from "../../openai/client";
 import { isLlmRateLimited } from "../../openai/rate_limit";
 import { optionalResponseText } from "../../openai/response";
 import { expandVerifiedProviderDomains, isVerifiedEmailRouteOriginAllowed } from "../providers/email";
@@ -116,7 +116,7 @@ async function classifyProviderReplyWithAI(params: { text: string; from?: string
 		const response = await client.responses.create({
 			model: defaultResponseModel,
 			store: false,
-			max_output_tokens: 400,
+			max_output_tokens: SHORT_ANSWER_MAX_OUTPUT_TOKENS,
 			input: [
 				{
 					role: "system",

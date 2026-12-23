@@ -1,12 +1,11 @@
 import { z } from "zod";
 import { abuseCaseTag } from "./correlation";
 
-import { optionalOpenAIClient } from "../../openai/client";
 import { optionalResponseText } from "../../openai/response";
 import { normalizePublicHttpUrl, registrableDomain } from "../security/security";
 import { listGroupHostUrls } from "../persistence/reports";
 import { serviceIdentity } from "../../network/service_identity";
-import { defaultResponseModel } from "../../openai/client";
+import { defaultResponseModel, optionalOpenAIClient, SHORT_ANSWER_MAX_OUTPUT_TOKENS } from "../../openai/client";
 import type { AbuseProviderRoute, AbuseReport, AbuseTarget } from "../schema";
 import { createOriginHostEmailDraft, originHostRecipientLabel } from "../origin/draft";
 import { createFunnelEmailDraft } from "../funnel/draft";
@@ -282,7 +281,7 @@ async function generateEmailSummaryWithAI(input: AbuseEmailSummaryInput): Promis
 		const response = await client.responses.create({
 			model: defaultResponseModel,
 			store: false,
-			max_output_tokens: 500,
+			max_output_tokens: SHORT_ANSWER_MAX_OUTPUT_TOKENS,
 			input: [
 				{
 					role: "system",

@@ -21,6 +21,13 @@ export function getOpenAIClient(): OpenAI {
 	return client;
 }
 
+/**
+ * Output limit of the short optional calls (summaries, classifications, form
+ * facts). Reasoning counts toward it, so it bounds a runaway answer and leaves
+ * room to think; the answer's own length is set by each prompt and schema.
+ */
+export const SHORT_ANSWER_MAX_OUTPUT_TOKENS = 4_000;
+
 /** Bound on each optional call (report drafting, reply classification). */
 const OPTIONAL_CALL_TIMEOUT_MS = 45_000;
 

@@ -2,9 +2,8 @@ import { z } from "zod";
 
 import { registrableDomain } from "../abuse/security/security";
 
-import { optionalOpenAIClient } from "../openai/client";
 import { optionalResponseText } from "../openai/response";
-import { defaultResponseModel } from "../openai/client";
+import { defaultResponseModel, optionalOpenAIClient, SHORT_ANSWER_MAX_OUTPUT_TOKENS } from "../openai/client";
 import type { Dossier } from "../referral/dossier";
 import { campaignOwnDomains, officialBrandDomain } from "./brand_domain";
 import { sortKinds, visitorKinds, type VisitorKind } from "./kinds";
@@ -147,7 +146,7 @@ async function generateWithModel(input: GuidanceInput): Promise<unknown> {
 	const response = await client.responses.create({
 		model: defaultResponseModel,
 		store: false,
-		max_output_tokens: 800,
+		max_output_tokens: SHORT_ANSWER_MAX_OUTPUT_TOKENS,
 		input: [
 			{
 				role: "system",

@@ -1,8 +1,7 @@
 import { z } from "zod";
 
-import { optionalOpenAIClient } from "../openai/client";
 import { optionalResponseText } from "../openai/response";
-import { defaultResponseModel } from "../openai/client";
+import { defaultResponseModel, optionalOpenAIClient, SHORT_ANSWER_MAX_OUTPUT_TOKENS } from "../openai/client";
 import { LANGUAGE_NAMES } from "./language";
 import { minutesBetween } from "../util/date_time";
 import { andList } from "../util/text";
@@ -90,7 +89,7 @@ async function generateWithModel(facts: CampaignFacts): Promise<unknown> {
 	const response = await client.responses.create({
 		model: defaultResponseModel,
 		store: false,
-		max_output_tokens: 600,
+		max_output_tokens: SHORT_ANSWER_MAX_OUTPUT_TOKENS,
 		input: [
 			{
 				role: "system",

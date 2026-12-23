@@ -1,7 +1,6 @@
 import { z } from "zod";
 
-import { defaultResponseModel } from "../../openai/client";
-import { optionalOpenAIClient } from "../../openai/client";
+import { defaultResponseModel, optionalOpenAIClient, SHORT_ANSWER_MAX_OUTPUT_TOKENS } from "../../openai/client";
 import { optionalResponseText } from "../../openai/response";
 import { hostBelongsToTarget, normalizePublicHttpUrl, registrableDomain } from "../security/security";
 
@@ -48,7 +47,7 @@ async function extractWithAI(input: { target: string; analysis: string }): Promi
 	const response = await client.responses.create({
 		model: defaultResponseModel,
 		store: false,
-		max_output_tokens: 800,
+		max_output_tokens: SHORT_ANSWER_MAX_OUTPUT_TOKENS,
 		input: [
 			{
 				role: "system",
