@@ -1,7 +1,7 @@
 import { CHALLENGE_EGRESS } from "../../../browser/fabric";
 import { asRecord } from "../../../util/values";
 import { snippet } from "../../../util/text";
-import type { BrowserFormDependencies, BrowserFormChoiceSession, BrowserFormField, BrowserFormFile } from "../kit/browser_form";
+import type { BrowserFormDependencies, BrowserFormChoiceSession, BrowserFormField, BrowserFormFile, BrowserFormScripting } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
@@ -24,7 +24,7 @@ import {
 
 export type GlobalDomainGroupDependencies = RouteDeps & {
 	/** The browser on the form page with the challenge passed; tests inject a fake. */
-	openForm?: (signal: AbortSignal | undefined) => Promise<BrowserFormChoiceSession>;
+	openForm?: (signal: AbortSignal | undefined) => Promise<BrowserFormChoiceSession & BrowserFormScripting>;
 	getArtifact?: EvidenceDependencies["getArtifact"];
 };
 
@@ -80,6 +80,35 @@ export function globalDomainGroupFormOpener(dependencies: BrowserFormDependencie
 }
 
 /**
+ * Render the Turnstile widget the page itself missed. Its `api.js` and the
+ * script that defines api.js's `onload` callback both load async: when api.js
+ * comes first, Turnstile finds no callback, never calls it again, and the
+ * container stays empty (two of three opens on 2026-12-23). Once both are
+ * there and the container is still empty after `graceMs`, this runs the page's
+ * own callback. Returns whether the widget is rendered. Runs inside the page:
+ * no closures, one serializable argument.
+ */
+export async function renderMissedTurnstileProbe(argument: { widgetSelector: string; callback: string; graceMs: number; timeoutMs: number }): Promise<boolean> {
+	const page = window as unknown as Record<string, unknown>;
+	const rendered = () => (document.querySelector(argument.widgetSelector)?.childElementCount ?? 0) > 0;
+	const deadline = Date.now() + argument.timeoutMs;
+	let readySince: number | undefined;
+	while (!rendered()) {
+		const callback = page[argument.callback];
+		if (page.turnstile && typeof callback === "function") {
+			readySince ??= Date.now();
+			if (Date.now() - readySince >= argument.graceMs) {
+				callback();
+				return rendered();
+			}
+		}
+		if (Date.now() >= deadline) return false;
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	}
+	return true;
+}
+
+/**
  * Before the marker: open the form past any Cloudflare challenge, select the
  * abuse type on the native `<select>`, wait for the Turnstile token and check
  * the rendered inputs. None of it files a report, so every failure is a safe
@@ -99,6 +128,7 @@ export async function prepareGlobalDomainGroupExternalSubmission(
 			if (!await session.selectOption(PROVIDER.abuseTypeSelector, payload.report.abuseType)) {
 				throw new Error(`Global Domain Group's abuse form no longer offers the ${payload.report.abuseKind} type ${payload.report.abuseType}.`);
 			}
+			await session.evaluate(renderMissedTurnstileProbe, { widgetSelector: PROVIDER.turnstileWidgetSelector, callback: "onloadTurnstileCallback", graceMs: 1_000, timeoutMs: 20_000 });
 			const token = await session.waitForCaptchaToken("turnstile", { widgetSelector: PROVIDER.turnstileWidgetSelector });
 			const required = requiredInputsFor(payload.report.abuseKind);
 			const rendered = await session.readFormFields(`^(${required.join("|")})$`, PROVIDER.formSelectors[payload.report.abuseKind]);

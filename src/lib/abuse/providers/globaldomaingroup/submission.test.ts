@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
 import { contactRoute } from "../../resolver/routes";
 import type { AbuseArtifact } from "../../schema";
-import { BrowserFormError, type BrowserFormChoiceSession, type BrowserFormField, type BrowserFormResponse } from "../kit/browser_form";
+import { BrowserFormError, type BrowserFormChoiceSession, type BrowserFormField, type BrowserFormResponse, type BrowserFormScripting } from "../kit/browser_form";
 import { DESCRIPTION as description, formAnswer as answer, pngArtifact as png, PNG, readyDraft, TARGET, verifiedPrepare } from "../kit/testing";
 import { ProviderSubmissionDuplicateError, ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { GLOBAL_DOMAIN_GROUP_PROVIDER as PROVIDER } from "./definition";
@@ -12,6 +12,7 @@ import { storedGlobalDomainGroupSubmissionPayload } from "./payload";
 import {
 	globalDomainGroupDraft,
 	prepareGlobalDomainGroupExternalSubmission as rawPrepare,
+	renderMissedTurnstileProbe,
 	submissionFields,
 	submitGlobalDomainGroupSubmission,
 	type GlobalDomainGroupDependencies,
@@ -29,6 +30,7 @@ const MALWARE_INPUTS: BrowserFormField[] = [...PHISHING_INPUTS, ["dateOfMaliciou
 
 type Call =
 	| { kind: "select"; selector: string; value: string }
+	| { kind: "render"; argument: unknown }
 	| { kind: "turnstile"; widgetSelector: string | undefined }
 	| { kind: "fields"; pattern: string; formSelector: string | undefined }
 	| { kind: "post"; url: string; fields: BrowserFormField[]; timeoutMs: number | undefined };
@@ -36,7 +38,8 @@ type Call =
 function fakeSession(options: { post?: () => BrowserFormResponse | Error; fields?: BrowserFormField[]; selected?: boolean; turnstile?: () => Promise<string> } = {}) {
 	const calls: Call[] = [];
 	let closed = 0;
-	const session: BrowserFormChoiceSession = {
+	const session: BrowserFormChoiceSession & BrowserFormScripting = {
+		evaluate: async (_probe, argument) => { calls.push({ kind: "render", argument }); return true as never; },
 		selectOption: async (selector, value) => { calls.push({ kind: "select", selector, value }); return options.selected ?? true; },
 		readGlobal: async () => undefined,
 		waitForCaptchaToken: async (_kind: string, turnstile?: { widgetSelector?: string }) => { calls.push({ kind: "turnstile", widgetSelector: turnstile?.widgetSelector }); return options.turnstile ? options.turnstile() : "0.TURNSTILE"; },
@@ -88,6 +91,7 @@ describe("prepareGlobalDomainGroupExternalSubmission", () => {
 		const preflight = await prepareExternal({ routeId: 5n, payload: prepared.payload }, { openForm: async () => fake.session, loadRouteContext: route, getArtifact: async () => png(77n) });
 		expect(fake.calls).toEqual([
 			{ kind: "select", selector: 'select[name="abuseType"]', value: "2" },
+			{ kind: "render", argument: { widgetSelector: "#challenge-report-abuse", callback: "onloadTurnstileCallback", graceMs: 1_000, timeoutMs: 20_000 } },
 			{ kind: "turnstile", widgetSelector: "#challenge-report-abuse" },
 			{ kind: "fields", pattern: "^(fullName|emailAddress|confirmEmailAddress|phone|domain|officialWebsite|vpnProxy|fullDomainPath|comments)$", formSelector: ".abuse-form.phishing form" },
 		]);
@@ -105,7 +109,7 @@ describe("prepareGlobalDomainGroupExternalSubmission", () => {
 		const fake = fakeSession({ fields: MALWARE_INPUTS });
 		const preflight = await prepareExternal({ routeId: 5n, payload: prepared.payload }, { openForm: async () => fake.session, loadRouteContext: route, getArtifact: async () => png(77n) });
 		expect(fake.calls[0]).toEqual({ kind: "select", selector: 'select[name="abuseType"]', value: "8" });
-		expect(fake.calls[2]?.kind === "fields" ? fake.calls[2].formSelector : undefined).toBe(".abuse-form.malware form");
+		expect(fake.calls[3]?.kind === "fields" ? fake.calls[3].formSelector : undefined).toBe(".abuse-form.malware form");
 		await preflight.dispose!();
 	});
 
@@ -119,6 +123,57 @@ describe("prepareGlobalDomainGroupExternalSubmission", () => {
 		const missingInput = fakeSession({ fields: PHISHING_INPUTS.filter(([name]) => name !== "fullDomainPath") });
 		await expect(prepareExternal({ routeId: 5n, payload: prepared.payload }, { openForm: async () => missingInput.session, loadRouteContext: route })).rejects.toThrow("no longer renders fullDomainPath");
 		expect(missingInput.closed()).toBe(1);
+	});
+});
+
+describe("renderMissedTurnstileProbe", () => {
+	const argument = { widgetSelector: "#challenge-report-abuse", callback: "onloadTurnstileCallback", graceMs: 150, timeoutMs: 600 };
+
+	/** Runs the probe against a scripted page; `script` moves it along (scripts arriving, the page rendering). */
+	async function run(script: (page: { window: Record<string, unknown>; widget: { childElementCount: number }; render: () => void; later: (ms: number, action: () => void) => void }) => void, hasWidget = true) {
+		const widget = { childElementCount: 0 };
+		let renders = 0;
+		const window: Record<string, unknown> = {};
+		const timers: ReturnType<typeof setTimeout>[] = [];
+		const render = () => { renders++; widget.childElementCount = 1; };
+		script({ window, widget, render, later: (ms, action) => { timers.push(setTimeout(action, ms)); } });
+		const scoped = globalThis as unknown as Record<string, unknown>;
+		const saved = { document: scoped.document, window: scoped.window };
+		scoped.document = { querySelector: (selector: string) => (hasWidget && selector === argument.widgetSelector ? widget : null) };
+		scoped.window = window;
+		try {
+			return { rendered: await renderMissedTurnstileProbe(argument), renders };
+		} finally {
+			timers.forEach(clearTimeout);
+			scoped.document = saved.document;
+			scoped.window = saved.window;
+		}
+	}
+
+	test("runs the page's callback once when api.js came before it", async () => {
+		expect(await run(({ window, render, later }) => {
+			window.turnstile = {};
+			later(120, () => { window.onloadTurnstileCallback = render; });
+		})).toEqual({ rendered: true, renders: 1 });
+	});
+
+	test("leaves a widget the page rendered alone, at once or within the grace", async () => {
+		expect(await run(({ widget }) => { widget.childElementCount = 1; })).toEqual({ rendered: true, renders: 0 });
+		expect(await run(({ window, render, later }) => {
+			window.onloadTurnstileCallback = render;
+			window.turnstile = {};
+			later(50, render);
+		})).toEqual({ rendered: true, renders: 1 });
+	});
+
+	test("waits for Turnstile itself, then gives up when a script never comes or the widget is gone", async () => {
+		expect(await run(({ window, render, later }) => {
+			window.onloadTurnstileCallback = render;
+			later(120, () => { window.turnstile = {}; });
+		})).toEqual({ rendered: true, renders: 1 });
+		expect(await run(({ window, render }) => { window.onloadTurnstileCallback = render; })).toEqual({ rendered: false, renders: 0 });
+		expect(await run(({ window }) => { window.turnstile = {}; })).toEqual({ rendered: false, renders: 0 });
+		expect(await run(({ window, widget }) => { window.turnstile = {}; window.onloadTurnstileCallback = () => { widget.childElementCount = 0; }; }, false)).toEqual({ rendered: false, renders: 0 });
 	});
 });
 
