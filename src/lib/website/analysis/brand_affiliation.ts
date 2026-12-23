@@ -19,7 +19,7 @@ import { errorText } from "../../util/error_text";
 import { readInBrowser } from "../archive/browser_read";
 import { edgeBarrierOf } from "../archive/interstitial";
 import { lookupDomainRegistration, type DomainRegistration, type DomainRegistrationLookup } from "../info/domain_registration";
-import { CHALLENGE_RETRY_EGRESS } from "../visit/revisit";
+import { CHALLENGE_EGRESS } from "../../browser/fabric";
 import type { BrandAffiliation, BrandOwnership, VisitDataSent, WebsiteSiteClassification } from "../types";
 
 /**
@@ -240,7 +240,7 @@ export function brandAffiliationCheck(dependencies: BrandAffiliationDependencies
 
 	const registrationOf = (host: string) => lookupRegistration(host).catch(() => undefined);
 
-	const browserRead = dependencies.readInBrowser ?? ((url: string, signal: AbortSignal) => readInBrowser(url, { signal, egress: CHALLENGE_RETRY_EGRESS, maxBytes: MAX_HOME_PAGE_BYTES }));
+	const browserRead = dependencies.readInBrowser ?? ((url: string, signal: AbortSignal) => readInBrowser(url, { signal, egress: CHALLENGE_EGRESS, maxBytes: MAX_HOME_PAGE_BYTES }));
 
 	/**
 	 * The official site's home page as it answers now; undefined when it

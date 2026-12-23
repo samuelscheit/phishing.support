@@ -1,4 +1,4 @@
-import { FABRIC_EGRESS_LABEL, type FabricEgress } from "../../browser/fabric";
+import { CHALLENGE_EGRESS, FABRIC_EGRESS_LABEL } from "../../browser/fabric";
 import type { WebsiteNavigationHop, WebsiteRevisit } from "../types";
 
 /**
@@ -9,12 +9,9 @@ export function continuedRevisit(revisit: { hops: WebsiteNavigationHop[]; from: 
 	return revisit.hops.map((hop) => (hop.index === revisit.from.index ? { ...hop, contentCaptured: false, redirectTo: revisit.from.url, revisit: revisit.revisit } : hop));
 }
 
-/** The network a visit a challenge blocked is repeated from: challenges trust a residential address most. */
-export const CHALLENGE_RETRY_EGRESS: FabricEgress = "residential";
-
 /** Why a visit a challenge blocked has no verdict: every network was blocked, or the other one never reached the page. */
 export function challengeInconclusive(stoppedReason: string, attempt: { retried: boolean; unreached?: string }): string {
 	const blocked = `a CAPTCHA or browser check blocked it (${stoppedReason})`;
-	if (attempt.unreached) return `${blocked}, and the ${FABRIC_EGRESS_LABEL[CHALLENGE_RETRY_EGRESS]} could not open the page again (${attempt.unreached}).`;
-	return attempt.retried ? `${blocked} from the ${FABRIC_EGRESS_LABEL[CHALLENGE_RETRY_EGRESS]} as well.` : `${blocked}.`;
+	if (attempt.unreached) return `${blocked}, and the ${FABRIC_EGRESS_LABEL[CHALLENGE_EGRESS]} could not open the page again (${attempt.unreached}).`;
+	return attempt.retried ? `${blocked} from the ${FABRIC_EGRESS_LABEL[CHALLENGE_EGRESS]} as well.` : `${blocked}.`;
 }

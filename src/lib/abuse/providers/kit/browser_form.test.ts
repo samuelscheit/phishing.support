@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { BrowserFormError, openBrowserForm, type BrowserFormDependencies, type BrowserFormPage, type BrowserFormPageResponse } from "./browser_form";
 import { captchaTokenFromPage } from "./captcha";
 import { captchaGlobals } from "../../../browser/captcha_test_support";
+import { isBrowserUnavailable } from "../../../browser/fabric";
 import { chromiumAvailable } from "../../../browser/task/test_helpers";
 import { OperationCanceledError } from "../../worker/cancellation";
 import { formOpener } from "./session";
@@ -208,6 +209,35 @@ describe("openBrowserForm", () => {
 		expect(failing.state.released).toBe(1);
 		const noBrowser = harness(undefined, { acquire: async () => { throw new Error("fabric down"); } });
 		await expect(noBrowser.open()).rejects.toThrow("fabric down");
+	});
+
+	test("an egress that is down is a missing browser, which a job waits for; any other load failure is not", async () => {
+		for (const [reason, unavailable] of [
+			["net::ERR_TUNNEL_CONNECTION_FAILED at https://example.test/form/", true],
+			["net::ERR_PROXY_CONNECTION_FAILED", true],
+			["net::ERR_SOCKS_CONNECTION_FAILED", true],
+			["net::ERR_NAME_NOT_RESOLVED", false],
+			["net::ERR_CONNECTION_RESET", false],
+			["Timeout 45000ms exceeded", false],
+		] as const) {
+			const { page, state, open } = harness();
+			page.gotoError = new Error(reason);
+			const error = await open().catch((caught: unknown) => caught);
+			expect(error).toMatchObject({ name: "BrowserFormError", stage: "load" });
+			expect([reason, isBrowserUnavailable(error)]).toEqual([reason, unavailable]);
+			expect([page.closed, state.released]).toEqual([true, 1]);
+		}
+	});
+
+	test("an egress lost after the form loaded is no missing browser: the request may have reached the provider", async () => {
+		const { page, open } = harness();
+		page.title = "Report";
+		page.elements.set("form", {});
+		const session = await open();
+		page.evaluateError = new Error("net::ERR_TUNNEL_CONNECTION_FAILED");
+		const error = await session.postForm("https://example.test/submit", [["a", "b"]]).catch((caught: unknown) => caught);
+		expect(error).toMatchObject({ stage: "request" });
+		expect(isBrowserUnavailable(error)).toBeFalse();
 	});
 
 	test("the browser is leased with the form's options: its egress (none means the reporting default) and its signal", async () => {

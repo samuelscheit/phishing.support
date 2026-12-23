@@ -1,5 +1,6 @@
+import { CHALLENGE_EGRESS } from "../../../browser/fabric";
 import { asRecord } from "../../../util/values";
-import type { BrowserFormField, BrowserFormFile, BrowserFormResponse, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
+import type { BrowserFormDependencies, BrowserFormField, BrowserFormFile, BrowserFormResponse, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
@@ -84,6 +85,11 @@ async function chooseAbuseTypeProbe(argument: {
 	return false;
 }
 
+/** The form in a Fabric Chrome on the residential exit: Cloudflare's challenge on it refuses the server IP. */
+export function dynadotFormOpener(dependencies: BrowserFormDependencies = {}) {
+	return formOpener(PROVIDER, "dynadot-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.abuseTypeSelector, egress: CHALLENGE_EGRESS }, dependencies);
+}
+
 /**
  * Before the marker: open the form past Cloudflare's challenge, choose the
  * phishing type, wait for the Turnstile token and check the rendered inputs.
@@ -94,7 +100,7 @@ export async function prepareDynadotExternalSubmission(context: ProviderSubmissi
 	const files = payload.evidence
 		? [(await evidenceFileOf(DYNADOT_EVIDENCE_CONTRACT, "Dynadot", payload.evidence, data, dependencies)).file]
 		: [];
-	return withPreflight(() => (dependencies.openForm ?? formOpener(PROVIDER, "dynadot-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.abuseTypeSelector }))(context.signal), async (session): Promise<DynadotPreflightState> => {
+	return withPreflight(() => (dependencies.openForm ?? dynadotFormOpener())(context.signal), async (session): Promise<DynadotPreflightState> => {
 		const selected = await session.evaluate(chooseAbuseTypeProbe, {
 			triggerSelector: PROVIDER.abuseTypeSelector,
 			optionSelector: PROVIDER.abuseTypeOptionSelector,

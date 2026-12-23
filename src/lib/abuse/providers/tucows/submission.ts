@@ -1,5 +1,7 @@
+import { CHALLENGE_EGRESS } from "../../../browser/fabric";
 import { imapConfig } from "../../../mail/config";
 import { asRecord, parseJsonRecord } from "../../../util/values";
+import type { BrowserFormDependencies } from "../kit/browser_form";
 import { captchaTokenFromPage } from "../kit/captcha";
 import { createDraft, reportInputOf, type RouteDeps, type VerifiedOf } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
@@ -38,14 +40,19 @@ export type TucowsDependencies = RouteDeps & {
 /** Everything the one filing request needs, kept in memory from before the marker. */
 type TucowsPreflightState = { session: TucowsSession; payload: TucowsSubmissionPayload; screenshot: Buffer; csrfToken: string };
 
-/** The Turnstile token of the wizard's first step, passed by the solver of a Fabric browser on that page. */
-const solveTucowsCaptcha = (signal?: AbortSignal) => captchaTokenFromPage({
+/**
+ * The Turnstile token of the wizard's first step, from a Fabric browser on that
+ * page. It leaves through the residential exit, since Turnstile refuses the
+ * server IP; Tucows takes the token from the server IP all the same.
+ */
+export const solveTucowsCaptcha = (signal?: AbortSignal, dependencies: BrowserFormDependencies = {}) => captchaTokenFromPage({
 	provider: TUCOWS_PROVIDER.displayName,
 	operation: "tucows-report",
 	url: TUCOWS_PROVIDER.reportUrl,
 	formSelector: TUCOWS_PROVIDER.captcha.formSelector,
 	kind: TUCOWS_PROVIDER.captcha.kind,
-}, signal);
+	egress: CHALLENGE_EGRESS,
+}, signal, dependencies);
 
 export const tucowsDraft = createDraft({
 	definition: TUCOWS_PROVIDER,

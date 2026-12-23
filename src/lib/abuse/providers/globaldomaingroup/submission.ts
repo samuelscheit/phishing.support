@@ -1,6 +1,7 @@
+import { CHALLENGE_EGRESS } from "../../../browser/fabric";
 import { asRecord } from "../../../util/values";
 import { snippet } from "../../../util/text";
-import type { BrowserFormChoiceSession, BrowserFormField, BrowserFormFile } from "../kit/browser_form";
+import type { BrowserFormDependencies, BrowserFormChoiceSession, BrowserFormField, BrowserFormFile } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
@@ -73,6 +74,11 @@ function requiredInputsFor(abuseKind: GlobalDomainGroupSubmissionPayload["report
 	return abuseKind === "malware" ? MALWARE_REQUIRED_INPUTS : SHARED_REQUIRED_INPUTS;
 }
 
+/** The form in a Fabric Chrome on the residential exit: Cloudflare's challenge on it refuses the server IP. */
+export function globalDomainGroupFormOpener(dependencies: BrowserFormDependencies = {}) {
+	return formOpener(PROVIDER, "globaldomaingroup-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.abuseTypeSelector, egress: CHALLENGE_EGRESS }, dependencies);
+}
+
 /**
  * Before the marker: open the form past any Cloudflare challenge, select the
  * abuse type on the native `<select>`, wait for the Turnstile token and check
@@ -88,7 +94,7 @@ export async function prepareGlobalDomainGroupExternalSubmission(
 		? [(await evidenceFileOf(GLOBAL_DOMAIN_GROUP_EVIDENCE_CONTRACT, "Global Domain Group", payload.evidence, data, dependencies)).file]
 		: [];
 	return withPreflight(
-		() => (dependencies.openForm ?? formOpener(PROVIDER, "globaldomaingroup-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.abuseTypeSelector }))(context.signal),
+		() => (dependencies.openForm ?? globalDomainGroupFormOpener())(context.signal),
 		async (session): Promise<GlobalDomainGroupPreflightState> => {
 			if (!await session.selectOption(PROVIDER.abuseTypeSelector, payload.report.abuseType)) {
 				throw new Error(`Global Domain Group's abuse form no longer offers the ${payload.report.abuseKind} type ${payload.report.abuseType}.`);

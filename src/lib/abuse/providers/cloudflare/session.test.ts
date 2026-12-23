@@ -6,10 +6,12 @@ import {
 	CLOUDFLARE_LOGIN_TIMEOUT_MS,
 	CLOUDFLARE_SESSION_SAFETY_MS,
 	loginWithContext,
+	loginWithFabric,
 	parseAtokExpiry,
 	type CloudflareLoginConfig,
 } from "./session";
 import { ProviderLoginError } from "../login_session/session";
+import { isBrowserUnavailable } from "../../../browser/fabric";
 
 const config: CloudflareLoginConfig = { accountId: "acct", email: "Me@Example.test", password: "hunter2-secret" };
 const T0 = 1_800_000_000_000;
@@ -44,7 +46,7 @@ type FakeRequest = { url(): string; headers(): Record<string, string>; allHeader
 
 type FakeResponse = { url(): string; status(): number; request(): { method(): string } };
 
-function fakeContext(options: { atok?: string; vses2?: string; failOn?: string; extraRequests?: FakeRequest[]; allHeadersOnly?: boolean; signInStatus?: number; hangOn?: string } = {}) {
+function fakeContext(options: { atok?: string; vses2?: string; failOn?: string; failWith?: string; extraRequests?: FakeRequest[]; allHeadersOnly?: boolean; signInStatus?: number; hangOn?: string } = {}) {
 	const calls: Call[] = [];
 	let requestHandler: ((request: FakeRequest) => void) | undefined;
 	let responseHandler: ((response: FakeResponse) => void) | undefined;
@@ -57,7 +59,8 @@ function fakeContext(options: { atok?: string; vses2?: string; failOn?: string; 
 		},
 		goto: async (url: string) => {
 			calls.push(["goto", url]);
-			if (options.failOn === "goto") throw new Error("nav failed with hunter2-secret");
+			if (options.failOn === "goto") throw new Error(options.failWith ?? "nav failed with hunter2-secret");
+			if (options.failOn === "dashboard" && url.endsWith("/")) throw new Error(options.failWith);
 			if (url.endsWith("/")) {
 				for (const extra of options.extraRequests ?? []) requestHandler?.(extra);
 				if (options.atok) {
@@ -178,6 +181,34 @@ describe("loginWithContext", () => {
 		expect((err as Error).message).toBe("Cloudflare dashboard login failed: the login page did not load.");
 		expect((err as Error).message).not.toContain("hunter2");
 		expect(f.isClosed()).toBe(true);
+	});
+
+	test("signs in from the residential exit, whose address the login's Turnstile passes", async () => {
+		const leased: unknown[] = [];
+		const f = fakeContext({ atok: `${T0 / 1000 + 86_400}-abc`, vses2: "v" });
+		let released = 0;
+		await loginWithFabric(config, new AbortController().signal, async (request) => {
+			leased.push(request);
+			return { context: f.context, release: async () => { released++; }, cancel: async () => undefined };
+		}).catch(() => undefined);
+		expect(leased).toEqual([{ operation: "cloudflare-dashboard-login", egress: "residential" }]);
+		expect(released).toBe(1);
+	});
+
+	test("an exit that is down before anything was typed is a missing browser", async () => {
+		const f = fakeContext({ failOn: "goto", failWith: "net::ERR_TUNNEL_CONNECTION_FAILED at https://dash.cloudflare.com/login" });
+		const err = await loginWithContext(f.context, config, new AbortController().signal, () => T0).catch((e: Error) => e);
+		expect(err).toBeInstanceOf(ProviderLoginError);
+		expect(isBrowserUnavailable(err)).toBeTrue();
+		expect(f.calls.some(([name]) => name === "fill")).toBeFalse();
+		expect(f.isClosed()).toBeTrue();
+	});
+
+	test("an exit lost after the sign-in counts as the login's failure: credentials were sent", async () => {
+		const f = fakeContext({ failOn: "dashboard", failWith: "net::ERR_TUNNEL_CONNECTION_FAILED" });
+		const err = await loginWithContext(f.context, config, new AbortController().signal, () => T0).catch((e: Error) => e);
+		expect((err as Error).message).toBe("Cloudflare dashboard login failed: the dashboard did not load after sign-in.");
+		expect(isBrowserUnavailable(err)).toBeFalse();
 	});
 
 	test("an aborted signal cancels instead of reporting a login failure", async () => {

@@ -5,9 +5,11 @@ import type { BrowserContext } from "patchright";
 import {
 	boundedCleanup,
 	createLoginSessions,
+	openLoginPage,
 	ProviderLoginError,
 	ProviderLoginUnavailableError,
 	withLoginBrowser,
+	type LoginBrowserRequest,
 	type LoginBrowserSession,
 	type LoginSession,
 	type LoginSessionDeps,
@@ -245,23 +247,24 @@ describe("boundedCleanup", () => {
 
 describe("withLoginBrowser", () => {
 	const fakeContext = {} as BrowserContext;
+	const request: LoginBrowserRequest = { operation: "fake-login", egress: "residential" };
 
 	test("passes the acquired context to run and always releases the browser", async () => {
 		let released = 0;
-		let operationSeen = "";
-		const acquire = async (operation: string): Promise<LoginBrowserSession> => {
-			operationSeen = operation;
+		let seen: LoginBrowserRequest | undefined;
+		const acquire = async (leased: LoginBrowserRequest): Promise<LoginBrowserSession> => {
+			seen = leased;
 			return { context: fakeContext, release: async () => { released += 1; }, cancel: async () => undefined };
 		};
-		const result = await withLoginBrowser("Fake", "fake-login", AbortSignal.timeout(5_000), async (ctx) => {
+		const result = await withLoginBrowser("Fake", request, AbortSignal.timeout(5_000), async (ctx) => {
 			expect(ctx).toBe(fakeContext);
 			return "ok";
 		}, acquire);
 		expect(result).toBe("ok");
-		expect(operationSeen).toBe("fake-login");
+		expect(seen).toEqual(request);
 		expect(released).toBe(1);
 
-		await expect(withLoginBrowser("Fake", "fake-login", AbortSignal.timeout(5_000), async () => {
+		await expect(withLoginBrowser("Fake", request, AbortSignal.timeout(5_000), async () => {
 			throw new Error("boom");
 		}, acquire)).rejects.toThrow("boom");
 		expect(released).toBe(2);
@@ -272,7 +275,7 @@ describe("withLoginBrowser", () => {
 		const latePromise = new Promise<LoginBrowserSession>((resolve) => { resolveLate = resolve; });
 		let canceled = 0;
 		let ran = 0;
-		const h = harness((_config, signal) => withLoginBrowser("Fake", "fake-login", signal, async () => {
+		const h = harness((_config, signal) => withLoginBrowser("Fake", request, signal, async () => {
 			ran += 1;
 			return session("never");
 		}, () => latePromise));
@@ -296,7 +299,7 @@ describe("withLoginBrowser", () => {
 		let canceled = 0;
 		let resolveLate!: (session: LoginBrowserSession) => void;
 		const latePromise = new Promise<LoginBrowserSession>((resolve) => { resolveLate = resolve; });
-		const pending = withLoginBrowser("Fake", "fake-login", controller.signal, async () => "never", () => latePromise);
+		const pending = withLoginBrowser("Fake", request, controller.signal, async () => "never", () => latePromise);
 		controller.abort(new Error("caller stopped"));
 		const error = await pending.catch((e: unknown) => e);
 		expect(error).toBeInstanceOf(OperationCanceledError);
@@ -309,7 +312,7 @@ describe("withLoginBrowser", () => {
 
 	test("preserves BrowserUnavailableError cause when acquire itself rejects", async () => {
 		const cause = new BrowserUnavailableError(new Error("503 Service Unavailable"));
-		const error = await withLoginBrowser("Fake", "fake-login", AbortSignal.timeout(5_000), async () => "never", async () => {
+		const error = await withLoginBrowser("Fake", request, AbortSignal.timeout(5_000), async () => "never", async () => {
 			throw cause;
 		}).catch((e: unknown) => e);
 		expect(error).toBeInstanceOf(ProviderLoginError);
@@ -318,3 +321,20 @@ describe("withLoginBrowser", () => {
 	});
 });
 
+describe("openLoginPage", () => {
+	test("an egress that is down is a missing browser, never stored as the account's failure", async () => {
+		const h = harness(async () => { await openLoginPage("Fake", Promise.reject(new Error("net::ERR_TUNNEL_CONNECTION_FAILED at https://fake.example/login"))); return session("never"); });
+		const error = await h.sessions.get(config).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(ProviderLoginError);
+		expect(error).not.toBeInstanceOf(ProviderLoginUnavailableError);
+		expect(isBrowserUnavailable(error)).toBeTrue();
+		expect(h.store.records.get(h.key)?.failure).toBeUndefined();
+		expect(h.locks.size).toBe(0);
+	});
+
+	test("any other navigation failure passes through unchanged, and a loaded page resolves", async () => {
+		const failure = new Error("net::ERR_CONNECTION_RESET");
+		expect(await openLoginPage("Fake", Promise.reject(failure)).catch((caught: unknown) => caught)).toBe(failure);
+		await openLoginPage("Fake", Promise.resolve({ status: 200 }));
+	});
+});

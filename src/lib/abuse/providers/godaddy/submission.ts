@@ -1,3 +1,4 @@
+import { CHALLENGE_EGRESS } from "../../../browser/fabric";
 import type { BrowserFormDependencies, BrowserFormRequestSession, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { formOpener, withPreflight } from "../kit/session";
@@ -31,7 +32,7 @@ export type GoDaddyDependencies = RouteDeps & {
  * from the residential exit pass (docs/providers/godaddy.md, "Score").
  */
 export function goDaddyPortalOpener(dependencies: BrowserFormDependencies = {}, type: GoDaddyReportType = "PHISHING") {
-	return formOpener(PROVIDER, "godaddy-report", { url: portalFormUrl(type), formSelector: PROVIDER.portal.formSelector, egress: "residential" }, dependencies);
+	return formOpener(PROVIDER, "godaddy-report", { url: portalFormUrl(type), formSelector: PROVIDER.portal.formSelector, egress: CHALLENGE_EGRESS }, dependencies);
 }
 
 /** The channel the preflight chose, with what its one filing request needs. Never persisted. */

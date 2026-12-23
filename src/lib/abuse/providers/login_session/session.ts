@@ -7,7 +7,7 @@ import { sqliteLoginSessionStore, type LoginSessionStore } from "./store";
 import { sha256Hex } from "../../../util/hash";
 import { raceTimeout } from "../../../util/async";
 import { errorSummary } from "../../../util/error_text";
-import { acquireFabricPatchrightSession, BrowserUnavailableError, isBrowserUnavailable } from "../../../browser/fabric";
+import { acquireFabricPatchrightSession, BrowserUnavailableError, isBrowserUnavailable, isEgressDown, type FabricEgress } from "../../../browser/fabric";
 
 /**
  * A logged-in provider account session: whatever a provider needs to call its
@@ -195,13 +195,29 @@ export type LoginBrowserSession = {
 	cancel(): Promise<void>;
 };
 
-export type AcquireLoginBrowser = (operation: string) => Promise<LoginBrowserSession>;
+/** The browser a login leases: the Fabric session's name, and the egress its provider accepts a sign-in from. */
+export type LoginBrowserRequest = { operation: string; egress: FabricEgress };
 
-const defaultAcquireLoginBrowser: AcquireLoginBrowser = (operation) =>
-	acquireFabricPatchrightSession({ operation }, { egress: "reporting", leaseMode: "clone" });
+export type AcquireLoginBrowser = (request: LoginBrowserRequest) => Promise<LoginBrowserSession>;
+
+const defaultAcquireLoginBrowser: AcquireLoginBrowser = ({ operation, egress }) =>
+	acquireFabricPatchrightSession({ operation }, { egress, leaseMode: "clone" });
 
 /**
- * Lease a Fabric reporting browser for a provider login and always release it.
+ * Open a login page. An egress that is down is a missing browser: no
+ * credential was typed, so the failure is not the account's (see
+ * `withLoginBrowser`). Any other failure is the caller's to name.
+ */
+export async function openLoginPage(provider: string, navigation: Promise<unknown>): Promise<void> {
+	await navigation.catch((error: unknown) => {
+		if (!isEgressDown(error)) throw error;
+		const unavailable = new BrowserUnavailableError(error);
+		throw new ProviderLoginError(provider, unavailable.message, { cause: unavailable });
+	});
+}
+
+/**
+ * Lease a Fabric browser for a provider login and always release it.
  *
  * If the login's own deadline fires before a browser is acquired (for instance
  * `CLOUDFLARE_LOGIN_TIMEOUT_MS` racing `PATCHRIGHT_CONNECT_TIMEOUT_MS` during a
@@ -211,12 +227,12 @@ const defaultAcquireLoginBrowser: AcquireLoginBrowser = (operation) =>
  */
 export async function withLoginBrowser<T>(
 	provider: string,
-	operation: string,
+	request: LoginBrowserRequest,
 	signal: AbortSignal,
 	run: (context: BrowserContext) => Promise<T>,
 	acquire: AcquireLoginBrowser = defaultAcquireLoginBrowser,
 ): Promise<T> {
-	const launch = acquire(operation);
+	const launch = acquire(request);
 	const fabric = await raceAbort(launch, signal, () => {
 		void launch.then((late) => late.cancel().catch(() => undefined)).catch(() => undefined);
 	}, `${provider} login was canceled.`).catch((error: unknown) => {

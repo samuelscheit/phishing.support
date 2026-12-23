@@ -137,7 +137,7 @@ Enom-only fallback: `GET` the ASP.NET page, solve the image captcha (it would ne
 
 Risks:
 
-- Turnstile: a real Chrome gets a token in seconds, which is what the route does (open the page in Fabric, wait for `cf-turnstile-response`, then do the rest over HTTP). Tokens are single-use and may be bound to the page/IP; the Fabric browser uses the direct egress, the same host as the app's own requests.
+- Turnstile: a real Chrome gets a token in seconds, which is what the route does (open the page in Fabric, wait for `cf-turnstile-response`, then do the rest over HTTP). Tokens are single-use and may be bound to the page/IP; since 2026-12-21 Turnstile refuses the server IP, so the Fabric browser uses the residential exit (`CHALLENGE_EGRESS`). Tucows accepted that token from the server IP (303 to `/report/otp`, checked 2026-12-23).
 - One OTP mail per report (15-minute expiry, 60 s resend). Throttling of OTP requests/IP unknown. The session after step 3 can probably file multiple reports (the "Start over" button suggests one report per session: untested).
 - Evidence upload is mandatory; the server's allowed types/size are only enforced client-side to my knowledge.
 - Server may re-validate registrar (Tucows-only) at submit; client does `validate-field` blocking.

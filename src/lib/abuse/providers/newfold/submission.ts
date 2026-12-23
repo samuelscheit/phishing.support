@@ -1,3 +1,4 @@
+import { CHALLENGE_EGRESS } from "../../../browser/fabric";
 import { BrowserFormError, isCloudflareChallengeResponse, type BrowserFormDependencies, type BrowserFormField, type BrowserFormFile, type BrowserFormNavigationSession, type BrowserFormResponse, type BrowserFormScripting, type BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
@@ -68,7 +69,7 @@ export function dismissCookieBanner(banner: { accept: string; container: string 
  * including issue #45) and reCAPTCHA v2 always serves image grids.
  */
 export function newfoldFormOpener(dependencies: BrowserFormDependencies = {}) {
-	return formOpener(PROVIDER, "newfold-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.formSelector, egress: "residential" }, dependencies);
+	return formOpener(PROVIDER, "newfold-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.formSelector, egress: CHALLENGE_EGRESS }, dependencies);
 }
 
 /**

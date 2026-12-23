@@ -39,6 +39,15 @@ export type FabricEgress = "phishing" | "reporting" | "residential";
 /** How each egress appears to a visited site, for logs and evidence. */
 export const FABRIC_EGRESS_LABEL: Readonly<Record<FabricEgress, string>> = { phishing: "Tor exit", reporting: "server IP", residential: "residential exit" };
 
+/**
+ * The egress for a page that decides by address whether its visitor is human
+ * (Cloudflare's managed challenge and Turnstile, a reCAPTCHA v3 score): such
+ * checks trust a residential address most. Turnstile reissued its challenge
+ * endlessly to the server IP from 2026-12-21 on, while the same Chrome passed
+ * from the residential exit in seconds.
+ */
+export const CHALLENGE_EGRESS: FabricEgress = "residential";
+
 /** Human-readable route label, naming the pinned Tor exit country when one was requested. */
 export function fabricEgressLabel(egress: FabricEgress, egressCountry?: string): string {
 	const code = egressCountry?.trim().toUpperCase();
@@ -156,6 +165,15 @@ export class BrowserUnavailableError extends Error {
 		super(`no browser was available (${errorSummary(cause)})`, { cause });
 		this.name = "BrowserUnavailableError";
 	}
+}
+
+/**
+ * Whether a navigation failed because the browser's egress (an exit node, a
+ * proxy) could not carry it. For a host known to be alive this means the exit
+ * is down: nothing reached the site.
+ */
+export function isEgressDown(error: unknown): boolean {
+	return /\bERR_(?:TUNNEL|PROXY|SOCKS)_CONNECTION_FAILED\b/i.test(errorSummary(error));
 }
 
 /** Whether `error`, or any error in its `cause` chain, is a `BrowserUnavailableError`. */

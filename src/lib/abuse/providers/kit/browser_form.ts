@@ -1,5 +1,5 @@
 import { CaptchaError, waitForCaptchaToken, type CaptchaKind } from "../../../browser/captcha_state";
-import { acquireFabricPatchrightSession, type FabricEgress, type FabricPatchrightSession } from "../../../browser/fabric";
+import { acquireFabricPatchrightSession, BrowserUnavailableError, isEgressDown, type FabricEgress, type FabricPatchrightSession } from "../../../browser/fabric";
 import { errorSummary } from "../../../util/error_text";
 import { sleep, type Sleep } from "../../../util/sleep";
 import { snippet } from "../../../util/text";
@@ -75,8 +75,8 @@ export type BrowserFormOptions = {
 	formSelector: string;
 	/**
 	 * The Fabric egress the browser leaves through; default `reporting` (the
-	 * server IP). `residential` is for a provider whose server scores a
-	 * datacenter visitor too low to accept its form (a reCAPTCHA v3 threshold).
+	 * server IP). `CHALLENGE_EGRESS` is for a form whose human check refuses a
+	 * datacenter visitor (Turnstile, a reCAPTCHA v3 threshold).
 	 */
 	egress?: FabricEgress;
 	signal?: AbortSignal;
@@ -307,7 +307,9 @@ export async function openBrowserForm(options: BrowserFormOptions, dependencies:
 			return await step(operation);
 		} catch (error) {
 			if (error instanceof OperationCanceledError || error instanceof BrowserFormError) throw error;
-			throw new BrowserFormError(stage, `${provider}: ${what} (${errorSummary(error)})`);
+			// An exit that is down is a missing browser: the worker waits for it without spending the job's attempts.
+			const cause = stage === "load" && isEgressDown(error) ? new BrowserUnavailableError(error) : undefined;
+			throw new BrowserFormError(stage, `${provider}: ${what} (${errorSummary(error)})`, cause && { cause });
 		}
 	};
 	/** Poll `probe` until it returns a value; a probe that throws (the page navigated mid-call) counts as not yet. */

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 
+import { CHALLENGE_EGRESS } from "../../../browser/fabric";
 import { asRecord } from "../../../util/values";
-import type { BrowserFormField, BrowserFormResponse, BrowserFormSession } from "../kit/browser_form";
+import type { BrowserFormDependencies, BrowserFormField, BrowserFormResponse, BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
@@ -73,6 +74,11 @@ function uploadFields(nonce: string, file: { filename: string; mimeType: string;
 	];
 }
 
+/** The form in a Fabric Chrome on the residential exit: Cloudflare's challenge on it refuses the server IP. */
+export function publicDomainRegistryFormOpener(dependencies: BrowserFormDependencies = {}) {
+	return formOpener(PROVIDER, "publicdomainregistry-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.formSelector, egress: CHALLENGE_EGRESS }, dependencies);
+}
+
 /**
  * Before the marker: open the form past Cloudflare's challenge, upload the
  * screenshot, wait for the Turnstile token and read the page's own hidden and
@@ -83,7 +89,7 @@ export async function preparePublicDomainRegistryExternalSubmission(context: Pro
 	const file = payload.evidence
 		? (await evidenceFileOf(PUBLIC_DOMAIN_REGISTRY_EVIDENCE_CONTRACT, "PublicDomainRegistry", payload.evidence, data, dependencies)).file
 		: undefined;
-	return withPreflight(() => (dependencies.openForm ?? formOpener(PROVIDER, "publicdomainregistry-report", { url: PROVIDER.formUrl, formSelector: PROVIDER.formSelector }))(context.signal), async (session): Promise<PublicDomainRegistryPreflightState> => {
+	return withPreflight(() => (dependencies.openForm ?? publicDomainRegistryFormOpener())(context.signal), async (session): Promise<PublicDomainRegistryPreflightState> => {
 		const uploads: string[] = [];
 		if (file) {
 			const nonce = await session.readGlobal(PROVIDER.uploadNonceGlobal);

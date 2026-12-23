@@ -1,4 +1,4 @@
-import { FABRIC_EGRESS_LABEL, type FabricEgress } from "../../browser/fabric";
+import { CHALLENGE_EGRESS, FABRIC_EGRESS_LABEL, type FabricEgress } from "../../browser/fabric";
 import type { SiteVisitOptions } from "../archive/types";
 import { visitSite } from "../archive/visit_site";
 import { errorText } from "../../util/error_text";
@@ -36,7 +36,7 @@ import { capturedArchiveHop, chainSiteAssessments, isReportable } from "../info/
 import { isNavigationLure, provenLures } from "./lures";
 import { saveVisitEvidence, websiteEvidence } from "../analysis/evidence";
 import { detectPageEvasionSignals } from "../analysis/evasion";
-import { challengeInconclusive, CHALLENGE_RETRY_EGRESS, continuedRevisit } from "./revisit";
+import { challengeInconclusive, continuedRevisit } from "./revisit";
 import type { WebsiteAnalysisDependencies, WebsiteCapture } from "../analysis/analysis_types";
 import type { ReporterInstructions } from "../../submissions/instructions";
 import { brandOwnedEndpoints, brandOwnSiteVerdict, checkBrandAffiliation, withBrandOwnership } from "../analysis/brand_affiliation";
@@ -790,12 +790,12 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 	// A visit that already came from there was decoyed or turned away everywhere else.
 	const challenge = recording.agent.report?.blockedByChallenge;
 	let unreached: string | undefined;
-	if (challenge && !params.challengeRetried && walk.egress !== CHALLENGE_RETRY_EGRESS && (params.networks ?? WEBSITE_CAPTURE_EGRESS).includes(CHALLENGE_RETRY_EGRESS)) {
+	if (challenge && !params.challengeRetried && walk.egress !== CHALLENGE_EGRESS && (params.networks ?? WEBSITE_CAPTURE_EGRESS).includes(CHALLENGE_EGRESS)) {
 		await emitStep(submissionId, "revisit_from_other_exit", 72);
 		// The page reopened is the one the visit started at, which the blocked page was reached from.
-		const next = walkAgain({ challengeRetried: true, egress: CHALLENGE_RETRY_EGRESS, revisit: again(first.url, { reason: "challenge", route: FABRIC_EGRESS_LABEL[CHALLENGE_RETRY_EGRESS] }) });
+		const next = walkAgain({ challengeRetried: true, egress: CHALLENGE_EGRESS, revisit: again(first.url, { reason: "challenge", route: FABRIC_EGRESS_LABEL[CHALLENGE_EGRESS] }) });
 		// The other network failing, whatever the reason, leaves the blocked visit's result.
-		const retried = await tryWalkLive(next, `Revisiting ${first.url} from the ${FABRIC_EGRESS_LABEL[CHALLENGE_RETRY_EGRESS]}`, (reason) => { unreached = reason; });
+		const retried = await tryWalkLive(next, `Revisiting ${first.url} from the ${FABRIC_EGRESS_LABEL[CHALLENGE_EGRESS]}`, (reason) => { unreached = reason; });
 		if (retried) return reconcileRevisit(await judgeWalk(next, retried));
 	}
 	// A visit that did not get past the site's challenge or ended on a failed navigation saw nothing of the site behind it.

@@ -1,7 +1,8 @@
 import type { BrowserContext, Page } from "patchright";
 
+import { CHALLENGE_EGRESS } from "../../../browser/fabric";
 import { OperationCanceledError, raceAbort } from "../../worker/cancellation";
-import { boundedCleanup, createLoginSessions, ProviderLoginError, withLoginBrowser, type LoginSessionOptions } from "../login_session/session";
+import { boundedCleanup, createLoginSessions, openLoginPage, ProviderLoginError, withLoginBrowser, type AcquireLoginBrowser, type LoginSessionOptions } from "../login_session/session";
 
 const PROVIDER = "Cloudflare dashboard";
 
@@ -86,7 +87,7 @@ export async function loginWithContext(
 	});
 	let stage = "the login page did not load";
 	try {
-		await step(page.goto(`${CLOUDFLARE_DASHBOARD_URL}/login`, { waitUntil: "domcontentloaded", timeout: remaining() }));
+		await openLoginPage(PROVIDER, step(page.goto(`${CLOUDFLARE_DASHBOARD_URL}/login`, { waitUntil: "domcontentloaded", timeout: remaining() })));
 		await step(dismissConsentBanner(page));
 		stage = "the login form did not appear";
 		await step(page.fill('input[name="email"]', config.email, { timeout: remaining() }));
@@ -117,6 +118,7 @@ export async function loginWithContext(
 		// The login's own deadline names the step it stopped at; any other cancel is the caller's.
 		const timedOut = signal.reason instanceof DOMException && signal.reason.name === "TimeoutError";
 		if (error instanceof OperationCanceledError && !timedOut) throw error;
+		if (error instanceof ProviderLoginError) throw error;
 		// Browser errors can echo typed values or tokens; surface only the step,
 		// and the sign-in answer's status when Cloudflare refused it.
 		throw new ProviderLoginError(PROVIDER, loginStatus !== undefined && loginStatus >= 400
@@ -127,8 +129,9 @@ export async function loginWithContext(
 	}
 }
 
-function loginWithFabric(config: CloudflareLoginConfig, signal: AbortSignal): Promise<CloudflareSession> {
-	return withLoginBrowser(PROVIDER, "cloudflare-dashboard-login", signal, (context) => loginWithContext(context, config, signal));
+/** Signs in from the residential exit, whose address the login's Turnstile passes; the session it issues is good from the server IP, which files the reports. */
+export function loginWithFabric(config: CloudflareLoginConfig, signal: AbortSignal, acquire?: AcquireLoginBrowser): Promise<CloudflareSession> {
+	return withLoginBrowser(PROVIDER, { operation: "cloudflare-dashboard-login", egress: CHALLENGE_EGRESS }, signal, (context) => loginWithContext(context, config, signal), acquire);
 }
 
 function parseCloudflareSession(value: unknown): CloudflareSession | undefined {
@@ -141,7 +144,7 @@ export const cloudflareLoginSessions = createLoginSessions<CloudflareLoginConfig
 	provider: PROVIDER,
 	namespace: "cloudflare-dashboard",
 	account: (config) => `${config.accountId}\0${config.email.toLowerCase()}`,
-	login: loginWithFabric,
+	login: (config, signal) => loginWithFabric(config, signal),
 	parse: parseCloudflareSession,
 	loginTimeoutMs: CLOUDFLARE_LOGIN_TIMEOUT_MS,
 	failureTtlMs: CLOUDFLARE_LOGIN_FAILURE_TTL_MS,

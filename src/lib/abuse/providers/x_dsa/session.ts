@@ -1,6 +1,7 @@
 import type { Page } from "rebrowser-puppeteer-core";
 
 import { getBrowser } from "../../../browser";
+import { isEgressDown } from "../../../browser/fabric";
 import { errorSummary } from "../../../util/error_text";
 import { sleep } from "../../../util/sleep";
 import { formPage } from "../kit/form_page";
@@ -54,9 +55,6 @@ const FIELD = {
  * code so soon ("Something went wrong. Please try again later.").
  */
 const CODE_NOT_SENT = /couldn['’]t send a code|Something went wrong/i;
-
-/** Transient proxy/tunnel errors from the residential exit before the form even loads. */
-const TUNNEL_ERROR = /\bERR_(?:TUNNEL|PROXY|SOCKS)_CONNECTION_FAILED\b/i;
 
 /**
  * How long a refused code request or unreachable residential tunnel waits: X's
@@ -209,7 +207,7 @@ async function gotoWithTunnelRetry(page: Page, url: string, options: XDsaSession
 			await page.goto(url, { waitUntil: "networkidle2", timeout: 60_000 });
 			return;
 		} catch (error) {
-			if (!TUNNEL_ERROR.test(errorSummary(error))) throw error;
+			if (!isEgressDown(error)) throw error;
 			if (attempt === 0) {
 				await sleep(delayMs, options.signal);
 				continue;

@@ -182,7 +182,7 @@ export async function loginWithContext(
 }
 
 function loginWithFabric(config: AlibabaCloudLoginConfig, signal: AbortSignal): Promise<AlibabaCloudSession> {
-	return withLoginBrowser(PROVIDER, "alibaba-cloud-login", signal, (context) => loginWithContext(context, config, signal));
+	return withLoginBrowser(PROVIDER, { operation: "alibaba-cloud-login", egress: "reporting" }, signal, (context) => loginWithContext(context, config, signal));
 }
 
 function createAlibabaCloudSessions(
