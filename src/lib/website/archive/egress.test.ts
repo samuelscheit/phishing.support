@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { BrowserUnavailableError, isBrowserUnavailable, type FabricEgress } from "../../browser/fabric";
 import { BrowserInfrastructureError, isBrowserInfrastructureFailure, WebsiteCaptureFailedError, WebsiteHostOfflineError } from "./errors";
 import { archiveBrowserFixture, fast, responseForNavigation, firstPage } from "./test_fixture";
 
@@ -170,5 +171,48 @@ describe("a host no exit can reach", () => {
 		expect(fixture.leasedEgress).toEqual(["residential"]);
 		expect(fixture.closeCount).toBe(1);
 		expect(asked).toBe(0);
+	});
+});
+
+describe("a route no browser was free for", () => {
+	const url = "https://api.zc3dw.xyz/";
+	const busy = () => new BrowserUnavailableError(new Error("all 3 browser leases of this process stayed busy for 120 s"));
+	/** No browser for the residential exit; Tor and the server IP answer as `others` says. */
+	function visit(others: (egress: FabricEgress) => Promise<ReturnType<typeof responseForNavigation>>, nxdomain = false) {
+		const fixture = archiveBrowserFixture({ pageUrl: url, goto: async ({ egress }) => others(egress) });
+		const getBrowser: typeof fixture.getBrowser = async (egress) => {
+			if (egress === "residential") throw busy();
+			return fixture.getBrowser(egress);
+		};
+		return { fixture, result: firstPage({ url }, { ...fast, getBrowser, confirmHostNxdomain: async () => nxdomain }) };
+	}
+
+	test("leaves the visit waiting for a browser when the other routes fail: the site was not tried from there (cases 394107869550615551, 394107623118478323)", async () => {
+		for (const failure of ["net::ERR_TUNNEL_CONNECTION_FAILED", "Navigation timeout of 30000 ms exceeded"]) {
+			const { fixture, result } = visit(async () => { throw new Error(failure); });
+			const error = await result.catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(WebsiteCaptureFailedError);
+			expect(isBrowserUnavailable(error)).toBeTrue();
+			expect((error as Error).message).toContain("stayed busy for 120 s");
+			expect(fixture.leasedEgress).toEqual(["phishing", "reporting"]);
+		}
+	});
+
+	test("does not hold up a site another route reaches", async () => {
+		const archive = await visit(async () => responseForNavigation(url, 200, { contentType: "text/html" })).result;
+		expect(archive.egress).toBe("phishing");
+	});
+
+	test("changes nothing about a host that is gone from DNS: no browser would reach it", async () => {
+		const error = await visit(async () => { throw new Error("net::ERR_TUNNEL_CONNECTION_FAILED"); }, true).result.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(WebsiteHostOfflineError);
+		expect(isBrowserUnavailable(error)).toBeFalse();
+	});
+
+	test("is told apart from an exit that is down or a site that cannot be reached, which end the visit", async () => {
+		const fixture = archiveBrowserFixture({ pageUrl: url, goto: async () => { throw new Error("net::ERR_PROXY_CONNECTION_FAILED"); } });
+		const error = await firstPage({ url }, { ...fast, getBrowser: fixture.getBrowser, confirmHostNxdomain: async () => false }).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(WebsiteCaptureFailedError);
+		expect(isBrowserUnavailable(error)).toBeFalse();
 	});
 });

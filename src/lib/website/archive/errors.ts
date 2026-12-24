@@ -34,8 +34,9 @@ const BROWSER_INFRASTRUCTURE_FAILURE = new RegExp(
 
 /** Every route failed to reach the site; its reasons may quote a route's own browser trouble. */
 export class WebsiteCaptureFailedError extends Error {
-	constructor(readonly failures: readonly WebsiteUnreachableError[]) {
-		super(`Failed to load page: ${failures.map((error) => error.message).join("; ")}`);
+	/** `cause`: the missing browser that kept a route from being tried, so the visit waits for one (`isBrowserUnavailable`). */
+	constructor(readonly failures: readonly WebsiteUnreachableError[], options?: { cause?: unknown }) {
+		super(`Failed to load page: ${failures.map((error) => error.message).join("; ")}`, options);
 		this.name = "WebsiteCaptureFailedError";
 	}
 }
@@ -97,8 +98,8 @@ export function isBrowserInfrastructureFailure(error: unknown): boolean {
  * navigation failed, or it answered with an HTTP error that did not resolve itself.
  */
 export class WebsiteUnreachableError extends Error {
-	constructor(readonly egress: FabricEgress, readonly reason: string) {
-		super(`${reason} via ${FABRIC_EGRESS_LABEL[egress]}`);
+	constructor(readonly egress: FabricEgress, readonly reason: string, options?: { cause?: unknown }) {
+		super(`${reason} via ${FABRIC_EGRESS_LABEL[egress]}`, options);
 		this.name = "WebsiteUnreachableError";
 	}
 }

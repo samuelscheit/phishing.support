@@ -1,4 +1,4 @@
-import { FABRIC_EGRESS_LABEL, fabricEgressLabel, type FabricEgress } from "../../browser/fabric";
+import { FABRIC_EGRESS_LABEL, fabricEgressLabel, isBrowserUnavailable, type FabricEgress } from "../../browser/fabric";
 import { confirmHostNxdomain, isTunnelConnectionFailure } from "../../network/dead_dns";
 import { errorText } from "../../util/error_text";
 import { withBrowserBackoff } from "../analysis/failure";
@@ -23,6 +23,8 @@ const SHORT_REASON_CHARS = 80;
  * decoy only the residential exit could tell apart, which is never walked.
  * A host every route failed to open a tunnel to, and that public DNS says
  * does not exist, is offline (`WebsiteHostOfflineError`): no retry changes it.
+ * A route no browser was free for was not tried: when the others fail, the
+ * visit waits for a browser instead of ending on what they got.
  * A browser-service failure is retried after each of `backoffMs`.
  */
 export async function visitSite(options: SiteVisitOptions, dependencies: SiteVisitDependencies = {}): Promise<SiteVisit> {
@@ -90,7 +92,7 @@ async function openReachable(options: SiteVisitOptions, dependencies: SiteVisitD
 	if (allTunnelOrResidentialDown && await (dependencies.confirmHostNxdomain ?? confirmHostNxdomain)(hostname, signal ? { signal } : {})) {
 		throw new WebsiteHostOfflineError(hostname, { cause: new WebsiteCaptureFailedError(failures) });
 	}
-	throw new WebsiteCaptureFailedError(failures);
+	throw new WebsiteCaptureFailedError(failures, { cause: failures.find(isBrowserUnavailable) });
 }
 
 /**
@@ -102,7 +104,7 @@ async function openReachable(options: SiteVisitOptions, dependencies: SiteVisitD
 function unreachableReason(error: unknown, egress: FabricEgress, fallback: boolean): WebsiteUnreachableError | undefined {
 	if (error instanceof WebsiteUnreachableError) return error;
 	if (error instanceof WebsiteTargetRefusedError) return undefined;
-	return fallback && egress === "residential" ? new WebsiteUnreachableError(egress, errorText(error)) : undefined;
+	return fallback && egress === "residential" ? new WebsiteUnreachableError(egress, errorText(error), { cause: error }) : undefined;
 }
 
 function capitalize(text: string): string {
