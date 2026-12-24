@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
+import { isBrowserUnavailable } from "../browser/fabric";
 import { openRepositorySession, repositoryAdsOf, repositorySearchUrl, serverComponentData } from "./repository";
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}.html`, import.meta.url), "utf8");
@@ -95,6 +96,25 @@ describe("X Ads Repository pages", () => {
 		};
 		await expect(openRepositorySession({ openBrowser: async () => brokenBrowser as never }))
 			.rejects.toThrow('X Ads Repository failed while waiting to load (Execution context was destroyed) (url: https://ads.x.com/ads-repository, title: "503 Service Unavailable")');
+		expect(closed).toBe(2);
+	});
+
+	test("opens on the exit Cloudflare's check lets through, not the server IP (#86)", async () => {
+		const opened: string[] = [];
+		await expect(openRepositorySession({ openBrowser: async (egress) => { opened.push(egress); throw new Error("no browser in tests"); } })).rejects.toThrow("no browser in tests");
+		expect(opened).toEqual(["residential"]);
+	});
+
+	test("waits for a browser when its exit is down: X was never asked", async () => {
+		let closed = 0;
+		const browserFailing = (message: string) => ({
+			defaultBrowserContext: () => ({ newPage: async () => ({ goto: async () => { throw new Error(message); } }) }),
+			close: async () => { closed += 1; },
+		}) as never;
+		const down = await openRepositorySession({ openBrowser: async () => browserFailing("net::ERR_TUNNEL_CONNECTION_FAILED at https://ads.x.com/ads-repository") }).catch((caught: unknown) => caught);
+		expect(isBrowserUnavailable(down)).toBeTrue();
+		const other = await openRepositorySession({ openBrowser: async () => browserFailing("net::ERR_CONNECTION_RESET") }).catch((caught: unknown) => caught);
+		expect(isBrowserUnavailable(other)).toBeFalse();
 		expect(closed).toBe(2);
 	});
 });

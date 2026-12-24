@@ -1,6 +1,7 @@
 import type { Browser, Page } from "rebrowser-puppeteer-core";
 
 import { getBrowser } from "../browser";
+import { BrowserUnavailableError, CHALLENGE_EGRESS, isEgressDown, type FabricEgress } from "../browser/fabric";
 import { errorSummary } from "../util/error_text";
 import { snippet } from "../util/text";
 import { asRecord } from "../util/values";
@@ -149,16 +150,19 @@ async function pageHtml(page: Page, url: string): Promise<string> {
 const REPOSITORY_READY_TIMEOUT_MS = 60_000;
 
 export type OpenRepositorySessionDependencies = {
-	openBrowser?: () => Promise<Browser>;
+	openBrowser?: (egress: FabricEgress) => Promise<Browser>;
 	readyTimeoutMs?: number;
 };
 
+/** Open the repository from the exit its Cloudflare check lets through; an exit that is down is a missing browser, which the sweep waits for. */
 export async function openRepositorySession(dependencies: OpenRepositorySessionDependencies = {}): Promise<RepositorySession> {
-	const browser: Browser = await (dependencies.openBrowser ?? (() => getBrowser("reporting")))();
+	const browser: Browser = await (dependencies.openBrowser ?? getBrowser)(CHALLENGE_EGRESS);
 	const readyTimeoutMs = dependencies.readyTimeoutMs ?? REPOSITORY_READY_TIMEOUT_MS;
 	try {
 		const page = await browser.defaultBrowserContext().newPage();
-		await page.goto(X_ADS_REPOSITORY_URL, { waitUntil: "networkidle2", timeout: 60_000 });
+		await page.goto(X_ADS_REPOSITORY_URL, { waitUntil: "networkidle2", timeout: 60_000 }).catch((error: unknown) => {
+			throw isEgressDown(error) ? new BrowserUnavailableError(error) : error;
+		});
 		// The repository's own page renders its title once ready.
 		try {
 			await page.waitForFunction(() => document.title.includes("Ads Repository"), { timeout: readyTimeoutMs });
