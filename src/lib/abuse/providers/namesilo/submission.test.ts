@@ -17,6 +17,7 @@ import {
 } from "./payload";
 import { buildNameSiloHttpPayload, nameSiloFormOpener, nameSiloPhishingWebsite, nameSiloReportText, parseNameSiloSessionResponse, parseNameSiloSubmissionResponse, prepareNameSiloExternalSubmission as rawPrepareNameSiloExternalSubmission, nameSiloDraft, submitNameSiloSubmission, type NameSiloBrowserSession } from "./submission";
 import { sha256Hex } from "../../../util/hash";
+import { loadRefusedScriptsProbe } from "../kit/refused_scripts";
 import { evidenceArtifact, verifiedPrepare } from "../kit/testing";
 import { defineProvider } from "../kit/provider";
 
@@ -325,9 +326,15 @@ describe("NameSilo phishing report submission", () => {
 		const data = { report: { id: 99n } } as never;
 		const calls: Array<{ kind: string; url?: string; headers?: Record<string, string> }> = [];
 		let closed = 0;
+		let scripts = { refused: 0, remaining: 0 };
 		const fakeBrowser = (postStatus = 200, postText = JSON.stringify({ result: "success", message: null, data: null }), postHeaders: Record<string, string> = {}): NameSiloBrowserSession => ({
 			readFormFields: async () => [],
 			readGlobal: async () => undefined,
+			evaluate: async (probe) => {
+				expect(probe as unknown).toBe(loadRefusedScriptsProbe);
+				calls.push({ kind: "scripts" });
+				return scripts as never;
+			},
 			waitForCaptchaToken: async () => { calls.push({ kind: "captcha" }); return "captcha-token"; },
 			clickAll: async () => 0,
 			request: async (init) => {
@@ -346,11 +353,11 @@ describe("NameSilo phishing report submission", () => {
 			now: () => 1_000_000,
 			openForm: async () => fakeBrowser(),
 		});
-		expect(calls.map((c) => c.kind)).toEqual(["captcha", "request"]);
-		expect(calls[1]!.url).toBe(NAMESILO_PROVIDER.tokenUrl);
+		expect(calls.map((c) => c.kind)).toEqual(["scripts", "captcha", "request"]);
+		expect(calls[2]!.url).toBe(NAMESILO_PROVIDER.tokenUrl);
 		const result = await submitNameSiloSubmission({ routeId: 1n, payload: durable }, preflight, { now: () => 1_000_000 });
 		expect(result).toMatchObject({ confirmationText: "NameSilo accepted the phishing report." });
-		expect(calls[2]).toMatchObject({ kind: "post", url: NAMESILO_PROVIDER.submissionUrl, headers: { accept: "application/json", "x-csrf-token": "browser-csrf" } });
+		expect(calls[3]).toMatchObject({ kind: "post", url: NAMESILO_PROVIDER.submissionUrl, headers: { accept: "application/json", "x-csrf-token": "browser-csrf" } });
 		await preflight.dispose?.();
 		expect(closed).toBe(1);
 
@@ -364,5 +371,17 @@ describe("NameSilo phishing report submission", () => {
 			.rejects.toBeInstanceOf(ProviderSubmissionRejectedError);
 		await blockedPreflight.dispose?.();
 		expect(closed).toBe(2);
+
+		// Scripts loaded again are fine; ones refused for good end the attempt before the captcha, naming the cause, with the browser closed.
+		const prepareWith = (outcome: typeof scripts) => {
+			scripts = outcome;
+			calls.length = 0;
+			return rawPrepareNameSiloExternalSubmission({ routeId: 1n, payload: durable }, { payload: durable, data }, { getArtifact: async () => evidenceArtifact(png), now: () => 1_000_000, openForm: async () => fakeBrowser() });
+		};
+		await (await prepareWith({ refused: 6, remaining: 0 })).dispose?.();
+		expect(calls.map((c) => c.kind)).toEqual(["scripts", "captcha", "request"]);
+		await expect(prepareWith({ refused: 6, remaining: 2 })).rejects.toThrow("NameSilo's form page is not usable: its server refused 2 of the page's scripts (6 at first).");
+		expect(calls.map((c) => c.kind)).toEqual(["scripts"]);
+		expect(closed).toBe(4);
 	});
 });

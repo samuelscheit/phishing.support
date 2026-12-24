@@ -3,10 +3,11 @@ import { browserUserAgent } from "../../../network/service_identity";
 import { asRecord, parseJsonRecord } from "../../../util/values";
 import type { ProviderFormFacts } from "../../portal/form_facts";
 import { deriveProviderFormFacts } from "../../portal/form_facts";
-import type { BrowserFormDependencies, BrowserFormField, BrowserFormRequestSession, BrowserFormSession } from "../kit/browser_form";
+import type { BrowserFormDependencies, BrowserFormField, BrowserFormRequestSession, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
 import { captchaTokenFromPage } from "../kit/captcha";
 import { createDraft, reportAccessOf, type RouteDeps, type VerifiedOf } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
+import { loadRefusedScriptsProbe } from "../kit/refused_scripts";
 import { formOpener, withPreflight } from "../kit/session";
 import { snippet } from "../../../util/text";
 import { providerEvidenceImageBytesMatch } from "../kit/evidence";
@@ -33,7 +34,7 @@ type NameSiloSession = {
 	expiresAt: number;
 };
 
-export type NameSiloBrowserSession = BrowserFormSession & BrowserFormRequestSession;
+export type NameSiloBrowserSession = BrowserFormSession & BrowserFormRequestSession & BrowserFormScripting;
 
 /** A session that would expire this soon is not used: the filing request still has the marker and its own round trip ahead. */
 const SESSION_MARGIN_MS = 30_000;
@@ -343,6 +344,7 @@ export const nameSiloDraft = createDraft({
  * CSRF token read and the multipart POST (plain HTTP POSTs without browser
  * clearance can draw `403 cf-mitigated: challenge`, issue #40). The CSRF
  * session is taken after the captcha so neither has aged past `SESSION_MARGIN_MS`.
+ * Scripts the page was refused are loaded again first (`loadRefusedScriptsProbe`).
  */
 export async function prepareNameSiloExternalSubmission(
 	context: ProviderSubmissionContext,
@@ -360,6 +362,9 @@ export async function prepareNameSiloExternalSubmission(
 	}
 	const openForm = dependencies.openForm ?? nameSiloFormOpener();
 	return withPreflight(() => openForm(context.signal), async (browser): Promise<NameSiloPreflightState> => {
+		// The page's own scripts put the captcha in; Cloudflare refuses them on the first load.
+		const { refused, remaining } = await browser.evaluate(loadRefusedScriptsProbe, { pauseMs: 2_500, attempts: 3, scriptTimeoutMs: 10_000 });
+		if (remaining > 0) throw new Error(`NameSilo's form page is not usable: its server refused ${remaining} of the page's scripts (${refused} at first).`);
 		const captchaToken = await browser.waitForCaptchaToken(NAMESILO_PROVIDER.captcha.kind);
 		const answer = await browser.request({ method: "GET", url: NAMESILO_PROVIDER.tokenUrl, headers: { accept: "application/json" } });
 		const token = parseNameSiloTokenBody(answer.status, answer.text, now);
