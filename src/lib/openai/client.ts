@@ -1,6 +1,8 @@
 /** The OpenAI client and the model every analysis uses. */
 import OpenAI from "openai";
 
+import { fitRequestImages } from "./image_input";
+
 export const defaultResponseModel = process.env.OPENAI_MODEL || "gpt-5.5";
 export const defaultReasoning = {
 	effort: "xhigh",
@@ -40,8 +42,16 @@ export function optionalOpenAIClient(): OpenAI | undefined {
 	return buildClient(OPTIONAL_CALL_TIMEOUT_MS);
 }
 
+/** The client of every model call: no request it sends carries a picture the models refuse (`fitRequestImages`). */
+class FittingOpenAI extends OpenAI {
+	protected override async prepareOptions(options: Parameters<OpenAI["buildRequest"]>[0]): Promise<void> {
+		await super.prepareOptions(options);
+		options.body = await fitRequestImages(options.body);
+	}
+}
+
 function buildClient(timeout?: number): OpenAI | undefined {
 	const apiKey = process.env.OPENAI_API_KEY?.trim();
 	if (!apiKey) return undefined;
-	return new OpenAI({ apiKey, baseURL: process.env.OPENAI_API_BASE_URL?.trim() || "https://api.openai.com/v1", ...(timeout ? { timeout } : {}) });
+	return new FittingOpenAI({ apiKey, baseURL: process.env.OPENAI_API_BASE_URL?.trim() || "https://api.openai.com/v1", ...(timeout ? { timeout } : {}) });
 }
