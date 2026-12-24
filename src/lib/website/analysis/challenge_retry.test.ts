@@ -24,17 +24,22 @@ const CHALLENGE_TEXT = "Verify you are human\nf24ac216.37b963ba383fc01de7edcef8.
 const SIGN_IN_TEXT = "Microsoft\nSign in to view the shared document\nEmail, phone, or Skype\nNext";
 const NOTE_TEXT = "EG-Trading Oy\nSinulla on uusi asiakirja odottamassa tarkastelua\nAVAA ASIAKIRJA";
 
-type Shown = "challenge" | "sign-in" | "note";
+/** What the gate of aruba.service-authsys.com and seven other kits answers a visitor it does not want. */
+const REFUSAL_TEXT = "Unauthorized access";
+
+type Shown = "challenge" | "sign-in" | "note" | "gate" | "refusal";
 
 /** The page a capture shows; a visit that walks from the note to its challenge page shows that page as its step. */
-function captured(options: SiteVisitOptions, shown: Shown, egress: FabricEgress, walk?: { to: string }): ScriptedPage {
+function captured(options: SiteVisitOptions, shown: Shown, egress: FabricEgress, walk?: { to: string; shown?: Shown }): ScriptedPage {
 	const route = FABRIC_EGRESS_LABEL[egress];
 	const page = (url: string, pageShown: Shown, report: { blocked: boolean } | undefined): ScriptedPage => {
-		const text = pageShown === "challenge" ? CHALLENGE_TEXT : pageShown === "note" ? NOTE_TEXT : SIGN_IN_TEXT;
+		const text = { challenge: CHALLENGE_TEXT, note: NOTE_TEXT, "sign-in": SIGN_IN_TEXT, gate: "Security check in progress", refusal: REFUSAL_TEXT }[pageShown];
 		const html = pageShown === "challenge"
 			? `<html><body><p>${CHALLENGE_TEXT}</p><div class="cf-turnstile"></div></body></html>`
 			: pageShown === "note"
 				? `<html><body><p>${NOTE_TEXT}</p><a href="/document" target="_blank">AVAA ASIAKIRJA</a></body></html>`
+			: pageShown === "gate" || pageShown === "refusal"
+				? `<html><body>${text}</body></html>`
 				: `<html><body><h1>Sign in to view the shared document</h1><input type="email" id="i0116" placeholder="Email, phone, or Skype"><button>Next</button></body></html>`;
 		const hostname = new URL(url).hostname;
 		return {
@@ -50,13 +55,13 @@ function captured(options: SiteVisitOptions, shown: Shown, egress: FabricEgress,
 			text: Buffer.from(text, "utf8"),
 			...(report ? {
 				walk: {
-					...(walk ? { steps: [page(walk.to, "challenge", undefined)] } : {}),
+					...(walk ? { steps: [page(walk.to, walk.shown ?? "challenge", undefined)] } : {}),
 					agent: { report: { asksForPhone: false, blockedByChallenge: report.blocked, stoppedReason: report.blocked ? "Cloudflare Turnstile remained after waiting." : "The sign-in asks for an account." } },
 				},
 			} : {}),
 		};
 	};
-	return page(options.url, walk ? "note" : shown, { blocked: walk ? true : shown === "challenge" });
+	return page(options.url, walk && !walk.shown ? "note" : shown, { blocked: walk && !walk.shown ? true : shown === "challenge" });
 }
 
 const NOTHING = { finding: "insufficient_evidence", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false };
@@ -85,7 +90,7 @@ function model(prompts: string[], inputs: Array<Array<{ role: string; content: u
 type Retry = Shown | "browser outage";
 
 /** Each route shows what `routes` says; a route it does not name cannot reach the page. */
-async function analyze(id: bigint, routes: { first: { egress: FabricEgress; shown: Shown; walk?: { to: string } }; retry?: Partial<Record<FabricEgress, Retry>> }, instructions?: ReporterInstructions) {
+async function analyze(id: bigint, routes: { first: { egress: FabricEgress; shown: Shown; walk?: { to: string; shown?: Shown } }; retry?: Partial<Record<FabricEgress, Retry>> }, instructions?: ReporterInstructions) {
 	const captures: SiteVisitOptions[] = [];
 	const prompts: string[] = [];
 	const inputs: Array<Array<{ role: string; content: unknown }>> = [];
@@ -141,6 +146,31 @@ describe("the reporter's instructions", () => {
 		expect("instructions" in walks[0]!).toBeFalse();
 		expect(prompts.some((prompt) => prompt.includes("reporter_note"))).toBeFalse();
 		expect(website && "instructions" in website).toBeFalse();
+	});
+});
+
+describe("a visit that ended on the site's bare refusal", () => {
+	test("is inconclusive, never \"nothing reportable\": what the site hides was not seen (case 393476526651215890)", async () => {
+		const { inputs, submission, website } = await analyze(393476526651215890n, { first: { egress: "residential", shown: "gate", walk: { to: PAGE, shown: "refusal" } } });
+		expect(submission?.status).toBe("failed");
+		expect(submission?.info).toStartWith(`Inconclusive: the visit could not finish the site's flow: the site refused the visit: ${PAGE} answered only "${REFUSAL_TEXT}".`);
+		expect(submission?.info).toContain("no verdict or report was made");
+		expect(submission?.info).toContain("Retrying automatically");
+		expect(website?.unfinishedFlow).toContain("refused the visit");
+		// No written analysis of a page that says nothing.
+		const text = (content: unknown) => typeof content === "string" ? content : JSON.stringify(content);
+		expect(inputs.filter((input) => text(input[0]!.content).startsWith("You are an expert phishing and malware analyst"))).toHaveLength(0);
+	});
+
+	test("keeps what it showed before it refused: a phishing page is still reported", async () => {
+		const { submission } = await analyze(393476526651215891n, { first: { egress: "residential", shown: "sign-in", walk: { to: PAGE, shown: "refusal" } } });
+		expect(submission?.status).toBe("reported");
+	});
+
+	test("that came first, before the site showed its page, is no refusal", async () => {
+		const { submission } = await analyze(393476526651215892n, { first: { egress: "residential", shown: "refusal", walk: { to: `${PAGE}home`, shown: "gate" } } });
+		expect(submission?.info).not.toContain("refused the visit");
+		expect(submission?.status).toBe("invalid");
 	});
 });
 

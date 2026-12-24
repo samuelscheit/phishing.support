@@ -37,6 +37,7 @@ describe("the site visit task", () => {
 	test("moves past provider warnings, consent and the page's own gates, and starts an offered download once without opening it", () => {
 		expect(goal).toContain("Cloudflare's \"Suspected Phishing\" page: choose \"Ignore & Proceed\"");
 		expect(goal).toContain("\"I'm not a robot\" button drawn by the page itself");
+		expect(goal).toContain('when a check of your browser ends in nothing but a refusal ("Unauthorized access", "Access denied", "Forbidden"; set blockedByChallenge)');
 		expect(goal).toContain("get that file once, the way a visitor would: a button often only opens a dialog");
 		expect(goal).toContain("do not count a click that only opened such a step");
 		expect(goal).toContain("open the dialog first with the page's own button that leads to it");

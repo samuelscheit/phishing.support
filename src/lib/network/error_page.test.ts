@@ -44,6 +44,38 @@ describe("a bare error page, by its content alone", () => {
 		expect(classifyBareErrorPage({ html: page("kit.example", "One moment"), headers: { "x-amzn-waf-action": "block" } })).toBe("blocked");
 	});
 
+	test("a kit's gate or a WAF refusing the visitor in its own words", () => {
+		const restricted = (ray: string) => page("Access Deny - 403 Forbidden", `<div class="lock"></div><h1>Access to this page is restricted</h1>${`<p>Rule ID: 14e9f6307459c49bd6b603df1412b55ef30a7d4e</p><p>RAY ID: ${ray}</p>`.repeat(8)}`);
+		for (const html of [
+			// Cases 393476526651215890 (aruba.service-authsys.com), 389478415780024426 (paypal-europ.8d-securiscore.com) and six more.
+			"<html><head></head><body>Unauthorized access</body></html>",
+			"Unauthorized access.",
+			"Unauthorized",
+			"401 Unauthorized",
+			// Case 391983773832450050, normaline.online.
+			"<html><head></head><body>Banned: Bad IP reputation. Whitelist your IP prior to access to avoid being banned.</body></html>",
+			// Case 393383090317169850, a.buvotz.com: an API gateway's JSON answer in Chrome's viewer.
+			`<html><head><meta name="color-scheme" content="light dark"></head><body><pre>{"message":"访问受限"}</pre><div class="json-formatter-container"></div></body></html>`,
+			`{"error": "Unauthorized"}`,
+			// Cases 386773599911942702, 386774606142249611, 386775862122388476 and 386776746457832655, longer than a bare page may be.
+			restricted("01a23ad0-14c6-7ace-9085-45149ce45d67"),
+		]) expect(classifyBareErrorPage({ html })).toBe("blocked");
+		expect(visibleText(restricted("bf6f5f4b6-wlwf7-77a75a3e")).length).toBeGreaterThan(600);
+	});
+
+	test("a page that only speaks of unauthorized access or a ban is a page of the site", () => {
+		for (const html of [
+			page("PayPal", "<p>Unauthorized access to your account was detected. Call us at once.</p>"),
+			page("Unauthorized access detected", "<p>We noticed an unauthorized login to your wallet.</p>"),
+			page("Instagram", "<p>Banned: your account breaks our rules.</p>"),
+			page("Bank", "<p>Unauthorized access</p><a href=\"/verify\">Verify now</a>"),
+			page("Bank", "<p>Unauthorized access</p><input name=pin>"),
+			`{"message":"Unauthorized access to your account was detected"}`,
+			`{"message":"ok"}`,
+			"Invoice error",
+		]) expect(classifyBareErrorPage({ html })).toBeUndefined();
+	});
+
 	test("a vendor's full block page is told by its signatures at any length, its links and boilerplate included", () => {
 		const cloudflare = `<!DOCTYPE html><html lang="en-US"><head><title>Attention Required! | Cloudflare</title></head><body>
 <div id="cf-wrapper"><div class="cf-alert cf-alert-error cf-cookie-error" id="cookie-alert">Please enable cookies.</div>

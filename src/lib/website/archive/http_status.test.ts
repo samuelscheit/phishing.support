@@ -101,6 +101,7 @@ describe("a network turned away", () => {
 
 	const blockPages: Array<[name: string, status: number, page: string]> = [
 		["a bare 403 Forbidden", 403, "<html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1><hr>nginx</body></html>"],
+		["a kit's own gate, \"Unauthorized access\"", 403, "<html><head></head><body>Unauthorized access</body></html>"],
 		["Cloudflare's block", 403, "<html><head><title>Attention Required! | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1><p>You are unable to access weebly.com</p><p>Cloudflare Ray ID: 8f3a2b1c9d0e4f56</p></body></html>"],
 		["Akamai's Access Denied, served as 200", 200, "<html><head><title>Access Denied</title></head><body><h1>Access Denied</h1>You don't have permission to access this server. Reference #18.3c2f1402</body></html>"],
 		["a bare 502 Bad Gateway", 502, "<html><head><title>502 Bad Gateway</title></head><body><center><h1>502 Bad Gateway</h1></center></body></html>"],

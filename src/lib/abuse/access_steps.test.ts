@@ -11,6 +11,9 @@ import { makeNetcraftReason } from "./providers/netcraft/payload";
 import { buildGenericProviderFormTask } from "./portal/form_task";
 import { withoutAccessSteps } from "../website/visit/access_steps_text";
 import { PRESERVATION_REQUEST_SHORT } from "./preservation";
+import { useTemporaryDatabase } from "../db/test_helpers";
+
+useTemporaryDatabase();
 
 const at = "2026-11-17T10:00:00.000Z";
 const login = "https://webmail-verify.com/login";

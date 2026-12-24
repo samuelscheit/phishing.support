@@ -3,6 +3,7 @@ import type { SiteVisitOptions } from "../archive/types";
 import { visitSite } from "../archive/visit_site";
 import { errorText } from "../../util/error_text";
 import { unescapeHtml } from "../../util/html";
+import { snippet } from "../../util/text";
 import type { WebsiteCloakedDestination, WebsiteCloaking, WebsiteDevice, WebsiteRevisit, VisitDataSent, WebsiteKitResource, WebsiteNavigationHop, WebsiteSiteAssessment, WebsiteSiteClassification, WebsiteVisitRecord } from "../types";
 import { cloakedDestination, deviceCloaking, turnedAwayWalks, WEBSITE_CAPTURE_EGRESS } from "../archive/cloaking";
 import { VISIT_BUDGET_MS } from "../../site_visit/visit_task";
@@ -205,6 +206,18 @@ function isPlainNotFoundPage(archive: WebsiteCapture, capturedHop: WebsiteNaviga
 		return false;
 	}
 	return classifyBareErrorPage({ html: archive.html.toString("utf-8"), text: archive.text.toString("utf-8") }) === "not_found";
+}
+
+/**
+ * Why a walk whose last page is the site's bare refusal ("Unauthorized
+ * access", a 403) says nothing about the site: kits check a visitor on page
+ * after page and then turn away the one they do not want.
+ */
+function endedOnRefusal(archives: readonly WebsiteCapture[]): string | undefined {
+	const last = archives.at(-1);
+	if (!last) return undefined;
+	const page = { html: last.html.toString("utf-8"), text: last.text.toString("utf-8") };
+	return classifyBareErrorPage(page) === "blocked" ? `the site refused the visit: ${last.url} answered only "${snippet(page.text, 120)}".` : undefined;
 }
 
 const VENDOR_CHALLENGE_TAG_PATTERNS: readonly RegExp[] = [
@@ -844,12 +857,14 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 			return reconcileRevisit(later);
 		}
 	}
+	// Judged last: a device the site does not refuse may still have been shown its page.
+	const unseen = inconclusive ?? endedOnRefusal(archives);
 	return {
 		...judged,
 		archive,
 		capturedHop,
 		classification,
-		...(inconclusive ? { inconclusive } : {}),
+		...(unseen ? { inconclusive: unseen } : {}),
 		...(walk.skippedUnchangedRevisit ? { skippedUnchangedRevisit: true as const } : {}),
 	};
 }
