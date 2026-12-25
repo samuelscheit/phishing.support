@@ -2,6 +2,7 @@ import { AbuseRepository } from "../abuse/repository";
 import { presentedCertificate, type TlsProbe } from "../abuse/origin/sweep";
 import { SubmissionsEntity } from "../db/entities/submissions";
 import { urlHostname } from "../network/url";
+import type { PageFingerprints } from "../website/page_fingerprint";
 import type { SiteCheckDependencies, SiteCheckResult } from "./check";
 import { loadContentReference, pageMatches, verifyReportedContent, type ContentVerificationDependencies } from "./content";
 import { kitProofFiles, servedKitFiles, type KitProofFile } from "./kit_files";
@@ -75,6 +76,30 @@ const queueMoveReport = (move: HostMove, reportId: bigint) => AbuseRepository.en
 	dedupeKey: `host-move:${move.key}`,
 });
 
+/**
+ * Page matches from the most recent `online` check already at `currentKey`,
+ * provided no later check at `currentKey` found the site removed, parked,
+ * taken down, or serving a different live page.
+ */
+function priorMatchedPagesAtHost(
+	checks: readonly SiteCheck[],
+	currentKey: string,
+	reference: readonly PageFingerprints[],
+	fallbackUrl: string,
+): Array<{ kind: "page_body" | "page_structure"; url: string; sha256: string }> {
+	if (!reference.length) return [];
+	for (let index = checks.length - 1; index >= 0; index -= 1) {
+		const check = checks[index]!;
+		if (!check.hosting || hostingKey(check.hosting) !== currentKey) break;
+		if (check.state === "online") {
+			return pageMatches(check.pageFingerprints, reference, check.finalUrl ?? fallbackUrl)
+				.filter((match): match is { kind: "page_body" | "page_structure"; url: string; sha256: string } => match.kind === "page_body" || match.kind === "page_structure");
+		}
+		if (check.state !== "redirected" && check.state !== "unreachable") break;
+	}
+	return [];
+}
+
 export type ObservedMove = {
 	/** The move this check recorded, newly or with its content confirmed now. */
 	move?: HostMove;
@@ -145,7 +170,7 @@ export async function observeHostMove(params: {
 
 	if (kitFiles.length) {
 		content = result.state === "online" ? "served" : "unknown";
-	} else if (isUp(result.state)) {
+	} else if (isUp(result.state) || result.state === "unreachable") {
 		// Fast check without a browser: compare the check's own HTML body/template against the case's captured pages.
 		const submission = report.submissionId !== null ? await SubmissionsEntity.get(report.submissionId) : undefined;
 		const website = submission?.data.kind === "website" ? submission.data.website : undefined;
@@ -162,8 +187,9 @@ export async function observeHostMove(params: {
 			verifiedVia = "fetch";
 			content = "served";
 		} else {
-			// Cloaked hosts redirect datacenter IPs (e.g. 302 to the real brand site) or serve decoys to plain fetches:
-			// verify via the browser/residential path (`verifyReportedContent`) when the case has stored references.
+			// Cloaked hosts redirect datacenter IPs (e.g. 302 to the real brand site), drop datacenter TCP
+			// (`ECONNRESET` -> `unreachable`), or serve decoys to plain fetches: verify via the browser/residential
+			// path (`verifyReportedContent`) when the case has stored references.
 			const verifyFn = dependencies.verifyContent ?? verifyReportedContent;
 			const verification = await verifyFn(
 				target,
@@ -180,10 +206,17 @@ export async function observeHostMove(params: {
 			} else if (verification.verdict === "gone") {
 				content = "gone";
 			} else {
-				const hasReference = files.length > 0 || reference.served.length > 0 || reference.rendered.length > 0 || reference.kitFiles.length > 0;
-				content = !hasReference ? "unknown"
-					: result.state === "redirected" && verification.tier === "browser" ? "unknown"
-					: files.length > 0 ? "gone" : "unknown";
+				const priorHits = result.state !== "online" ? priorMatchedPagesAtHost(checks, currentKey, reference.served, target.url) : [];
+				if (priorHits.length) {
+					matchedPages = priorHits;
+					verifiedVia = "fetch";
+					content = "served";
+				} else {
+					const hasReference = files.length > 0 || reference.served.length > 0 || reference.rendered.length > 0 || reference.kitFiles.length > 0;
+					content = !hasReference ? "unknown"
+						: result.state === "redirected" && verification.tier === "browser" ? "unknown"
+						: files.length > 0 ? "gone" : "unknown";
+				}
 			}
 		}
 	} else {
@@ -206,7 +239,8 @@ export async function observeHostMove(params: {
 			url: target.url,
 			state: result.state,
 			httpStatus: result.httpStatus ?? null,
-			...(current.server ? { server: current.server } : {}),
+			// On a cross-domain redirect (e.g. cloaker 302 to the real brand), `current.server` belongs to the redirect target, not `change.to`.
+			...(current.server && result.state !== "redirected" ? { server: current.server } : {}),
 			...(certificate ? { certificate } : {}),
 			kitFiles,
 			...(matchedPages.length ? { pageMatches: matchedPages } : {}),

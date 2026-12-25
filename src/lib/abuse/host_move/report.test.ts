@@ -21,6 +21,7 @@ import { getProviderSubmissionProvider } from "../providers";
 import { recheckAfterProviderAction } from "../worker/provider_action";
 import { sha256Hex } from "@/lib/util/hash";
 import { writeBlob } from "@/lib/db/blobs";
+import { WebsiteCaptureFailedError, WebsiteUnreachableError } from "@/lib/website/archive/errors";
 import { reportHostMove } from "./report";
 import { CASE, check, DEMO_JS, events, jobsOfType, LETS_ENCRYPT, nextCheckAt, recordingSend, reportedAt, resolving, routeOf, site, trylevo } from "./report.fixtures";
 
@@ -297,20 +298,22 @@ describe("other moves", () => {
 		});
 		await ArtifactsEntity.saveBuffer({ submissionId: CASE, name: "chain-hop-0.html", kind: "website_hop_body", buffer: Buffer.from(capturedPage("20261221")) });
 
-		// 1. First check at the new IP: server initially unreachable -> recorded as "gone".
+		// 1. First check at the new IP: server initially unreachable everywhere -> recorded as "gone".
+		const unreachableVisit = scriptedSiteVisit(() => { throw new WebsiteCaptureFailedError([new WebsiteUnreachableError("residential", "net::ERR_TIMED_OUT")]); });
 		await check(targetId, {
 			...site(["85.137.52.128"], trylevoAt("21:30:05"), { script: 404 }),
 			fetch: async () => { throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" }); },
+			verify: { visitSite: unreachableVisit, isShared: async () => false, loadPopularDomains: async () => new Set() },
 		});
 		expect((await events(reportId, HOST_MOVED_EVENT)).map((e) => (e.data as { content: string }).content)).toEqual(["gone"]);
 
-		// 2. Next check: new IP cloaks datacenter requests with a 302 redirect to the real brand site,
+		// 2. Next check: new IP cloaks datacenter requests with a 302 redirect to the real brand site (which answers Server: cloudflare),
 		// AND the kit rotated its script (404 / changed hash), while the residential browser gets the matching page template.
 		const cloakedFetch: typeof fetch = (async (input) => {
 			const url = input.toString();
 			if (url.startsWith("https://trylevo.app/js/")) return new Response("updated script", { status: 200, headers: { "content-type": "application/javascript" } });
 			if (url === "https://trylevo.app/") return new Response("", { status: 302, headers: { location: "https://real-brand.example/" } });
-			return new Response("<html><title>Real Brand</title><body>Official site</body></html>", { status: 200, headers: { "content-type": "text/html" } });
+			return new Response("<html><title>Real Brand</title><body>Official site</body></html>", { status: 200, headers: { "content-type": "text/html", server: "cloudflare" } });
 		}) as typeof fetch;
 		const liveHtml = capturedPage("20261225");
 		const visitSite = scriptedSiteVisit(() => ({
@@ -336,6 +339,8 @@ describe("other moves", () => {
 		const latestMove = hostMovesOf(recorded).at(-1)!;
 		expect(latestMove.content).toBe("served");
 		expect(latestMove.evidence.verifiedVia).toBe("browser");
+		// Redirect destination's Server header ("cloudflare") must NOT be attributed to the new host.
+		expect(latestMove.evidence.server).toBeUndefined();
 		expect(latestMove.evidence.pageMatches).toEqual([expect.objectContaining({ kind: "page_structure", url: "https://trylevo.app/" })]);
 		expect(await jobsOfType("report_host_move")).toHaveLength(1);
 
@@ -350,5 +355,134 @@ describe("other moves", () => {
 		expect(sent.map(({ recipient }) => recipient)).toEqual(["abuse-ams@v-sys.org", "abusereply@cloudflare.com"]);
 		expect(sent[0]!.body).toContain("HTML structure matches what we captured");
 		expect(sent[0]!.body).toContain("cloaks direct");
+		expect(sent[0]!.body).not.toContain('answers as "cloudflare"');
+	});
+
+	test("a moved site that drops datacenter TCP connections (ECONNRESET) is confirmed via residential browser fallback, and stays active across a later ECONNRESET", async () => {
+		const { reportId, targetId } = await trylevo();
+		const capturedPage = (version: string) => `<html><head><title>Alcove</title></head><body data-build="${version}">${templatePage(10, (card) => `Download Alcove for Mac ${card} `.repeat(4))}</body></html>`;
+		await SubmissionsEntity.update(CASE, {
+			data: {
+				kind: "website",
+				website: {
+					url: "https://trylevo.app/",
+					routes: [{ hops: [{ index: 0, url: "https://trylevo.app/", hostname: "trylevo.app", status: 200, contentCaptured: true, bodyCaptured: true }], siteAssessments: [{ hopIndex: 0, judgedHopIndex: 0, finding: "malware" }] }],
+				},
+			},
+		});
+		await ArtifactsEntity.saveBuffer({ submissionId: CASE, name: "chain-hop-0.html", kind: "website_hop_body", buffer: Buffer.from(capturedPage("v1")) });
+
+		const liveHtml = capturedPage("v2");
+		const visitSite = scriptedSiteVisit(() => ({
+			requestedUrl: "https://trylevo.app/",
+			url: "https://trylevo.app/",
+			hostname: "trylevo.app",
+			navigationHops: [{ index: 0, url: "https://trylevo.app/", hostname: "trylevo.app", status: 200, contentCaptured: true, bodyCaptured: true }],
+			hopBodies: [{ hopIndex: 0, body: Buffer.from(liveHtml) }],
+			archivedAt: trylevoAt("21:30:05"),
+			mhtml: kitCapture("trylevo.app", "1", { body: liveHtml }),
+			html: Buffer.from(liveHtml),
+			text: Buffer.from("Alcove Download for Mac"),
+		}));
+		const resetFetch: typeof fetch = (async () => { throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" }); }) as typeof fetch;
+
+		await check(targetId, {
+			...site(["85.137.52.128"], trylevoAt("21:30:05")),
+			fetch: resetFetch,
+			verify: { visitSite, isShared: async () => false, loadPopularDomains: async () => new Set() },
+		});
+		const [moved] = await events(reportId, HOST_MOVED_EVENT);
+		expect(moved!.data).toMatchObject({ content: "served", evidence: { state: "unreachable", verifiedVia: "browser" } });
+		expect(await jobsOfType("report_host_move")).toHaveLength(1);
+
+		// A subsequent datacenter ECONNRESET check does NOT wipe out the confirmed host move.
+		await check(targetId, {
+			...site(["85.137.52.128"], trylevoAt("22:30:05")),
+			fetch: resetFetch,
+			verify: { visitSite, isShared: async () => false, loadPopularDomains: async () => new Set() },
+		});
+		const [siteReport] = await getReportsForSubmission(CASE);
+		expect(takedownSummary([siteReport!]).moved?.text).toBe("Moved to Sollutium-NL (AS43641) at 26 Nov 21:30 UTC — still serving malware");
+	});
+
+	test("an earlier online check at the same moved network with matching page fingerprints confirms the move even if the host later cloaks every probe", async () => {
+		const { reportId, targetId } = await trylevo();
+		const capturedPage = (version: string) => `<html><head><title>Alcove</title></head><body data-build="${version}">${templatePage(10, (card) => `Download Alcove for Mac ${card} `.repeat(4))}</body></html>`;
+		await SubmissionsEntity.update(CASE, {
+			data: {
+				kind: "website",
+				website: {
+					url: "https://trylevo.app/",
+					routes: [{ hops: [{ index: 0, url: "https://trylevo.app/", hostname: "trylevo.app", status: 200, contentCaptured: true, bodyCaptured: true }], siteAssessments: [{ hopIndex: 0, judgedHopIndex: 0, finding: "malware" }] }],
+				},
+			},
+		});
+		await ArtifactsEntity.saveBuffer({ submissionId: CASE, name: "chain-hop-0.html", kind: "website_hop_body", buffer: Buffer.from(capturedPage("v1")) });
+
+		// Simulate a historical state from before the capturedPages fix: an earlier site_check at AS43641 captured the matching page,
+		// while the recorded host_moved event stayed "gone".
+		const { htmlFingerprints } = await import("@/lib/website/page_fingerprint");
+		const priorCheckAt = trylevoAt("21:30:05");
+		await recordSiteCheck(
+			{ reportId, targetId, url: "https://trylevo.app/" },
+			{
+				url: "https://trylevo.app/",
+				state: "online",
+				httpStatus: 200,
+				finalUrl: "https://trylevo.app/",
+				resolvedAddresses: ["85.137.52.128"],
+				hosting: { addresses: [{ ip: "85.137.52.128", asn: 43641, holder: "Sollutium-NL SOLLUTIUM EU Sp z.o.o.", prefix: "85.137.52.0/24" }], server: "nginx" },
+				domainStatuses: [],
+				pageFingerprints: htmlFingerprints(capturedPage("v2"), "https://trylevo.app/"),
+				detail: "HTTP 200.",
+				checkedAt: priorCheckAt,
+			},
+		);
+		await AbuseRepository.appendEvent({
+			reportId,
+			targetId,
+			eventType: HOST_MOVED_EVENT,
+			data: {
+				key: `${targetId.toString()}->as:43641`,
+				targetId: targetId.toString(),
+				at: trylevoAt("20:30:05").toISOString(),
+				since: trylevoAt("18:50:04").toISOString(),
+				kind: "left_cdn",
+				from: { name: "Cloudflare", cdn: "Cloudflare", asn: 13335, holder: "CLOUDFLARENET", addresses: ["188.114.96.2"] },
+				to: { name: "Sollutium-NL", asn: 43641, holder: "Sollutium-NL SOLLUTIUM EU Sp z.o.o.", addresses: ["85.137.52.128"] },
+				content: "gone",
+				evidence: { url: "https://trylevo.app/", state: "unreachable", httpStatus: null, kitFiles: [] },
+			},
+		});
+
+		// Now the moved host cloaks BOTH datacenter fetches AND the residential browser (302 -> real brand).
+		const cloakedFetch: typeof fetch = (async (input) => {
+			if (input.toString() === "https://trylevo.app/") return new Response("", { status: 302, headers: { location: "https://real-brand.example/" } });
+			return new Response("<html><body>Real brand</body></html>", { status: 200, headers: { "content-type": "text/html", server: "cloudflare" } });
+		}) as typeof fetch;
+		const cloakedBrowser = scriptedSiteVisit(() => ({
+			requestedUrl: "https://trylevo.app/",
+			url: "https://real-brand.example/",
+			hostname: "real-brand.example",
+			navigationHops: [{ index: 0, url: "https://real-brand.example/", hostname: "real-brand.example", status: 200, contentCaptured: true, bodyCaptured: true }],
+			hopBodies: [{ hopIndex: 0, body: Buffer.from("<html><body>Real brand</body></html>") }],
+			archivedAt: trylevoAt("22:30:05"),
+			mhtml: kitCapture("real-brand.example", "1", { body: "<html><body>Real brand</body></html>" }),
+			html: Buffer.from("<html><body>Real brand</body></html>"),
+			text: Buffer.from("Real brand"),
+		}));
+
+		await check(targetId, {
+			...site(["85.137.52.128"], trylevoAt("22:30:05")),
+			fetch: cloakedFetch,
+			verify: { visitSite: cloakedBrowser, isShared: async () => false, loadPopularDomains: async () => new Set() },
+		});
+
+		const latestMove = hostMovesOf(await events(reportId, HOST_MOVED_EVENT)).at(-1)!;
+		expect(latestMove.content).toBe("served");
+		expect(latestMove.evidence.verifiedVia).toBe("fetch");
+		expect(latestMove.evidence.server).toBeUndefined();
+		expect(latestMove.evidence.pageMatches).toEqual([expect.objectContaining({ kind: "page_structure", url: "https://trylevo.app/" })]);
+		expect(await jobsOfType("report_host_move")).toHaveLength(1);
 	});
 });

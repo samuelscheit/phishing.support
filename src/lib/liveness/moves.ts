@@ -117,10 +117,12 @@ function servingMove(moves: readonly HostMove[]): HostMove | undefined {
 
 /**
  * The move that says where a report's site stands now: the latest move, when
- * it still serves what was reported and no later check found the site down.
+ * it still serves what was reported and no later check found the site down
+ * (a single transient `unreachable`, such as a datacenter ECONNRESET, is not a
+ * takedown until it becomes `persistently_unreachable`).
  */
 export function currentMove(moves: readonly HostMove[], latestCheck: { state: SiteCheckState; checkedAt: Date | string } | null | undefined): HostMove | undefined {
 	const move = servingMove(moves);
 	if (!move || !latestCheck) return move;
-	return new Date(latestCheck.checkedAt).getTime() > new Date(move.at).getTime() && !isUp(latestCheck.state) ? undefined : move;
+	return new Date(latestCheck.checkedAt).getTime() > new Date(move.at).getTime() && !isUp(latestCheck.state) && latestCheck.state !== "unreachable" ? undefined : move;
 }

@@ -151,9 +151,22 @@ async function readArtifact(artifacts: ReadonlyArray<{ id: bigint | string; name
 	return artifact ? Buffer.from(artifact.blob) : undefined;
 }
 
+/** Whether two URLs address the same server page (ignoring in-page `#fragment` changes). */
+function samePageUrl(left: string, right: string): boolean {
+	try {
+		const a = new URL(left);
+		const b = new URL(right);
+		return a.origin === b.origin && a.pathname === b.pathname && a.search === b.search;
+	} catch {
+		return left === right;
+	}
+}
+
 /**
  * The case's captures of the pages it judged phishing or malware on the
- * reported site, on every route it walked. A decoy, error or parking page
+ * reported site, on every route it walked — including same-URL in-page
+ * `visitorStep` ancestors of a judged modal/click-to-reveal page within the
+ * same walk (stopping at any `revisit`). A decoy, error or parking page
  * the case also passed on that site is no evidence of the abuse.
  */
 async function capturedPages(submissionId: bigint, website: WebsiteSubmissionData, url: string): Promise<Pick<ContentReference, "served" | "rendered">> {
@@ -162,7 +175,17 @@ async function capturedPages(submissionId: bigint, website: WebsiteSubmissionDat
 	const rendered: PageFingerprints[] = [];
 	for (const [route, { hops, siteAssessments = [] }] of websiteRoutes(website).entries()) {
 		const judged = new Set(siteAssessments.filter(isReportable).map((assessment) => assessment.judgedHopIndex ?? assessment.hopIndex));
-		for (const hop of hops.filter((candidate) => judged.has(candidate.index) && isSameWebsite(candidate.url, url))) {
+		const included = new Set<number>();
+		for (const [position, hop] of hops.entries()) {
+			if (!judged.has(hop.index) || !isSameWebsite(hop.url, url)) continue;
+			included.add(hop.index);
+			for (let priorIndex = position - 1; priorIndex >= 0; priorIndex -= 1) {
+				const prior = hops[priorIndex]!;
+				if (prior.revisit) break;
+				if (prior.visitorStep && samePageUrl(prior.url, hop.url)) included.add(prior.index);
+			}
+		}
+		for (const hop of hops.filter((candidate) => included.has(candidate.index))) {
 			const body = hop.bodyCaptured ? await readArtifact(artifacts, chainHopBodyFileName(route, hop.index)) : undefined;
 			if (body) served.push(htmlFingerprints(body.toString("utf8"), hop.url));
 			const mhtml = isPageHop(hop) ? await readArtifact(artifacts, websiteCaptureFileNames(routePage(route, hops, hop)).mhtml) : undefined;
@@ -302,15 +325,6 @@ function deviceFromUserAgent(userAgent: string | null | undefined): WebsiteDevic
 	return undefined;
 }
 
-/** Which canonical profile a browser verification run presented, so off-site OS/device cloaking fallback never repeats it. */
-function verifiedProfile(device: WebsiteDevice | undefined, userAgent: string | undefined): WebsiteDevice | undefined {
-	if (device) return device;
-	if (!userAgent) return "desktop";
-	const derived = deviceFromUserAgent(userAgent);
-	if (derived) return derived;
-	return /\bWindows\b/i.test(userAgent) ? "desktop" : undefined;
-}
-
 const VERIFY_FALLBACK_DEVICES: readonly WebsiteDevice[] = ["macos", "iphone", "desktop"];
 
 async function defaultClassify({ submissionId, archive }: { submissionId: bigint; archive: WebsiteArchiveResult }) {
@@ -414,11 +428,11 @@ export async function verifyReportedContent(
 				}
 				decided = await matchPage(initial);
 				if (decided) return undefined;
-				// Server-side OS/device cloaking (e.g. macOS-only kits redirecting Windows/iPhone off-site to the
-				// legitimate brand site): probe uncovered canonical profiles deterministically before giving up
-				// or classifying the off-site decoy.
+				// Server-side OS/device cloaking (e.g. macOS-only kits redirecting Windows/iPhone or custom reporter
+				// headers off-site to the legitimate brand site): probe uncovered canonical profiles deterministically
+				// before giving up or classifying the off-site decoy.
 				if (!website?.device && !isSameWebsite(initial.url, target.url)) {
-					const tried = verifiedProfile(initialDevice, visitor?.override.userAgent);
+					const tried = visitor ? undefined : (initialDevice ?? "desktop");
 					for (const candidate of VERIFY_FALLBACK_DEVICES) {
 						if (candidate === tried) continue;
 						let matched: Decided | undefined;

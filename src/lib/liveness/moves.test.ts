@@ -51,6 +51,9 @@ describe("where the site stands now", () => {
 		// The check that found the move itself, or one before it, says nothing after it.
 		expect(currentMove([move()], { state: "cdn_blocked", checkedAt: new Date("2026-11-26T21:30:05Z") })).toEqual(move());
 		expect(currentMove([move()], { state: "host_suspended", checkedAt: new Date("2026-11-27T01:00:00Z") })).toBeUndefined();
+		expect(currentMove([move()], { state: "persistently_unreachable", checkedAt: new Date("2026-11-27T01:00:00Z") })).toBeUndefined();
+		// A single transient unreachable (e.g. datacenter ECONNRESET cloaking) is not a takedown and keeps the move active.
+		expect(currentMove([move()], { state: "unreachable", checkedAt: new Date("2026-11-27T01:00:00Z") })).toEqual(move());
 		expect(currentMove([move({ content: "gone" })], null)).toBeUndefined();
 		expect(currentMove([move(), move({ key: "later", content: "unknown" })], null)).toBeUndefined();
 		expect(currentMove([], null)).toBeUndefined();

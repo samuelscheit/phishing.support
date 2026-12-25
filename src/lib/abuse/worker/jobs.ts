@@ -26,7 +26,7 @@ import { searchCampaignKits } from "../../campaign/kit_search";
 import { runXAdsCaseLookupJob, runXAdsSweepJob } from "../../x_ads/sweep";
 import { linkSiteToCampaign } from "../../campaign/sweep";
 import { shareCampaignAutomatically } from "../../sharing/certbund";
-import { runLivenessCheck } from "../../liveness/schedule";
+import { checkSoonAfter, runLivenessCheck } from "../../liveness/schedule";
 import { reportHostMove } from "../host_move/report";
 import { runEscalation } from "../escalation/run";
 import { runWebsiteVisit } from "../../website/visit_queue/run";
@@ -204,6 +204,11 @@ async function runJoinedCaseJob(job: Job, { signal, investigateJoinedCase }: Job
 	} catch (error) {
 		await setInvestigationStatus(BigInt(payload.submissionId), { status: "queued", lastError: boundedErrorText(error), updatedAt: new Date().toISOString() });
 		throw error;
+	}
+	// A fresh capture just confirmed the reported site is still live: bring forward liveness/host-move verification.
+	const now = new Date();
+	for (const target of await AbuseRepository.listTargets(reportId)) {
+		await checkSoonAfter(target.id, now, { delayMs: 0, now });
 	}
 }
 
