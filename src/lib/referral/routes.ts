@@ -80,3 +80,13 @@ export function mailsCarrying(routes: readonly AbuseProviderRoute[], keys: Reado
 		.filter((route) => reports(route, resending) && reportedMemberKeys(route).some((key) => keys.has(key)))
 		.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
 }
+
+/** All member keys that belong to a (possibly deduplicated) dossier site. */
+export function siteMemberKeys(site: { key: string; memberKeys?: readonly string[] }): readonly string[] {
+	return site.memberKeys?.length ? site.memberKeys : [site.key];
+}
+
+/** Whether any member observation of `site` has already been reported. */
+export function isSiteReported(site: { key: string; memberKeys?: readonly string[] }, reported: ReadonlySet<string>): boolean {
+	return siteMemberKeys(site).some((key) => reported.has(key));
+}

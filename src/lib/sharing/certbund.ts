@@ -10,7 +10,7 @@ import { CampaignRepository } from "../campaign/repository";
 import { operatorServerRoles } from "../campaign/schema";
 import { dossierAttachments } from "../referral/archive";
 import { buildDossier, type Dossier, type DossierDependencies, type DossierSite } from "../referral/dossier";
-import { mailsCarrying, reportedMemberKeys, reportedMembers, reports } from "../referral/routes";
+import { isSiteReported, mailsCarrying, reportedMemberKeys, reportedMembers, reports, siteMemberKeys } from "../referral/routes";
 import { DAY_MS } from "../util/date_time";
 import { certBundDraft, MISP_ATTACHMENT, type EarlierShare } from "./certbund_draft";
 
@@ -88,8 +88,8 @@ async function certBundState(campaignId: bigint, dossier?: Dossier, dependencies
 		campaignId: current,
 		dossier: built,
 		...(campaign?.summary ? { summary: campaign.summary } : {}),
-		unshared: built.sites.filter((site) => !shared.has(site.key)),
-		earlier: mailsCarrying(routes, new Set(built.sites.map((site) => site.key))),
+		unshared: built.sites.filter((site) => !isSiteReported(site, shared)),
+		earlier: mailsCarrying(routes, new Set(built.sites.flatMap(siteMemberKeys))),
 	};
 }
 

@@ -11,6 +11,7 @@ import { boundedErrorText } from "../../util/error_text";
 import { authorityById, type Authority } from "../authorities";
 import { configuredComplainant, type Complainant } from "../complainant";
 import { buildReferralDossier, type DossierDependencies } from "../dossier";
+import { isSiteReported } from "../routes";
 import { generateCampaignMjpPdfs, mjpPdfFilename, type GeneratedMjpPdf } from "../pdf";
 import { MjpApiClient, MjpApiError, type MjpSafeAccount, type MjpSafeSearchAttributes } from "./client";
 import { parseMjpCredentials, type MjpCredentials } from "./cookies";
@@ -352,7 +353,7 @@ async function buildPdfsForSubmission(params: {
 			.filter((sub) => sub.authorityId === params.authority.id && sub.status === "sent")
 			.flatMap((sub) => sub.memberKeys ?? []),
 	);
-	const newSites = params.kind === "supplement" ? dossier.sites.filter((s) => !reportedKeys.has(s.key)) : dossier.sites;
+	const newSites = params.kind === "supplement" ? dossier.sites.filter((s) => !isSiteReported(s, reportedKeys)) : dossier.sites;
 	const firstSent = previous.find((sub) => sub.authorityId === params.authority.id && sub.kind === "complaint" && sub.sentAt);
 
 	const loadArtifact =

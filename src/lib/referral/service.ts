@@ -15,6 +15,7 @@ import {
 	authorityRegistryKey,
 	isAuthorityRoute,
 	isPreservationRoute,
+	isSiteReported,
 	preservationRegistryKey,
 	LIVE_STATUSES,
 	referralMailKind,
@@ -95,7 +96,7 @@ function caseReferenceFor(routes: readonly AbuseProviderRoute[], authorityId: st
 
 /** Sites of the campaign that are not among the `reported` members (`reportedMembers`). */
 export function unreportedSites(dossier: Dossier, reported: ReadonlySet<string>) {
-	return dossier.sites.filter((site) => !reported.has(site.key));
+	return dossier.sites.filter((site) => !isSiteReported(site, reported));
 }
 
 /** Draft a supplement with the sites the authority has not received yet. */

@@ -5,6 +5,7 @@ import { SubmissionsEntity } from "../db/entities/submissions";
 import { getReportsForSubmission } from "../submissions/abuse_details";
 import { seedTrylevoReports, trylevoAt } from "../submissions/trylevo_reports.fixtures";
 import { AbuseRepository } from "../abuse/repository";
+import { validateAbuseReportRequest } from "../abuse/contracts";
 import { HOST_MOVED_EVENT, hostMoveText, type HostMove } from "../liveness/moves";
 import { recordSiteCheck } from "../liveness/repository";
 import type { WebsiteSiteAssessment } from "../website/types";
@@ -152,6 +153,57 @@ describe("what the public page tells a campaign's visitors", () => {
 		const [after] = (await getPublicCampaign(campaign, { loadSiteReports }))!.sites;
 		expect(after!.takedown).toBe("taken_down");
 		expect(after!.latestCheck).toEqual({ state: "domain_suspended", checkedAt: trylevoAt("22:00:00").toISOString() });
+	});
+
+	test("multiple reports of the exact same site collapse to one entry using the latest report's status and earliest firstSeenAt, while distinct path tenants stay separate", async () => {
+		const url = "https://revived-test.pw/";
+		const createSeparateSiteReport = async (submissionId: bigint, targetUrl: string, createdAt: Date) => {
+			await SubmissionsEntity.create({
+				id: submissionId,
+				kind: "website",
+				data: { kind: "website", website: { url: targetUrl, routes: [{ hops: [], siteAssessments: [{ hopIndex: 0, finding: "phishing", phishingBasis: "credential_theft" }] }] } },
+				dedupeKey: `website-${submissionId.toString()}`,
+				status: "reported",
+			});
+			const request = await validateAbuseReportRequest({
+				targets: [new URL(targetUrl).hostname],
+				allegationCategory: "phishing",
+				description: "Phishing site.",
+				observedUrls: [{ target: new URL(targetUrl).hostname, urls: [targetUrl] }],
+			});
+			const { reportId } = await AbuseRepository.createReport({ request, reporter: {}, submissionId });
+			const member: CampaignSite = { submissionId, reportId, site: new URL(targetUrl).hostname };
+			await CampaignRepository.recordIndicators(member, [bot]);
+			await CampaignRepository.saveSiteFacts(member, { language: "en", thumbnailArtifactId: null, blankCapture: false });
+			return { member, createdAt };
+		};
+
+		const first = await createSeparateSiteReport(101n, url, new Date("2026-12-01T00:00:00Z"));
+		const second = await createSeparateSiteReport(102n, url, new Date("2026-12-10T00:00:00Z"));
+		// Two distinct Apps Script deployments on script.google.com must remain separate sites.
+		const scriptA = await createSeparateSiteReport(103n, "https://script.google.com/macros/s/DEPLOY_A/exec", new Date("2026-12-02T00:00:00Z"));
+		const scriptB = await createSeparateSiteReport(104n, "https://script.google.com/macros/s/DEPLOY_B/exec", new Date("2026-12-03T00:00:00Z"));
+		const campaignId = (await CampaignRepository.campaignForMember(first.member))!;
+
+		const loadedReportIds: bigint[] = [];
+		const view = (await getPublicCampaign(campaignId, {
+			loadSiteReports: async (reportId) => {
+				loadedReportIds.push(reportId);
+				return [];
+			},
+		}))!;
+
+		// 3 distinct sites: revived-test.pw (collapsed), DEPLOY_A, DEPLOY_B.
+		expect(view.sites).toHaveLength(3);
+		expect(view.sites.map((entry) => entry.url)).toEqual([
+			url,
+			"https://script.google.com/macros/s/DEPLOY_A/exec",
+			"https://script.google.com/macros/s/DEPLOY_B/exec",
+		]);
+		// For revived-test.pw, the latest report (102n) is used for live status while firstSeenAt stays earliest.
+		expect(view.sites[0]!.submissionId).toBe("102");
+		expect(loadedReportIds).toEqual([second.member.reportId, scriptA.member.reportId, scriptB.member.reportId]);
+		expect(await CampaignRepository.memberCount(campaignId)).toBe(3);
 	});
 });
 

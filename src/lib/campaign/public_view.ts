@@ -282,13 +282,19 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 		...members.flatMap((member) => [member.joinedAt.getTime(), ...member.indicators.map((indicator) => indicator.createdAt.getTime())]),
 		...dossier.sites.flatMap((site) => site.evidence.flatMap((file) => (file.archivedAt ? [Date.parse(file.archivedAt)] : []))),
 	));
-	const siteFacts = new Map((await CampaignRepository.listSiteFacts(dossier.sites.map((site) => ({ submissionId: BigInt(site.submissionId), reportId: BigInt(site.reportId) })))).map((facts) => [memberKey(facts), facts]));
+	const siteFacts = new Map((await CampaignRepository.listSiteFacts(members)).map((facts) => [memberKey(facts), facts]));
 
 	const loadSiteReports = dependencies.loadSiteReports ?? ((reportId: bigint) => getReportsByIds([reportId]));
 	const siteReports = new Map(await Promise.all(dossier.sites.map(async (site) => [site.key, await loadSiteReports(BigInt(site.reportId))] as const)));
 
 	const sites: PublicCampaignSite[] = dossier.sites.map((site) => {
-		const facts = siteFacts.get(site.key);
+		const memberFacts = site.memberKeys.map((key) => siteFacts.get(key)).filter((fact): fact is NonNullable<typeof fact> => Boolean(fact));
+		const primaryFact = siteFacts.get(site.key);
+		const facts = (primaryFact && !primaryFact.blankCapture && primaryFact.thumbnailArtifactId ? primaryFact : undefined)
+			?? memberFacts.find((fact) => !fact.blankCapture && fact.thumbnailArtifactId)
+			?? primaryFact
+			?? memberFacts[0];
+		const language = facts?.language ?? memberFacts.find((fact) => fact.language)?.language;
 		const evidence = latestEvidence(site);
 		const pages = evidence.flatMap((file) => {
 			const page = screenshotPage(file.name);
@@ -310,7 +316,7 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 			url: publicUrl(site.url),
 			host: site.host,
 			firstSeenAt: site.firstSeenAt,
-			...(facts?.language ? { language: facts.language } : {}),
+			...(language ? { language } : {}),
 			...(facts?.thumbnailArtifactId ? { thumbnailUrl: artifactUrl(facts.thumbnailArtifactId.toString()) } : {}),
 			...(screenshot ? { screenshotUrl: artifactUrl(screenshot.artifactId) } : {}),
 			blankCapture: facts?.blankCapture ?? false,

@@ -13,7 +13,7 @@ import { assignCampaigns } from "./cluster";
 import { publicWithdrawal } from "./withdrawals";
 import type { VisitorGuidance } from "./guidance";
 import type { ExtractedIndicator } from "./indicators";
-import { judgedSitePage, memberKey, reportSite, type CampaignMember, type CampaignSite } from "./members";
+import { campaignSiteKey, groupMembersBySite, judgedSitePage, memberKey, reportSite, type CampaignMember, type CampaignSite } from "./members";
 import { campaignIndicators, campaignMembers, campaigns, campaignSiteFacts, kitHashChecks, kitHostChecks, kitSiblingFinds, type Campaign, type CampaignIndicator } from "./schema";
 
 export type CampaignMemberView = CampaignSite & {
@@ -571,16 +571,17 @@ export const CampaignRepository = {
 					if (isDe) germanHostSet.add(lead?.holder.de ?? claim.name);
 				}
 			}
+			const grouped = groupMembersBySite(members);
 			const mjpList = mjpByCampaign.get(row.campaign.id) ?? [];
 			const latestMjp = mjpList[0];
 			const mjpCaseRef = mjpList.find((s) => s.caseReference)?.caseReference ?? undefined;
 			summaries.push({
 				campaign: row.campaign,
-				memberCount: Number(row.memberCount),
+				memberCount: grouped.length,
 				firstSeenAt: new Date(Number(row.firstSeenAt)),
 				lastSeenAt: new Date(Number(row.lastSeenAt)),
 				linkingIndicators: Object.fromEntries([...distinct].map(([kind, values]) => [kind, values.size])),
-				sampleUrls: [...new Set(members.map((member) => member.url))].slice(0, 3),
+				sampleUrls: [...new Set(grouped.map((group) => group.primary.url))].slice(0, 3),
 				hasGermanServer: germanHostSet.size > 0,
 				germanHosts: [...germanHostSet].slice(0, 4),
 				...(latestMjp
@@ -666,8 +667,10 @@ export const CampaignRepository = {
 
 	async memberCount(campaignId: bigint): Promise<number> {
 		const db = await getDb();
-		const row = db.select({ count: sql<number>`count(*)` }).from(campaignMembers).where(eq(campaignMembers.campaignId, campaignId)).get();
-		return Number(row?.count ?? 0);
+		const rows = db.select({ reportId: campaignMembers.reportId }).from(campaignMembers).where(eq(campaignMembers.campaignId, campaignId)).all();
+		if (!rows.length) return 0;
+		const sites = reportSites(db, rows.map((row) => row.reportId));
+		return new Set(rows.map((row) => campaignSiteKey({ reportId: row.reportId, site: sites.get(row.reportId)?.site ?? "" }))).size;
 	},
 
 	async saveDescription(campaignId: bigint, description: { title: string; summary: string; siteCount: number }) {

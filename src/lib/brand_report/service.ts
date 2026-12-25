@@ -7,7 +7,7 @@ import { draftCampaignMail, ensureCampaignReport, nextRouteKey } from "../campai
 import { CampaignRepository } from "../campaign/repository";
 import { listSiteChecksForTargets } from "../liveness/repository";
 import { buildDossier, type Dossier, type DossierDependencies, type DossierSite } from "../referral/dossier";
-import { mailsCarrying, reportedMembers, resendingRoutes } from "../referral/routes";
+import { isSiteReported, mailsCarrying, reportedMembers, resendingRoutes, siteMemberKeys } from "../referral/routes";
 import { publicCampaignUrl, publicEvidenceUrl } from "../campaign/urls";
 import { reportProductionError } from "../monitoring";
 import { serviceIdentity } from "../network/service_identity";
@@ -130,9 +130,9 @@ async function composeAndSend(params: Parameters<typeof sendToBrand>[0]): Promis
 	const routes = await AbuseRepository.listCampaignRoutesByRegistryKey(registryKey);
 	const resending = await resendingRoutes(routes);
 	const reported = await reportedMembers(registryKey, routes);
-	const newSites = brand.sites.filter((site) => !reported.has(site.key));
+	const newSites = brand.sites.filter((site) => !isSiteReported(site, reported));
 	if (!newSites.length) return { brandId, kind: "up_to_date" };
-	const earlier = mailsCarrying(routes, new Set(brand.sites.map((site) => site.key)), resending);
+	const earlier = mailsCarrying(routes, new Set(brand.sites.flatMap(siteMemberKeys)), resending);
 	if (!params.force) {
 		const last = earlier.at(-1);
 		if (last && now.getTime() - last.createdAt.getTime() < SUPPLEMENT_INTERVAL_MS) {

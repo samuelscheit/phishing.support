@@ -23,7 +23,7 @@ const campaignFor = cache(async (id: string) => {
 
 /** Newest sites first: the ones a visitor most likely searched for. */
 function hostsOf(campaign: PublicCampaign): string[] {
-	return [...campaign.sites].sort((a, b) => b.firstSeenAt.localeCompare(a.firstSeenAt)).map((site) => site.host);
+	return [...new Set([...campaign.sites].sort((a, b) => b.firstSeenAt.localeCompare(a.firstSeenAt)).map((site) => site.host))];
 }
 
 function headlineOf(campaign: PublicCampaign, locale: Locale): string {

@@ -1,6 +1,6 @@
 import { AbuseRepository } from "../abuse/repository";
 import type { AbuseReport } from "../abuse/schema";
-import { comparePages, memberKey, screenshotPage, siteOf, sitePages, type CampaignSite } from "../campaign/members";
+import { comparePages, groupMembersBySite, memberKey, screenshotPage, siteOf, sitePages, type CampaignSite } from "../campaign/members";
 import { reportedSiteRoute, websiteRoutes } from "../website/routes";
 import type { CapturePage } from "../website/visit/capture_files";
 import { CampaignRepository, type CampaignMemberView } from "../campaign/repository";
@@ -76,10 +76,12 @@ type DossierVisit = {
 	pages?: Array<{ url: string; title?: string; at: string }>;
 };
 
-/** One member of the campaign: a site as one case confirmed it. */
+/** One distinct site of the campaign, collapsing repeated or joined case observations of the same site. */
 export type DossierSite = {
-	/** Unique within the dossier: one case can be a member for two sites, and two cases for one site. */
+	/** Canonical member key of the site's primary observation (`${submissionId}:${reportId}`). */
 	key: string;
+	/** Every member key collapsed into this site (primary first), for matching historical campaign mails. */
+	memberKeys: string[];
 	submissionId: string;
 	/** The site's primary report, the case's own or the one it joined. */
 	reportId: string;
@@ -281,10 +283,12 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 	const listMail = dependencies.listMail ?? AbuseRepository.listMailForReport;
 	const listReportArtifacts = dependencies.listReportArtifacts ?? AbuseRepository.listArtifactMetadata;
 	const members = await listMembers(campaignId);
+	const siteGroups = groupMembersBySite(members);
 
 	const sites: DossierSite[] = [];
 	const claims: Array<{ site: string; claim: InfrastructureClaim }> = [];
-	for (const member of members) {
+	for (const group of siteGroups) {
+		const member = group.primary;
 		const submission = await loadSubmission(member.submissionId);
 		const reports: DossierProviderReport[] = [];
 		const correspondence: DossierMail[] = [];
@@ -345,17 +349,29 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 				});
 			}
 		}
-		const evidence = (await listArtifacts(member.submissionId))
-			.filter((artifact) => EVIDENCE_KINDS.has(artifact.kind) && artifact.sha256)
-			.sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""))
-			.map((artifact) => ({
-				artifactId: artifact.id.toString(),
-				name: artifact.name ?? `artifact-${artifact.id.toString()}`,
-				kind: artifact.kind,
-				sha256: artifact.sha256!,
-				size: artifact.size ?? 0,
-				...(artifact.archivedAt ? { archivedAt: artifact.archivedAt.toISOString() } : {}),
-			}));
+		const loadEvidence = async (submissionId: bigint): Promise<DossierEvidenceFile[]> =>
+			(await listArtifacts(submissionId))
+				.filter((artifact) => EVIDENCE_KINDS.has(artifact.kind) && artifact.sha256)
+				.sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""))
+				.map((artifact) => ({
+					artifactId: artifact.id.toString(),
+					name: artifact.name ?? `artifact-${artifact.id.toString()}`,
+					kind: artifact.kind,
+					sha256: artifact.sha256!,
+					size: artifact.size ?? 0,
+					...(artifact.archivedAt ? { archivedAt: artifact.archivedAt.toISOString() } : {}),
+				}));
+		let evidence = await loadEvidence(member.submissionId);
+		if (!evidence.length && group.members.length > 1) {
+			for (const other of group.members) {
+				if (other.submissionId === member.submissionId) continue;
+				const candidate = await loadEvidence(other.submissionId);
+				if (candidate.length) {
+					evidence = candidate;
+					break;
+				}
+			}
+		}
 		const route = memberRoute(submission, member);
 		const verdict = verdictOf(route, member);
 		const visit = visitOf(route);
@@ -367,15 +383,30 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 		const pages = [...shown, ...(member.page ? [member.page] : [])]
 			.filter((page, index, all) => all.findIndex((other) => comparePages(other, page) === 0) === index)
 			.sort(comparePages);
+		// Merge indicators across every observation of this site (e.g. different X ad accounts or
+		// kit captures that redirected to the same site), deduplicated by kind+value.
+		const mergedIndicators = new Map<string, Pick<CampaignIndicator, "kind" | "value" | "links" | "evidence">>();
+		for (const observed of group.members) {
+			for (const indicator of observed.indicators) {
+				const indKey = `${indicator.kind}:${indicator.value}`;
+				const existing = mergedIndicators.get(indKey);
+				if (!existing || (!existing.links && indicator.links)) {
+					mergedIndicators.set(indKey, { kind: indicator.kind, value: indicator.value, links: indicator.links, evidence: indicator.evidence });
+				}
+			}
+		}
+		const primaryKey = memberKey(member);
+		const memberKeys = [primaryKey, ...group.members.map(memberKey).filter((key) => key !== primaryKey)];
 		sites.push({
-			key: memberKey(member),
+			key: primaryKey,
+			memberKeys,
 			submissionId: member.submissionId.toString(),
 			reportId: member.reportId.toString(),
 			url: member.url,
 			...(member.page ? { page: member.page } : {}),
 			pages,
 			host: hostOf(member.url),
-			firstSeenAt: member.createdAt.toISOString(),
+			firstSeenAt: group.firstSeenAt.toISOString(),
 			...(registered ? { registeredAt: registered } : {}),
 			...(registrar ? { registrar } : {}),
 			dns: siteDns(submission),
@@ -387,7 +418,7 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 			reports,
 			correspondence: correspondence.sort((a, b) => a.occurredAt.localeCompare(b.occurredAt)),
 			evidence,
-			indicators: member.indicators.map(({ kind, value, links, evidence: indicatorEvidence }) => ({ kind, value, links, evidence: indicatorEvidence })),
+			indicators: [...mergedIndicators.values()],
 		});
 	}
 
@@ -431,7 +462,7 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 	];
 	const fieldNames = [...new Set(requestedFields.filter((field): field is string => typeof field === "string" && Boolean(FIELD_LABELS[field])))];
 	for (const field of fieldNames) dataRequested.add(FIELD_LABELS[field]!);
-	const seen = sites.map((site) => site.firstSeenAt).sort();
+	const seen = members.map((member) => member.createdAt.toISOString()).sort();
 	const now = (dependencies.now ?? (() => new Date()))();
 	return {
 		campaignId: campaignId.toString(),

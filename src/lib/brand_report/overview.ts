@@ -4,7 +4,7 @@ import type { AbuseProviderRoute } from "../abuse/schema";
 import { ensureCampaignReport } from "../campaign/mail";
 import { CampaignRepository } from "../campaign/repository";
 import { buildDossier, type Dossier } from "../referral/dossier";
-import { mailsCarrying, reportedMemberKeys, reportedMembers, resendingRoutes } from "../referral/routes";
+import { isSiteReported, mailsCarrying, reportedMemberKeys, reportedMembers, resendingRoutes, siteMemberKeys } from "../referral/routes";
 import { loadDirectory } from "./directory";
 import { listDiscoveries } from "./discovery";
 import { campaignBrands } from "./match";
@@ -56,17 +56,17 @@ export async function campaignBrandsView(dossier: Dossier): Promise<CampaignBran
 	const events = report ? await AbuseRepository.listEvents(report.id) : [];
 	const brands: BrandCardView[] = [];
 	for (const { owner, sites } of matched) {
-		const keys = new Set(sites.map((site) => site.key));
+		const keys = new Set(sites.flatMap(siteMemberKeys));
 		const base = { id: owner.id, name: owner.name, channel: owner.channel, confidence: owner.confidence, source: owner.source, quote: owner.quote, siteCount: sites.length };
 		if (owner.channel.kind !== "email") {
 			const filed = filedMembers(events, owner.id);
-			const open = sites.filter((site) => !filed.has(site.key));
+			const open = sites.filter((site) => !isSiteReported(site, filed));
 			brands.push({ ...base, unreportedCount: open.length, ...(open.length ? { formText: open.map((site) => site.url).join("\n") } : {}) });
 			continue;
 		}
 		const routes = await AbuseRepository.listCampaignRoutesByRegistryKey(brandRegistryKey(owner.id));
 		const reported = await reportedMembers(brandRegistryKey(owner.id), routes);
-		const unreportedCount = sites.filter((site) => !reported.has(site.key)).length;
+		const unreportedCount = sites.filter((site) => !isSiteReported(site, reported)).length;
 		const last = await lastMailOf(routes, keys);
 		const due = last && unreportedCount > 0 ? new Date(last.createdAt.getTime() + SUPPLEMENT_INTERVAL_MS) : undefined;
 		brands.push({
@@ -121,10 +121,10 @@ export async function publicBrandReports(dossier: Pick<Dossier, "campaignId" | "
 	const events = report ? await AbuseRepository.listEvents(report.id) : [];
 	const views: PublicBrandReport[] = [];
 	for (const { owner, sites } of matched) {
-		const keys = new Set(sites.map((site) => site.key));
+		const keys = new Set(sites.flatMap(siteMemberKeys));
 		if (owner.channel.kind !== "email") {
 			const filed = events.filter((event) => event.eventType === BRAND_FORM_FILED_EVENT && event.data.brandId === owner.id);
-			const covered = sites.filter((site) => filedMembers(filed, owner.id).has(site.key));
+			const covered = sites.filter((site) => isSiteReported(site, filedMembers(filed, owner.id)));
 			if (covered.length) views.push({ name: owner.name, firstSentAt: filed[0]!.createdAt.toISOString(), lastSentAt: filed.at(-1)!.createdAt.toISOString(), siteCount: covered.length, state: "sent" });
 			continue;
 		}
@@ -135,11 +135,12 @@ export async function publicBrandReports(dossier: Pick<Dossier, "campaignId" | "
 		if (!routes.length) continue;
 		const delivered = routes.filter((route) => DELIVERED.has(route.status));
 		const counted = delivered.length ? delivered : routes;
+		const countedKeys = new Set(counted.flatMap(reportedMemberKeys));
 		views.push({
 			name: owner.name,
 			firstSentAt: routes[0]!.createdAt.toISOString(),
 			lastSentAt: routes.at(-1)!.createdAt.toISOString(),
-			siteCount: new Set(counted.flatMap(reportedMemberKeys).filter((key) => keys.has(key))).size,
+			siteCount: sites.filter((site) => isSiteReported(site, countedKeys)).length,
 			state: !delivered.length ? "not_delivered" : delivered.some((route) => ANSWERED.has(route.status)) ? "answered" : "sent",
 		});
 	}
@@ -157,7 +158,7 @@ export async function markBrandFormFiled(campaignId: bigint, brandId: string): P
 	if (channel.kind === "email") throw new OperatorActionError(`${brand.owner.name} takes reports by mail; they are sent automatically.`);
 	const { reportId, targetId } = await ensureCampaignReport(current);
 	const filed = filedMembers(await AbuseRepository.listEvents(reportId), brandId);
-	const open = brand.sites.filter((site) => !filed.has(site.key));
+	const open = brand.sites.filter((site) => !isSiteReported(site, filed));
 	if (!open.length) throw new OperatorActionError(`${brand.owner.name}'s form was filed for every site already.`);
 	await AbuseRepository.appendEvent({ reportId, targetId, eventType: BRAND_FORM_FILED_EVENT, data: { brandId, memberKeys: open.map((site) => site.key), ...(channel.kind === "form" ? { formUrl: channel.url } : {}) } });
 	return open.length;

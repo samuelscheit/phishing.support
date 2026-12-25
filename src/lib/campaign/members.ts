@@ -1,4 +1,4 @@
-import type { WebsiteSubmissionData } from "../db/schema";
+import type { Submission, WebsiteSubmissionData } from "../db/schema";
 import { websiteSite } from "../website/info/site";
 import { websiteRoutes } from "../website/routes";
 import { analyzedCaptureStep, analyzedPage, isPageHop, pageCaptureStep, routePage, type CapturePage } from "../website/visit/capture_files";
@@ -18,6 +18,78 @@ export type CampaignSite = CampaignMember & { site: string };
 /** A member as one string: what campaigns are clustered and looked up by. */
 export function memberKey(member: CampaignMember): string {
 	return `${member.submissionId.toString()}:${member.reportId.toString()}`;
+}
+
+/**
+ * Canonical identity of one site within a campaign, so several cases that
+ * confirmed or joined the same site collapse into one site entry everywhere
+ * sites are counted or shown: `member.site` (`websiteSite` — hostname, or
+ * `host/<tenant>` on path-tenant platforms like `script.google.com`),
+ * falling back to `report:<reportId>` when a report has no stored site.
+ */
+export function campaignSiteKey(member: Pick<CampaignSite, "site" | "reportId">): string {
+	const site = member.site.trim().toLowerCase();
+	return site || `report:${member.reportId.toString()}`;
+}
+
+export type GroupableCampaignMember = CampaignSite & {
+	status: Submission["status"];
+	createdAt: Date;
+	page?: CapturePage;
+};
+
+export type CampaignSiteGroup<T extends GroupableCampaignMember> = {
+	siteKey: string;
+	primary: T;
+	members: T[];
+	firstSeenAt: Date;
+	lastSeenAt: Date;
+};
+
+function comparePrimaryCandidate<T extends GroupableCampaignMember>(a: T, b: T): number {
+	const aCollected = a.status === "collected" ? 1 : 0;
+	const bCollected = b.status === "collected" ? 1 : 0;
+	if (aCollected !== bCollected) return aCollected - bCollected;
+	const aCaptured = a.page ? 0 : 1;
+	const bCaptured = b.page ? 0 : 1;
+	if (aCaptured !== bCaptured) return aCaptured - bCaptured;
+	// Across distinct reports of the same site (e.g. a site suspended and later revived),
+	// prefer the newest report so takedown status, liveness check and capture are current.
+	if (a.reportId !== b.reportId) return a.reportId > b.reportId ? -1 : 1;
+	// Within the same report, prefer the oldest case (the report owner).
+	const timeDiff = a.createdAt.getTime() - b.createdAt.getTime();
+	if (timeDiff !== 0) return timeDiff;
+	return a.submissionId < b.submissionId ? -1 : a.submissionId > b.submissionId ? 1 : 0;
+}
+
+/**
+ * Collapse member observations (`(submissionId, reportId)`) into one group per
+ * distinct site (`campaignSiteKey`), keeping first-seen order. Each group
+ * picks a canonical `primary` member (non-collected with a capture, newest
+ * report when several reports exist for the site, report owner within one
+ * report) while preserving every contributing member for indicator unions,
+ * earliest/latest timestamps, and historical `memberKeys` matching.
+ */
+export function groupMembersBySite<T extends GroupableCampaignMember>(members: readonly T[]): CampaignSiteGroup<T>[] {
+	const grouped = new Map<string, T[]>();
+	for (const member of members) {
+		const key = campaignSiteKey(member);
+		const list = grouped.get(key);
+		if (list) list.push(member);
+		else grouped.set(key, [member]);
+	}
+	const result: CampaignSiteGroup<T>[] = [];
+	for (const [siteKey, list] of grouped) {
+		const sorted = [...list].sort(comparePrimaryCandidate);
+		let firstSeenAt = list[0]!.createdAt;
+		let lastSeenAt = list[0]!.createdAt;
+		for (const item of list.slice(1)) {
+			if (item.createdAt.getTime() < firstSeenAt.getTime()) firstSeenAt = item.createdAt;
+			if (item.createdAt.getTime() > lastSeenAt.getTime()) lastSeenAt = item.createdAt;
+		}
+		result.push({ siteKey, primary: sorted[0]!, members: list, firstSeenAt, lastSeenAt });
+	}
+	return result;
 }
 
 /** The site of a stored URL (`websiteSite`), or undefined when it does not parse. */

@@ -15,7 +15,7 @@ import { reportExfiltrationBackend } from "../exfiltration/reporting";
 import type { ExfiltrationBackend } from "../exfiltration/types";
 import type { WebsiteNavigationHop, WebsiteSiteAssessment } from "../website/types";
 import { extractIndicators, type IndicatorDependencies } from "./indicators";
-import { linkSiteMember, type LinkDependencies } from "./link";
+import { describeCampaignIfChanged, linkSiteMember, type LinkDependencies } from "./link";
 import { judgedSitePage, memberKey, sitePages, type CampaignSite } from "./members";
 import { getPublicCampaign } from "./public_view";
 import { linkJobKey, queueCaseSiteLinks } from "./queue";
@@ -23,6 +23,8 @@ import { CampaignRepository } from "./repository";
 import { campaignIndicators, campaignMembers } from "./schema";
 import { enqueueCampaignSweep, linkSiteToCampaign } from "./sweep";
 import { confirmedCase, reportCaseSite } from "./test_sites";
+import { buildDossier } from "../referral/dossier";
+import { unreportedSites } from "../referral/service";
 
 useTemporaryDatabase();
 useTrackingTokenSecret();
@@ -326,5 +328,80 @@ describe("linking a site's report", () => {
 		const again = await reportCaseSite(1n, KIT_PAGE);
 		expect((await CampaignRepository.listCaseSites(1n)).map((member) => member.reportId)).toHaveLength(2);
 		expect((await CampaignRepository.listCaseSites(1n)).map((member) => member.reportId)).toContain(again.reportId);
+	});
+});
+
+describe("deduplicating joined and repeated observations of one site", () => {
+	test("several cases joining one report (including collected redirectors and unvisited siblings) collapse into one dossier site, one public site, and one counted site while preserving every indicator", async () => {
+		const targetUrl = "https://tryalcove-test.net/";
+		const [owner] = await confirmedCase(10n, onePage(targetUrl));
+		// Two later short-link redirectors join the owner's report as `collected`, plus an unvisited sibling.
+		const joiner1Chain: WebsiteSubmissionData = {
+			url: "https://alcv.s.gy/notch",
+			archiveUrl: targetUrl,
+			routes: [{ analyzedHopIndex: 1, hops: [hop(0, "https://alcv.s.gy/notch", { status: 302, redirectTo: targetUrl }), hop(1, targetUrl, { contentCaptured: true })], siteAssessments: [{ hopIndex: 1, judgedHopIndex: 1, finding: "phishing", phishingBasis: "payment_fraud" }] }],
+		};
+		const [joiner1] = await confirmedCase(11n, joiner1Chain, { sites: [targetUrl] });
+		await SubmissionsEntity.update(11n, { status: "collected" });
+		const [unvisitedSibling] = await confirmedCase(12n, { url: targetUrl }, { sites: [targetUrl] });
+		await SubmissionsEntity.update(12n, { status: "collected" });
+		const [peer] = await confirmedCase(13n, onePage("https://alcovemac-test.com/"));
+
+		expect(joiner1!.reportId).toBe(owner!.reportId);
+		expect(unvisitedSibling!.reportId).toBe(owner!.reportId);
+
+		const sharedKit = { kind: "kit_fingerprint" as const, value: KIT, links: true, evidence: { fileKind: "script", size: 1000, url: `${targetUrl}app.js` } };
+		const regDomain = { kind: "registered_domain" as const, value: "tryalcove-test.net", links: true, evidence: {} };
+		const ad1 = { kind: "ad_account" as const, value: "x-account:1001", links: true, evidence: {} };
+		const ad2 = { kind: "ad_account" as const, value: "x-account:2002", links: true, evidence: {} };
+		await CampaignRepository.recordIndicators(owner!, [sharedKit, regDomain, ad1]);
+		await CampaignRepository.recordIndicators(joiner1!, [sharedKit, regDomain, ad2]);
+		await CampaignRepository.recordIndicators(unvisitedSibling!, [regDomain]);
+		const campaignId = (await CampaignRepository.recordIndicators(peer!, [sharedKit]))!;
+
+		// Raw campaign_members still keeps every case observation so each case page links to the campaign and contributes indicators.
+		expect(await CampaignRepository.listMembers(campaignId)).toHaveLength(4);
+		expect(await CampaignRepository.listCaseMemberships(11n)).toEqual([{ submissionId: 11n, reportId: owner!.reportId, campaignId }]);
+
+		// Distinct site counts everywhere agree: 2 sites (tryalcove-test.net + alcovemac-test.com), not 4.
+		expect(await CampaignRepository.memberCount(campaignId)).toBe(2);
+		const [summary] = await CampaignRepository.listCampaigns();
+		expect(summary!.memberCount).toBe(2);
+		expect(summary!.sampleUrls).toEqual([targetUrl, "https://alcovemac-test.com/"]);
+
+		// Dossier collapses the 3 tryalcove-test.net observations into one canonical site (the owner) with all indicators merged.
+		const dossier = await buildDossier(campaignId);
+		expect(dossier.sites.map((site) => [site.host, site.submissionId, site.reportId])).toEqual([
+			["tryalcove-test.net", "10", owner!.reportId.toString()],
+			["alcovemac-test.com", "13", peer!.reportId.toString()],
+		]);
+		const alcoveSite = dossier.sites[0]!;
+		expect(alcoveSite.indicators.map((ind) => `${ind.kind}:${ind.value}`).sort()).toEqual([
+			"ad_account:x-account:1001",
+			"ad_account:x-account:2002",
+			`kit_fingerprint:${KIT}`,
+			"registered_domain:tryalcove-test.net",
+		]);
+		// Shared indicator counts tryalcove-test.net once, not three times.
+		expect(dossier.indicators.find((ind) => ind.value === KIT)?.sites).toEqual([targetUrl, "https://alcovemac-test.com/"]);
+
+		// A site already reported under the owner's memberKey (or any joined memberKey) is not reported again in supplements.
+		expect(unreportedSites(dossier, new Set([memberKey(owner!)])).map((s) => s.host)).toEqual(["alcovemac-test.com"]);
+		expect(unreportedSites(dossier, new Set([memberKey(joiner1!)])).map((s) => s.host)).toEqual(["alcovemac-test.com"]);
+
+		// Public view shows 2 sites and never duplicates the joined site's reports or host.
+		const view = (await getPublicCampaign(campaignId))!;
+		expect(view.sites.map((site) => site.host)).toEqual(["tryalcove-test.net", "alcovemac-test.com"]);
+
+		// Campaign description uses the distinct site count (2) and does not re-run on the second pass.
+		let calls = 0;
+		const generate = async () => {
+			calls += 1;
+			return { title: "Fake Mac cleaner pages", summary: "Two fake Mac cleaner sites impersonate a legitimate tool and share identical scripts." };
+		};
+		expect(await describeCampaignIfChanged(campaignId, { generate })).toBe(true);
+		expect(await describeCampaignIfChanged(campaignId, { generate })).toBe(false);
+		expect(calls).toBe(1);
+		expect((await CampaignRepository.getCampaign(campaignId))?.summarySiteCount).toBe(2);
 	});
 });
