@@ -464,4 +464,27 @@ describe("verifying that the reported content is still served", () => {
 		const liveResult = await verifyReportedContent(target, {}, { site: site({ [URL_]: { status: 404, body: live404Html } }).dependencies, ...live404.dependencies });
 		expect(liveResult).toMatchObject({ verdict: "served", tier: "browser", matches: [{ kind: "kit_file", url: kit.url, sha256: kit.sha256 }] });
 	});
+
+	test("a macOS-only cloaked site redirecting non-macOS browsers off-site is confirmed via macOS browser fallback and reportedUserAgent", async () => {
+		// Case 1: reportedUserAgent is macOS (no requesterHeaders, no website.device) -> opens directly as macOS on first visit.
+		const macUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+		const { target: macTarget } = await reported({ rawPage: kitPage(HOST, "v1"), userAgent: macUa });
+		const seenDevices: Array<string | undefined> = [];
+		const cloakedPlain = site({ [URL_]: { status: 302, body: "", headers: { location: "https://tryalcove.com/" } }, "https://tryalcove.com/": { body: DECOY } });
+		const visitMacOnly = scriptedSiteVisit((options) => {
+			seenDevices.push(options.device);
+			if (options.device === "macos") return capture(URL_, kitPage(HOST, "v2"));
+			return capture("https://tryalcove.com/", DECOY);
+		});
+		const directMac = await verifyReportedContent(macTarget, { maxTier: "browser" }, { site: cloakedPlain.dependencies, visitSite: visitMacOnly, isShared: async () => false, loadPopularDomains: async () => new Set() });
+		expect(directMac).toMatchObject({ verdict: "served", tier: "browser", matches: [{ kind: "page_structure", url: URL_ }] });
+		expect(seenDevices).toEqual(["macos"]);
+
+		// Case 2: no reportedUserAgent / no requesterHeaders -> first visit (Windows default) redirects off-site, then macOS fallback catches it.
+		const { target: defaultTarget } = await reported({ rawPage: kitPage(HOST, "v1") });
+		seenDevices.length = 0;
+		const fallbackMac = await verifyReportedContent(defaultTarget, { maxTier: "browser" }, { site: cloakedPlain.dependencies, visitSite: visitMacOnly, isShared: async () => false, loadPopularDomains: async () => new Set() });
+		expect(fallbackMac).toMatchObject({ verdict: "served", tier: "browser", matches: [{ kind: "page_structure", url: URL_ }] });
+		expect(seenDevices).toEqual([undefined, "macos"]);
+	});
 });

@@ -1,9 +1,12 @@
 import { AbuseRepository } from "../abuse/repository";
 import { presentedCertificate, type TlsProbe } from "../abuse/origin/sweep";
+import { SubmissionsEntity } from "../db/entities/submissions";
 import { urlHostname } from "../network/url";
 import type { SiteCheckDependencies, SiteCheckResult } from "./check";
+import { loadContentReference, pageMatches, verifyReportedContent, type ContentVerificationDependencies } from "./content";
 import { kitProofFiles, servedKitFiles, type KitProofFile } from "./kit_files";
-import { addressIdentity, attributeHosting, hostingChange, hostingIdentities, hostingKey, hostingNetwork, networkIdentities, routedHosting, type HostingChange, type NetworkLookup, type SiteHosting } from "./hosting";
+import { attributeHosting, hostingChange, hostingIdentities, hostingKey, hostingNetwork, networkIdentities, routedHosting, addressIdentity, type HostingChange, type NetworkLookup, type SiteHosting } from "./hosting";
+import { isUp } from "./layer";
 import { HOST_MOVED_EVENT, hostMovesOf, type HostMove, type MoveContent } from "./moves";
 import type { SiteCheck } from "./schema";
 
@@ -16,6 +19,10 @@ export type HostMoveDependencies = {
 	certificate?: TlsProbe;
 	/** The captured files that prove the site is the reported one; production reads the case's capture (`kitProofFiles`). */
 	proofFiles?: (params: { submissionId: bigint | null; host: string; reportId: bigint }) => Promise<KitProofFile[]>;
+	/** Content verification for moved hosts whose scripts rotated or that cloak datacenter requests (`verifyReportedContent`). */
+	verifyContent?: typeof verifyReportedContent;
+	/** Dependencies forwarded to `verifyReportedContent` (e.g. `visitSite` in tests). */
+	verify?: ContentVerificationDependencies;
 };
 
 /** The reported site's target, as a move is judged and recorded for it. */
@@ -131,8 +138,57 @@ export async function observeHostMove(params: {
 
 	const host = urlHostname(new URL(target.url));
 	const files = await (dependencies.proofFiles ?? kitProofFiles)({ submissionId: report.submissionId, host, reportId: target.reportId });
-	const kitFiles = files.length ? await servedKitFiles(target.url, files, dependencies) : [];
-	const content: MoveContent = !kitFiles.length ? (files.length ? "gone" : "unknown") : result.state === "online" ? "served" : "unknown";
+	let kitFiles = files.length ? await servedKitFiles(target.url, files, dependencies) : [];
+	let matchedPages: NonNullable<HostMove["evidence"]["pageMatches"]> = [];
+	let verifiedVia: HostMove["evidence"]["verifiedVia"];
+	let content: MoveContent;
+
+	if (kitFiles.length) {
+		content = result.state === "online" ? "served" : "unknown";
+	} else if (isUp(result.state)) {
+		// Fast check without a browser: compare the check's own HTML body/template against the case's captured pages.
+		const submission = report.submissionId !== null ? await SubmissionsEntity.get(report.submissionId) : undefined;
+		const website = submission?.data.kind === "website" ? submission.data.website : undefined;
+		const reference = await loadContentReference(target, website, report.submissionId, events, {
+			...(dependencies.verify?.isShared ? { isShared: dependencies.verify.isShared } : {}),
+			...(dependencies.verify?.loadPopularDomains ? { loadPopularDomains: dependencies.verify.loadPopularDomains } : {}),
+		});
+		const fetchPageHits = result.state === "online"
+			? pageMatches(result.pageFingerprints, reference.served, result.finalUrl ?? target.url)
+				.filter((match): match is { kind: "page_body" | "page_structure"; url: string; sha256: string } => match.kind === "page_body" || match.kind === "page_structure")
+			: [];
+		if (fetchPageHits.length) {
+			matchedPages = fetchPageHits;
+			verifiedVia = "fetch";
+			content = "served";
+		} else {
+			// Cloaked hosts redirect datacenter IPs (e.g. 302 to the real brand site) or serve decoys to plain fetches:
+			// verify via the browser/residential path (`verifyReportedContent`) when the case has stored references.
+			const verifyFn = dependencies.verifyContent ?? verifyReportedContent;
+			const verification = await verifyFn(
+				target,
+				{ maxTier: "browser", record: false, ...(dependencies.signal ? { signal: dependencies.signal } : {}) },
+				{ check: result, site: dependencies, ...dependencies.verify },
+			);
+			if (verification.verdict === "served") {
+				kitFiles = verification.matches.filter((match) => match.kind === "kit_file").map(({ url, sha256 }) => ({ url, sha256 }));
+				matchedPages = verification.matches
+					.filter((match): match is { kind: "page_body" | "page_structure"; url: string; sha256: string } => match.kind === "page_body" || match.kind === "page_structure")
+					.map(({ kind, url, sha256 }) => ({ kind, url, sha256 }));
+				verifiedVia = verification.tier;
+				content = "served";
+			} else if (verification.verdict === "gone") {
+				content = "gone";
+			} else {
+				const hasReference = files.length > 0 || reference.served.length > 0 || reference.rendered.length > 0 || reference.kitFiles.length > 0;
+				content = !hasReference ? "unknown"
+					: result.state === "redirected" && verification.tier === "browser" ? "unknown"
+					: files.length > 0 ? "gone" : "unknown";
+			}
+		}
+	} else {
+		content = files.length ? "gone" : "unknown";
+	}
 	if (known && content === known.content) return { recheck };
 	const certificate = target.url.startsWith("https:") && change.to.addresses[0]
 		? await (dependencies.certificate ?? presentedCertificate)(change.to.addresses[0], host, CERTIFICATE_TIMEOUT_MS).catch(() => undefined)
@@ -153,6 +209,8 @@ export async function observeHostMove(params: {
 			...(current.server ? { server: current.server } : {}),
 			...(certificate ? { certificate } : {}),
 			kitFiles,
+			...(matchedPages.length ? { pageMatches: matchedPages } : {}),
+			...(verifiedVia ? { verifiedVia } : {}),
 		},
 	};
 	await AbuseRepository.appendEvent({ reportId: target.reportId, targetId: target.targetId, ...(params.jobId === undefined ? {} : { jobId: params.jobId }), eventType: HOST_MOVED_EVENT, data: move });

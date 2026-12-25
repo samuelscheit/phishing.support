@@ -42,22 +42,38 @@ function moveSentence(move: HostMove, domain: string, audience: "host" | "other"
 /** The facts the check recorded, each one a reader can repeat with the URLs as captured. */
 function moveFacts(move: HostMove, domain: string): string[] {
 	const [ip] = move.to.addresses;
-	const { certificate, server, kitFiles } = move.evidence;
+	const { certificate, server, kitFiles, pageMatches, verifiedVia } = move.evidence;
 	const file = kitFiles[0] ? new URL(kitFiles[0].url) : undefined;
 	const port = file?.port || (file?.protocol === "http:" ? "80" : "443");
 	const address = ip?.includes(":") ? `[${ip}]` : ip;
+	const contentLines = kitFiles.length
+		? [
+			`- Content: ${kitFiles.length === 1 ? "this file is" : "these files are"} byte-identical to what we captured when we reported the site:`,
+			...kitFiles.map((kitFile) => `  ${kitFile.url} (SHA-256 ${kitFile.sha256})`),
+		]
+		: pageMatches?.length
+			? [
+				`- Content: the page at ${pageMatches[0]!.url} ${pageMatches.some((match) => match.kind === "page_body") ? "body matches" : "HTML structure matches"} what we captured when we reported the site:`,
+				...pageMatches.map((match) => `  ${match.url} (${match.kind === "page_body" ? "body" : "HTML structure"} SHA-256 ${match.sha256})`),
+				...(verifiedVia === "browser" ? ["- Cloaking note: this site cloaks direct/datacenter requests (redirecting scanners elsewhere); we verified it in a browser over a residential connection matching the original capture."] : []),
+			]
+			: [];
+	const checkTarget = file ?? (move.evidence.url ? new URL(move.evidence.url) : undefined);
+	const checkPort = checkTarget?.port || (checkTarget?.protocol === "http:" ? "80" : "443");
+	const repeatLines = ip && !move.to.cdn && checkTarget
+		? [
+			"",
+			"To check it yourself:",
+			...(checkTarget.protocol === "https:" ? [`  openssl s_client -connect ${address}:${checkPort} -servername ${domain}`] : []),
+			...(file ? [`  curl -s --resolve '${file.hostname}:${port}:${address}' '${file.href}' | sha256sum`] : []),
+		]
+		: [];
 	return [
 		`- DNS: ${domain} resolves to ${list(move.to.addresses)} (checked ${utc(move.at)}; on ${utc(move.since)}: ${list(move.from.addresses)}, ${networkOf(move.from)}).`,
 		...(certificate ? [`- TLS: ${ip}:443 presents a certificate for ${list(certificate.names.slice(0, 4))} issued by ${certificate.issuer}, valid ${certificate.notBefore.slice(0, 10)} to ${certificate.notAfter.slice(0, 10)}, SHA-256 fingerprint ${certificate.fingerprint256}.`] : []),
 		...(server ? [`- HTTP: the server answers as "${server}".`] : []),
-		`- Content: ${kitFiles.length === 1 ? "this file is" : "these files are"} byte-identical to what we captured when we reported the site:`,
-		...kitFiles.map((kitFile) => `  ${kitFile.url} (SHA-256 ${kitFile.sha256})`),
-		...(ip && file && !move.to.cdn ? [
-			"",
-			"To check it yourself:",
-			...(file.protocol === "https:" ? [`  openssl s_client -connect ${address}:${port} -servername ${domain}`] : []),
-			`  curl -s --resolve '${file.hostname}:${port}:${address}' '${file.href}' | sha256sum`,
-		] : []),
+		...contentLines,
+		...repeatLines,
 	];
 }
 

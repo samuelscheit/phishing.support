@@ -17,7 +17,7 @@ import { taskAgentVisit, type VisitAgent } from "../site_visit/agent";
 import { visitSite } from "../website/archive/visit_site";
 import { WebsiteCaptureFailedError, WebsiteHostOfflineError } from "../website/archive/errors";
 import type { WebsiteArchiveResult } from "../website/archive/types";
-import { brandOwnSiteReason, type WebsiteSiteClassification } from "../website/types";
+import { brandOwnSiteReason, type WebsiteDevice, type WebsiteSiteClassification } from "../website/types";
 import { capturedArchiveHop, isReportable } from "../website/info/report_hops";
 import { isSameWebsite } from "../website/info/site";
 import { htmlFingerprints, pageFingerprints, sharedPageFingerprints, type PageFingerprints } from "../website/page_fingerprint";
@@ -294,6 +294,25 @@ function browserMatches(archive: WebsiteArchiveResult, targetUrl: string, refere
 	];
 }
 
+/** Derive a canonical device profile from a stored User-Agent string when no full headers or explicit device were recorded. */
+function deviceFromUserAgent(userAgent: string | null | undefined): WebsiteDevice | undefined {
+	if (!userAgent) return undefined;
+	if (/\biPhone\b/i.test(userAgent)) return "iphone";
+	if (!/\b(?:iPad|iPhone|iPod|Android|Mobile)\b/i.test(userAgent) && /\b(?:Macintosh|Mac OS X)\b/i.test(userAgent)) return "macos";
+	return undefined;
+}
+
+/** Which canonical profile a browser verification run presented, so off-site OS/device cloaking fallback never repeats it. */
+function verifiedProfile(device: WebsiteDevice | undefined, userAgent: string | undefined): WebsiteDevice | undefined {
+	if (device) return device;
+	if (!userAgent) return "desktop";
+	const derived = deviceFromUserAgent(userAgent);
+	if (derived) return derived;
+	return /\bWindows\b/i.test(userAgent) ? "desktop" : undefined;
+}
+
+const VERIFY_FALLBACK_DEVICES: readonly WebsiteDevice[] = ["macos", "iphone", "desktop"];
+
 async function defaultClassify({ submissionId, archive }: { submissionId: bigint; archive: WebsiteArchiveResult }) {
 	const { classification } = await classifyCapturedPage(submissionId, capturedArchiveHop(archive), archive, {}, undefined);
 	const reason = classification.rejectedClaim ?? (classification.brandOwnSite && brandOwnSiteReason(classification.brandOwnSite, archive.hostname));
@@ -378,12 +397,14 @@ export async function verifyReportedContent(
 	let decided: Decided | undefined;
 	let firstJudged: Judgment | undefined;
 	let visit;
+	const visitor = reporterBrowserIdentity(report?.requesterHeaders ?? undefined);
+	const initialDevice = website?.device ?? (!visitor ? deviceFromUserAgent(report?.reportedUserAgent) : undefined);
+	const runVisit = dependencies.visitSite ?? visitSite;
 	try {
-		const visitor = reporterBrowserIdentity(report?.requesterHeaders ?? undefined);
-		visit = await (dependencies.visitSite ?? visitSite)({
+		visit = await runVisit({
 			url: target.url,
 			...(visitor ? { visitor } : {}),
-			...(website?.device ? { device: website.device } : {}),
+			...(initialDevice ? { device: initialDevice } : {}),
 			...(options.signal ? { signal: options.signal } : {}),
 			// Deterministic first: a page the case recorded, or no case to judge with, ends the visit without any model.
 			walk: async (initial) => {
@@ -393,6 +414,34 @@ export async function verifyReportedContent(
 				}
 				decided = await matchPage(initial);
 				if (decided) return undefined;
+				// Server-side OS/device cloaking (e.g. macOS-only kits redirecting Windows/iPhone off-site to the
+				// legitimate brand site): probe uncovered canonical profiles deterministically before giving up
+				// or classifying the off-site decoy.
+				if (!website?.device && !isSameWebsite(initial.url, target.url)) {
+					const tried = verifiedProfile(initialDevice, visitor?.override.userAgent);
+					for (const candidate of VERIFY_FALLBACK_DEVICES) {
+						if (candidate === tried) continue;
+						let matched: Decided | undefined;
+						try {
+							await runVisit({
+								url: target.url,
+								device: candidate,
+								...(options.signal ? { signal: options.signal } : {}),
+								walk: async (altInitial) => {
+									if (altInitial.cloaking?.outcome !== "unresolved") matched = await matchPage(altInitial);
+									return undefined;
+								},
+							});
+						} catch (fallbackError) {
+							if (options.signal?.aborted) throw options.signal.reason;
+							if (fallbackError instanceof WebsiteHostOfflineError) throw fallbackError;
+						}
+						if (matched) {
+							decided = matched;
+							return undefined;
+						}
+					}
+				}
 				if (maxTier === "browser") {
 					decided = { verdict: { verdict: "unverified", tier: "browser", reason: "The browser got nothing the case recorded." } };
 					return undefined;

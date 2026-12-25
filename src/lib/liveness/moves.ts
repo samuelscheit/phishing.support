@@ -55,6 +55,10 @@ const hostMoveSchema = z.object({
 		certificate: certificateSchema.optional(),
 		/** Files the case captured that the new hosting served byte for byte. */
 		kitFiles: z.array(z.object({ url: z.string(), sha256: z.string() })),
+		/** Page body or HTML structure hashes matching the original capture (when scripts rotated or were cloaked). */
+		pageMatches: z.array(z.object({ kind: z.enum(["page_body", "page_structure"]), url: z.string(), sha256: z.string() })).optional(),
+		/** How content at the new host was confirmed when plain datacenter fetches were cloaked or scripts changed. */
+		verifiedVia: z.enum(["fetch", "browser"]).optional(),
 	}),
 });
 export type HostMove = z.infer<typeof hostMoveSchema>;
