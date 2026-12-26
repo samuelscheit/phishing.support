@@ -50,41 +50,10 @@ export function nextRouteKey(routes: readonly AbuseProviderRoute[], prefix: stri
  * approval, with its attachments. Every mail is its own route, so each is
  * sent and answered on its own.
  */
-export async function draftCampaignMail(params: {
+export function draftCampaignMail(params: Parameters<typeof draftMailRoute>[0] & {
 	reportId: bigint;
-	targetId: bigint;
-	routeKey: string;
-	registryKey: string;
-	recipient: string;
-	recipientLabel: string;
-	draft: { subject: string; body: string };
 	/** The campaign members the mail reports, by `memberKey`. */
 	memberKeys: string[];
-	provenance: Record<string, unknown>;
-	/** What kind of mail it is, in the route snapshot (`referralMailKind`, `brandMailKind`). */
-	snapshot: Record<string, unknown>;
-	attachments: Array<{ name: string; mimeType: string; content: Buffer }>;
 }): Promise<AbuseProviderRoute> {
-	const route = await draftMailRoute({
-		targetId: params.targetId,
-		routeKey: params.routeKey,
-		registryKey: params.registryKey,
-		recipient: params.recipient,
-		recipientLabel: params.recipientLabel,
-		draft: params.draft,
-		provenance: params.provenance,
-		snapshot: { ...params.snapshot, memberKeys: params.memberKeys },
-	});
-	for (const attachment of params.attachments) {
-		await AbuseRepository.saveRouteArtifactOnce({
-			reportId: params.reportId,
-			routeId: route.id,
-			targetId: params.targetId,
-			name: attachment.name,
-			kind: "referral_attachment",
-			mimeType: attachment.mimeType,
-			buffer: attachment.content,
-		});
-	}
-	return route;
+	return draftMailRoute({ ...params, snapshot: { ...params.snapshot, memberKeys: params.memberKeys } });
 }

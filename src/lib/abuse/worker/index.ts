@@ -6,48 +6,36 @@ import { browserTaskModel, type ChatModel } from "../../browser/task/agent";
 import type { FabricCdpSessionAcquirer } from "../../browser/task/fabric";
 import { fabricBrowserSessionIdFromProviderPayload } from "../../browser/fabric_session";
 import type { Job, JobType } from "../schema";
-import { ensureRelayRefusalResends } from "./email";
-import { ensureDecisionFollowUps } from "./mail";
-import { ensureCorrespondencePolls } from "./correspondence";
-import { ensureReceiptLookups } from "./receipt";
-import { ensureOriginHostDisclosureJobs } from "../origin/disclosure";
-import { ensureOriginDiscoveries } from "../origin/discovery";
-import { cleanupUnproductiveWatchSubmissions, ensureRedirectorWatches } from "../origin/redirector_watch";
-import { ensureXAdsSweep } from "../../x_ads/sweep";
-import { boundedErrorText } from "../../util/error_text";
+import { ensureRedirectorWatches } from "../origin/redirector_watch";
+import { boundedErrorText, errorSummary } from "../../util/error_text";
 import { asRecord } from "../../util/values";
 import { randomOwner, type WorkerServices } from "./shared";
-import type { JobClaimFilter } from "../persistence/jobs";
+import type { ClaimedJob, JobClaimFilter } from "../persistence/jobs";
 import { releaseAfterFailedInvestigation, runJoinedCaseInvestigation, runReportInvestigation } from "../../investigation/run";
 import { readInvestigationJobPayload } from "../../investigation/payload";
 import { setInvestigationStatus } from "../../investigation/status";
-import { startSamplePurgeSchedule } from "../../exfiltration/downloads/sample_purge_job";
-import { startOrphanBlobPurgeSchedule } from "../../db/compact_storage";
-import { startFaviconRefresh } from "../../favicon/refresh";
-import { startMjpWorker } from "../../referral/mjp/worker";
-import { startCtTailer } from "../../campaign/ct_tailer";
-import { startNrdWatcher } from "../../campaign/nrd_watcher";
-import { enqueueRulesSweep } from "../../campaign/sweep";
-import { enqueueBrandReportSweep } from "../../brand_report/job";
-import { ensureLivenessChecks } from "../../liveness/schedule";
 import { sleep } from "../../util/sleep";
 import { raceTimeout } from "../../util/async";
 import { OutageBackoff, OUTAGE_BACKOFF_MS } from "./outage";
 import { isExternalJob, JOB_HANDLERS, JOB_LANES, JOB_POLICY, jobTimeoutMs, laneFilter, type JobLane } from "./jobs";
 import { JOB_WAIT_LIMIT_MS, jobWaitOf, MAX_RETRIES, retryDelayMs, waitedMsOf } from "./retry";
 import { SubmissionsEntity } from "../../db/entities/submissions";
+import type { MailAnalysisDependencies } from "../../mail/ai";
+import { failEmailJobIn } from "../../mail/run";
 import { ensureWebsiteVisitJobs } from "../../website/visit_queue/run";
 import { backfillSiteGroups } from "../../website/visit_queue/site_group";
-import { ensureMalwareProofChecks } from "../approval/malware_proof";
 import { ProviderSubmissionUnknownExternalStateError } from "../providers/submission_execution";
 import { llmRateLimitRetryAfterMs } from "../../openai/rate_limit";
 import { reportProductionError } from "../../monitoring";
+import type { WorkerLane } from "../../monitoring/worker_heartbeat";
 import { withdrawnJobReason } from "./withdrawn";
 
 const RETRY_EXHAUSTED: JobGiveUp = { routeStatus: "failed", reason: "retry_exhausted" };
+type LaneState = WorkerLane & { filter: JobClaimFilter };
 
 /** Job types that directly call the LLM gateway and share its 429 cooldown pause. */
 const LLM_JOB_TYPES: ReadonlySet<JobType> = new Set<JobType>([
+	"analyze_email",
 	"visit_website",
 	"run_portal",
 	"classify_provider_reply",
@@ -108,6 +96,8 @@ class WorkerStoppingError extends Error {
 	}
 }
 
+class LostJobLeaseError extends Error {}
+
 function boundedConcurrency(value: number, fallback: number): number {
 	return Math.min(MAX_LANE_CONCURRENCY, Math.max(1, Number.isSafeInteger(value) ? value : fallback));
 }
@@ -117,6 +107,8 @@ function boundedTimeout(value: number, fallback: number): number {
 }
 
 export type AbuseWorkerOptions = {
+	/** Model, renderer and link intake for incoming mail. */
+	mail?: MailAnalysisDependencies;
 	owner?: string;
 	leaseMs?: number;
 	pollMs?: number;
@@ -159,6 +151,7 @@ export type AbuseWorkerOptions = {
  * handlers live beside the provider or transport concern they operate on.
  */
 export class AbuseWorker {
+	private readonly mail: AbuseWorkerOptions["mail"];
 	private readonly owner: string;
 	private readonly leaseMs: number;
 	private readonly pollMs: number;
@@ -180,9 +173,9 @@ export class AbuseWorker {
 	private readonly resolveTarget: typeof resolveAbuseTarget;
 	private readonly services: WorkerServices;
 	private stopped = true;
+	private starting?: Promise<void>;
 	private loopPromises: Promise<void>[] = [];
-	private stopSamplePurge: (() => void) | undefined;
-	private stopOrphanBlobPurge: (() => void) | undefined;
+	private polling: LaneState[] = [];
 	private readonly activeControllers = new Set<AbortController>();
 	private readonly processJobOverride: AbuseWorkerOptions["processJob"];
 	private readonly investigateReport: typeof runReportInvestigation;
@@ -190,6 +183,7 @@ export class AbuseWorker {
 	private readonly reportError: typeof reportProductionError;
 
 	constructor(options: AbuseWorkerOptions = {}) {
+		this.mail = options.mail;
 		this.owner = options.owner ?? randomOwner();
 		this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
 		this.pollMs = options.pollMs ?? DEFAULT_POLL_MS;
@@ -230,94 +224,119 @@ export class AbuseWorker {
 	}
 
 	async start(): Promise<void> {
+		if (this.starting) return this.starting;
 		if (!this.stopped) return;
 		this.stopped = false;
+		try {
+			this.starting = this.recoverAndPoll();
+			await this.starting;
+		} catch (error) {
+			this.stopped = true;
+			throw error;
+		} finally {
+			this.starting = undefined;
+		}
+	}
+
+	private async recoverAndPoll(): Promise<void> {
 		await AbuseRepository.recoverStaleJobs();
-		await ensureCorrespondencePolls();
-		await ensureDecisionFollowUps();
-		await ensureReceiptLookups();
-		await ensureOriginHostDisclosureJobs();
-		await ensureOriginDiscoveries();
-		await ensureLivenessChecks();
+		await SubmissionsEntity.failRunningEmails();
+		// Watch recovery can remove an interrupted probe's visit. Finish it
+		// before rebuilding the visit queue or starting any claim loop.
 		await ensureRedirectorWatches();
-		await ensureXAdsSweep();
-		await ensureRelayRefusalResends();
-		await ensureMalwareProofChecks();
 		// Website cases waiting for a visit get their job: the queue resumes after a restart.
 		await backfillSiteGroups();
-		await cleanupUnproductiveWatchSubmissions();
 		await ensureWebsiteVisitJobs();
-		// Every confirmed site is linked again once whenever the campaign rules change.
-		await enqueueRulesSweep();
-		// Every current campaign is checked for brand mails once per brand sweep version.
-		await enqueueBrandReportSweep();
+		if (this.stopped) return;
 		// Provider/browser work gets its own lane. A stuck CAPTCHA or browser can
 		// therefore never consume the capacity reserved for resolution,
 		// reconciliation, and inbound correspondence jobs.
-		const slots: Record<JobLane, number> = { control: this.controlConcurrency, external: this.externalConcurrency, followup: 1, sweep: 1, link: 1, discovery: 1, liveness: 1, visit: this.visitConcurrency };
-		this.loopPromises = JOB_LANES.flatMap((lane) => Array.from({ length: slots[lane] }, () => this.runLoop(lane, laneFilter(lane, slots[lane]))));
-		this.stopSamplePurge = startSamplePurgeSchedule();
-		this.stopOrphanBlobPurge = startOrphanBlobPurgeSchedule();
+		const slots: Record<JobLane, number> = { control: this.controlConcurrency, external: this.externalConcurrency, followup: 1, sweep: 1, link: 1, discovery: 1, liveness: 1, visit: this.visitConcurrency, mail: 2 };
+		this.polling = JOB_LANES.map((lane) => ({ lane, slots: slots[lane], busy: 0, filter: laneFilter(lane, slots[lane]) }));
+		this.loopPromises = this.polling.flatMap((state) => Array.from({ length: state.slots }, () => this.runLoop(state)));
 	}
 
 	async stop(): Promise<void> {
 		this.stopped = true;
-		this.stopSamplePurge?.();
-		this.stopSamplePurge = undefined;
-		this.stopOrphanBlobPurge?.();
-		this.stopOrphanBlobPurge = undefined;
 		for (const controller of this.activeControllers) controller.abort(new WorkerStoppingError());
 		await Promise.all(this.loopPromises);
 		this.loopPromises = [];
+		this.polling = [];
 	}
 
-	private llmCooldownRemainingMs(): number {
-		return Math.max(0, this.llmCooldownUntil - Date.now());
+	lanes(): WorkerLane[] {
+		return this.polling.map((state) => this.availableLane(state));
 	}
 
-	private async runLoop(lane: JobLane, filter: JobClaimFilter): Promise<void> {
+	/** Polling and operator diagnostics must agree about exactly which jobs can run. */
+	private availableLane(state: LaneState): WorkerLane {
+		const now = Date.now();
+		const outage = this.laneOutages[state.lane]?.remainingMs() ?? 0;
+		if (outage > 0) return { ...state, filter: undefined, pause: { reason: "browser", until: now + outage } };
+		const { jobTypes } = state.filter;
+		if (this.llmCooldownUntil > now && jobTypes?.some((type) => LLM_JOB_TYPES.has(type))) {
+			const eligible = jobTypes.filter((type) => !LLM_JOB_TYPES.has(type));
+			return {
+				...state,
+				filter: eligible.length ? { ...state.filter, jobTypes: eligible } : undefined,
+				pause: { reason: "model", until: this.llmCooldownUntil },
+			};
+		}
+		return { ...state };
+	}
+
+	private async runLoop(state: LaneState): Promise<void> {
 		while (!this.stopped) {
 			// A paused lane claims nothing; it naps in poll-sized steps so a stop is never held up.
-			const pausedMs = this.laneOutages[lane]?.remainingMs() ?? 0;
-			if (pausedMs > 0) {
-				await sleep(Math.min(pausedMs, this.pollMs));
+			const { filter, pause } = this.availableLane(state);
+			if (!filter && pause) {
+				await sleep(Math.min(Math.max(0, pause.until - Date.now()), this.pollMs));
+				state.availableSince = Date.now();
 				continue;
 			}
-			const llmPausedMs = this.llmCooldownRemainingMs();
-			let claimFilter = filter;
-			if (llmPausedMs > 0 && filter.jobTypes?.length) {
-				const eligible = filter.jobTypes.filter((type) => !LLM_JOB_TYPES.has(type));
-				if (eligible.length === 0) {
-					await sleep(Math.min(llmPausedMs, this.pollMs));
-					continue;
-				}
-				if (eligible.length !== filter.jobTypes.length) {
-					claimFilter = { ...filter, jobTypes: eligible };
-				}
-			}
 			try {
-				const processed = await this.processOne(claimFilter);
+				const processed = await this.processOne(filter, state);
 				if (!processed) await sleep(this.pollMs);
 			} catch (error) {
-				console.error("Abuse worker loop error:", error);
+				state.lastError = errorSummary(error);
+				console.error(`Abuse worker loop error (${state.lane}): ${state.lastError}`);
 				await sleep(this.pollMs);
 			}
 		}
 	}
 
-	async processOne(filter?: JobClaimFilter): Promise<boolean> {
+	async processOne(filter?: JobClaimFilter, state?: WorkerLane): Promise<boolean> {
 		const job = await AbuseRepository.claimNextJob(this.owner, this.leaseMs, filter);
+		if (state) {
+			state.lastPollAt = Date.now();
+			state.lastError = undefined;
+		}
 		if (!job) return false;
+		if (state) state.busy++;
+		try {
+			await this.runClaimed(job);
+		} finally {
+			if (state) {
+				if (state.busy === state.slots) state.availableSince = Date.now();
+				state.busy--;
+			}
+		}
+		return true;
+	}
+
+	private async runClaimed(job: ClaimedJob): Promise<void> {
 		// Nothing more goes out for a canceled report or a retracted case, whenever its job was queued.
 		const withdrawn = await withdrawnJobReason(job);
 		if (withdrawn) {
-			await AbuseRepository.skipJob(job.id, this.owner, withdrawn);
-			return true;
+			await AbuseRepository.skipJob(job.id, job.leaseOwner, withdrawn);
+			return;
 		}
 		const controller = new AbortController();
 		this.activeControllers.add(controller);
 		const heartbeat = setInterval(() => {
-			void AbuseRepository.renewJobLease(job.id, this.owner, this.leaseMs).catch((error) => {
+			void AbuseRepository.renewJobLease(job.id, job.leaseOwner, this.leaseMs).then((renewed) => {
+				if (!renewed) controller.abort(new LostJobLeaseError(`The lease for job ${job.id} is no longer held.`));
+			}).catch((error) => {
 				console.error(`Failed to renew abuse job ${job.id.toString()} lease:`, error);
 			});
 		}, Math.max(1_000, Math.floor(this.leaseMs / 3)));
@@ -325,8 +344,9 @@ export class AbuseWorker {
 		try {
 			await this.runJobWithDeadline(job, controller, jobTimeoutMs(job.jobType, { control: this.controlJobTimeoutMs, external: this.externalJobTimeoutMs, sweep: this.sweepJobTimeoutMs, liveness: LIVENESS_JOB_TIMEOUT_MS }));
 			outage?.recordSuccess();
-			await AbuseRepository.completeJob(job.id, this.owner);
+			await AbuseRepository.completeJob(job.id, job.leaseOwner);
 		} catch (error) {
+			if (error instanceof LostJobLeaseError) return;
 			if (outage && isBrowserUnavailable(error)) {
 				const pauseMs = outage.recordOutage();
 				console.warn(`No browser for ${job.jobType} job ${job.id.toString()}; its lane claims nothing for ${pauseMs / 1_000} s.`);
@@ -336,16 +356,15 @@ export class AbuseWorker {
 			clearInterval(heartbeat);
 			this.activeControllers.delete(controller);
 		}
-		return true;
 	}
 
 	/** A job's error decides its fate: fenced or left for recovery when interrupted, else failed for good or queued again. */
-	private async settleFailedJob(job: Job, error: unknown): Promise<void> {
+	private async settleFailedJob(job: ClaimedJob, error: unknown): Promise<void> {
 		if (error instanceof WorkerStoppingError) return this.handleInterruptedJob(job, error.message, "worker_stopping");
 		if (error instanceof JobExecutionTimeoutError) return this.handleInterruptedJob(job, error.message, "job_execution_timeout", true);
 		const message = boundedErrorText(error);
 		if (job.unknownExternalState || (error as { unknownExternalState?: unknown })?.unknownExternalState === true) {
-			await AbuseRepository.markJobUnknownExternalState({ jobId: job.id, owner: this.owner, error: message });
+			await AbuseRepository.markJobUnknownExternalState({ jobId: job.id, owner: job.leaseOwner, error: message });
 			if (!(error instanceof ProviderSubmissionUnknownExternalStateError) && (error as { name?: string })?.name !== "UnknownExternalStateError") {
 				void this.reportError({
 					source: "worker",
@@ -375,13 +394,13 @@ export class AbuseWorker {
 			if (waitedMs >= JOB_WAIT_LIMIT_MS) {
 				await this.failRetryExhaustedJob(job, `${message} ${wait.describe(Math.round(waitedMs / 3_600_000))}`, wait.giveUp);
 			} else {
-				await AbuseRepository.deferJob({ jobId: job.id, owner: this.owner, error: message, afterMs: wait.afterMs });
+				await AbuseRepository.deferJob({ jobId: job.id, owner: job.leaseOwner, error: message, afterMs: wait.afterMs });
 			}
 		} else if (isNonRetryableError(error) || job.retryCount >= MAX_RETRIES) {
 			// A typed verdict that repeating the same work cannot change fails now rather than spending the remaining retries.
 			await this.failRetryExhaustedJob(job, message);
 		} else {
-			await AbuseRepository.retryJob({ jobId: job.id, owner: this.owner, error: message, afterMs: retryDelayMs(error, job.retryCount) });
+			await AbuseRepository.retryJob({ jobId: job.id, owner: job.leaseOwner, error: message, afterMs: retryDelayMs(error, job.retryCount) });
 		}
 	}
 
@@ -394,7 +413,7 @@ export class AbuseWorker {
 	 * a retry never runs beside the old attempt. A timed-out operation is
 	 * fenced below according to its durable external-boundary state.
 	 */
-	private async runJobWithDeadline(job: Job, controller: AbortController, timeoutMs: number): Promise<void> {
+	private async runJobWithDeadline(job: ClaimedJob, controller: AbortController, timeoutMs: number): Promise<void> {
 		const operation = this.processJobOverride
 			? this.processJobOverride(job, controller.signal)
 			: this.processJob(job, controller.signal);
@@ -425,14 +444,14 @@ export class AbuseWorker {
 	}
 
 	/** Wait at most `abortGraceMs` for an interrupted job's work to end. */
-	private async awaitWindDown(job: Job, settled: Promise<void>): Promise<void> {
+	private async awaitWindDown(job: ClaimedJob, settled: Promise<void>): Promise<void> {
 		await raceTimeout(settled, this.abortGraceMs, () => new Error("grace elapsed")).catch(() => {
 			console.warn(`Abuse job ${job.id.toString()} (${job.jobType}) still ran ${this.abortGraceMs} ms after its interruption; settling it anyway.`);
 		});
 	}
 
 	private async handleInterruptedJob(
-		job: Job,
+		job: ClaimedJob,
 		message: string,
 		reason: "job_execution_timeout" | "worker_stopping",
 		retryUnfenced = false,
@@ -462,7 +481,7 @@ export class AbuseWorker {
 			});
 			await AbuseRepository.markJobUnknownExternalState({
 				jobId: job.id,
-				owner: this.owner,
+				owner: job.leaseOwner,
 				error: `${message} The external operation was fenced; reconciliation is required before any retry.`,
 			});
 			void this.reportError({
@@ -483,11 +502,11 @@ export class AbuseWorker {
 		if (job.retryCount >= MAX_RETRIES) {
 			await this.failRetryExhaustedJob(job, message);
 		} else {
-			await AbuseRepository.retryJob({ jobId: job.id, owner: this.owner, error: message, afterMs: retryDelayMs(undefined, job.retryCount) });
+			await AbuseRepository.retryJob({ jobId: job.id, owner: job.leaseOwner, error: message, afterMs: retryDelayMs(undefined, job.retryCount) });
 		}
 	}
 
-	private async failRetryExhaustedJob(job: Job, error: string, giveUp: JobGiveUp = RETRY_EXHAUSTED): Promise<void> {
+	private async failRetryExhaustedJob(job: ClaimedJob, error: string, giveUp: JobGiveUp = RETRY_EXHAUSTED): Promise<void> {
 		void this.reportError({
 			source: "worker",
 			category: giveUp.reason,
@@ -506,7 +525,10 @@ export class AbuseWorker {
 		if (JOB_POLICY[job.jobType].supplementary) {
 			// Evidence gathering, infrastructure, campaigns, kit discovery and site checks are supplementary:
 			// their failure must not turn a successfully submitted phishing report into a reporting failure.
-			await AbuseRepository.failJob({ jobId: job.id, owner: this.owner, error });
+			await AbuseRepository.failJob({
+				jobId: job.id, owner: job.leaseOwner, error,
+				onFailure: job.jobType === "analyze_email" || job.jobType === "retry_email_links" ? failEmailJobIn : undefined,
+			});
 			// A confirmed site is reported without the evidence its investigation failed to gather.
 			if (job.jobType === "investigate_report" && job.reportId) {
 				const report = await AbuseRepository.getReport(job.reportId);
@@ -529,11 +551,11 @@ export class AbuseWorker {
 		}
 		if (job.jobType === "submit_provider" && await AbuseRepository.failProviderSubmissionPreflight({
 			jobId: job.id,
-			owner: this.owner,
+			owner: job.leaseOwner,
 			error,
 			...giveUp,
 		})) return;
-		await AbuseRepository.failJob({ jobId: job.id, owner: this.owner, error });
+		await AbuseRepository.failJob({ jobId: job.id, owner: job.leaseOwner, error });
 		if (job.jobType === "follow_up_provider_decision" && job.reportId && job.routeId) {
 			const payload = asRecord(job.payload) ?? {};
 			await AbuseRepository.appendEvent({
@@ -573,6 +595,7 @@ export class AbuseWorker {
 
 	private async processJob(job: Job, signal?: AbortSignal): Promise<void> {
 		await JOB_HANDLERS[job.jobType](job, {
+			mail: this.mail,
 			...(signal ? { signal } : {}),
 			services: this.servicesFor(signal),
 			resolveTarget: this.resolveTarget,
@@ -587,34 +610,4 @@ export class AbuseWorker {
 			...(signal ? { signal } : {}),
 		};
 	}
-}
-
-let singletonWorker: AbuseWorker | undefined;
-let stopFaviconRefresh: (() => void) | undefined;
-let stopMjpWorker: (() => void) | undefined;
-let stopCtTailer: (() => void) | undefined;
-let stopNrdWatcher: (() => void) | undefined;
-
-/** The service's worker, and with it the background refresh of provider icons, MJP session/queue maintenance, CT log tailing, and NRD/CZDS watching. */
-export async function startAbuseWorker(): Promise<AbuseWorker> {
-	singletonWorker ??= new AbuseWorker();
-	await singletonWorker.start();
-	stopFaviconRefresh ??= startFaviconRefresh();
-	stopMjpWorker ??= startMjpWorker();
-	stopCtTailer ??= startCtTailer();
-	stopNrdWatcher ??= startNrdWatcher();
-	return singletonWorker;
-}
-
-export async function stopAbuseWorker(): Promise<void> {
-	stopNrdWatcher?.();
-	stopNrdWatcher = undefined;
-	stopCtTailer?.();
-	stopCtTailer = undefined;
-	stopMjpWorker?.();
-	stopMjpWorker = undefined;
-	stopFaviconRefresh?.();
-	stopFaviconRefresh = undefined;
-	await singletonWorker?.stop();
-	singletonWorker = undefined;
 }

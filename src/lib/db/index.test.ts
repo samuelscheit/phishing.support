@@ -28,7 +28,7 @@ test("the connection enforces foreign keys: no orphan is written and a delete ca
 
 	client.run("INSERT INTO submissions (id, kind, data, dedupe_key, status) VALUES (1, 'website', '{}', 'one', 'failed')");
 	client.run("INSERT INTO analysis_runs (id, submission_id, analysis_kind) VALUES (1, 1, 'website')");
-	client.run("INSERT INTO abuse_reports (id, submission_id, tracking_token_hash, request_payload_hash, allegation_category, description) VALUES (1, 1, 't', 'p', 'phishing', 'd')");
+	client.run("INSERT INTO abuse_reports (id, submission_id, request_payload_hash, allegation_category, description) VALUES (1, 1, 'p', 'phishing', 'd')");
 	client.run("INSERT INTO jobs (id, job_type, report_id, next_attempt_at) VALUES (1, 'resolve_report', NULL, 0)");
 	client.run("INSERT INTO abuse_events (id, report_id, job_id, event_type) VALUES (1, 1, 1, 'report.accepted')");
 

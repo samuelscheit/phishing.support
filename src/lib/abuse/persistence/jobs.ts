@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, inArray, like, lte, ne, notLike, or, sql, type SQL } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { and, asc, desc, eq, inArray, like, lte, ne, notLike } from "drizzle-orm";
 
 import { getDb, type DbExecutor } from "../../db";
 import { generateId, idList } from "../../db/ids";
@@ -9,6 +10,7 @@ import {
 	type JobType,
 } from "../schema";
 import { now, recordEvent } from "./shared";
+import { claimableJobs } from "./job_claim";
 
 export type NewJob = {
 	jobType: JobType;
@@ -121,25 +123,23 @@ export async function enqueueJob(params: NewJob & {
  * one that queues its successor.
  */
 export async function replaceQueuedJob(params: NewJob & { dedupeKey: string }): Promise<Job> {
-	const db = await getDb();
-	return db.transaction(
-		(tx) => {
-			const waiting = tx.select().from(jobs).where(and(eq(jobs.dedupeKey, params.dedupeKey), eq(jobs.status, "queued"))).get();
-			if (!waiting) return insertQueuedJob(tx, params);
-			const changes = {
-				payload: params.payload ?? {},
-				fairKey: params.fairKey ?? null,
-				serialKey: serialKeyOf(params) ?? null,
-				nextAttemptAt: params.nextAttemptAt ?? now(),
-				retryCount: 0,
-				waitingSince: null,
-				updatedAt: now(),
-			};
-			tx.update(jobs).set(changes).where(eq(jobs.id, waiting.id)).run();
-			return { ...waiting, ...changes };
-		},
-		{ behavior: "immediate" },
-	);
+	return (await getDb()).transaction((tx) => replaceQueuedJobIn(tx, params), { behavior: "immediate" });
+}
+
+export function replaceQueuedJobIn(tx: DbExecutor, params: NewJob & { dedupeKey: string }): Job {
+	const waiting = tx.select().from(jobs).where(and(eq(jobs.dedupeKey, params.dedupeKey), eq(jobs.status, "queued"))).get();
+	if (!waiting) return insertQueuedJob(tx, params);
+	const changes = {
+		payload: params.payload ?? {},
+		fairKey: params.fairKey ?? null,
+		serialKey: serialKeyOf(params) ?? null,
+		nextAttemptAt: params.nextAttemptAt ?? now(),
+		retryCount: 0,
+		waitingSince: null,
+		updatedAt: now(),
+	};
+	tx.update(jobs).set(changes).where(eq(jobs.id, waiting.id)).run();
+	return { ...waiting, ...changes };
 }
 
 /** The newest job ever queued under a dedupe key, in any state. */
@@ -150,8 +150,11 @@ export async function latestJobByDedupeKey(dedupeKey: string): Promise<Job | und
 
 /** Delete the job still waiting under a dedupe key: work that is no longer wanted. */
 export async function discardQueuedJob(dedupeKey: string): Promise<boolean> {
-	const db = await getDb();
-	return db.delete(jobs).where(and(eq(jobs.dedupeKey, dedupeKey), eq(jobs.status, "queued"))).returning({ id: jobs.id }).all().length > 0;
+	return discardQueuedJobIn(await getDb(), dedupeKey);
+}
+
+export function discardQueuedJobIn(tx: DbExecutor, dedupeKey: string): boolean {
+	return tx.delete(jobs).where(and(eq(jobs.dedupeKey, dedupeKey), eq(jobs.status, "queued"))).returning({ id: jobs.id }).all().length > 0;
 }
 
 /**
@@ -252,14 +255,12 @@ export async function advanceQueuedJobsForReport(
  * recurring jobs must continue to use `enqueueJob`'s active-only dedupe.
  */
 export async function enqueueJobOnce(params: NewJob & { dedupeKey: string }): Promise<Job> {
-	const db = await getDb();
-	return db.transaction(
-		(tx) => {
-			const existing = tx.select().from(jobs).where(eq(jobs.dedupeKey, params.dedupeKey)).get();
-			return existing ?? insertQueuedJob(tx, params, { lifetimeDedupe: true });
-		},
-		{ behavior: "immediate" },
-	);
+	return (await getDb()).transaction((tx) => enqueueJobOnceIn(tx, params), { behavior: "immediate" });
+}
+
+export function enqueueJobOnceIn(tx: DbExecutor, params: NewJob & { dedupeKey: string }): Job {
+	const existing = tx.select().from(jobs).where(eq(jobs.dedupeKey, params.dedupeKey)).get();
+	return existing ?? insertQueuedJob(tx, params, { lifetimeDedupe: true });
 }
 
 export type JobClaimFilter = {
@@ -274,52 +275,41 @@ export type JobClaimFilter = {
 	readonly fairShare?: { readonly perKeyLimit: number };
 };
 
-/** Running with a live lease: a job that holds its serial key and counts against its fair key. */
-function liveRunning(alias: string, at: number): SQL {
-	return sql.raw(`${alias}.status = 'running' and ${alias}.lease_expires_at > ${at}`);
+/** A worker can take over its own interrupted email. Fence the attempt independently of the worker name. */
+const requiresClaimToken = (type: JobType) => type === "analyze_email" || type === "retry_email_links";
+
+function ownsClaim(job: Pick<Job, "jobType" | "leaseOwner" | "leaseExpiresAt" | "status">, owner: string): boolean {
+	return job.status === "running" && job.leaseOwner === owner
+		&& (!requiresClaimToken(job.jobType) || (job.leaseExpiresAt?.getTime() ?? 0) > Date.now());
 }
 
+export type ClaimedJob = Job & { leaseOwner: string; leaseExpiresAt: Date };
+
 /**
- * Atomically lease one due job. A job whose serial key another job holds
+ * Atomically lease one due job. Use the returned leaseOwner to renew or settle.
+ * A job whose serial key another job holds
  * (one per provider route, one visit per site group) waits; in a fair-share
  * lane, keys take turns (`JobClaimFilter.fairShare`).
  */
-export async function claimNextJob(owner: string, leaseMs: number, filter: JobClaimFilter = {}): Promise<Job | undefined> {
+export async function claimNextJob(owner: string, leaseMs: number, filter: JobClaimFilter = {}): Promise<ClaimedJob | undefined> {
 	const db = await getDb();
-	const timestamp = now();
-	const at = timestamp.getTime();
-	const leaseExpiresAt = new Date(at + leaseMs);
-	const types = filter.jobTypes?.length ? [...filter.jobTypes] : undefined;
-	const peerTypes = types ? sql` and peer.job_type in (${sql.join(types.map((type) => sql`${type}`), sql`, `)})` : sql``;
-	const serialFree = sql`("jobs"."serial_key" is null or not exists (select 1 from jobs as busy where busy.serial_key = "jobs"."serial_key" and busy.id <> "jobs"."id" and ${liveRunning("busy", at)}))`;
-	const keyLoad = sql<number>`(select count(*) from jobs as peer where peer.fair_key = "jobs"."fair_key" and peer.id <> "jobs"."id" and ${liveRunning("peer", at)}${peerTypes})`;
-	const fairShare = filter.fairShare;
 	return db.transaction(
 		(tx) => {
+			const timestamp = now();
+			const { where, orderBy } = claimableJobs(filter, timestamp);
 			const candidate = tx
 				.select()
 				.from(jobs)
-				.where(
-					and(
-						or(
-							and(eq(jobs.status, "queued"), lte(jobs.nextAttemptAt, timestamp)),
-							and(eq(jobs.status, "running"), lte(jobs.leaseExpiresAt, timestamp), eq(jobs.unknownExternalState, false)),
-						),
-						types ? inArray(jobs.jobType, types) : undefined,
-						serialFree,
-						fairShare ? sql`${keyLoad} < ${fairShare.perKeyLimit}` : undefined,
-					),
-				)
-				.orderBy(...(fairShare ? [asc(keyLoad)] : []), asc(jobs.nextAttemptAt), asc(jobs.createdAt))
+				.where(where)
+				.orderBy(...orderBy)
 				.limit(1)
 				.get();
 			if (!candidate) return undefined;
-			tx.update(jobs)
-				.set({ status: "running", leaseOwner: owner, leaseExpiresAt, updatedAt: timestamp })
-				.where(eq(jobs.id, candidate.id))
-				.run();
+			const leaseOwner = requiresClaimToken(candidate.jobType) ? `${owner}:${randomUUID()}` : owner;
+			const lease = { status: "running", leaseOwner, leaseExpiresAt: new Date(timestamp.getTime() + leaseMs), updatedAt: timestamp } as const;
+			tx.update(jobs).set(lease).where(eq(jobs.id, candidate.id)).run();
 			recordJobEvent(tx, candidate, "job.claimed", { owner });
-			return tx.select().from(jobs).where(eq(jobs.id, candidate.id)).get();
+			return { ...candidate, ...lease };
 		},
 		{ behavior: "immediate" }
 	);
@@ -329,8 +319,9 @@ export async function renewJobLease(jobId: bigint, owner: string, leaseMs: numbe
 	const db = await getDb();
 	return db.transaction(
 		(tx) => {
-			const job = tx.select({ status: jobs.status, leaseOwner: jobs.leaseOwner }).from(jobs).where(eq(jobs.id, jobId)).get();
-			if (!job || job.status !== "running" || job.leaseOwner !== owner) return false;
+			const job = tx.select({ status: jobs.status, leaseOwner: jobs.leaseOwner, leaseExpiresAt: jobs.leaseExpiresAt, jobType: jobs.jobType })
+				.from(jobs).where(eq(jobs.id, jobId)).get();
+			if (!job || !ownsClaim(job, owner)) return false;
 			tx.update(jobs)
 				.set({ leaseExpiresAt: new Date(Date.now() + leaseMs), updatedAt: now() })
 				.where(eq(jobs.id, jobId))
@@ -348,14 +339,14 @@ export async function renewJobLease(jobId: bigint, owner: string, leaseMs: numbe
 function settleOwnedJob(
 	jobId: bigint,
 	owner: string,
-	changes: (job: Job) => Partial<typeof jobs.$inferInsert>,
+	changes: (job: Job, tx: DbExecutor) => Partial<typeof jobs.$inferInsert>,
 	event: (job: Job) => { eventType: string; data?: Record<string, unknown> },
 ): Promise<void> {
 	return getDb().then((db) => db.transaction(
 		(tx) => {
 			const job = tx.select().from(jobs).where(eq(jobs.id, jobId)).get();
-			if (!job || job.leaseOwner !== owner) return;
-			tx.update(jobs).set({ leaseOwner: null, leaseExpiresAt: null, ...changes(job), updatedAt: now() }).where(eq(jobs.id, jobId)).run();
+			if (!job || !ownsClaim(job, owner)) return;
+			tx.update(jobs).set({ leaseOwner: null, leaseExpiresAt: null, ...changes(job, tx), updatedAt: now() }).where(eq(jobs.id, jobId)).run();
 			const { eventType, data } = event(job);
 			recordJobEvent(tx, job, eventType, data);
 		},
@@ -412,11 +403,20 @@ export async function markJobUnknownExternalState(params: { jobId: bigint; owner
 }
 
 /** Finish a retry-exhausted local job without misrepresenting it as an external ambiguity. */
-export async function failJob(params: { jobId: bigint; owner: string; error: string }): Promise<void> {
+export async function failJob(params: {
+	jobId: bigint;
+	owner: string;
+	error: string;
+	/** Complete the associated case under the same ownership check and transaction. */
+	onFailure?: (tx: DbExecutor, job: Job, reason: string) => void;
+}): Promise<void> {
 	await settleOwnedJob(
 		params.jobId,
 		params.owner,
-		() => ({ status: "failed", lastError: params.error }),
+		(job, tx) => {
+			params.onFailure?.(tx, job, params.error);
+			return { status: "failed", lastError: params.error };
+		},
 		(job) => ({ eventType: "job.failed", data: { error: params.error, retryCount: job.retryCount } }),
 	);
 }

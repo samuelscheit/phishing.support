@@ -411,7 +411,7 @@ Where the code differs from the plan above, or adds to it:
 - **Brands without a channel:**
   - each campaign page lists its own, with site counts and discovery state;
   - the directory page lists every discovery that found nothing or was rejected, with the reasons and "Search again", but without site counts across campaigns.
-- **Public page:** a "Brand owner" row per brand on the reports tab (state only), and one sentence in "What did you type in?" telling visitors that the brand was told.
+- The public reports tab shows the status for each brand owner. Visitors who select an account exposure in “What happened?” see which brands received a report.
 - **Hardening after the adversarial review:**
   - **Sending:**
     - one lock per brand (`brand-mail:<id>`): a job, a merged campaign's job and the operator's button never compose two mails for the same members;

@@ -7,6 +7,13 @@ const answer = (response: Response | Error) => { globalThis.fetch = (async () =>
 afterEach(() => { globalThis.fetch = realFetch; });
 
 describe("postJson", () => {
+	test("an unreadable or empty success cannot confirm an action or strand upload state", async () => {
+		for (const response of [new Response('{"stream_id":'), new Response(null, { status: 204 }), Response.json(null)]) {
+			answer(response);
+			expect(await postJson("/x", {})).toEqual({ ok: false, error: "We couldn’t confirm the result. Check the current status before trying again." });
+		}
+	});
+
 	test("a success returns the body", async () => {
 		answer(Response.json({ stream_id: "s1" }));
 		expect(await postJson("/x", { a: 1 })).toEqual({ ok: true, data: { stream_id: "s1" } });
@@ -15,6 +22,12 @@ describe("postJson", () => {
 	test("the route's own error text is what a failure says, whatever the status", async () => {
 		answer(Response.json({ error: "Only failed analyses can be retried." }, { status: 409 }));
 		expect(await postJson("/x", undefined, "Retry failed")).toEqual({ ok: false, error: "Only failed analyses can be retried." });
+	});
+
+	test("a refusal carries the current version for comparing a concurrent edit", async () => {
+		const current = { subject: "Case", body: "Edited elsewhere.", revision: 3 };
+		answer(Response.json({ error: "Changed", current }, { status: 409 }));
+		expect(await postJson("/x", {})).toEqual({ ok: false, error: "Changed", details: { current } });
 	});
 
 	test("an answer without error text says what failed and its HTTP status", async () => {

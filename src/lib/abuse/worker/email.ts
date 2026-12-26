@@ -18,7 +18,10 @@ import { sendAbuseEmailRoute } from "../mail/send";
 import { smtpRelay } from "../../mail/config";
 import { serviceIdentity } from "../../network/service_identity";
 import { AbuseRepository } from "../repository";
+import { approvalDraftOf } from "../persistence/approvals";
+import { holdEmailRouteForReview } from "../persistence/email_delivery";
 import { boundedErrorText } from "../../util/error_text";
+import { sha256Hex } from "../../util/hash";
 import { RetryableDeliveryError, routeContext, UnknownExternalStateError, type WorkerServices } from "./shared";
 import { DAY_MS } from "../../util/date_time";
 import { asRecord } from "../../util/values";
@@ -164,13 +167,47 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 	// Once unlinked or screenshot-stripped, a route's report stays so: a plain retry (e.g. a temporary 4xx bounce) must not bring the refused links or oversized screenshots back.
 	const hostsUnlinked = options.hostsUnlinked || asRecord(existing?.providerPayload)?.hostsUnlinked === true;
 	const omitScreenshots = options.omitScreenshots || asRecord(existing?.providerPayload)?.omitScreenshots === true;
-	const routeArtifacts = await AbuseRepository.listRouteArtifacts(route.id, ROUTE_MAIL_ATTACHMENT_KINDS);
-	const rawEvidence = [...routeArtifacts, ...evidenceArtifacts]
-		.filter((artifact, index, all) => all.findIndex((candidate) => candidate.id === artifact.id) === index)
-		.slice(0, 15)
+	const approved = Boolean(approvalDraftOf(route));
+	let routeArtifacts: Awaited<ReturnType<typeof AbuseRepository.listRouteArtifacts>>;
+	try {
+		routeArtifacts = await AbuseRepository.listRouteArtifacts(route.id, ROUTE_MAIL_ATTACHMENT_KINDS);
+	} catch (error) {
+		if (!approved) throw error;
+		const diagnostic = `Mandatory approved referral attachment could not be read before SMTP: ${boundedErrorText(error)}`;
+		await holdEmailRouteForReview({
+			routeId: route.id,
+			correlationKey,
+			reason: "mandatory_attachment_integrity_failure",
+			error: diagnostic,
+		});
+		throw new PermanentDeliveryError(diagnostic);
+	}
+	const mandatoryArtifacts = approved
+		? routeArtifacts.filter((artifact) => artifact.kind === "referral_attachment")
+		: [];
+	for (const artifact of mandatoryArtifacts) {
+		if (artifact.blob.byteLength !== artifact.size || sha256Hex(artifact.blob) !== artifact.sha256) {
+			const diagnostic = `Mandatory approved referral attachment (${artifact.name}) failed integrity verification before SMTP; delivery was stopped for operator review.`;
+			await holdEmailRouteForReview({
+				routeId: route.id,
+				correlationKey,
+				reason: "mandatory_attachment_integrity_failure",
+				error: diagnostic,
+				data: { filename: artifact.name, expectedSize: artifact.size, actualSize: artifact.blob.byteLength },
+			});
+			throw new PermanentDeliveryError(diagnostic);
+		}
+	}
+	const mandatoryIds = new Set(mandatoryArtifacts.map((artifact) => artifact.id));
+	const mandatoryFiles = mandatoryArtifacts.map((artifact) => ({ filename: artifact.name, mimeType: artifact.mimeType, content: artifact.blob }));
+	const optionalFiles = [...routeArtifacts, ...evidenceArtifacts]
+		.filter((artifact, index, all) => !mandatoryIds.has(artifact.id) && all.findIndex((candidate) => candidate.id === artifact.id) === index)
+		.slice(0, Math.max(0, 15 - mandatoryFiles.length))
 		.map((artifact) => ({ filename: artifact.name, mimeType: artifact.mimeType, content: artifact.blob }))
 		.filter((file) => !hostsUnlinked || !isFilteredFile(file))
 		.filter((file) => !omitScreenshots || !isImageAttachment(file));
+	const rawEvidence = [...mandatoryFiles, ...optionalFiles];
+	const mandatoryCount = mandatoryFiles.length;
 	// Derive XARF messaging headers from the unreduced original `.eml` before
 	// budgeting so an oversized `.eml` replaced with a header excerpt still yields
 	// a complete XARF messaging/spam report.
@@ -179,9 +216,26 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 	const defaultBudget = xarfOnly
 		? MAX_XARF_ONLY_ATTACHMENTS_RAW_BYTES
 		: Math.max(0, MAX_EMAIL_ATTACHMENTS_RAW_BYTES - (hostsUnlinked ? 0 : XARF_ATTACHMENT_RESERVE_BYTES));
-	const { attachments: evidence } = await fitAttachmentsToBudget(rawEvidence, {
-		maxRawBytes: worker.maxAttachmentsRawBytes ?? defaultBudget,
+	const attachmentBudget = worker.maxAttachmentsRawBytes ?? defaultBudget;
+	const { attachments: evidence, droppedMandatory } = await fitAttachmentsToBudget(rawEvidence, {
+		maxRawBytes: attachmentBudget,
+		...(mandatoryCount > 0 ? { isMandatory: (_attachment, index) => index < mandatoryCount } : {}),
 	});
+	if (droppedMandatory?.length) {
+		const missingNames = droppedMandatory.map((file) => file.filename).join(", ");
+		const diagnostic = `Mandatory approved referral attachment(s) (${missingNames}) cannot fit intact within the ${attachmentBudget} byte outbound email attachment budget; SMTP delivery was stopped for operator review.`;
+		await holdEmailRouteForReview({
+			routeId: route.id,
+			correlationKey,
+			reason: "mandatory_attachment_budget_exceeded",
+			error: diagnostic,
+			data: {
+				maxRawBytes: attachmentBudget,
+				droppedMandatory: droppedMandatory.map((file) => ({ filename: file.filename, bytes: file.content.byteLength })),
+			},
+		});
+		throw new PermanentDeliveryError(diagnostic);
+	}
 	const allowedDraftUrls = await allowedAbuseEmailDraftUrls({
 		report,
 		target,
@@ -191,7 +245,9 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 	});
 	const asText = options.attachmentsAsText || refusesAttachedFiles(route.verifiedEmail);
 	const asSent = (files: typeof evidence) => asText ? attachmentsAsText(files) : files;
-	const attachments = asSent(evidence);
+	const attachments = mandatoryCount > 0
+		? [...evidence.slice(0, mandatoryCount), ...asSent(evidence.slice(mandatoryCount))]
+		: asSent(evidence);
 	let draft: AbuseEmailDraft | undefined;
 	let providerPayload: Record<string, unknown>;
 	// A resend after our relay refused the report is drafted anew: the provider never received the
@@ -277,6 +333,11 @@ export async function sendEmail(routeId: bigint, worker: EmailWorkerServices, op
 			// SMTP explicitly reported the prior delivery failure. Retrying that
 			// outcome is safe only with the same durable correlation/reply identity.
 			retryReplyAddress = outbound.replyAddress ?? undefined;
+		} else if (delivery.preparationFailedWithoutOutbound && !outbound) {
+			// `recoverEmailPreparationFailure` proved the prior attempt failed before
+			// persisting any outbound message or touching SMTP, so retrying on the
+			// same run with a fresh reply identity is safe.
+			retryReplyAddress = undefined;
 		} else {
 			const message = "Email delivery was interrupted after its durable run record was created; resend is unsafe without delivery reconciliation.";
 			await worker.markUnknownExternal({ routeId: route.id, runId: run.id, error: message, reason: "outbound_delivery_interrupted" });

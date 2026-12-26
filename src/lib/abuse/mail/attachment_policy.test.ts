@@ -200,6 +200,29 @@ describe("fitAttachmentsToBudget", () => {
 		});
 		expect(fittedExtensionless.attachments[0]).toMatchObject({ filename: "screenshot.jpg", mimeType: "image/jpeg" });
 	});
+
+	test("protects mandatory attachments from silent omission, compression, or excerpting and reports droppedMandatory when over budget", async () => {
+		const sitesCsv = { filename: "sites.csv", mimeType: "text/csv", content: Buffer.from("No,URL\r\n1,https://evil.example/a\r\n") };
+		const indicatorsCsv = { filename: "indicators.csv", mimeType: "text/csv", content: Buffer.from("Kind,Value\r\ntelegram,7001\r\n") };
+		const optionalPng = { filename: "landing.png", mimeType: "image/png", content: await noisyPng(320, 240) };
+
+		// Optional bulky screenshot never crowds out mandatory CSVs when mandatory CSVs fit.
+		const prioritized = await fitAttachmentsToBudget([optionalPng, sitesCsv, indicatorsCsv], {
+			maxRawBytes: sitesCsv.content.byteLength + indicatorsCsv.content.byteLength + 10,
+			isMandatory: (att) => att.filename.endsWith(".csv"),
+		});
+		expect(prioritized.attachments).toEqual([sitesCsv, indicatorsCsv]);
+		expect(prioritized.droppedMandatory).toBeUndefined();
+
+		// When mandatory attachments themselves exceed the budget, omitted mandatory files are explicitly reported in droppedMandatory.
+		const overBudget = await fitAttachmentsToBudget([sitesCsv, indicatorsCsv], {
+			maxRawBytes: sitesCsv.content.byteLength,
+			isMandatory: () => true,
+		});
+		expect(overBudget.attachments).toEqual([sitesCsv]);
+		expect(overBudget.droppedMandatory).toEqual([indicatorsCsv]);
+		expect(overBudget.droppedCount).toBe(1);
+	});
 });
 
 describe("attachmentsAsText", () => {

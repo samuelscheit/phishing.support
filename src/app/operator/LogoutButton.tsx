@@ -23,6 +23,7 @@ export function LogoutButton() {
 			variant="ghost"
 			size="sm"
 			onClick={onLogout}
+			aria-label="Sign out"
 			disabled={busy}
 			className="h-8 gap-1.5 px-2.5 text-muted-foreground hover:text-foreground"
 		>

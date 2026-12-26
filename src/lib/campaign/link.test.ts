@@ -64,7 +64,7 @@ function website(id: bigint, host: string, kitResources: WebsiteKitResource[] = 
 
 /** Stored submissions with what their investigation and capture showed. */
 /** The model's heading for every campaign; a test never reaches a real model. */
-const heading: DescribeDependencies = { generate: async () => ({ title: "Fake test notice campaign", summary: "Several look-alike test pages ask for passwords and run the same code, so one operator runs them." }) };
+const heading: DescribeDependencies = { generate: async () => ({ title: "Fake test notice campaign", summary: "Several look-alike test pages ask for passwords and run the same code." }) };
 
 function fixtures(sites: Record<string, { submission: Submission; backends?: ExfiltrationBackend[]; text?: string }>): LinkDependencies & DescribeDependencies {
 	const byId = new Map(Object.values(sites).map((site) => [site.submission.id, site]));
@@ -427,7 +427,7 @@ describe("campaign grouping on record", () => {
 		const facts: Array<{ siteCount: number; languages: string[]; links: string[] }> = [];
 		const dependencies = { ...fixtures(sites), saveThumbnail: async (id: bigint) => ({ artifactId: id * 10n, blank: id === 2n }), generate: async (input: { siteCount: number; languages: string[]; links: string[] }) => {
 			facts.push({ siteCount: input.siteCount, languages: input.languages, links: input.links });
-			return { title: "Fake test notice campaign", summary: "Several look-alike test pages ask for passwords and send them to one bot, so one operator runs them." };
+			return { title: "Fake test notice campaign", summary: "Several look-alike test pages ask for passwords and send them to one bot." };
 		} };
 		await link(1n, dependencies);
 		await link(2n, dependencies);

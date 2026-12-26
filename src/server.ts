@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { getDb } from "./lib/db";
 import { flushProductionErrors, reportProductionError, stopProductionErrorReporter } from "./lib/monitoring";
 import { diagnoseWorkerExit, readCgroupMemoryStats } from "./lib/monitoring/memory";
-import { envBool } from "./lib/util/env";
+import { embeddedWorkerDisabled, observeWorker } from "./lib/monitoring/worker_heartbeat";
 
 const dev = process.env.NODE_ENV !== "production";
 const parsedPort = Number.parseInt(process.env.PORT ?? "", 10);
@@ -53,10 +53,12 @@ let lastCgroupOomKills = readCgroupMemoryStats()?.oomKillEvents;
 let shuttingDown = false;
 
 function spawnWorkerProcess() {
-	if (shuttingDown || envBool("DISABLE_EMBEDDED_WORKER", false)) return;
+	if (shuttingDown || embeddedWorkerDisabled()) return;
 	const startedAt = Date.now();
 	const baselineOomKills = readCgroupMemoryStats()?.oomKillEvents ?? lastCgroupOomKills;
+	const observation = observeWorker();
 	const child = Bun.spawn([process.execPath, workerEntry], {
+		ipc: observation.ipc,
 		stdin: "ignore",
 		stdout: "inherit",
 		stderr: "inherit",
@@ -65,7 +67,7 @@ function spawnWorkerProcess() {
 	workerProcess = child;
 	void child.exited.then((code) => {
 		if (workerProcess === child) workerProcess = undefined;
-		if (shuttingDown) return;
+		if (shuttingDown) return observation.exited();
 		const cgroup = readCgroupMemoryStats();
 		if (cgroup?.oomKillEvents !== undefined) lastCgroupOomKills = cgroup.oomKillEvents;
 		const diagnostic = diagnoseWorkerExit({
@@ -75,6 +77,7 @@ function spawnWorkerProcess() {
 			previousOomKills: baselineOomKills,
 			cgroup,
 		});
+		observation.exited(diagnostic.summary);
 		console.error(`${diagnostic.summary}; restarting in ${WORKER_RESTART_DELAY_MS}ms.`);
 		void reportProductionError({
 			source: "server",

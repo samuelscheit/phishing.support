@@ -12,22 +12,15 @@ import {
 	reportPaymentOnramp,
 } from "./reporting";
 import { REPORT_JOIN_WINDOW_MS } from "../abuse/persistence/reports";
+import { banxaDrop } from "./testing";
 import type { PaymentOnrampDrop } from "./types";
 
 const OBSERVED_AT = new Date("2026-12-10T18:30:00.000Z");
 
 const BANXA_DROP: PaymentOnrampDrop = {
-	provider: "banxa",
-	key: "banxa:or2",
-	targetId: "or2",
-	endpointUrl: "https://or2.banxa.com/verification?coinType=BTC",
-	hostname: "or2.banxa.com",
-	merchantId: "or2",
-	walletAddresses: ["bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"],
-	cryptoAsset: "BTC",
+	...banxaDrop(OBSERVED_AT),
 	fiatCurrency: "EUR",
 	referrerUrl: "https://whalewins.site/deposit",
-	observedAt: OBSERVED_AT.toISOString(),
 };
 
 const ONRAMPER_DROP: PaymentOnrampDrop = {
@@ -47,17 +40,20 @@ const ONRAMPER_DROP: PaymentOnrampDrop = {
 
 const CONFIRMED_LICENSE_RESULT: LicenseVerificationResult = {
 	impersonationConfirmed: true,
+	checkedAt: OBSERVED_AT.toISOString(),
 	summary: "whalewins.site presents a forged Curaçao Gaming Authority seal on cert.gcb.tw.",
 	secondaryReportDomains: ["cert.gcb.tw"],
 	findings: [
 		{
 			kind: "forged_regulator_seal_host",
+			verifierId: "regulator_seal_host",
 			confidence: "high",
 			regulator: "Curaçao Gaming Authority",
 			claimedHost: "cert.gcb.tw",
 			officialHosts: ["cert.gcb.cw", "cert.cga.cw"],
 			secondaryReportDomains: ["cert.gcb.tw"],
 			evidence: {
+				observedAt: OBSERVED_AT.toISOString(),
 				sourceUrl: "https://whalewins.site/api/f/footer",
 				verifyUrl: "https://cert.gcb.tw/certificate?id=fake",
 				detail: "cert.gcb.tw is a typosquatted lookalike of official host cert.gcb.cw.",
@@ -136,6 +132,7 @@ describe("payment onramp compliance reporting", () => {
 			observedAt: OBSERVED_AT,
 			licenseVerification: {
 				impersonationConfirmed: false,
+				checkedAt: OBSERVED_AT.toISOString(),
 				summary: "No impersonation confirmed.",
 				secondaryReportDomains: [],
 				findings: [],
@@ -145,7 +142,7 @@ describe("payment onramp compliance reporting", () => {
 	});
 
 	test("reportPaymentOnramp delegates to createReport with built request and submissionId", async () => {
-		const createReport = mock<typeof AbuseRepository.createReport>(async () => ({ reportId: 501n, trackingToken: "tok-501", created: true } satisfies CreatedAbuseReport));
+		const createReport = mock<typeof AbuseRepository.createReport>(async () => ({ reportId: 501n, created: true } satisfies CreatedAbuseReport));
 		const created = await reportPaymentOnramp(
 			{
 				submissionId: 42n,
@@ -170,7 +167,7 @@ describe("payment onramp compliance reporting", () => {
 
 describe("reportRoutePaymentOnramps strict gating", () => {
 	test("NEVER files payment-onramp reports when sourceReportId is absent (clean or retracted site)", async () => {
-		const createReport = mock(async () => ({ reportId: 999n, trackingToken: "tok-999", created: true } satisfies CreatedAbuseReport));
+		const createReport = mock(async () => ({ reportId: 999n, created: true } satisfies CreatedAbuseReport));
 		const result = await reportRoutePaymentOnramps(
 			{
 				submissionId: 77n,
@@ -189,7 +186,7 @@ describe("reportRoutePaymentOnramps strict gating", () => {
 
 	test("files compliance reports for all drops when a confirmed primary report exists", async () => {
 		let nextId = 700n;
-		const createReport = mock(async () => ({ reportId: nextId++, trackingToken: "tok", created: true } satisfies CreatedAbuseReport));
+		const createReport = mock(async () => ({ reportId: nextId++, created: true } satisfies CreatedAbuseReport));
 
 		const result = await reportRoutePaymentOnramps(
 			{
@@ -217,7 +214,7 @@ describe("reportRoutePaymentOnramps strict gating", () => {
 		const createReport = mock(async () => {
 			attempt += 1;
 			if (attempt === 1) throw new Error("simulated DB/network error");
-			return { reportId: 801n, trackingToken: "tok-801", created: true } satisfies CreatedAbuseReport;
+			return { reportId: 801n, created: true } satisfies CreatedAbuseReport;
 		});
 
 		const result = await reportRoutePaymentOnramps(

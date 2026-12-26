@@ -26,17 +26,17 @@ export const ROLE_LABEL: Record<ProviderRole, string> = {
 	other: "other",
 };
 
-/** What a role can do, and so what its takedown rate counts. */
+/** Only explicit infrastructure observations can be matched to a role. */
 export const ROLE_MEASURE: Record<ProviderRole, string> = {
-	registrar: "They can suspend the domain. Counted as their takedown: the domain stopped resolving, went on hold, or was parked.",
-	host: "They can remove the site. Counted as their takedown: the page was removed, suspended or stopped answering while the domain still worked.",
-	cdn: "They proxy the site and can put a phishing warning in front of it or name the real host. Counted as their takedown: their warning page.",
-	blocklist: "They warn browsers and mail filters and pass reports on; they remove nothing themselves. Counted: the site went down by any means.",
-	email: "The mail services phishing messages were sent through. Counted: the reported site went down by any means.",
-	platform: "Services whose accounts the scams use. Counted: the reported site went down by any means.",
-	authority: "Police and prosecutors receiving criminal complaints. Counted: the reported site went down by any means.",
-	brand: "The owners of the brands a campaign imitates, told about the campaign as a whole; they run their own takedown and fraud processes. Counted: the reported site went down by any means.",
-	other: "Contacts whose part is unknown. Counted: the reported site went down by any means.",
+	registrar: "A registry hold observed after delivery is a match. A parked or missing domain alone gives no attribution.",
+	host: "A suspension page from the host after delivery is a match. A timeout or missing page alone gives no attribution.",
+	cdn: "A CDN warning observed in front of the site after delivery is a match. The original page may still exist.",
+	blocklist: "Blocklists warn browsers and mail filters. We measure their replies separately from changes at a website.",
+	email: "Mail services can investigate the account that sent a phishing message.",
+	platform: "Platforms can act on the accounts named in a report.",
+	authority: "Authorities receive criminal complaints or escalated reports.",
+	brand: "Impersonated brands receive campaign reports for their own investigations.",
+	other: "These contacts have no confirmed role in the site’s infrastructure.",
 };
 
 export const VERDICT_LABEL: Record<RouteVerdict, string> = {

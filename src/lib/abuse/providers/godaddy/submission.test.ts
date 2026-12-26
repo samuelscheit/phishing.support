@@ -13,7 +13,7 @@ import { storedGoDaddySubmissionPayload } from "./payload";
 import { fetchPortalCaseStatus, interpretPortalAnswer, portalFields } from "./portal";
 import { prepareGoDaddyExternalSubmission as rawPrepareGoDaddyExternalSubmission, goDaddyDraft, goDaddyPortalOpener, submitGoDaddySubmission, type GoDaddyDependencies, type GoDaddyFormSession, type GoDaddyPreflightState } from "./submission";
 import { type AnswerFetch } from "../../../http/fetch";
-import { formAnswer, patchrightFormFixture, verifiedPrepare } from "../kit/testing";
+import { formAnswer, formTextAnswer, patchrightFormFixture, verifiedPrepare } from "../kit/testing";
 
 const prepareGoDaddyExternalSubmission = verifiedPrepare(goDaddyDraft, rawPrepareGoDaddyExternalSubmission);
 
@@ -296,12 +296,12 @@ describe("submitGoDaddySubmission: portal channel", () => {
 
 	test("everything else is ambiguous, never a rejection", async () => {
 		const results: Array<[string, BrowserFormResponse | Error]> = [
-			["akamai 403", { status: 403, text: "<html>Access Denied</html>", json: undefined }],
+			["akamai 403", formTextAnswer("<html>Access Denied</html>", 403)],
 			["429", formAnswer({ error: "Too many requests" }, 429)],
-			["500", { status: 500, text: "boom", json: undefined }],
+			["500", formTextAnswer("boom", 500)],
 			["200 both empty", formAnswer({ success: [], fail: [] })],
 			["200 without lists", formAnswer({ ok: true })],
-			["200 non-JSON", { status: 200, text: "<html>", json: undefined }],
+			["200 non-JSON", formTextAnswer("<html>")],
 			["500 with a refusal-looking body", formAnswer({ error: "Invalid", success: [], fail: [] }, 500)],
 			["json null", formAnswer(null)],
 			["request failed", new BrowserFormError("request", "GoDaddy: the request to /api/v1/submit/abuse failed (Failed to fetch)")],

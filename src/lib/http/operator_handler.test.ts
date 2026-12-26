@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { OperatorActionError } from "../abuse/approval/drafted_mail";
+import { OperatorActionError } from "../abuse/approval/operator_error";
 import { isId, operatorBatch, parseId } from "./operator_handler";
 
 const answer = async (response: Response) => ({ status: response.status, body: await response.json() });

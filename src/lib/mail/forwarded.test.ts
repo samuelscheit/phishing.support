@@ -22,7 +22,7 @@ const forwardedInline = (vonLines: string[]) => [
 
 async function forwardedSender(vonLines: string[]): Promise<string | undefined> {
 	const [eml] = await extractEmlsFromIncomingMessage(await simpleParser(forwardedInline(vonLines)));
-	return (await simpleParser(eml ?? "")).from?.value[0]?.address;
+	return (await simpleParser(eml?.content ?? "")).from?.value[0]?.address;
 }
 
 describe("a mail forwarded inline", () => {

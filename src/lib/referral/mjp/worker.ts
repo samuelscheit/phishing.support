@@ -1,3 +1,4 @@
+import { expireUnapprovedReviews } from "./documents";
 import { MjpRepository } from "./repository";
 import { dispatchQueuedMjpSubmissions, keepAliveMjpSession, syncMjpMessages, type MjpServiceDependencies } from "./service";
 
@@ -28,6 +29,7 @@ export async function runMjpWorkerTick(
 	const keepAliveIntervalMs = deps.keepAliveIntervalMs ?? MJP_KEEP_ALIVE_INTERVAL_MS;
 	const syncIntervalMs = deps.syncIntervalMs ?? MJP_SYNC_INTERVAL_MS;
 
+	await expireUnapprovedReviews(now).catch((error) => console.error("Could not release expired MJP reviews:", error));
 	let session = await MjpRepository.getSessionRow();
 	if (!session || session.status !== "active") {
 		return { keepAliveRan: false, dispatchedSent: 0, dispatchedFailed: 0, syncRan: false };

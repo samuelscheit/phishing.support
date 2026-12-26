@@ -13,13 +13,12 @@ import { reportExfiltrationBackend } from "../exfiltration/reporting";
 
 useTemporaryDatabase();
 
-const environmentNames = ["SMTP_FROM", "REPLY_DOMAIN", "ABUSE_TRACKING_TOKEN_SECRET"] as const;
+const environmentNames = ["SMTP_FROM", "REPLY_DOMAIN"] as const;
 const originalEnvironment = Object.fromEntries(environmentNames.map((name) => [name, process.env[name]]));
 
 beforeEach(() => {
 	process.env.SMTP_FROM = "support@phishing.support";
 	process.env.REPLY_DOMAIN = "phishing.support";
-	process.env.ABUSE_TRACKING_TOKEN_SECRET = "test-secret-that-is-at-least-thirty-two-bytes-long";
 });
 
 afterAll(() => {
@@ -200,9 +199,16 @@ describe("submission report read model", () => {
 		const mailRoute = details?.reports[0]?.routes.find((item) => item.routeType === "email");
 		expect(mailRoute).toMatchObject({ provider: "Provider abuse desk", target: "shop.example.com", status: "awaiting_provider_reply", body: null });
 		expect(mailRoute?.messages.map((message) => [message.direction, message.status])).toEqual([["outbound", "sent"], ["inbound", "received"]]);
-		expect(mailRoute?.messages[0]?.messageId).toMatch(/^<abuse-[a-f0-9]+@phishing\.support>$/);
+		expect(mailRoute?.messages[0]).not.toHaveProperty("messageId");
+		expect(mailRoute?.messages[0]).not.toHaveProperty("replyAddress");
+		expect(mailRoute?.messages[1]).not.toHaveProperty("messageId");
+		expect(mailRoute?.messages[1]).not.toHaveProperty("replyAddress");
+		expect(JSON.stringify(mailRoute?.messages)).not.toContain(outbound!.messageId!);
+		expect(JSON.stringify(mailRoute?.messages)).not.toContain(outbound!.replyAddress!);
 		const rawId = mailRoute?.messages[1]?.rawArtifactId;
 		expect(details?.reports[0]?.artifacts.find((artifact) => artifact.id === rawId)).toMatchObject({ name: "reply.eml", kind: "inbound_mail_mime" });
+		expect(mailRoute?.messages[0]?.rawArtifactId).toBe(outbound!.rawArtifactId);
+		expect(details?.reports[0]?.artifacts.find((artifact) => artifact.id === outbound!.rawArtifactId)).toMatchObject({ name: "outbound-email.eml", kind: "outbound_mail_mime" });
 		expect(JSON.stringify(details?.reports[0]?.artifacts)).not.toContain("blob");
 	});
 
@@ -401,5 +407,64 @@ describe("submission report read model", () => {
 		expect(dossierMeta).toMatchObject({ name: "evidence-dossier.pdf", kind: "provider_submission_attachment", routeId: route.id, runId: exec.run.id });
 		expect(dossierMeta?.createdAt).toBeInstanceOf(Date);
 		expect(dossierMeta?.sha256).toHaveLength(64);
+	});
+
+	test("public submission details never leak pending replyAddress or messageId for unknown_external_state email routes", async () => {
+		const submissionId = 372818777718394945n;
+		const { report, target } = await createWebsiteReport(submissionId);
+		const route = await AbuseRepository.upsertResolvedRoute(target.id, {
+			routeKey: "email:abuse@uncertain-host.example.test",
+			providerRegistryKey: "email:uncertain-host.example.test",
+			providerDisplayName: "Uncertain Host",
+			routeType: "email",
+			verifiedEmail: "abuse@uncertain-host.example.test",
+			resolverProvenance: { source: "test" },
+			resolutionSnapshot: { source: "test" },
+			status: "verified",
+		});
+		const delivery = await AbuseRepository.beginEmailDelivery({
+			routeId: route.id,
+			providerPayload: { source: "test" },
+			correlationKey: `email-run:${route.id.toString()}`,
+		});
+		const sendResult = await sendAbuseEmailRoute({
+			reportId: report.reportId,
+			routeId: route.id,
+			runId: delivery!.run.id,
+			recipient: "abuse@uncertain-host.example.test",
+			subject: "[Phishing Support] Abuse report for shop.example.com",
+			body: "Please investigate.",
+			correlationKey: delivery!.run.correlationKey,
+			transport: {
+				sendMail: async () => {
+					throw Object.assign(new Error("socket hang up after DATA"), { code: "ECONNRESET" });
+				},
+			},
+		});
+		expect(sendResult.status).toBe("unknown_external_state");
+		await AbuseRepository.markUnknownExternalState({
+			routeId: route.id,
+			runId: delivery!.run.id,
+			error: "socket hang up after DATA",
+			reason: "smtp_ambiguous",
+		});
+
+		const outbound = await AbuseRepository.getOutboundMailForRun(delivery!.run.id);
+		expect(outbound?.status).toBe("pending");
+		expect(outbound?.replyAddress).toBeTruthy();
+		expect(outbound?.messageId).toBeTruthy();
+
+		const details = await getSubmissionDetails(submissionId.toString());
+		const serialized = JSON.stringify(details);
+		expect(serialized).not.toContain(outbound!.replyAddress!);
+		expect(serialized).not.toContain(outbound!.messageId!);
+		expect(serialized).not.toContain(outbound!.messageId!.slice(1, -1));
+		const mailRoute = details?.reports[0]?.routes.find((item) => item.id === route.id);
+		expect(mailRoute?.messages).toHaveLength(1);
+		expect(mailRoute?.messages[0]?.rawArtifactId).toBeNull();
+		expect(details?.reports[0]?.artifacts.some((artifact) => artifact.id === outbound!.rawArtifactId)).toBeFalse();
+		expect(details?.reports[0]?.artifacts.some((artifact) => artifact.kind === "outbound_mail_mime")).toBeFalse();
+		expect("messageId" in mailRoute!.messages[0]!).toBe(false);
+		expect("replyAddress" in mailRoute!.messages[0]!).toBe(false);
 	});
 });

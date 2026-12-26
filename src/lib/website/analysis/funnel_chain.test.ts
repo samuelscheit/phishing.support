@@ -8,7 +8,6 @@ import { getDb } from "../../db";
 import { ArtifactsEntity } from "../../db/entities/artifacts";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { useTemporaryDatabase } from "../../db/test_helpers";
-import { useTrackingTokenSecret } from "../../abuse/security/test_helpers";
 import type { ScriptedPage } from "../../site_visit/test_helpers";
 import { getReportsForSubmission } from "../../submissions/abuse_details";
 import { websiteSubmission } from "../test_helpers";
@@ -17,7 +16,6 @@ import { CHECKOUT_HTML, LURE_HTML, START, capturedPage, funnelDependencies, funn
 import { eq } from "drizzle-orm";
 
 useTemporaryDatabase();
-useTrackingTokenSecret();
 
 /** Another link of the same campaign, handed out as the affiliate's own Voluum link: the same lure and checkout, no Everflow. */
 function voluumVisit(): ScriptedPage {

@@ -1,3 +1,4 @@
+import { publishableCampaignText } from "../campaign/summary";
 import { SIGNATURE } from "../abuse/host_move/notice";
 import { publicCampaignUrl, publicEvidenceUrl } from "../campaign/urls";
 import { describeIndicatorEnglish, fieldLabel, indicatorsCsv, pageQuote, siteLineEnglish, sitesCsv } from "../referral/archive_text";
@@ -10,7 +11,7 @@ import type { BrandOwner } from "./directory";
  * The mails to a brand owner about a campaign imitating it, in English
  * (the language of the brands' intake mailboxes). Short enough for a fraud
  * analyst to triage in half a minute: what the sites do, what ties them to
- * one operator, the sites, and where the full evidence is. Every fact comes
+ * the campaign, its sites, and where the full evidence is. Every fact comes
  * from the dossier; the brand gets only the sites that imitate it.
  */
 
@@ -33,7 +34,7 @@ export type BrandDraftContext = {
 
 const day = (iso: string) => iso.slice(0, 10);
 
-/** The indicators that tie the given sites to the campaign's operator. */
+/** The indicators that tie the given sites to the campaign. */
 function linkingIndicators(dossier: Dossier, sites: readonly DossierSite[]): DossierIndicator[] {
 	const urls = new Set(sites.map((site) => site.url));
 	return dossier.indicators.filter((indicator) => indicator.links && indicator.sites.some((url) => urls.has(url)));
@@ -67,7 +68,7 @@ function summaryLines(context: BrandDraftContext, sites: readonly DossierSite[])
 	const asks = fields.length ? ` They ask visitors for: ${fields.map(fieldLabel).join(", ")}.` : "";
 	// The summary is a model's, written from the pages' text: cleaned like a page's quote.
 	const summary = context.summary ? pageQuote(context.summary, MAX_SUMMARY_LENGTH) : "";
-	return [summary ? `${summary} ${when}${asks}` : `${when}${asks}`];
+	return [summary && publishableCampaignText(summary) ? `${summary} ${when}${asks}` : `${when}${asks}`];
 }
 
 /**
@@ -104,7 +105,7 @@ function evidenceLines(dossier: Dossier, indicators: readonly DossierIndicator[]
 
 function othersLine(context: BrandDraftContext): string[] {
 	const others = context.dossier.sites.length - context.brandSites.length;
-	return others > 0 ? ["", `The same operator runs ${plural(others, "more site", "more sites")} imitating other brands; the campaign page lists them.`] : [];
+	return others > 0 ? ["", `The campaign page lists ${plural(others, "more site", "more sites")} imitating other brands.`] : [];
 }
 
 const greeting = (owner: Pick<BrandOwner, "name">) => `Hello ${owner.name} anti-phishing team,`;
@@ -129,7 +130,7 @@ export function brandReportDraft(context: BrandDraftContext): BrandDraft {
 			...summaryLines(context, sites),
 			...othersLine(context),
 			"",
-			...(indicators.length ? ["What ties the sites to one operator", ...indicatorLines(indicators), ""] : []),
+			...(indicators.length ? ["Technical matches are leads and do not establish common control.", ...indicatorLines(indicators), ""] : []),
 			...brandOwnedLines(sites),
 			sites.length === 1 ? "The site" : "The sites",
 			...siteLines(sites),
@@ -152,11 +153,11 @@ export function brandSupplementDraft(context: BrandDraftContext & { newSites: re
 		body: [
 			greeting(context.owner),
 			"",
-			`On ${day(context.firstReportedAt)} we reported a phishing campaign imitating ${context.owner.name} to you. Since then we confirmed ${sites.length === 1 ? "one more site" : `${sites.length} more sites`} of the same operator; the campaign now has ${plural(context.brandSites.length, "site", "sites")} imitating ${context.owner.name}.`,
+			`On ${day(context.firstReportedAt)} we reported a phishing campaign imitating ${context.owner.name} to you. Since then we confirmed ${sites.length === 1 ? "one more site" : `${sites.length} more sites`} in this campaign. It now includes ${plural(context.brandSites.length, "site", "sites")} imitating ${context.owner.name}.`,
 			"",
 			...summaryLines(context, sites),
 			"",
-			...(indicators.length ? ["What ties the new sites to the campaign", ...indicatorLines(indicators), ""] : []),
+			...(indicators.length ? ["What ties the new sites to the campaign", "Technical matches are leads and do not establish common control.", ...indicatorLines(indicators), ""] : []),
 			...brandOwnedLines(sites),
 			sites.length === 1 ? "The new site" : "The new sites",
 			...siteLines(sites),
@@ -182,6 +183,6 @@ export function brandAttachments(dossier: Dossier, sites: readonly DossierSite[]
 		.map((indicator) => ({ ...indicator, sites: indicator.sites.filter((url) => urls.has(url)) }));
 	return [
 		{ name: "sites.csv", mimeType: "text/csv", content: Buffer.from(sitesCsv(sites), "utf8") },
-		{ name: "indicators.csv", mimeType: "text/csv", content: Buffer.from(indicatorsCsv(indicators), "utf8") },
+		{ name: "indicators.csv", mimeType: "text/csv", content: Buffer.from(indicatorsCsv(indicators, sites), "utf8") },
 	];
 }

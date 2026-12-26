@@ -5,6 +5,7 @@ import { ArtifactsEntity } from "@/lib/db/entities/artifacts";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
 import { getDb } from "@/lib/db";
 import { useTemporaryDatabase } from "@/lib/db/test_helpers";
+import type { FetchLike } from "@/lib/http/fetch";
 import { TRYLEVO_ROUTED_SNAPSHOT } from "@/lib/liveness/host_move.fixtures";
 import { HOST_MOVE_ACTION_EVENT, HOST_MOVED_EVENT, hostMovesOf } from "@/lib/liveness/moves";
 import { listSiteChecksForTargets, livenessJobKey, recordSiteCheck } from "@/lib/liveness/repository";
@@ -309,12 +310,12 @@ describe("other moves", () => {
 
 		// 2. Next check: new IP cloaks datacenter requests with a 302 redirect to the real brand site (which answers Server: cloudflare),
 		// AND the kit rotated its script (404 / changed hash), while the residential browser gets the matching page template.
-		const cloakedFetch: typeof fetch = (async (input) => {
+		const cloakedFetch: FetchLike = async (input) => {
 			const url = input.toString();
 			if (url.startsWith("https://trylevo.app/js/")) return new Response("updated script", { status: 200, headers: { "content-type": "application/javascript" } });
 			if (url === "https://trylevo.app/") return new Response("", { status: 302, headers: { location: "https://real-brand.example/" } });
 			return new Response("<html><title>Real Brand</title><body>Official site</body></html>", { status: 200, headers: { "content-type": "text/html", server: "cloudflare" } });
-		}) as typeof fetch;
+		};
 		const liveHtml = capturedPage("20261225");
 		const visitSite = scriptedSiteVisit(() => ({
 			requestedUrl: "https://trylevo.app/",
@@ -384,7 +385,7 @@ describe("other moves", () => {
 			html: Buffer.from(liveHtml),
 			text: Buffer.from("Alcove Download for Mac"),
 		}));
-		const resetFetch: typeof fetch = (async () => { throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" }); }) as typeof fetch;
+		const resetFetch: FetchLike = async () => { throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" }); };
 
 		await check(targetId, {
 			...site(["85.137.52.128"], trylevoAt("21:30:05")),
@@ -424,7 +425,7 @@ describe("other moves", () => {
 		const { htmlFingerprints } = await import("@/lib/website/page_fingerprint");
 		const priorCheckAt = trylevoAt("21:30:05");
 		await recordSiteCheck(
-			{ reportId, targetId, url: "https://trylevo.app/" },
+			{ reportId, targetId },
 			{
 				url: "https://trylevo.app/",
 				state: "online",
@@ -456,10 +457,10 @@ describe("other moves", () => {
 		});
 
 		// Now the moved host cloaks BOTH datacenter fetches AND the residential browser (302 -> real brand).
-		const cloakedFetch: typeof fetch = (async (input) => {
+		const cloakedFetch: FetchLike = async (input) => {
 			if (input.toString() === "https://trylevo.app/") return new Response("", { status: 302, headers: { location: "https://real-brand.example/" } });
 			return new Response("<html><body>Real brand</body></html>", { status: 200, headers: { "content-type": "text/html", server: "cloudflare" } });
-		}) as typeof fetch;
+		};
 		const cloakedBrowser = scriptedSiteVisit(() => ({
 			requestedUrl: "https://trylevo.app/",
 			url: "https://real-brand.example/",

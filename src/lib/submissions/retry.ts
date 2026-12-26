@@ -1,4 +1,5 @@
 import { AbuseRepository } from "@/lib/abuse/repository";
+import type { Transaction } from "@/lib/db";
 import { AnalysisRunsEntity } from "@/lib/db/entities/analysis_runs";
 import { SubmissionRetriesEntity } from "@/lib/db/entities/submission_retries";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
@@ -67,7 +68,7 @@ export const MANUAL_RETRY_COOLDOWN_MS = 10 * 60_000;
 export async function claimRetry(
 	submission: Pick<Submission, "id" | "status">,
 	trigger: SubmissionRetryTrigger,
-	{ to = "running", now = new Date() }: { to?: Extract<SubmissionStatus, "running" | "queued">; now?: Date } = {},
+	{ to = "running", now = new Date(), onClaim }: { to?: Extract<SubmissionStatus, "running" | "queued">; now?: Date; onClaim?: (tx: Transaction) => void } = {},
 ): Promise<void> {
 	if (trigger === "manual") {
 		const { lastAt } = await SubmissionRetriesEntity.summaryForSubmission(submission.id);
@@ -76,6 +77,6 @@ export async function claimRetry(
 			throw new SubmissionRetryError(`This case was analyzed again moments ago; it can be analyzed again from ${formatUtcDateTime(new Date(allowedAt))}.`);
 		}
 	}
-	const claimed = await SubmissionRetriesEntity.claim({ submissionId: submission.id, from: submission.status, to, trigger });
+	const claimed = await SubmissionRetriesEntity.claim({ submissionId: submission.id, from: submission.status, to, trigger, onClaim });
 	if (!claimed) throw new SubmissionRetryError("This submission is already being retried.");
 }

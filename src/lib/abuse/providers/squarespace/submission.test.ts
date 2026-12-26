@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { useTemporaryDatabase } from "../../../db/test_helpers";
 import type { BrowserFormField, BrowserFormResponse } from "../kit/browser_form";
-import { PNG, readyDraftOf, routeFixture, TARGET, verifiedPrepare } from "../kit/testing";
+import { formTextAnswer, PNG, readyDraftOf, routeFixture, TARGET, verifiedPrepare } from "../kit/testing";
 import {
 	ProviderSubmissionNeedsHumanError,
 	ProviderSubmissionRejectedError,
@@ -48,7 +48,7 @@ function renderedFieldsFor(form: SquarespaceFormKind): BrowserFormField[] {
 function fakeSession(options: {
 	form?: SquarespaceFormKind;
 	rendered?: BrowserFormField[];
-	onRequest?: (call: RequestCall) => Promise<BrowserFormResponse & { headers: Record<string, string> }> | (BrowserFormResponse & { headers: Record<string, string> });
+	onRequest?: (call: RequestCall) => Promise<BrowserFormResponse> | BrowserFormResponse;
 	postAnswer?: BrowserFormResponse;
 } = {}) {
 	const form = options.form ?? "phishing";
@@ -56,7 +56,7 @@ function fakeSession(options: {
 	const posts: PostCall[] = [];
 	let closed = false;
 
-	const defaultRequest = (call: RequestCall): BrowserFormResponse & { headers: Record<string, string> } => {
+	const defaultRequest = (call: RequestCall): BrowserFormResponse => {
 		if (call.url === SQUARESPACE_PROVIDER.uploadCsrfUrl) {
 			return { status: 200, text: '{"user":{"authenticity_token":"upload-csrf-1"}}', json: { user: { authenticity_token: "upload-csrf-1" } }, headers: {} };
 		}
@@ -93,7 +93,7 @@ function fakeSession(options: {
 		},
 		postForm: async (url, fields, _timeoutMs, headers) => {
 			posts.push({ url, fields, headers });
-			return options.postAnswer ?? { status: 200, text: "<html><body>Squarespace Help Center</body></html>", json: undefined, url: "https://support.squarespace.com/hc/en-us?return_to=%2Fhc%2Frequests" };
+			return options.postAnswer ?? formTextAnswer("<html><body>Squarespace Help Center</body></html>", 200, "https://support.squarespace.com/hc/en-us?return_to=%2Fhc%2Frequests");
 		},
 		close: async () => { closed = true; },
 	};
@@ -195,7 +195,7 @@ describe("squarespace draft and submission", () => {
 		const { context, payload } = await readyDraftOf(fixture, squarespaceDraft.prepare, storedSquarespaceSubmissionPayload);
 		const mock = fakeSession({
 			form: "malware",
-			postAnswer: { status: 200, text: "<html><body>Request #99887766</body></html>", json: undefined, url: "https://support.squarespace.com/hc/en-us/requests/99887766" },
+			postAnswer: formTextAnswer("<html><body>Request #99887766</body></html>", 200, "https://support.squarespace.com/hc/en-us/requests/99887766"),
 		});
 
 		const preflight = await prepareSquarespaceExternalSubmission(context, {
@@ -251,21 +251,21 @@ describe("squarespace draft and submission", () => {
 		expect(parseZendeskFormErrors(validationHtml)).toEqual(["Offending domain name(s): is invalid"]);
 
 		const invalidMock = fakeSession({
-			postAnswer: { status: 200, text: validationHtml, json: undefined, url: "https://support.squarespace.com/hc/en-us/requests" },
+			postAnswer: formTextAnswer(validationHtml, 200, "https://support.squarespace.com/hc/en-us/requests"),
 		});
 		const preflight1 = await prepareSquarespaceExternalSubmission(context, { openForm: async () => invalidMock.session });
 		await expect(submitSquarespaceSubmission(context, preflight1))
 			.rejects.toThrow("Squarespace rejected the report: Offending domain name(s): is invalid");
 
 		const cfMock = fakeSession({
-			postAnswer: { status: 403, text: "<title>Just a moment...</title>", json: undefined, url: "https://support.squarespace.com/hc/en-us/requests" },
+			postAnswer: formTextAnswer("<title>Just a moment...</title>", 403, "https://support.squarespace.com/hc/en-us/requests"),
 		});
 		const preflight2 = await prepareSquarespaceExternalSubmission(context, { openForm: async () => cfMock.session });
 		await expect(submitSquarespaceSubmission(context, preflight2))
 			.rejects.toThrow(ProviderSubmissionNeedsHumanError);
 
 		const ambiguousMock = fakeSession({
-			postAnswer: { status: 502, text: "Bad Gateway", json: undefined, url: "https://support.squarespace.com/hc/en-us/requests" },
+			postAnswer: formTextAnswer("Bad Gateway", 502, "https://support.squarespace.com/hc/en-us/requests"),
 		});
 		const preflight3 = await prepareSquarespaceExternalSubmission(context, { openForm: async () => ambiguousMock.session });
 		const err = await submitSquarespaceSubmission(context, preflight3).catch((error: unknown) => error);

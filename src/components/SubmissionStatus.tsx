@@ -24,6 +24,7 @@ export function submissionStatusLabel(status: string | null | undefined, reporte
 	const raw = (status || "").trim();
 	const key = raw.toLowerCase();
 	if (key === "reported") return reportedAs ? REPORTED_AS_LABELS[reportedAs] : "Reported";
+	if (key === "review") return "Under review";
 	if (key === "invalid") return "No threat found";
 	if (key === "retracted") return "False positive";
 	if (key === "collected") return "Collected";
@@ -36,7 +37,7 @@ export function SubmissionStatus({ status, reportedAs, queue, className }: { sta
 	const raw = (status || "").trim();
 	const key = raw.toLowerCase();
 
-	if (key === "queued") {
+	if (key === "queued" || key === "review") {
 		return (
 			<Badge variant="outline" className={cn("gap-1 border-slate-200 bg-slate-50 text-slate-700", className)}>
 				<Clock className="h-3.5 w-3.5" />
@@ -60,7 +61,7 @@ export function SubmissionStatus({ status, reportedAs, queue, className }: { sta
 			<Badge variant="outline" className={cn("gap-1 border-emerald-200 bg-emerald-50 text-emerald-700", className)}>
 				<Undo2 className="h-3.5 w-3.5" aria-hidden />
 				{submissionStatusLabel(status)}
-				<span className="sr-only">: the report was retracted, the site is legitimate</span>
+				<span className="sr-only"> — report withdrawn</span>
 			</Badge>
 		);
 	}

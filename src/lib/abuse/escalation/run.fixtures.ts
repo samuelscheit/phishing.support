@@ -24,7 +24,7 @@ export const day = (days: number) => new Date(SENT.getTime() + days * DAY_MS);
 const KIT = (token: string) => `<html><body><input type="hidden" name="t" value="${token}">${templatePage(10, (card) => `Confirm your PayPal account ${card} `.repeat(4))}</body></html>`;
 
 /** The site as checks see it: up and serving the kit or a decoy, gone, or not answering (`down`). */
-export function site(state: "kit" | "gone" | "decoy" | "down"): NonNullable<EscalationDependencies["verify"]>["site"] {
+export function site(state: "kit" | "gone" | "decoy" | "down") {
 	return {
 		dns: {
 			resolve4: async () => {
@@ -41,7 +41,7 @@ export function site(state: "kit" | "gone" | "decoy" | "down"): NonNullable<Esca
 			if (state === "down") throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
 			return new Response(state === "decoy" ? `<html><body>${templatePage(4, () => "bakery", () => "b")}</body></html>` : KIT("now"), { headers: { "content-type": "text/html" } });
 		},
-	};
+	} satisfies NonNullable<EscalationDependencies["verify"]>["site"];
 }
 
 /** Verification that cannot confirm the content (`unverified`): a decoy for plain requests, and every network failing in the browser. */

@@ -3,7 +3,7 @@ import { Fragment, useState, type ReactNode } from "react";
 import { RotateCcw, ShieldAlert } from "lucide-react";
 import { BrandAddressCompare } from "@/components/case_page/BrandAddressCompare";
 import { TakedownProgressCard } from "@/components/case_page/TakedownProgressCard";
-import { SITE_STATE_LABEL } from "@/components/provider_stats/labels";
+import { DestinationLinks, ProtectionHistory, ProtectionStatus } from "@/components/reports/ProtectionStatus";
 import { BUCKET_STYLE } from "@/components/reports/standing";
 import { instructionsDraft, ReporterInstructionsFields, ReporterInstructionsView } from "@/components/ReporterInstructionsFields";
 import type { ReporterInstructions } from "@/lib/submissions/instructions";
@@ -13,7 +13,7 @@ import { findingLabel, routeLabel, type ConfirmedSite, type DeceptiveRoute } fro
 import { hostOf } from "@/lib/network/url";
 import { cn } from "@/lib/util/cn";
 import type { SubmissionReport, WatchFollowUp } from "@/lib/submissions/details";
-import { routeBuckets, shortUtc, takedownSummary } from "@/lib/submissions/report_view";
+import { routeBuckets, takedownSummary } from "@/lib/submissions/report_view";
 import { FunnelVerdict } from "./FunnelVerdict";
 
 const PANEL = "rounded-lg border bg-muted/30 p-4";
@@ -103,8 +103,6 @@ export function VerdictPanel({ sites, funnels, routeCount, reports, caseId, subm
 	// A single route needs no naming: every finding is on it.
 	const showRoute = routeCount > 1 ? onShowRoute : undefined;
 	const summary = reportCount ? takedownSummary(reports, caseId, { submittedHost: submittedSite, watchFollowUps }) : undefined;
-	const takenDown = summary?.takenDown;
-	const partiallyTakenDown = summary?.partiallyTakenDown;
 	return (
 		<section className="rounded-lg border border-destructive/30 bg-destructive/5 p-4">
 			{sites.map((confirmed, index) => (
@@ -127,13 +125,10 @@ export function VerdictPanel({ sites, funnels, routeCount, reports, caseId, subm
 			{/* A confirmed site with no report: its case was confirmed from evidence collected elsewhere, after the site was gone; its info says why. */}
 			{reportCount ? (
 				<div className="mt-3 flex items-center justify-between gap-2 border-t border-destructive/15 pt-3 text-xs">
-					{takenDown ? (
-						<span className="font-medium text-emerald-700">Taken down · {SITE_STATE_LABEL[takenDown.state]}</span>
-					) : partiallyTakenDown ? (
-						<span className="font-medium text-amber-700">Partially taken down · {partiallyTakenDown.reason}</span>
-					) : (
-						<span className="text-muted-foreground">{joinedCases.length ? `Covered by the open report${reportCount === 1 ? "" : "s"} of case ${joinedCases.join(", ")}.` : "Being reported to the responsible providers."}</span>
-					)}
+					<span className="text-muted-foreground">
+						{summary && <ProtectionStatus summary={summary} reports={reports} />}
+						{joinedCases.length > 0 && ` · Covered by case ${joinedCases.join(", ")}`}
+					</span>
 					<button type="button" onClick={onShowReports} className="shrink-0 font-medium text-primary hover:underline">{reportCount} report{reportCount === 1 ? "" : "s"} →</button>
 				</div>
 			) : (
@@ -208,53 +203,17 @@ export function SubmissionTakedownCard({
 		label: BUCKET_STYLE[bucket].legend,
 		dotClassName: BUCKET_STYLE[bucket].fill,
 	}));
-	const subtitle = summary.moved
-		? summary.moved.text
-		: summary.takenDown
-			? <span className="font-medium text-emerald-700">Taken down · {SITE_STATE_LABEL[summary.takenDown.state]} (checked {shortUtc(summary.takenDown.checkedAt)} UTC)</span>
-			: summary.partiallyTakenDown
-				? <span className="font-medium text-amber-700">Partially taken down · {summary.partiallyTakenDown.reason}</span>
-				: summary.counts.action_taken > 0
-					? `Action taken on ${summary.counts.action_taken} of ${summary.total} route${summary.total === 1 ? "" : "s"}.`
-					: joinedCases.length
-						? `Covered by the open report${reportCount === 1 ? "" : "s"} of case ${joinedCases.join(", ")}.`
-						: summary.providers === 0 && summary.total === 0
-							? reports.some((report) => report.status === "investigating")
-								? "Collecting evidence before reporting to providers."
-								: reports.some((report) => report.status === "awaiting_malware_proof")
-									? "Waiting for independent malware verification before reporting."
-									: reports.some((report) => report.status === "accepted" || report.status === "resolving" || report.status === "verifying" || report.status === "queued")
-										? "Resolving responsible providers."
-										: "Reported to 0 providers."
-							: `Reported to ${summary.providers} provider${summary.providers === 1 ? "" : "s"}.`;
-	const followUpLinks = watchFollowUps?.length ? (
-		<p className="mt-2 text-xs text-muted-foreground">
-			Rotated to{" "}
-			{watchFollowUps.map((item, index) => (
-				<Fragment key={item.id}>
-					{index > 0 ? ", " : null}
-					<Link href={`/submissions/${item.id}`} className="font-medium text-primary hover:underline">
-						{item.destinationHost ?? `case ${item.id}`}
-					</Link>
-				</Fragment>
-			))}
-		</p>
-	) : null;
-	const footer = (!summary.takenDown && summary.latestCheck) || followUpLinks ? (
-		<div className="mt-3 border-t pt-2.5 text-xs text-muted-foreground">
-			{!summary.takenDown && summary.latestCheck ? (
-				<p>
-					Last checked {shortUtc(summary.latestCheck.checkedAt)} UTC ·{" "}
-					<span className={cn("font-medium", summary.latestCheck.state === "online" ? "text-red-700" : "text-foreground")}>{SITE_STATE_LABEL[summary.latestCheck.state]}</span>
-				</p>
-			) : null}
-			{followUpLinks}
+	const footer = summary.latestCheck || summary.nextCheckAt || watchFollowUps?.length || joinedCases.length ? (
+		<div className="mt-3 flex flex-col gap-1 border-t pt-2.5 text-xs text-muted-foreground">
+			<ProtectionHistory summary={summary} />
+			<DestinationLinks reports={reports} items={watchFollowUps} />
+			{joinedCases.length > 0 && <span>Covered by case {joinedCases.join(", ")}</span>}
 		</div>
 	) : undefined;
 	return (
 		<TakedownProgressCard
 			title="Takedown"
-			subtitle={subtitle}
+			subtitle={<ProtectionStatus summary={summary} reports={reports} />}
 			reportsLabel={`${reportCount} report${reportCount === 1 ? "" : "s"}`}
 			onShowReports={onShowReports}
 			segments={counts}

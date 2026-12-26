@@ -3,6 +3,9 @@ import sharp from "sharp";
 
 import type { AnalysisClient } from "../../analysis/run";
 import { AbuseRepository } from "../../abuse/repository";
+import { checkBrandOwnership, listOwnershipReviews } from "../../abuse/approval/ownership";
+import { AbuseWorker } from "../../abuse/worker";
+import { reportConfirmedWebsiteAbuse } from "../../abuse/submission_reports";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { useTemporaryDatabase } from "../../db/test_helpers";
 import { getDb } from "../../db";
@@ -15,6 +18,7 @@ import { websiteSubmission } from "../test_helpers";
 import { analyzeWebsite } from "./ai";
 import type { WebsiteAnalysisDependencies } from "./analysis_types";
 import { brandAffiliationCheck } from "./brand_affiliation";
+import { disputedSignIn } from "./ownership_decision";
 import { eq } from "drizzle-orm";
 
 useTemporaryDatabase();
@@ -133,7 +137,7 @@ describe("a page the classifier took for phishing on the imitated brand's own do
 		expect(submission?.status).toBe("invalid");
 		expect(submission?.info).toBe(`The classifier took ${OWN_SIGN_IN} for phishing that imitates DialogPay, but ${reason}. A page of the brand's own sends what visitors enter where the brand chose: no host it sent data to is a data drop. No report was created.`);
 		// The benign Windows walk is walked again as macOS and iPhone: each page is judged too and the last is the case's.
-		const brandOwnSite = { signal: "backlink", evidence: "https://dialogpay.com/ links to it (https://dialogpay.net/register)", brand: "DialogPay", officialUrl: OFFICIAL };
+		const brandOwnSite: BrandOwnership = { signal: "backlink", evidence: "https://dialogpay.com/ links to it (https://dialogpay.net/register)", brand: "DialogPay", officialUrl: OFFICIAL };
 		expect(data?.routes![0]!.siteAssessments).toEqual([
 			{ hopIndex: 0, judgedHopIndex: 2, finding: "benign", brandOwnSite },
 			{ hopIndex: 1, judgedHopIndex: 2, finding: "benign", brandOwnSite },
@@ -293,14 +297,207 @@ describe("a page the classifier took for phishing on the imitated brand's own do
 		expect(await AbuseRepository.listReportsForSubmission(id)).toEqual([]);
 	});
 
-	test("an official site that cannot be read leaves the classifier's phishing verdict standing", async () => {
+	test("an ordinary sign-in waits for ownership evidence when the official site times out, without filing a report", async () => {
 		const id = await websiteSubmission(382288122546756524n, OWN_SIGN_IN);
 		const page = signInPage(OWN_SIGN_IN, OWN_SIGN_IN, {});
 
 		await analyzeWebsite({ submissionId: id, url: OWN_SIGN_IN }, dependencies(page, [], dialogPayNetwork(() => { throw new Error("connect ETIMEDOUT"); })));
 
 		const { submission, website: data } = await website(id);
-		expect(submission?.status).toBe("reported");
-		expect(data?.routes![0]!.siteAssessments?.[0]).toMatchObject({ finding: "phishing" });
+		expect(submission?.status).toBe("review");
+		expect(submission?.info).toContain("ownership");
+		expect(data?.routes![0]!.siteAssessments?.[0]).toMatchObject({ finding: "insufficient_evidence" });
+		expect((await SubmissionsEntity.listSitemapEntries(20)).map((item) => item.id)).not.toContain(id);
+		expect(await AbuseRepository.listReportsForSubmission(id)).toEqual([]);
+	});
+
+	test("a fresh check can establish ownership after an outage without revisiting or reclassifying the page", async () => {
+		const id = await websiteSubmission(382288122546756530n, OWN_SIGN_IN);
+		let calls = 0;
+		const check = dialogPayNetwork(() => {
+			if (calls++ === 0) throw new Error("temporary outage");
+			return html(DIALOGPAY_HOME);
+		});
+		await analyzeWebsite({ submissionId: id, url: OWN_SIGN_IN }, dependencies(signInPage(OWN_SIGN_IN, OWN_SIGN_IN, {}), [], check));
+		expect(await listOwnershipReviews()).toEqual([]);
+		const [retry] = await ownershipJobs();
+		expect(retry!.nextAttemptAt.getTime()).toBeGreaterThan(Date.now());
+		await checkBrandOwnership(retry!, { check });
+		await checkBrandOwnership(retry!, { check });
+		expect(calls).toBe(2);
+		const { submission, website: data } = await website(id);
+		expect(submission?.status).toBe("invalid");
+		expect(submission?.info).toContain("DialogPay");
+		expect(data?.routes?.[0]?.siteAssessments?.[0]).toMatchObject({ finding: "benign", brandOwnSite: { signal: "backlink" } });
+		expect(await ownershipJobs()).toHaveLength(1);
+		expect(await AbuseRepository.listReportsForSubmission(id)).toEqual([]);
+	});
+
+	test("two unavailable rechecks lead to one human decision, then one report only after the reviewed evidence is approved", async () => {
+		const id = await websiteSubmission(382288122546756531n, KIT_SIGN_IN);
+		const check = dialogPayNetwork(() => { throw new Error("offline"); });
+		await analyzeWebsite({ submissionId: id, url: KIT_SIGN_IN }, dependencies(signInPage(KIT_SIGN_IN, KIT_SIGN_IN, {}), [], check));
+		const [first] = await ownershipJobs();
+		await Promise.all([checkBrandOwnership(first!, { check }), checkBrandOwnership(first!, { check })]);
+		expect(await listOwnershipReviews()).toEqual([]);
+		const [_, second] = await ownershipJobs();
+		expect(second!.nextAttemptAt.getTime()).toBeGreaterThan(first!.nextAttemptAt.getTime());
+		await checkBrandOwnership(second!, { check });
+		await checkBrandOwnership(second!, { check });
+		expect(await ownershipJobs()).toHaveLength(2);
+		const reviews = await listOwnershipReviews();
+		expect(reviews).toHaveLength(1);
+		expect(reviews[0]).toMatchObject({ brand: "DialogPay", officialUrl: OFFICIAL, attempts: 2, url: KIT_SIGN_IN, evidenceQuote: "Sign in to DialogPay" });
+		expect(await AbuseRepository.listReportsForSubmission(id)).toEqual([]);
+		const reviewId = reviews[0]!.id;
+		await usingOperator(async (decide) => {
+			expect((await decide(reviewId, "report", " ")).status).toBe(400);
+			expect((await decide(reviewId, "report", "x".repeat(2_001))).status).toBe(400);
+			const answers = await Promise.all([decide(reviewId, "report", "Brand confirmed this is an impostor."), decide(reviewId, "report", "Concurrent decision.")]);
+			expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
+			expect((await decide(reviewId, "dismiss", "Too late.")).status).toBe(409);
+		});
+		expect(await listOwnershipReviews()).toEqual([]);
+		const queued = await ownershipJobs();
+		expect(queued).toHaveLength(3);
+		await checkBrandOwnership(queued[2]!);
+		await checkBrandOwnership(queued[2]!);
+		const reports = await AbuseRepository.listReportsForSubmission(id);
+		expect(reports).toHaveLength(1);
+		expect(reports[0]?.description).toContain("Sign in to DialogPay");
+		expect(reports[0]?.description).not.toContain("the reported site is not part of it");
+		expect((await website(id)).submission?.status).toBe("reported");
+	});
+
+	test("an ordinary link cannot inherit proof from a sign-in still awaiting ownership review", async () => {
+		const id = await websiteSubmission(382288122546756532n, KIT_SIGN_IN);
+		const page = signInPage(KIT_SIGN_IN, OWN_SIGN_IN, { steps: [signInPage(OWN_SIGN_IN, OWN_SIGN_IN, {})] }, undefined,
+			`<html><body><a href="${OWN_SIGN_IN}">Sign in to DialogPay</a></body></html>`);
+		let next = 0;
+		await analyzeWebsite({ submissionId: id, url: KIT_SIGN_IN }, dependencies(page, [], dialogPayNetwork(() => { throw new Error("offline"); }),
+			() => next++ === 0 ? { ...PHISHING_ANSWER, collectionFieldRefs: [], lureKind: "navigation" } : PHISHING_ANSWER));
+		expect((await website(id)).submission?.status).toBe("review");
+		expect(await AbuseRepository.listReportsForSubmission(id)).toEqual([]);
+	});
+
+	test("observed transfer of a synthetic password to an unrelated collector remains independently reportable during a lookup outage", async () => {
+		const id = await websiteSubmission(382288122546756533n, KIT_SIGN_IN);
+		const page = signInPage(KIT_SIGN_IN, KIT_SIGN_IN, {
+			requests: (canaries) => [{ timestamp: "", url: "https://collector.example.net/account", method: "POST", postData: JSON.stringify({ password: canaries.password }) }],
+		});
+		await analyzeWebsite({ submissionId: id, url: KIT_SIGN_IN }, dependencies(page, [], dialogPayNetwork(() => { throw new Error("offline"); })));
+		expect((await website(id)).submission?.status).toBe("reported");
+		expect(await AbuseRepository.listReportsForSubmission(id)).toHaveLength(1);
+		expect(await ownershipJobs()).toEqual([]);
+	});
+
+	test("an inconclusive recheck goes directly to a person, whose dismissal leaves no outgoing work", async () => {
+		const { id, review } = await heldForOperator();
+		await usingOperator(async (decide) => {
+			expect((await decide(review.id, "dismiss", "The captured sign-in does not establish impersonation.")).status).toBe(200);
+			expect((await decide(review.id, "report", "This decision is stale.")).status).toBe(409);
+		});
+		const { submission, website: data } = await website(id);
+		expect(submission?.status).toBe("invalid");
+		expect(submission?.info).toContain("insufficient evidence");
+		expect(data?.routes?.[0]?.siteAssessments?.[0]).toMatchObject({ finding: "insufficient_evidence" });
+		expect(await listOwnershipReviews()).toEqual([]);
+		expect(await ownershipJobs()).toHaveLength(1);
+		expect(await AbuseRepository.listReportsForSubmission(id)).toEqual([]);
+	});
+
+	test("an approval joins a report filed while verification was pending and shows the surviving case", async () => {
+		const { id, review } = await heldForOperator();
+		const owner = await websiteSubmission(382288122546756561n, "https://directory.example.org/");
+		const prior = await reportConfirmedWebsiteAbuse({
+			submissionId: owner, urls: [KIT_SIGN_IN], analysisText: "A separate report of this exact site.",
+			reporter: {}, finding: { finding: "phishing", phishingBasis: "credential_theft" },
+		});
+		await SubmissionsEntity.update(owner, { status: "reported" });
+		await usingOperator(async (decide) => {
+			expect((await decide(review.id, "report", "The provider confirmed the site is unrelated.")).status).toBe(200);
+		});
+		const worker = new AbuseWorker({ owner: "ownership-approval" });
+		expect(await worker.processOne({ jobTypes: ["check_brand_ownership"] })).toBeTrue();
+		expect(await worker.processOne({ jobTypes: ["check_brand_ownership"] })).toBeFalse();
+		expect(await AbuseRepository.listReportsForSubmission(id)).toEqual([]);
+		const { submission, website: data } = await website(id);
+		expect(submission?.status).toBe("collected");
+		expect(data?.collected).toMatchObject({ reason: "redirector_joined", reportId: prior.reportId.toString(), intoSubmissionId: owner.toString(), destinationUrl: KIT_SIGN_IN, visited: true });
 	});
 });
+
+describe("disputedSignIn with tenant exfiltration endpoints", () => {
+	const disputed = (name: string, officialUrl: string) => ({
+		finding: "phishing" as const,
+		phishingBasis: "credential_theft" as const,
+		evidenceQuote: `Sign in to ${name}`,
+		ownershipCheck: "unavailable" as const,
+		impersonatedBrand: { name, officialUrl },
+	});
+
+	test("proceeds promptly when credentials are sent to Telegram, Discord, Slack, or Google Forms during an ownership outage", () => {
+		expect(disputedSignIn(
+			disputed("Telegram", "https://telegram.org/"),
+			"https://tg-web-auth.example/login",
+			[{ url: "https://api.telegram.org/bot123456:ABC/sendMessage", method: "POST", sameSite: false, fields: ["password", "oneTimeCode"] }],
+		)).toBeFalse();
+
+		expect(disputedSignIn(
+			disputed("Discord", "https://discord.com/"),
+			"https://discord-nitro-login.example/signin",
+			[{ url: "https://discord.com/api/webhooks/12345/secret", method: "POST", sameSite: false, fields: ["password"] }],
+		)).toBeFalse();
+
+		expect(disputedSignIn(
+			disputed("Slack", "https://slack.com/"),
+			"https://slack-sso-login.example/signin",
+			[{ url: "https://hooks.slack.com/services/T000/B000/secret", method: "POST", sameSite: false, fields: ["password"] }],
+		)).toBeFalse();
+
+		expect(disputedSignIn(
+			disputed("Google", "https://www.google.com/"),
+			"https://google-account-check.example/login",
+			[{ url: "https://docs.google.com/forms/d/e/1FAIpQL/formResponse", method: "POST", sameSite: false, fields: ["password"] }],
+		)).toBeFalse();
+	});
+
+	test("continues holding a disputed sign-in that only posts to the brand's own non-tenant API during an ownership outage", () => {
+		expect(disputedSignIn(
+			disputed("Example Cooperative", "https://www.example.org/"),
+			"https://login.example.net/signin",
+			[{ url: "https://api.example.org/auth/login", method: "POST", sameSite: false, fields: ["password"] }],
+		)).toBeTrue();
+	});
+});
+
+async function heldForOperator() {
+	const id = await websiteSubmission(382288122546756534n, KIT_SIGN_IN);
+	await analyzeWebsite({ submissionId: id, url: KIT_SIGN_IN }, dependencies(signInPage(KIT_SIGN_IN, KIT_SIGN_IN, {}), [], async () => "unavailable"));
+	await checkBrandOwnership((await ownershipJobs())[0]!, { check: async () => undefined });
+	const reviews = await listOwnershipReviews();
+	expect(reviews).toHaveLength(1);
+	expect(reviews[0]!.attempts).toBe(1);
+	return { id, review: reviews[0]! };
+}
+
+async function ownershipJobs() {
+	return (await getDb()).select().from(jobs).where(eq(jobs.jobType, "check_brand_ownership")).orderBy(jobs.id).all();
+}
+
+async function usingOperator(run: (decide: (id: string, decision: "report" | "dismiss", reason: string) => Promise<Response>) => Promise<void>) {
+	const { POST } = await import("../../../app/api/operator/ownership/[id]/route");
+	const before = process.env.OPERATOR_PASSWORD;
+	const secret = "ownership-reviews-test-password";
+	process.env.OPERATOR_PASSWORD = secret;
+	try {
+		await run((id, decision, reason) => POST(new Request(`http://localhost/api/operator/ownership/${id}`, {
+			method: "POST",
+			headers: { authorization: `Basic ${Buffer.from(`operator:${secret}`).toString("base64")}`, "content-type": "application/json" },
+			body: JSON.stringify({ decision, reason }),
+		}), { params: Promise.resolve({ id }) }));
+	} finally {
+		if (before === undefined) delete process.env.OPERATOR_PASSWORD;
+		else process.env.OPERATOR_PASSWORD = before;
+	}
+}

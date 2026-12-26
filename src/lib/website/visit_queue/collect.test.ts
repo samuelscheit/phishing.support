@@ -6,7 +6,7 @@ import { claimNextJob } from "@/lib/abuse/persistence/jobs";
 import { listGroupHostUrls, websiteReportSubject } from "@/lib/abuse/persistence/reports";
 import { AbuseRepository } from "@/lib/abuse/repository";
 import { isRegistrarRoute } from "@/lib/abuse/resolver/contact_chain";
-import { abuseReportCases, jobs } from "@/lib/abuse/schema";
+import { abuseReportCases, abuseReports, jobs } from "@/lib/abuse/schema";
 import { validateAbuseReportRequest } from "@/lib/abuse/contracts";
 import { reportCaseSite } from "@/lib/campaign/test_sites";
 import { getDb } from "@/lib/db";
@@ -14,8 +14,8 @@ import { SubmissionsEntity } from "@/lib/db/entities/submissions";
 import { useTemporaryDatabase } from "@/lib/db/test_helpers";
 import type { ContentVerification } from "@/lib/liveness/content";
 import { siteChecks } from "@/lib/liveness/schema";
-import { createWebsiteSubmission, retryWebsiteAnalysis } from "@/lib/submissions/website";
-import { collectSiblingsOf, collectSiteGroup, probeCollectedHost, SIBLING_TRIAL_LIMIT } from "./collect";
+import { createWebsiteReceipt, createWebsiteSubmission, retryWebsiteAnalysis } from "@/lib/submissions/website";
+import { applySiblingDecision, collectSiblingsOf, collectSiteGroup, decideSiblingVisit, isWebsiteCase, probeCollectedHost, SIBLING_TRIAL_LIMIT } from "./collect";
 import { runWebsiteVisit } from "./run";
 import { queuedVisits, runQueuedVisits } from "./test_helpers";
 
@@ -37,6 +37,75 @@ const joinedCases = async (reportId: bigint) => (await getDb()).select({ submiss
 const jobsOf = async (type: "probe_collected_host" | "link_campaign" | "watch_redirector") => (await getDb()).select().from(jobs).where(eq(jobs.jobType, type)).all();
 
 describe("a host of a reported domain", () => {
+	test("a withdrawn report cannot absorb a pending URL between grouping and commit", async () => {
+		const candidate = await createWebsiteReceipt({ url: "https://sibling.example.com/form" });
+		const anchor = await reported("https://anchor.example.com/");
+		const item = await caseOf(candidate.id);
+		if (!isWebsiteCase(item)) throw new Error("Missing sibling");
+		const decision = await decideSiblingVisit(item);
+		expect(decision.kind).toBe("collect");
+		(await getDb()).update(abuseReports).set({ status: "canceled" }).where(eq(abuseReports.id, anchor.reportId)).run();
+		expect(await applySiblingDecision(item, decision)).toBe(false);
+		expect(await joinedCases(anchor.reportId)).toEqual([]);
+		expect(await queuedVisits()).toHaveLength(1);
+	});
+
+	test("if a manual check cannot be queued the original receipt stays collected, linked and retryable", async () => {
+		const anchor = await reported("https://anchor.example.com/");
+		const sibling = await createWebsiteReceipt({ url: "https://sibling.example.com/form" });
+		const db = await getDb();
+		db.$client.exec("CREATE TEMP TRIGGER fail_visit BEFORE INSERT ON jobs WHEN NEW.job_type = 'visit_website' BEGIN SELECT RAISE(ABORT, 'queue interrupted'); END;");
+		await expect(retryWebsiteAnalysis(sibling.id, { instructions: { analysis: "Updated" } })).rejects.toThrow("queue interrupted");
+		expect((await caseOf(sibling.id)).status).toBe("collected");
+		expect(await joinedCases(anchor.reportId)).toEqual([sibling.id]);
+		db.$client.exec("DROP TRIGGER fail_visit");
+		await retryWebsiteAnalysis(sibling.id, { instructions: { analysis: "Updated" } });
+		const seen: string[] = [];
+		expect(await runQueuedVisits(async (options) => { seen.push(options.instructions?.analysis ?? "missing"); })).toEqual([sibling.id]);
+		expect(seen).toEqual(["Updated"]);
+		expect(await joinedCases(anchor.reportId)).toEqual([]);
+	});
+
+	test("if grouped verification cannot be queued, the site membership and intake receipt roll back together", async () => {
+		const anchor = await reported("https://anchor.example.com/");
+		const db = await getDb();
+		const options = { url: "https://sibling.example.com/form", source: "email:84" };
+		db.$client.exec("CREATE TEMP TRIGGER fail_probe BEFORE INSERT ON jobs WHEN NEW.job_type = 'probe_collected_host' BEGIN SELECT RAISE(ABORT, 'queue interrupted'); END;");
+		await expect(createWebsiteReceipt(options)).rejects.toThrow("queue interrupted");
+		expect(await joinedCases(anchor.reportId)).toEqual([]);
+		expect(await SubmissionsEntity.findIdByDedupeKey("website-sibling.example.com")).toBeUndefined();
+		db.$client.exec("DROP TRIGGER fail_probe");
+		const replayed = await createWebsiteReceipt(options);
+		expect(replayed.status).toBe("collected");
+		expect(await joinedCases(anchor.reportId)).toEqual([replayed.id]);
+		expect(await jobsOf("probe_collected_host")).toHaveLength(1);
+		expect(await jobsOf("link_campaign")).toHaveLength(1);
+	});
+
+	test("an explicit check can adopt an already queued visit before the domain is grouped", async () => {
+		const url = "https://live.example.com/a";
+		const ordinary = await createWebsiteReceipt({ url });
+		const explicit = await createWebsiteReceipt({ url, recheck: true });
+		expect(explicit.id).toBe(ordinary.id);
+		const anchor = await reported("https://anchor.example.com/");
+		expect(await collectSiblingsOf(anchor.id)).toBe(0);
+		const seen: string[] = [];
+		expect(await runQueuedVisits(async (options) => { seen.push(options.url); })).toEqual([ordinary.id]);
+		expect(seen).toEqual([url]);
+	});
+
+	test("grouping cannot cancel an explicit URL check or submitted snapshot while they wait", async () => {
+		const live = await createWebsiteReceipt({ url: "https://live.example.com/a", recheck: true });
+		const saved = await createWebsiteReceipt({ url: "https://saved.example.com/b", mhtmlSnapshot: Buffer.from("saved") });
+		const ordinary = await createWebsiteReceipt({ url: "https://other.example.com/c" });
+		const anchor = await reported("https://anchor.example.com/");
+		expect(await collectSiblingsOf(anchor.id)).toBe(1);
+		expect(await joinedCases(anchor.reportId)).toEqual([ordinary.id]);
+		const analyzed: string[] = [];
+		expect(await runQueuedVisits(async (options) => { analyzed.push(options.mhtmlSnapshot?.toString() ?? options.url); })).toEqual([live.id, saved.id]);
+		expect(analyzed).toEqual(["https://live.example.com/a", "saved"]);
+	});
+
 	test("is collected into the domain's report when it is submitted: never queued, never visited", async () => {
 		const anchor = await reported("https://a.slon10.to/login");
 		const sibling = await createWebsiteSubmission({ url: "https://b.c.slon10.to/x", ...REPORTER });
@@ -55,15 +124,15 @@ describe("a host of a reported domain", () => {
 		expect(await listGroupHostUrls(anchor.reportId)).toEqual(["https://b.c.slon10.to/x"]);
 	});
 
-	test("a platform tenant, a re-report and an address are visited whatever their neighbours", async () => {
+	test("a platform tenant, a named visit and an address are visited whatever their neighbours", async () => {
 		await reported("https://kit.pages.dev/");
 		await reported("http://85.215.226.225/a");
 		const tenant = await createWebsiteSubmission({ url: "https://other.pages.dev/", ...REPORTER });
 		const sameTenant = await createWebsiteSubmission({ url: "https://preview.kit.pages.dev/", ...REPORTER });
 		const address = await createWebsiteSubmission({ url: "http://85.215.226.225/b", ...REPORTER });
 		const anchor = await reported("https://a.slon10.to/");
-		const rereport = await createWebsiteSubmission({ url: "https://a.slon10.to/", rereport: true, ...REPORTER });
-		expect([tenant.status, sameTenant.status, address.id === (await caseOf(address.id)).id && address.status, rereport.status]).toEqual(["queued", "queued", "reported", "queued"]);
+		const namedVisit = await createWebsiteSubmission({ url: "https://a.slon10.to/", visit: "manual-check", ...REPORTER });
+		expect([tenant.status, sameTenant.status, address.id === (await caseOf(address.id)).id && address.status, namedVisit.status]).toEqual(["queued", "queued", "reported", "queued"]);
 		expect(await joinedCases(anchor.reportId)).toEqual([]);
 	});
 
@@ -136,8 +205,8 @@ describe("hosts of a domain none of whose visited hosts showed anything", () => 
 			const { id } = await createWebsiteSubmission({ url: `https://h${index}.empty-kit-test.com/`, ...REPORTER });
 			await SubmissionsEntity.update(id, { status: index % 2 ? "invalid" : "failed" });
 		}
-		// The same host again (a re-report) is no new host.
-		const again = await createWebsiteSubmission({ url: "https://h0.empty-kit-test.com/", rereport: true, ...REPORTER });
+		// A second visit to the same host is no new host.
+		const again = await createWebsiteSubmission({ url: "https://h0.empty-kit-test.com/", visit: "manual-check", ...REPORTER });
 		await SubmissionsEntity.update(again.id, { status: "invalid" });
 		const fifth = await createWebsiteSubmission({ url: "https://h4.empty-kit-test.com/", ...REPORTER });
 		expect(fifth.status).toBe("queued");
@@ -240,6 +309,19 @@ describe("the probe of a collected host", () => {
 		const sibling = await createWebsiteSubmission({ url: "https://b.slon10.to/", ...REPORTER });
 		return { anchor, sibling };
 	};
+
+	test("a late result cannot overwrite the instructions or membership of a manual retry", async () => {
+		const { anchor, sibling } = await setup();
+		const analysis = "Reporter added context";
+		const observed = await probeCollectedHost(sibling.id, { verify: async () => {
+			await retryWebsiteAnalysis(sibling.id, { instructions: { analysis } });
+			return verdict("served");
+		} });
+		expect(observed).toBeUndefined();
+		expect(await caseOf(sibling.id)).toMatchObject({ status: "queued", data: { website: { instructions: { analysis } } } });
+		expect(await joinedCases(anchor.reportId)).toEqual([]);
+		expect(await queuedVisits()).toHaveLength(1);
+	});
 
 	test("same content or gone: it stays collected, with what the probe saw", async () => {
 		const { sibling } = await setup();

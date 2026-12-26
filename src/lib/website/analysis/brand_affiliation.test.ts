@@ -264,14 +264,14 @@ describe("a host served from the brand's own address", () => {
 		expect(await check("dialogpay.net", DIALOGPAY)).toBeUndefined();
 	});
 
-	test("an address whose network cannot be looked up is no evidence", async () => {
+	test("an unavailable network lookup is distinguishable from a completed check with no shared ownership", async () => {
 		const { check } = stubbed({ pages: noLink }, { ipNetwork: async () => { throw new Error("RIPEstat is down"); } });
-		expect(await check("dialogpay.net", DIALOGPAY)).toBeUndefined();
+		expect(await check("dialogpay.net", DIALOGPAY)).toBe("unavailable");
 	});
 
 	test("without the brand's home page nothing tells a platform's address from a dedicated one", async () => {
 		const { check, resolved } = stubbed({ pages: { [OFFICIAL]: () => new Response("busy", { status: 503 }) } });
-		expect(await check("dialogpay.net", DIALOGPAY)).toBeUndefined();
+		expect(await check("dialogpay.net", DIALOGPAY)).toBe("unavailable");
 		expect(resolved).toEqual([]);
 	});
 });
@@ -321,7 +321,7 @@ describe("only a corroborated official site vouches for a host", () => {
 		expect(await fresh.check("api.dialogpay.com", DIALOGPAY, { endpoint: true })).toBeUndefined();
 		expect(fresh.requests).toEqual([]);
 		expect(await stubbed({}, { domainRegistration: async () => undefined }).check("dialogpay.net", DIALOGPAY)).toBeUndefined();
-		expect(await stubbed({}, { domainRegistration: async () => { throw new Error("RDAP is down"); } }).check("dialogpay.net", DIALOGPAY)).toBeUndefined();
+		expect(await stubbed({}, { domainRegistration: async () => { throw new Error("RDAP is down"); } }).check("dialogpay.net", DIALOGPAY)).toBe("unavailable");
 		// An aged domain that is not the brand's name: the classifier may have named the kit's own old domain.
 		const unnamed = stubbed({ pages: homeWith(`<a href="https://dialogpay.net/register">Register</a>`, "https://secure-payments-portal.com/"), registrations: { "secure-payments-portal.com": { ...DIALOGPAY_COM, domain: "secure-payments-portal.com", registered: "2015-01-01" } } });
 		expect(await unnamed.check("dialogpay.net", { name: "DialogPay", officialUrl: "https://secure-payments-portal.com/" })).toBeUndefined();
@@ -331,7 +331,20 @@ describe("only a corroborated official site vouches for a host", () => {
 		const { check } = stubbed({ popular: ["dialogpay.com"] }, { domainRegistration: async () => undefined });
 		expect(await check("dialogpay.net", { name: "Dialog Payments Group", officialUrl: OFFICIAL })).toMatchObject({ signal: "backlink" });
 		// The top list failing to load leaves only the registration to go by.
-		expect(await stubbed({}, { domainRegistration: async () => undefined, popularDomains: async () => { throw new Error("Tranco is down"); } }).check("dialogpay.net", DIALOGPAY)).toBeUndefined();
+		expect(await stubbed({}, { domainRegistration: async () => undefined, popularDomains: async () => { throw new Error("Tranco is down"); } }).check("dialogpay.net", DIALOGPAY)).toBe("unavailable");
+		expect(await stubbed({}, { popularDomains: async () => { throw new Error("ranking unavailable"); } }).check("dialogpay.net", DIALOGPAY)).toMatchObject({ signal: "backlink" });
+		expect(await stubbed({ popular: ["dialogpay.com"] }, { domainRegistration: async () => { throw new Error("registry unavailable"); } }).check("dialogpay.net", DIALOGPAY)).toMatchObject({ signal: "backlink" });
+	});
+
+	test("a failed registry read does not stay cached as a completed lookup", async () => {
+		let calls = 0;
+		const { check } = stubbed({}, { domainRegistration: async () => {
+			if (calls++ === 0) throw new Error("temporary interruption");
+			return DIALOGPAY_COM;
+		} });
+		expect(await check("dialogpay.net", DIALOGPAY)).toBe("unavailable");
+		expect(await check("dialogpay.net", DIALOGPAY)).toMatchObject({ signal: "backlink" });
+		expect(calls).toBe(2);
 	});
 
 	test("a domain is named after its brand by its registrable label, hyphens, case and accents aside", () => {
@@ -360,9 +373,9 @@ describe("only a corroborated official site vouches for a host", () => {
 
 describe("the check never decides on what it could not read", () => {
 	test("an official site that fails or times out leaves the question open", async () => {
-		expect(await stubbed({ pages: { [OFFICIAL]: () => { throw new Error("connection reset"); } } }).check("dialogpay.net", DIALOGPAY)).toBeUndefined();
+		expect(await stubbed({ pages: { [OFFICIAL]: () => { throw new Error("connection reset"); } } }).check("dialogpay.net", DIALOGPAY)).toBe("unavailable");
 		const stalled = stubbed({ pages: { [OFFICIAL]: () => new Promise<Response>(() => undefined) } }, { httpTimeoutMs: 20 });
-		expect(await stalled.check("dialogpay.net", DIALOGPAY)).toBeUndefined();
+		expect(await stalled.check("dialogpay.net", DIALOGPAY)).toBe("unavailable");
 		expect(stalled.resolved).toEqual([]);
 	});
 
@@ -376,7 +389,7 @@ describe("the check never decides on what it could not read", () => {
 			},
 		});
 		const started = Date.now();
-		expect(await check("dialogpay.net", DIALOGPAY)).toBeUndefined();
+		expect(await check("dialogpay.net", DIALOGPAY)).toBe("unavailable");
 		expect(Date.now() - started).toBeLessThan(1_000);
 		expect(signals).toHaveLength(1);
 		expect(signals[0]!.aborted).toBe(true);
@@ -387,7 +400,7 @@ describe("the check never decides on what it could not read", () => {
 		const controller = new AbortController();
 		const pending = check("dialogpay.net", DIALOGPAY, { signal: controller.signal });
 		controller.abort();
-		expect(await pending).toBeUndefined();
+		expect(await pending).toBe("unavailable");
 	});
 
 	test("an official address that resolves to a private network is never requested", async () => {
@@ -401,7 +414,7 @@ describe("the check never decides on what it could not read", () => {
 			},
 			resolveAddresses: async () => ["10.0.0.7"],
 		});
-		expect(await check("dialogpay.net", DIALOGPAY)).toBeUndefined();
+		expect(await check("dialogpay.net", DIALOGPAY)).toBe("unavailable");
 		expect(requests).toEqual([]);
 	});
 
@@ -417,14 +430,14 @@ describe("the check never decides on what it could not read", () => {
 					return new Response(null, { status: 302, headers: { location } });
 				},
 			});
-			expect(await check("dialogpay.net", DIALOGPAY)).toBeUndefined();
+			expect(await check("dialogpay.net", DIALOGPAY)).toBe("unavailable");
 			expect(requests).toEqual([OFFICIAL]);
 		}
 	});
 
 	test("an oversized home page is not read", async () => {
 		const { check } = stubbed({ pages: { [OFFICIAL]: () => html(`<a href="https://dialogpay.net/">x</a>${" ".repeat(2 * 1024 * 1024)}`) }, ...NO_ADDRESSES });
-		expect(await check("dialogpay.net", DIALOGPAY)).toBeUndefined();
+		expect(await check("dialogpay.net", DIALOGPAY)).toBe("unavailable");
 	});
 
 	test("the official site's page and registration are read once for every host checked against it, until they expire", async () => {
@@ -522,16 +535,16 @@ describe("an official site behind a bot check", () => {
 
 	test("a challenge the browser does not pass either, a refusal no bot check names, or a browser that fails vouches for nothing", async () => {
 		const never = stubbed({ pages: { [ROLLING.officialUrl]: CHALLENGE }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => undefined });
-		expect(await never.check("rollingslots97.com", ROLLING)).toBeUndefined();
+		expect(await never.check("rollingslots97.com", ROLLING)).toBe("unavailable");
 		let browsed = false;
 		const forbidden = stubbed({ pages: { [ROLLING.officialUrl]: () => new Response("Forbidden", { status: 403, headers: { server: "nginx" } }) }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => { browsed = true; return undefined; } });
-		expect(await forbidden.check("rollingslots97.com", ROLLING)).toBeUndefined();
+		expect(await forbidden.check("rollingslots97.com", ROLLING)).toBe("unavailable");
 		// A Cloudflare-fronted site's own 404 is the site's answer, not the edge's refusal.
 		const missing = stubbed({ pages: { [ROLLING.officialUrl]: () => new Response("Not found", { status: 404, headers: { server: "cloudflare", "cf-ray": "1-FRA" } }) }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => { browsed = true; return undefined; } });
 		expect(await missing.check("rollingslots97.com", ROLLING)).toBeUndefined();
 		expect(browsed).toBeFalse();
 		const broken = stubbed({ pages: { [ROLLING.officialUrl]: CHALLENGE }, registrations: ROLLING_REGISTRATION, ...NO_ADDRESSES }, { readInBrowser: async () => { throw new Error("Browser service unavailable"); } });
-		expect(await broken.check("rollingslots97.com", ROLLING)).toBeUndefined();
+		expect(await broken.check("rollingslots97.com", ROLLING)).toBe("unavailable");
 	});
 
 	test("what the browser shows vouches only as the official site's own word: its redirect to exactly the host, or its links on its own page", async () => {

@@ -1,3 +1,6 @@
+import { connectionText } from "../connections";
+import { indicatorScope } from "../../campaign/display";
+import { drawIndicatorTable } from "./indicator_table";
 import { publicCampaignUrl, publicEvidenceUrl } from "../../campaign/urls";
 import { serviceIdentity } from "../../network/service_identity";
 import { thirdPartyServiceOf } from "../../network/third_party_services";
@@ -6,7 +9,7 @@ import { countryAnnexes } from "../annex";
 import { countryName, countryRoutes, isEuMemberState } from "../countries";
 import type { Dossier, DossierSite } from "../dossier";
 import { nodeHolder, ROLE_LABEL, type InfrastructureNode } from "../infrastructure";
-import { describeIndicator, germanDate, germanDateTime } from "../render";
+import { germanDate, germanDateTime } from "../render";
 import { drawAttackFlowDiagram, drawCampaignTimeline, drawKpiStrip } from "./charts";
 import { DossierPdfBuilder, type TableCellInput } from "./layout";
 import { classifyCampaignOffence, siteOffenceLabel } from "./offence";
@@ -23,9 +26,9 @@ import {
 	summarizeByProvider,
 } from "./timeline";
 import {
+	filingSites,
 	formatUrlForReader,
 	germanDateTimeShort,
-	indicatorCategoryLabel,
 	mjpPdfFilename,
 	reportStatusBucket,
 	truncateText,
@@ -63,7 +66,8 @@ function siteStatusBadge(site: DossierSite): { label: string; tone: BadgeTone } 
 	const buckets = reports.map((r) => reportStatusBucket(r.status));
 	if (buckets.includes("confirmed")) return { label: "Bestätigt", tone: "emerald" };
 	if (buckets.includes("submitted")) return { label: "Übermittelt", tone: "blue" };
-	if (buckets.includes("pending")) return { label: "Antwort offen", tone: "amber" };
+	if (reports.some((report) => report.status === "unknown_external_state")) return { label: "Zustellung unklar", tone: "amber" };
+	if (buckets.includes("pending")) return { label: "Offen", tone: "amber" };
 	return { label: "Fehlgeschlagen", tone: "red" };
 }
 
@@ -80,10 +84,9 @@ function statusBucketTone(bucket: "confirmed" | "submitted" | "pending" | "faile
 	}
 }
 
-export async function generateComplaintPdf(params: MjpPdfParams): Promise<GeneratedMjpPdf> {
+export async function generateComplaintPdf(params: MjpPdfParams, focusSites = filingSites(params)): Promise<GeneratedMjpPdf> {
 	const { dossier, complainant, authority, caseTag } = params;
 	const isSupplement = params.mode === "supplement";
-	const focusSites = isSupplement && params.newSites?.length ? params.newSites : dossier.sites;
 	const fileName = mjpPdfFilename("complaint", dossier.campaignId, isSupplement);
 	const sitesAnnexName = mjpPdfFilename("sites_indicators", dossier.campaignId);
 	const providersAnnexName = mjpPdfFilename("providers_preservation", dossier.campaignId);
@@ -100,7 +103,7 @@ export async function generateComplaintPdf(params: MjpPdfParams): Promise<Genera
 	const deNodes = infra.filter((n) => n.country === "DE" || n.serverCountry === "DE");
 	const euNodes = infra.filter((n) => n.country && n.country !== "DE" && isEuMemberState(n.country));
 	const linkingIndicators = indicators.filter((i) => i.links || i.kind === "origin_ip");
-	const strictLinkingCount = indicators.filter((i) => i.links).length;
+	const strictLinkingCount = indicators.filter((i) => indicatorScope(i) === "direct").length;
 
 	const title = isSupplement ? "Nachtrag zur Strafanzeige gegen Unbekannt" : "Strafanzeige gegen Unbekannt";
 	const brandTag = dossier.impersonates.length ? ` (${dossier.impersonates.slice(0, 3).join(", ")})` : "";
@@ -173,7 +176,7 @@ export async function generateComplaintPdf(params: MjpPdfParams): Promise<Genera
 		},
 		{
 			label: "Verbindungen",
-			value: String(strictLinkingCount || linkingIndicators.length),
+			value: String(strictLinkingCount),
 			subtext: `Merkmale (${indicators.length} gesamt)`,
 			tone: "slate",
 		},
@@ -247,7 +250,7 @@ export async function generateComplaintPdf(params: MjpPdfParams): Promise<Genera
 	// --- Section 1: Sachverhalt & Methodik ---
 	builder.drawSectionHeading("1", "Sachverhalt und Untersuchungsmethodik");
 	builder.drawParagraph(
-		`${SERVICE} nimmt Hinweise zu betrügerischen und schädlichen Websites entgegen, sichert die aufgerufenen Seiten unveränderbar mit digitalem Zeitstempel und meldet sie den beteiligten Serverbetreibern (Hostern), Domain-Registraren und vorgeschalteten Schutzdiensten (CDN/Proxy) zur Sperrung. Die in dieser Kampagne zusammengefassten Websites werden aufgrund der nachfolgend dokumentierten technischen Übereinstimmungen denselben Tätern zugerechnet. ${offence.modusOperandi(dossier, focusSites)}`,
+		`${SERVICE} nimmt Hinweise zu betrügerischen und schädlichen Websites entgegen, sichert die aufgerufenen Seiten unveränderbar mit digitalem Zeitstempel und meldet sie den beteiligten Serverbetreibern (Hostern), Domain-Registraren und vorgeschalteten Schutzdiensten (CDN/Proxy) zur Sperrung. ${offence.modusOperandi(dossier, focusSites)}`,
 		{ size: 9 },
 	);
 	builder.drawCalloutBox(
@@ -263,48 +266,15 @@ export async function generateComplaintPdf(params: MjpPdfParams): Promise<Genera
 		color: COLORS.navyMid,
 	});
 
-	// --- Section 2: Verbindende Merkmale ---
 	builder.drawSectionHeading(
 		"2",
-		isSupplement ? "Merkmale, die die neuen Websites mit der Kampagne verbinden" : "Verbindende Merkmale und Tatzusammenhang",
-		"Technische Übereinstimmungen, die belegen, dass die Websites derselben Tätergruppierung zuzurechnen sind (vollständige Liste mit Kennungen in Anlage 02).",
+		isSupplement ? "Technische Merkmale der neu erfassten Websites" : "Technische Merkmale und Zusammenhänge",
+		connectionText(dossier, "de"),
 	);
-	const displayIndicators = isSupplement
-		? linkingIndicators.filter((ind) => ind.sites.some((url) => focusSites.some((s) => s.url === url)))
-		: linkingIndicators;
-	const indList = displayIndicators.length ? displayIndicators : linkingIndicators;
-
-	if (!indList.length) {
-		builder.drawParagraph("Die Zuordnung erfolgt über gemeinsame Server-, Domain- und Inhaltsmerkmale (Details siehe Anlage 02).", {
-			size: 8.8,
-			color: COLORS.muted,
-		});
-	} else {
-		builder.drawTable({
-			columns: [
-				{ header: "Art des Merkmals", width: 118 },
-				{ header: "Ermittlungsrelevanter Befund", width: 314 },
-				{ header: "Seiten", width: 75, align: "right" },
-			],
-			rows: indList.slice(0, 12).map((ind): TableCellInput[] => [
-				{
-					badge: { label: ind.links ? "Verbindend" : "Infrastruktur", tone: ind.links ? "blue" : "slate" },
-					text: indicatorCategoryLabel(ind.kind),
-					font: "bold",
-					size: 7.5,
-				},
-				{
-					text: describeIndicator(ind),
-					size: 8,
-				},
-				{
-					text: `${ind.sites.length} ${ind.sites.length === 1 ? "Seite" : "Seiten"}`,
-					font: "bold",
-					size: 8,
-				},
-			]),
-		});
-	}
+	const focusUrls = new Set(focusSites.map((site) => site.url));
+	const displayIndicators = linkingIndicators.filter((item) => item.sites.some((url) => focusUrls.has(url)));
+	drawIndicatorTable(builder, displayIndicators.slice(0, 12));
+	builder.drawParagraph("Anlage 02 enthält die Kennungen und die Fundstellen der gesamten Kampagne.", { size: 8, color: COLORS.muted });
 
 	// --- Section 3: Betroffene Websites (Kurzübersicht) ---
 	const maxInlineSites = 15;
@@ -394,8 +364,7 @@ export async function generateComplaintPdf(params: MjpPdfParams): Promise<Genera
 	if (!providerRows.length) {
 		builder.drawParagraph("Es wurden bislang noch keine Meldungen an Infrastruktur-Anbieter dokumentiert.", { size: 8.8, color: COLORS.muted });
 	} else {
-		const pendingPhrase =
-			stats.pending === 1 ? "1 Antwort steht noch aus" : `${stats.pending} Antworten stehen noch aus`;
+		const pendingPhrase = stats.pending === 1 ? "1 Vorgang ist offen" : `${stats.pending} Vorgänge sind offen`;
 		const originPhrase =
 			originDisclosures.length === 1
 				? " (darunter 1 nachgewiesener Origin-Server hinter einem Schutzdienst)"
@@ -407,7 +376,7 @@ export async function generateComplaintPdf(params: MjpPdfParams): Promise<Genera
 				? "Es liegt 1 dokumentierte Anbieter-Rückmeldung vor"
 				: `Es liegen ${stats.inboundReplies} dokumentierte Anbieter-Rückmeldungen vor`;
 		builder.drawParagraph(
-			`Insgesamt wurden ${stats.totalReports} ${stats.totalReports === 1 ? "Missbrauchsmeldung" : "Missbrauchsmeldungen"} an ${stats.uniqueProviders} datenhaltende Anbieter übermittelt. Davon wurden ${stats.confirmed} bestätigt bzw. gesperrt, ${pendingPhrase}. ${replyPhrase}${originPhrase}.`,
+			`Die Übersicht umfasst ${stats.totalReports} ${stats.totalReports === 1 ? "Meldeweg" : "Meldewege"} bei ${stats.uniqueProviders} ${stats.uniqueProviders === 1 ? "Anbieter" : "Anbietern"}. Für ${stats.confirmed} ${stats.confirmed === 1 ? "Meldung liegt eine Anbieterbestätigung vor" : "Meldungen liegen Anbieterbestätigungen vor"}. ${pendingPhrase}. Angaben der Anbieter zu Maßnahmen sind keine unabhängigen Nachweise einer Sperrung. ${replyPhrase}${originPhrase}.`,
 			{ size: 8.8 },
 		);
 		builder.drawTable({

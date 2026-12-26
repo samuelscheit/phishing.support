@@ -33,11 +33,11 @@ export async function generateMetadata({ params, searchParams }: Props): Promise
 	};
 }
 
-/** What counts as this role's takedown, in the funnel's words. */
-const TAKEDOWN_STEP: Partial<Record<ProviderRole, string>> = { registrar: "Domain taken down", host: "Site taken down", cdn: "Warning shown" };
+const OBSERVATION: Partial<Record<ProviderRole, string>> = { registrar: "Domain hold observed", host: "Host suspension observed", cdn: "Warning observed" };
 
 function RoleBlock({ stats }: { stats: ProviderStats }) {
 	const low = stats.delivered < LOW_DATA_THRESHOLD;
+	const measurement = OBSERVATION[stats.role];
 	return (
 		<section className="space-y-6 rounded-2xl border p-5 sm:p-6">
 			<div className="flex flex-wrap items-start justify-between gap-3">
@@ -48,10 +48,10 @@ function RoleBlock({ stats }: { stats: ProviderStats }) {
 				{low ? <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs text-amber-800">Few reports: rates say little</span> : null}
 			</div>
 			<div className="grid grid-cols-2 gap-6 sm:grid-cols-3 lg:grid-cols-5">
-				<Figure value={stats.delivered} label="reports received" hint={stats.notDelivered ? `${stats.notDelivered} more were never filed: our delivery failed or the provider's form refused them` : undefined} />
+				<Figure value={stats.delivered} label="reports received" hint={stats.notDelivered ? `${stats.notDelivered} undelivered including ${stats.verdicts.bounced} bounces` : undefined} />
 				<Figure value={formatPercent(percent(stats.verdicts.action_taken, stats.delivered))} label="acted" />
 				<Figure value={formatPercent(percent(stats.verdicts.acknowledged, stats.delivered))} label="acknowledged" />
-				<Figure value={formatPercent(percent(stats.takenDown, stats.checked))} label={`taken down (${stats.takenDown} of ${stats.checked})`} />
+				{measurement && <Figure value={formatPercent(percent(stats.takenDown, stats.checked))} label={`${measurement} (${stats.takenDown} of ${stats.checked})`} />}
 				<Figure value={stats.followUps} label={stats.overturned ? `follow-ups · ${stats.overturned} turned around` : "follow-ups sent"} hint={stats.unansweredDecisions ? `${stats.unansweredDecisions} decisions were looked at and left unanswered` : undefined} />
 			</div>
 			<div className="space-y-2">
@@ -59,11 +59,11 @@ function RoleBlock({ stats }: { stats: ProviderStats }) {
 				<OutcomeLegend stats={stats} />
 			</div>
 			<div className="grid gap-8 lg:grid-cols-2">
-				<Funnel stats={stats} takedownLabel={TAKEDOWN_STEP[stats.role] ?? "Site went down"} />
+				<Funnel stats={stats} takedownLabel={measurement} />
 				<div className="space-y-4">
 					<StripPlot distribution={stats.replyMinutes} label="Time to first reply" />
 					<StripPlot distribution={stats.decisionMinutes} label="Time to decision" />
-					<StripPlot distribution={stats.takedownMinutes} label="Time to takedown" />
+					{measurement && <StripPlot distribution={stats.takedownMinutes} label="Time to matching observation" />}
 				</div>
 			</div>
 			<p className="text-xs text-muted-foreground">Reports from {utcDate(stats.firstReportAt)} to {utcDate(stats.lastReportAt)}.</p>
@@ -74,7 +74,7 @@ function RoleBlock({ stats }: { stats: ProviderStats }) {
 function RouteEntry({ detail }: { detail: ProviderRouteDetail }) {
 	const { record, report, route } = detail;
 	const takedown = routeTakedownOf(record);
-	const state = record.takedown?.state;
+	const latest = record.latestCheck;
 	return (
 		<li className="rounded-xl border">
 			<details className="group">
@@ -83,9 +83,9 @@ function RouteEntry({ detail }: { detail: ProviderRouteDetail }) {
 					<span className="min-w-[12rem] flex-1 truncate font-mono text-sm">{record.target}</span>
 					<span className="text-xs text-muted-foreground">{ROLE_LABEL[record.role]}</span>
 					<span className={cn("rounded-full border px-2 py-0.5 text-xs", VERDICT_BADGE[record.outcome.verdict])}>{VERDICT_LABEL[record.outcome.verdict]}</span>
-					<span className={cn("whitespace-nowrap text-xs sm:w-56 sm:text-right", takedown?.byThisLayer ? "text-emerald-700" : record.takedown?.stillOnline ? "text-red-700" : "text-muted-foreground")}>
-						{state ? SITE_STATE_LABEL[state] : "Not checked"}
-						{takedown?.minutes !== undefined ? ` after ${formatMinutes(takedown.minutes)}` : ""}
+					<span className="text-xs text-muted-foreground sm:w-56 sm:text-right">
+						{latest ? <>{SITE_STATE_LABEL[latest.state]} · {utcDate(latest.checkedAt)}</> : "Not checked"}
+						{takedown?.byThisLayer && takedown.minutes !== undefined && <span className="block">First match after {formatMinutes(takedown.minutes)}</span>}
 					</span>
 					<span className="text-xs text-muted-foreground group-open:hidden">{plural(record.outcome.inbound + record.outcome.outbound, "message", "messages")} <span aria-hidden>▾</span></span>
 				</summary>

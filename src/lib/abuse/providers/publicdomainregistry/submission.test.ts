@@ -4,7 +4,7 @@ import { useTemporaryDatabase } from "../../../db/test_helpers";
 import { contactRoute } from "../../resolver/routes";
 import type { AbuseArtifact } from "../../schema";
 import { BrowserFormError, type BrowserFormField, type BrowserFormResponse, type BrowserFormSession } from "../kit/browser_form";
-import { DESCRIPTION as description, formAnswer as answer, pngArtifact as png, PNG, readyDraft, TARGET, verifiedPrepare } from "../kit/testing";
+import { DESCRIPTION as description, formAnswer as answer, formTextAnswer, pngArtifact as png, PNG, readyDraft, TARGET, verifiedPrepare } from "../kit/testing";
 import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { PUBLIC_DOMAIN_REGISTRY_PROVIDER as PROVIDER } from "./definition";
 import { publicDomainRegistryProvider } from "./index";
@@ -34,9 +34,9 @@ function fakeSession(options: { post?: (url: string) => BrowserFormResponse | Er
 		readFormFields: async (pattern) => { calls.push({ kind: "fields", pattern }); return options.rendered ?? RENDERED; },
 		postForm: async (url, fields, timeoutMs) => {
 			calls.push({ kind: "post", url, fields: [...fields], timeoutMs });
-			const answer = options.post?.(url) ?? { status: 200, text: "{}", json: {} };
-			if (answer instanceof Error) throw answer;
-			return answer;
+			const result = options.post?.(url) ?? answer({});
+			if (result instanceof Error) throw result;
+			return result;
 		},
 		close: async () => { closed++; },
 	};
@@ -145,7 +145,7 @@ describe("preparePublicDomainRegistryExternalSubmission", () => {
 		const cases: Array<[string, ReturnType<typeof fakeSession>, string]> = [
 			["no nonce", fakeSession({ nonce: undefined }), "no upload nonce"],
 			["upload refused", fakeSession({ post: () => answer({ success: false, data: "File type not allowed" }, 200) }), "upload was not accepted"],
-			["upload HTTP 403", fakeSession({ post: () => ({ status: 403, text: "<html>Just a moment</html>", json: undefined }) }), "upload was not accepted (HTTP 403): <html>Just a moment</html>"],
+			["upload HTTP 403", fakeSession({ post: () => formTextAnswer("<html>Just a moment</html>", 403) }), "upload was not accepted (HTTP 403): <html>Just a moment</html>"],
 			["upload path traversal", fakeSession({ post: () => answer({ success: true, data: { path: "../x", file: "a.png" } }) }), "upload was not accepted"],
 			["token not issued", fakeSession({ post: () => UPLOAD_OK, turnstile: async () => { throw new BrowserFormError("captcha", "PublicDomainRegistry's Cloudflare Turnstile: no token within 240 s (no captcha state)"); } }), "no token within 240 s"],
 			["form id changed", fakeSession({ post: () => UPLOAD_OK, rendered: RENDERED.map(([name, value]) => name === "_wpcf7" ? [name, "999"] : [name, value]) }), "no longer Contact Form 7 form 643"],
@@ -174,7 +174,7 @@ describe("preparePublicDomainRegistryExternalSubmission", () => {
 describe("uploadedPath", () => {
 	test("the folder and file the feedback names, or an error", () => {
 		expect(uploadedPath(UPLOAD_OK)).toBe("36aa617f-5672-490f-a777-65869197ecf0/shot-2.png");
-		for (const bad of [answer({ success: true }), answer({ success: true, data: { path: "", file: "a.png" } }), answer({ success: false, data: { path: "a", file: "b" } }), answer({ success: true, data: { path: "a b", file: "b.png" } }), { status: 200, text: "x", json: undefined }, answer({ success: true, data: { path: "a", file: "b" } }, 500)]) {
+		for (const bad of [answer({ success: true }), answer({ success: true, data: { path: "", file: "a.png" } }), answer({ success: false, data: { path: "a", file: "b" } }), answer({ success: true, data: { path: "a b", file: "b.png" } }), formTextAnswer("x"), answer({ success: true, data: { path: "a", file: "b" } }, 500)]) {
 			expect(() => uploadedPath(bad)).toThrow("upload was not accepted");
 		}
 	});
@@ -240,9 +240,9 @@ describe("submitPublicDomainRegistrySubmission", () => {
 			["mail_failed", answer({ status: "mail_failed", message: "There was an error trying to send your message." })],
 			["unknown status", answer({ status: "queued" })],
 			["no status", answer({ message: "ok" })],
-			["cloudflare challenge", { status: 403, text: "<html>Just a moment...</html>", json: undefined }],
-			["server error", { status: 500, text: "boom", json: undefined }],
-			["non-JSON 200", { status: 200, text: "<html>ok</html>", json: undefined }],
+			["cloudflare challenge", formTextAnswer("<html>Just a moment...</html>", 403)],
+			["server error", formTextAnswer("boom", 500)],
+			["non-JSON 200", formTextAnswer("<html>ok</html>")],
 			["json null", answer(null)],
 			["request failed", new BrowserFormError("request", "PublicDomainRegistry: the request to /wp-json failed (Failed to fetch)")],
 		];

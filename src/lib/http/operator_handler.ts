@@ -1,4 +1,4 @@
-import { OperatorActionError } from "../abuse/approval/drafted_mail";
+import { OperatorActionError } from "../abuse/approval/operator_error";
 import { isId, parseId } from "../db/ids";
 import { errorText } from "../util/error_text";
 import { isOperatorRequest, operatorChallenge } from "./operator_auth";
@@ -16,7 +16,7 @@ export async function operatorHandler(request: Request, handler: () => Promise<R
 		return await handler();
 	} catch (error) {
 		if (error instanceof OperatorActionError) {
-			return Response.json({ error: error.message }, { status: 409 });
+			return Response.json({ ...error.details, error: error.message }, { status: 409 });
 		}
 		console.error("Operator action failed:", error);
 		return Response.json({ error: errorText(error) }, { status: 500 });

@@ -23,11 +23,10 @@ import { FUNNEL_REPORT_WINDOW_DAYS } from "./dedupe";
 
 useTemporaryDatabase();
 
-const environment = { SMTP_FROM: process.env.SMTP_FROM, REPLY_DOMAIN: process.env.REPLY_DOMAIN, ABUSE_TRACKING_TOKEN_SECRET: process.env.ABUSE_TRACKING_TOKEN_SECRET };
+const environment = { SMTP_FROM: process.env.SMTP_FROM, REPLY_DOMAIN: process.env.REPLY_DOMAIN };
 beforeEach(() => {
 	process.env.SMTP_FROM = "support@phishing.support";
 	process.env.REPLY_DOMAIN = "phishing.support";
-	process.env.ABUSE_TRACKING_TOKEN_SECRET = "01234567890123456789012345678901";
 });
 afterAll(() => {
 	for (const [name, value] of Object.entries(environment)) {
@@ -317,7 +316,10 @@ describe("reportDeceptiveFunnel through the worker", () => {
 
 	test("another case with the same business and affiliate joins the open report instead of mailing again, until the window ends", async () => {
 		const first = await newCase();
-		const firstReports = (await report(first)).map((outcome) => outcome.kind === "reported" && outcome.reportId);
+		const firstReports = (await report(first)).map((outcome) => {
+			if (outcome.kind !== "reported") throw new Error(`Expected the first case to be reported, got ${outcome.kind}.`);
+			return outcome.reportId;
+		});
 		const second = await newCase();
 		const joined = await report(second);
 		expect(joined.map((outcome) => [outcome.kind, outcome.kind === "joined" && outcome.reportId, outcome.kind === "joined" && outcome.caseId])).toEqual(firstReports.map((reportId) => ["joined", reportId, first]));
@@ -325,16 +327,16 @@ describe("reportDeceptiveFunnel through the worker", () => {
 		// A replay joins nothing twice.
 		await report(second);
 		for (const reportId of firstReports) {
-			expect(await AbuseRepository.listJoinedCases(reportId as bigint)).toEqual([second]);
-			const events = (await AbuseRepository.listEvents(reportId as bigint)).filter(({ eventType }) => eventType === "report.case_joined");
+			expect(await AbuseRepository.listJoinedCaseLinks(reportId)).toEqual([{ reportId, submissionId: second, role: "derived" }]);
+			const events = (await AbuseRepository.listEvents(reportId)).filter(({ eventType }) => eventType === "report.case_joined");
 			expect(events.map(({ data }) => data.submissionId)).toEqual([second.toString()]);
 		}
 		expect(await AbuseRepository.listReportsForSubmission(second)).toEqual([]);
-		expect((await AbuseRepository.listJoinedReportsForSubmission(second)).map(({ id }) => id)).toEqual(firstReports as bigint[]);
+		expect((await AbuseRepository.listJoinedReportsForSubmission(second)).map(({ id }) => id)).toEqual(firstReports);
 
 		// Past the window, the affiliate is reported anew.
 		const db = await getDb();
-		for (const reportId of firstReports) await db.update(abuseReports).set({ createdAt: new Date(Date.now() - (FUNNEL_REPORT_WINDOW_DAYS + 1) * DAY_MS) }).where(eq(abuseReports.id, reportId as bigint));
+		for (const reportId of firstReports) await db.update(abuseReports).set({ createdAt: new Date(Date.now() - (FUNNEL_REPORT_WINDOW_DAYS + 1) * DAY_MS) }).where(eq(abuseReports.id, reportId));
 		const afterWindow = await report(await newCase());
 		expect(afterWindow.map(({ kind }) => kind)).toEqual(["reported", "reported", "reported"]);
 	});

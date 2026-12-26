@@ -1,8 +1,11 @@
 import { and, asc, eq, inArray, isNotNull } from "drizzle-orm";
 
-import { getDb } from "../../db";
-import { generateId } from "../../db/ids";
-import { jobs, abuseProviderRoutes, abuseReports, type AbuseProviderRoute } from "../schema";
+import { getDb, type DbExecutor } from "../../db";
+import { submissions } from "../../db/schema";
+import { caseAvailability, latestSiteState } from "../approval/case_availability";
+import { OperatorActionError } from "../approval/operator_error";
+import { assertReferralStanding } from "../../referral/standing";
+import { jobs, abuseProviderRoutes, abuseReports, abuseTargets, type AbuseProviderRoute } from "../schema";
 import { insertQueuedJob } from "./jobs";
 import { recomputeReportStatusInTransaction } from "./report_status";
 import { now, recordEvent } from "./shared";
@@ -30,51 +33,78 @@ export function approvalDraftOf(route: Pick<AbuseProviderRoute, "resolutionSnaps
 	};
 }
 
-/** Every route that waits for the operator's approval, oldest first. */
-export async function listRoutesAwaitingApproval(): Promise<AbuseProviderRoute[]> {
-	const db = await getDb();
-	return db.select().from(abuseProviderRoutes).where(eq(abuseProviderRoutes.status, "awaiting_approval")).orderBy(asc(abuseProviderRoutes.createdAt)).all();
+/** One read for both the inbox and the final eligibility check inside the
+ * decision transaction. Only escalation mail requires the site to be live. */
+function waitingDrafts(db: DbExecutor, routeId?: bigint) {
+	return db.select({
+		route: abuseProviderRoutes, target: abuseTargets.normalizedTarget,
+		report: { id: abuseReports.id, status: abuseReports.status, submissionId: abuseReports.submissionId, campaignId: abuseReports.campaignId },
+		submissionStatus: submissions.status, state: latestSiteState(abuseProviderRoutes.targetId),
+	}).from(abuseProviderRoutes)
+		.innerJoin(abuseReports, eq(abuseReports.id, abuseProviderRoutes.reportId))
+		.innerJoin(abuseTargets, eq(abuseTargets.id, abuseProviderRoutes.targetId))
+		.leftJoin(submissions, eq(submissions.id, abuseReports.submissionId))
+		.where(and(eq(abuseProviderRoutes.status, "awaiting_approval"), routeId === undefined ? undefined : eq(abuseProviderRoutes.id, routeId)))
+		.orderBy(asc(abuseProviderRoutes.createdAt), asc(abuseProviderRoutes.id)).all()
+		.map(({ route, target, report, submissionStatus, state }) => ({
+			route, target, report,
+			availability: caseAvailability(report, submissionStatus, typeof route.resolutionSnapshot.escalationKind === "string" ? state : undefined),
+		}));
 }
 
-/** Replace the draft of a mail that still waits for approval; a sent or discarded mail never changes. */
-export async function saveApprovalDraft(routeId: bigint, draft: ApprovalDraft): Promise<boolean> {
-	const db = await getDb();
-	return db.transaction((tx) => {
-		const route = tx.select().from(abuseProviderRoutes).where(eq(abuseProviderRoutes.id, routeId)).get();
-		if (!route || route.status !== "awaiting_approval") return false;
-		tx.update(abuseProviderRoutes)
-			.set({ resolutionSnapshot: { ...route.resolutionSnapshot, approvalDraft: draft }, updatedAt: now() })
-			.where(and(eq(abuseProviderRoutes.id, routeId), eq(abuseProviderRoutes.status, "awaiting_approval")))
-			.run();
-		recordEvent(tx, { reportId: route.reportId, targetId: route.targetId, routeId, eventType: "route.draft_edited", data: {} });
-		return true;
-	}, { behavior: "immediate" });
+export async function listRoutesAwaitingApproval() {
+	return waitingDrafts(await getDb()).filter((row) => row.availability.available);
 }
 
+type DraftAction =
+	| { action: "save"; draft: ApprovalDraft }
+	| { action: "approve"; draft: ApprovalDraft; automatic?: boolean }
+	| { action: "discard" };
+
 /**
- * Approve a drafted mail as it now reads: the draft is fixed, the route
- * becomes `verified`, and its delivery job is queued in one transaction, so
- * an approved mail is always sent and an unapproved one never is.
+ * Save, approve and discard all consume precisely the revision that was read.
+ * Compare it again under the write lock after async validation. The decision,
+ * its audit event and (for approval) the single delivery job commit together.
  */
-/**
- * Fix a drafted mail's text and queue its delivery. `reason` says who let it
- * go: the operator, or a mail the service sends on its own after composing it
- * (a brand report).
- */
-export async function approveDraftedRoute(routeId: bigint, draft: ApprovalDraft, reason: "operator_approved" | "sent_automatically" = "operator_approved"): Promise<boolean> {
+export async function reviewDraftedRoute(routeId: bigint, revision: number, decision: DraftAction): Promise<boolean> {
 	const db = await getDb();
 	return db.transaction((tx) => {
-		const route = tx.select().from(abuseProviderRoutes).where(eq(abuseProviderRoutes.id, routeId)).get();
-		if (!route || route.status !== "awaiting_approval" || route.routeType !== "email" || !route.verifiedEmail) return false;
+		const [current] = waitingDrafts(tx, routeId);
+		if (!current || current.route.draftRevision !== revision || current.route.routeType !== "email" || !current.route.verifiedEmail) return false;
+		const { route, availability } = current;
+		if (decision.action === "approve") {
+			if (!availability.available) {
+				throw new OperatorActionError(availability.reason === "site_unavailable"
+					? "The reported site is no longer available. This escalation cannot be sent."
+					: "The underlying case is no longer available. This mail cannot be sent.");
+			}
+			assertReferralStanding(tx, route);
+		}
 		const timestamp = now();
+		const status = decision.action === "save" ? "awaiting_approval" : decision.action === "discard" ? "discarded" : "verified";
 		const updated = tx.update(abuseProviderRoutes)
-			.set({ resolutionSnapshot: { ...route.resolutionSnapshot, approvalDraft: draft, approvedAt: timestamp.toISOString() }, status: "verified", updatedAt: timestamp })
-			.where(and(eq(abuseProviderRoutes.id, routeId), eq(abuseProviderRoutes.status, "awaiting_approval")))
+			.set({
+				resolutionSnapshot: {
+					...route.resolutionSnapshot,
+					...(decision.action !== "discard" ? { approvalDraft: decision.draft } : {}),
+					...(decision.action === "approve" ? { approvedAt: timestamp.toISOString() } : {}),
+				},
+				draftRevision: revision + 1,
+				status,
+				updatedAt: timestamp,
+			})
+			.where(and(eq(abuseProviderRoutes.id, routeId), eq(abuseProviderRoutes.status, "awaiting_approval"), eq(abuseProviderRoutes.draftRevision, revision)))
 			.returning({ id: abuseProviderRoutes.id })
 			.get();
 		if (!updated) return false;
-		recordEvent(tx, { reportId: route.reportId, targetId: route.targetId, routeId, eventType: "route.status_changed", data: { from: "awaiting_approval", to: "verified", reason } });
-		insertQueuedJob(tx, { jobType: "send_email", reportId: route.reportId, routeId, dedupeKey: `email:${routeId.toString()}` });
+		const context = { reportId: route.reportId, targetId: route.targetId, routeId };
+		if (decision.action === "save") {
+			recordEvent(tx, { ...context, eventType: "route.draft_edited", data: { revision: revision + 1 } });
+			return true;
+		}
+		const reason = decision.action === "discard" ? "operator_discarded" : decision.automatic ? "sent_automatically" : "operator_approved";
+		recordEvent(tx, { ...context, eventType: "route.status_changed", data: { from: "awaiting_approval", to: status, reason, revision, ...(reason === "sent_automatically" ? {} : { openedAt: route.createdAt.toISOString() }) } });
+		if (decision.action === "approve") insertQueuedJob(tx, { jobType: "send_email", reportId: route.reportId, routeId, dedupeKey: `email:${routeId.toString()}` });
 		recomputeReportStatusInTransaction(tx, route.reportId, { reason, routeId: routeId.toString() });
 		return true;
 	}, { behavior: "immediate" });

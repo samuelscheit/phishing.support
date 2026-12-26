@@ -132,12 +132,12 @@ describe("the case's browser while the site loads", () => {
 		const investigatingHtml = renderToStaticMarkup(
 			<SubmissionTakedownCard reports={[report("investigating")]} reportCount={1} joinedCases={[]} onShowReports={() => undefined} />,
 		);
-		expect(investigatingHtml).toContain("Collecting evidence before reporting to providers.");
+		expect(investigatingHtml).toContain("Collecting evidence before contacting providers.");
 		expect(investigatingHtml).not.toContain("Reported to 0 providers.");
 
 		const resolvingHtml = renderToStaticMarkup(
 			<SubmissionTakedownCard reports={[report("resolving")]} reportCount={1} joinedCases={[]} onShowReports={() => undefined} />,
 		);
-		expect(resolvingHtml).toContain("Resolving responsible providers.");
+		expect(resolvingHtml).toContain("Finding the responsible providers.");
 	});
 });

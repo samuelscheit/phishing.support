@@ -1,10 +1,12 @@
-import { operatorServerRoles } from "../campaign/schema";
+import { connectionText } from "./connections";
+import { indicatorScope, SCOPE_LABEL } from "../campaign/display";
+import { indicatorDescription } from "./indicator_text";
+import { indicatorKey, indicatorSources, representativeEvidence } from "./observations";
 import { publicCampaignUrl } from "../campaign/urls";
 import { CANARY_FIELD_LABEL, type CanaryField } from "../website/types";
 import sanitizeFilename from "sanitize-filename";
 
 import type { Dossier, DossierIndicator, DossierMail, DossierSite } from "./dossier";
-import { defangCommand } from "../malware/defang";
 import { csv } from "../util/csv";
 import { plural, record, text } from "../util/values";
 import { utc } from "./format";
@@ -20,20 +22,28 @@ import { infrastructureLines } from "./infrastructure";
 
 export const fieldLabel = (field: string) => CANARY_FIELD_LABEL[field as CanaryField] ?? field;
 
+function correspondenceState(mail: DossierMail) {
+	if (mail.direction === "inbound") return { name: "received", text: `received from ${mail.from ?? mail.provider}` };
+	const recipient = mail.to.join(", ") || mail.provider;
+	if (mail.status === "sent") return { name: "sent", text: `sent to ${recipient}` };
+	if (mail.status === "failed") return { name: "failed", text: `delivery failed for ${recipient}` };
+	return { name: "unconfirmed", text: `delivery unconfirmed for ${recipient}` };
+}
+
 /** A mail's file in the site's correspondence folder: position, time, direction and provider, so the folder sorts chronologically. */
 export function correspondenceFileName(mail: DossierMail, position: number): string {
 	const time = mail.occurredAt.slice(0, 16).replace(/[-:]/g, "").replace("T", "-");
 	const provider = sanitizeFilename(mail.provider).replace(/\s+/g, "-").slice(0, 40) || "provider";
-	return `${String(position + 1).padStart(3, "0")}-${time}-${mail.direction === "outbound" ? "sent" : "received"}-${provider}.${mail.raw ? "eml" : "txt"}`;
+	return `${String(position + 1).padStart(3, "0")}-${time}-${correspondenceState(mail).name}-${provider}.${mail.raw ? "eml" : "txt"}`;
 }
 
 /** The site's correspondence in order, with the SHA-256 of each original. */
 export function correspondenceIndexText(site: DossierSite): string {
 	const lines = [
-		`Correspondence with providers about ${site.url}, oldest first. Each .eml file is the message exactly as it was sent or received; a .txt file holds only the text where no original was stored.`,
+		`Correspondence with providers about ${site.url}, oldest first. Each .eml file holds the original recorded message. A .txt file holds the text where no original was stored. Check each entry for its delivery status.`,
 		"",
 		...site.correspondence.map((mail, position) => {
-			const direction = mail.direction === "outbound" ? `sent to ${mail.to.join(", ") || mail.provider}` : `received from ${mail.from ?? mail.provider}`;
+			const direction = correspondenceState(mail).text;
 			const hash = mail.raw ? `, SHA-256 ${mail.raw.sha256}` : "";
 			return `${position + 1}. ${utc(mail.occurredAt)}, ${direction} (${mail.provider}): ${mail.subject ?? "(no subject)"}\n   ${correspondenceFileName(mail, position)}${hash}`;
 		}),
@@ -63,53 +73,12 @@ export function indicatorSecrets(indicator: Pick<DossierIndicator, "kind" | "evi
 
 /** One indicator as a sentence an investigator can act on, with the tokens the kit published. */
 export function describeIndicatorEnglish(indicator: DossierIndicator): string {
-	return describeIndicator(indicator, true);
+	return indicatorDescription(indicator, "en");
 }
 
 /** The same sentence without the tokens and chat IDs `indicatorSecrets` names, for readers who must not get them. */
 export function describeIndicatorWithoutSecrets(indicator: DossierIndicator): string {
-	return describeIndicator(indicator, false);
-}
-
-function describeIndicator(indicator: DossierIndicator, withSecrets: boolean): string {
-	const evidence = indicator.evidence;
-	const reach = `(${plural(indicator.sites.length, "site", "sites")})`;
-	if (indicator.kind === "operator_server") {
-		const observed = text(evidence.observedAt) ? `, observed ${utc(String(evidence.observedAt))}` : "";
-		if (evidence.backendKind === "telegram_bot") {
-			const telegram = record(evidence.telegram);
-			const username = text(telegram.username) ? ` (@${telegram.username})` : "";
-			const chat = withSecrets && text(telegram.chatId) ? `, chat ID ${telegram.chatId}` : "";
-			const token = withSecrets && text(telegram.token) ? `; bot token ${telegram.token}` : "";
-			return `Telegram bot ${indicator.value.replace(/^telegram-bot:/, "")}${username} receives what visitors enter ${reach}${chat}${token}${observed}.`;
-		}
-		if (evidence.backendKind === "discord_webhook") {
-			const discord = record(evidence.discord);
-			const ids = [text(discord.guildId) && `server ID ${discord.guildId}`, text(discord.channelId) && `channel ID ${discord.channelId}`, withSecrets && text(discord.token) && `token ${discord.token}`].filter(Boolean).join(", ");
-			return `Discord webhook ${indicator.value.replace(/^discord-webhook:/, "")}${ids ? ` (${ids})` : ""} receives what visitors enter ${reach}${observed}.`;
-		}
-		const roles = operatorServerRoles(evidence);
-		const delivered = record(evidence.delivered);
-		const does = [
-			roles.includes("receives_data") && `receives what visitors enter${text(evidence.endpointUrl) ? ` via ${evidence.method ?? "POST"} ${evidence.endpointUrl}` : ""}${observed}`,
-			roles.includes("delivers_malware") && `delivers the malware visitors are made to ${delivered.via === "offered_download" ? "download" : "run"}${text(delivered.url) ? `, e.g. ${delivered.url}` : ""}${text(delivered.sha256) ? ` (SHA-256 ${delivered.sha256})` : ""}`,
-		].filter(Boolean).join(" and ");
-		return `Server ${indicator.value.replace(/^host:/, "")} ${does} ${reach}.`;
-	}
-	if (indicator.kind === "payment_receiver") {
-		return `Payment account ${text(evidence.receiver) ?? indicator.value} (${text(evidence.receiverKind) ?? "account"}) is named to visitors ${reach}.`;
-	}
-	if (indicator.kind === "delivery_command") {
-		return `Identical command visitors are made to paste and run (server, path and decoy name differ; template ${JSON.stringify(defangCommand(text(evidence.template) ?? ""))}; SHA-256 ${indicator.value}) ${reach}.`;
-	}
-	if (indicator.kind === "kit_fingerprint") {
-		const library = text(evidence.library) ? `; third-party code (${evidence.library}), so it links nothing` : "";
-		if (evidence.fileKind === "page_structure") return `Identical page template (the same ${evidence.tags ?? "?"} HTML elements in the same order, text and attributes left out; SHA-256 ${indicator.value}) ${reach}.`;
-		if (evidence.fileKind === "page_document") return `Identical page body (HTML, ${evidence.size ?? "?"} bytes; the page's own address masked; SHA-256 ${indicator.value}) ${reach}.`;
-		return `Identical kit file (${evidence.fileKind === "hidden_frame" ? "hidden frame document" : "script"}, ${evidence.size ?? "?"} bytes, SHA-256 ${indicator.value}) ${reach}${library}.`;
-	}
-	const asns = Array.isArray(evidence.asns) ? evidence.asns.map(record).map((asn) => `AS${asn.asn}${text(asn.name) ? ` ${asn.name}` : ""}`).join(", ") : "";
-	return `Server IP ${indicator.value}${text(evidence.network) ? `, network ${evidence.network}` : ""}${asns ? `, ${asns}` : ""}${text(evidence.country) ? `, country ${evidence.country}` : ""} ${reach}.`;
+	return indicatorDescription(indicator, "en", false);
 }
 
 /** The access steps of one site in the archive: all of them, unless a walk ran very long. */
@@ -117,6 +86,8 @@ const MAX_ACCESS_STEPS_TEXT = 20_000;
 
 const STATE: Readonly<Record<string, string>> = {
 	submitted: "accepted",
+	action_taken: "provider reported taking action",
+	unknown_external_state: "delivery unconfirmed",
 	acknowledged: "confirmed by the provider",
 	awaiting_provider_reply: "sent, no answer yet",
 	provider_rejected: "rejected by the provider",
@@ -161,7 +132,7 @@ export function siteLineEnglish(site: DossierSite, index: number): string {
  */
 export function siteAnalysisText(site: DossierSite): string {
 	const verdict = site.verdict;
-	const hasVisitRecord = site.evidence.some((file) => file.name === "visit-record.json");
+	const hasVisitRecord = representativeEvidence(site).some((file) => file.name === "visit-record.json");
 	const lines = [
 		`Analysis of ${site.url}`,
 		`Case ${site.submissionId}, first seen ${utc(site.firstSeenAt)}${site.registeredAt ? `; domain registered ${utc(site.registeredAt)}` : ""}${site.registrar ? ` at ${site.registrar}` : ""}.`,
@@ -198,6 +169,13 @@ export function siteAnalysisText(site: DossierSite): string {
 	lines.push("", hasVisitRecord
 		? "The full visit record (visit-record.json: every value typed and every request with its body and the server's answer; visit-protocol.txt: the same as a dated chronology) is in this folder, covered by visit-manifest.json and its RFC 3161 timestamp."
 		: "This visit predates the full visit record (kept for visits from 17 Nov 2026 on): what is above is the summary the case kept at the time.");
+	if (site.observations.length) {
+		lines.push("", "Case observations", "  See observations.csv for the capture times, archive paths and checksums of each observation.");
+		for (const source of site.observations) {
+			lines.push(`  ${source.key} · case opened ${utc(source.caseCreatedAt)} · ${source.url}`);
+			for (const indicator of source.indicators) lines.push(`    ${indicatorKey(indicator)} recorded ${utc(indicator.recordedAt)}`);
+		}
+	}
 	lines.push("", "Takedown reports", ...(site.reports.length ? site.reports.map((report) => `  ${reportLine(report)}`) : ["  None yet."]));
 	if (site.correspondence.length) lines.push(`  The ${plural(site.correspondence.length, "mail", "mails")} with the providers are in correspondence/ (index.txt lists them).`);
 	return `${lines.join("\n")}\n`;
@@ -224,10 +202,11 @@ export function sitesCsv(sites: readonly DossierSite[]): string {
 	]);
 }
 
-export function indicatorsCsv(indicators: readonly DossierIndicator[]): string {
+export function indicatorsCsv(indicators: readonly DossierIndicator[], sites: readonly DossierSite[]): string {
+	const sources = indicatorSources(sites);
 	return csv([
-		["Kind", "Value", "Links sites", "Description", "Sites"],
-		...indicators.map((indicator) => [indicator.kind, indicator.value, indicator.links ? "yes" : "no", describeIndicatorEnglish(indicator), indicator.sites.join(" | ")]),
+		["Kind", "Value", "Links sites", "Description", "Sites", "Observation keys"],
+		...indicators.map((indicator) => [indicator.kind, indicator.value, indicatorScope(indicator) === "direct" ? "yes" : "no", describeIndicatorEnglish(indicator), indicator.sites.join(" | "), sources.get(indicatorKey(indicator))?.map((row) => row.key).join(" | ")]),
 	]);
 }
 
@@ -241,8 +220,11 @@ export function dossierText(dossier: Dossier): string {
 		...(dossier.impersonates.length ? [`Imitates: ${dossier.impersonates.join(", ")}.`] : []),
 		...(dossier.requestedFields.length ? [`Asks visitors for: ${dossier.requestedFields.map(fieldLabel).join(", ")}.`] : []),
 		"",
-		"What ties the sites together",
-		...dossier.indicators.filter((indicator) => indicator.links || indicator.kind === "origin_ip").map((indicator) => `  - ${describeIndicatorEnglish(indicator)}`),
+		"Indicators and connections",
+		connectionText(dossier, "en"),
+		...dossier.indicators.filter((indicator) => indicator.links || indicator.kind === "origin_ip").map((indicator) => `  - [${SCOPE_LABEL[indicatorScope(indicator)].en}] ${describeIndicatorEnglish(indicator)}`),
+		"",
+		"Match each key in indicators.csv to observations.csv for the case, URL, time, evidence path and checksum. See missing-files.txt if any listed file could not be verified.",
 		"",
 		"Sites (each folder under evidence/ holds the site's analysis.txt and its evidence files)",
 		...dossier.sites.map((site, index) => `  ${index + 1}. ${site.url}, first seen ${utc(site.firstSeenAt)}${site.verdict?.quote ? `: "${site.verdict.quote}"` : ""}`),

@@ -3,7 +3,7 @@ import { CORRESPONDENCE_POLL_WINDOW_MS, nextCorrespondencePollDelayMs, queueCorr
 import { AbuseRepository } from "../repository";
 import { enqueueOriginHostDisclosures } from "../origin/disclosure";
 import { recheckAfterProviderAction } from "./provider_action";
-import { providerApiCorrelationKey } from "../mail/correlation";
+import { decisionFollowUpKey, providerApiCorrelationKey } from "../mail/correlation";
 import { providerVerdict } from "../providers/message_decision";
 
 /**
@@ -60,7 +60,7 @@ export async function pollProviderCorrespondence(params: { routeId: bigint; jobI
 			reportId: route.reportId,
 			routeId: route.id,
 			payload: { state, ...(correspondence.status?.detail ? { detail: correspondence.status.detail } : {}) },
-			dedupeKey: `decision-follow-up:${route.id.toString()}:${state}`,
+			dedupeKey: decisionFollowUpKey(route.id, state),
 		});
 	}
 

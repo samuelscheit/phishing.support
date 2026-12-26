@@ -54,13 +54,13 @@ describe("operator login", () => {
 		expect(isOperatorSessionToken(token, { OPERATOR_PASSWORD: "another strong password value" }, now + 1000)).toBe(false);
 	});
 
-	test("sanitizes post-login redirect targets to stay inside /operator", () => {
+	test("sign-in defaults to the inbox and preserves a requested operator page", () => {
 		expect(safeOperatorRedirect("/operator/campaigns?de=1")).toBe("/operator/campaigns?de=1");
 		expect(safeOperatorRedirect("/operator/approvals")).toBe("/operator/approvals");
-		expect(safeOperatorRedirect("https://evil.example/operator")).toBe("/operator/campaigns");
-		expect(safeOperatorRedirect("//evil.example/operator")).toBe("/operator/campaigns");
-		expect(safeOperatorRedirect("/")).toBe("/operator/campaigns");
-		expect(safeOperatorRedirect(undefined)).toBe("/operator/campaigns");
+		expect(safeOperatorRedirect("https://evil.example/operator")).toBe("/operator/approvals");
+		expect(safeOperatorRedirect("//evil.example/operator")).toBe("/operator/approvals");
+		expect(safeOperatorRedirect("/")).toBe("/operator/approvals");
+		expect(safeOperatorRedirect(undefined)).toBe("/operator/approvals");
 	});
 
 	test("returns 401 JSON without WWW-Authenticate so browsers never open a Basic Auth popup", () => {

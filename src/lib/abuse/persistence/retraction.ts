@@ -3,7 +3,9 @@ import { and, asc, eq, gt, inArray, like, ne, notInArray, or } from "drizzle-orm
 import { getDb, type DbExecutor } from "../../db";
 import { submissions, type SubmissionVerdictOverride } from "../../db/schema";
 import { siteGroupOf } from "../../network/registered_domain";
+import { correctedSitesIn } from "../../submissions/site_corrections";
 import { CASE_LEFT_REPORT_EVENT, REPORT_RETRACTED_EVENT, RETRACTION_KEY_PREFIX } from "../retraction/events";
+import type { CorrectionDecision } from "../retraction/decision";
 import { abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReportCases, abuseReports, abuseTargets, jobs, retractedSiteGroups, type AbuseRouteStatus, type AbuseTargetType, type JobType, type RetractedSiteGroup } from "../schema";
 import { AbuseInputError } from "../security/security";
 import { now, recordEvent } from "./shared";
@@ -14,9 +16,9 @@ import { now, recordEvent } from "./shared";
  * provider whose runs hold the submission (routes Netcraft answered as
  * duplicates share one).
  */
-export async function submissionRetraction(params: { providerRegistryKey: string; confirmationId: string }): Promise<{ routeId: bigint; messageId: bigint } | undefined> {
+export async function submissionRetraction(params: { providerRegistryKey: string; confirmationId: string }): Promise<{ routeId: bigint; messageId: bigint; sent: boolean } | undefined> {
 	const row = (await getDb())
-		.select({ routeId: abuseMailMessages.routeId, messageId: abuseMailMessages.id })
+		.select({ routeId: abuseMailMessages.routeId, messageId: abuseMailMessages.id, status: abuseMailMessages.status })
 		.from(abuseMailMessages)
 		.innerJoin(abuseProviderRuns, eq(abuseProviderRuns.routeId, abuseMailMessages.routeId))
 		.innerJoin(abuseProviderRoutes, eq(abuseProviderRoutes.id, abuseMailMessages.routeId))
@@ -29,7 +31,7 @@ export async function submissionRetraction(params: { providerRegistryKey: string
 		))
 		.orderBy(asc(abuseMailMessages.id))
 		.get();
-	return row?.routeId ? { routeId: row.routeId, messageId: row.messageId } : undefined;
+	return row?.routeId ? { routeId: row.routeId, messageId: row.messageId, sent: row.status === "sent" } : undefined;
 }
 
 /**
@@ -41,8 +43,10 @@ export async function submissionRetraction(params: { providerRegistryKey: string
 export class RetractedSiteError extends AbuseInputError {
 	readonly retryable = false;
 
-	constructor(readonly block: RetractedSiteGroup) {
-		super(`${block.siteGroup} was found legitimate when case ${block.submissionId.toString()} was retracted as a false positive; it is not reported. ${block.reason}`.trim());
+	constructor(readonly block: RetractedSiteGroup | { submissionId: bigint }) {
+		super("siteGroup" in block
+			? `${block.siteGroup} was found legitimate when case ${block.submissionId.toString()} was retracted as a false positive; it is not reported. ${block.reason}`.trim()
+			: `Case ${block.submissionId.toString()} was withdrawn. It cannot file or join a report.`);
 		this.name = "RetractedSiteError";
 	}
 }
@@ -134,6 +138,7 @@ export function withdrawReportsIn(tx: DbExecutor, params: {
 	routes: ReadonlyArray<{ id: bigint; from: AbuseRouteStatus }>;
 	keepJobTypes: readonly JobType[];
 	reportEventType: string;
+	correction?: CorrectionDecision;
 	/** Why, on each report event. */
 	reason: string;
 	/** Why, on each route event: a short code (`case_retracted`). */
@@ -144,7 +149,7 @@ export function withdrawReportsIn(tx: DbExecutor, params: {
 		const report = tx.select({ status: abuseReports.status }).from(abuseReports).where(eq(abuseReports.id, reportId)).get();
 		if (!report || report.status === "canceled") continue;
 		tx.update(abuseReports).set({ status: "canceled", updatedAt: params.at }).where(eq(abuseReports.id, reportId)).run();
-		recordEvent(tx, { reportId, eventType: params.reportEventType, data: { from: report.status, to: "canceled", reason: params.reason } });
+		recordEvent(tx, { reportId, eventType: params.reportEventType, data: { from: report.status, to: "canceled", reason: params.reason, ...(params.correction ? { correction: params.correction } : {}) } });
 	}
 	if (params.reportIds.length) tx.delete(jobs).where(and(inArray(jobs.reportId, [...params.reportIds]), eq(jobs.status, "queued"), notInArray(jobs.jobType, [...params.keepJobTypes]))).run();
 	const canceled: bigint[] = [];
@@ -170,6 +175,19 @@ export function withdrawReportsIn(tx: DbExecutor, params: {
 	return { canceled, inFlight };
 }
 
+/** Reconcile a previously busy route that settled before delivering the original report. */
+export async function cancelWithdrawnRoute(route: { id: bigint; status: AbuseRouteStatus; reportId: bigint }, keepJobTypes: readonly JobType[]): Promise<boolean> {
+	const db = await getDb();
+	return db.transaction((tx) => {
+		const report = tx.select({ status: abuseReports.status }).from(abuseReports).where(eq(abuseReports.id, route.reportId)).get();
+		if (report?.status !== "canceled") return false;
+		return withdrawReportsIn(tx, {
+			reportIds: [], routes: [{ id: route.id, from: route.status }], keepJobTypes,
+			reportEventType: REPORT_RETRACTED_EVENT, reason: "case_retracted", routeReason: "case_retracted", at: now(),
+		}).canceled.length === 1;
+	}, { behavior: "immediate" });
+}
+
 /**
  * Withdraw retracted cases in one transaction: each case takes the
  * operator's verdict (a case retracted before keeps its first one), each of
@@ -190,6 +208,7 @@ export async function withdrawRetractedCases(params: {
 	listGroups: readonly string[];
 	keepJobTypes: readonly JobType[];
 	override: SubmissionVerdictOverride;
+	correction: CorrectionDecision;
 	submissionId: bigint;
 	at: Date;
 }): Promise<{ canceled: bigint[]; inFlight: bigint[]; otherReports: bigint[] }> {
@@ -209,9 +228,17 @@ export async function withdrawRetractedCases(params: {
 				.where(and(eq(abuseReportCases.reportId, reportId), eq(abuseReportCases.submissionId, params.submissionId)))
 				.returning({ id: abuseReportCases.id })
 				.get();
-			if (left) recordEvent(tx, { reportId, eventType: CASE_LEFT_REPORT_EVENT, data: { submissionId: params.submissionId.toString(), reason: params.override.reason } });
+			if (left) recordEvent(tx, { reportId, eventType: CASE_LEFT_REPORT_EVENT, data: { submissionId: params.submissionId.toString(), reason: params.override.reason, correction: params.correction } });
 		}
-		const { canceled, inFlight } = withdrawReportsIn(tx, { reportIds: params.reportIds, routes: params.routes, keepJobTypes: params.keepJobTypes, reportEventType: REPORT_RETRACTED_EVENT, reason: params.override.reason, routeReason: "case_retracted", at: params.at });
+		const { canceled, inFlight } = withdrawReportsIn(tx, { reportIds: params.reportIds, routes: params.routes, keepJobTypes: params.keepJobTypes, reportEventType: REPORT_RETRACTED_EVENT, reason: params.override.reason, correction: params.correction, routeReason: "case_retracted", at: params.at });
+		if (params.correction.sites) {
+			// A list tile reads only the cached label. Keep the original route observations intact.
+			const current = tx.select().from(submissions).where(eq(submissions.id, params.submissionId)).get();
+			if (current && current.status !== "retracted") {
+				const { reportedAs } = correctedSitesIn(tx, current);
+				tx.update(submissions).set({ reportedAs, updatedAt: params.at }).where(eq(submissions.id, params.submissionId)).run();
+			}
+		}
 		// Read after the block in the same transaction: a report filed while the case was being read is found here,
 		// and none can be filed in the group after it (`createReport` checks the block in its own transaction).
 		return { canceled, inFlight, otherReports: openReportsInGroups(tx, params.listGroups, params.reportIds) };

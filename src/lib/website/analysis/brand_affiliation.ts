@@ -67,8 +67,9 @@ type BrandAffiliationCheckOptions = {
 	endpoint?: boolean;
 };
 
-/** Decides whether `host` is the brand's; undefined when nothing decisive was found. */
-export type BrandAffiliationCheck = (host: string, brand: Brand, options?: BrandAffiliationCheckOptions) => Promise<BrandAffiliation | undefined>;
+/** A completed check with no decisive link is distinct from one that could not run. */
+export type BrandAffiliationResult = BrandAffiliation | "unavailable" | undefined;
+export type BrandAffiliationCheck = (host: string, brand: Brand, options?: BrandAffiliationCheckOptions) => Promise<BrandAffiliationResult>;
 
 /** The network boundaries of the check; tests replace them. */
 export type BrandAffiliationDependencies = Pick<ResolverDependencies, "fetch" | "assertPublicHost" | "httpTimeoutMs" | "httpRetryAttempts"> & {
@@ -238,13 +239,11 @@ export function brandAffiliationCheck(dependencies: BrandAffiliationDependencies
 	const registrations = new ExpiringCache<DomainRegistration | undefined>(OFFICIAL_SITE_TTL_MS, MAX_OFFICIAL_SITES, now);
 	const homePages = new ExpiringCache<SafeResponse | undefined>(OFFICIAL_SITE_TTL_MS, MAX_OFFICIAL_SITES, now);
 
-	const registrationOf = (host: string) => lookupRegistration(host).catch(() => undefined);
-
 	const browserRead = dependencies.readInBrowser ?? ((url: string, signal: AbortSignal) => readInBrowser(url, { signal, egress: CHALLENGE_EGRESS, maxBytes: MAX_HOME_PAGE_BYTES }));
 
 	/**
-	 * The official site's home page as it answers now; undefined when it
-	 * cannot be read safely. A CDN answering the plain request instead of the
+	 * The official site's home page as it answers now. A failed read rejects
+	 * so the cache cannot retain the outage for the next check. A CDN answering the plain request instead of the
 	 * site, with a bot check (`cf-mitigated: challenge` with a 403, AWS WAF's
 	 * `x-amzn-waf-action: challenge` with a 202) or a block of our network
 	 * (Cloudflare's "Attention Required" 403), is passed in a browser from
@@ -263,22 +262,15 @@ export function brandAffiliationCheck(dependencies: BrandAffiliationDependencies
 			if (!barrier) return response.status === 404 ? undefined : response;
 		} catch (error) {
 			barrier = error instanceof HttpStatusError ? edgeBarrierOf(error.status, error.headers) : undefined;
-			if (!barrier) {
-				console.warn(`Reading the official site ${officialUrl} failed: ${errorText(error)}`);
-				return undefined;
-			}
+			if (!barrier) throw error;
 		}
-		const read = await browserRead(officialUrl, AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS)).catch((browserError: unknown) => {
-			console.warn(`Reading the official site ${officialUrl} in a browser, past its ${barrier}, failed: ${errorText(browserError)}`);
-			return undefined;
-		});
-		if (!read) console.warn(`The official site ${officialUrl} stayed behind its ${barrier} in a browser too.`);
-		return read && read.status !== 404 ? read : undefined;
+		const read = await browserRead(officialUrl, AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS));
+		if (!read) throw new Error(`The official site ${officialUrl} stayed behind its ${barrier}.`);
+		return read.status !== 404 ? read : undefined;
 	});
 
-	/** Whether something beyond the classifier's word makes the official site the brand's: a top-ranked site, or a year-old domain named after the brand. */
-	const corroborated = async (brand: Brand, officialHost: string, registration: DomainRegistration | undefined): Promise<boolean> => {
-		if (isPopularSite(officialHost, await popularDomains().catch(() => new Set<string>()))) return true;
+	/** A year-old domain whose name matches the brand can corroborate an official address. */
+	const established = (brand: Brand, officialHost: string, registration: DomainRegistration | undefined): boolean => {
 		if (!isNamedAfterBrand(officialHost, brand.name)) return false;
 		const registered = registration && !("platformTenant" in registration) && registration.registered ? Date.parse(registration.registered) : Number.NaN;
 		return Number.isFinite(registered) && now() - registered >= ESTABLISHED_DOMAIN_AGE_MS;
@@ -287,22 +279,34 @@ export function brandAffiliationCheck(dependencies: BrandAffiliationDependencies
 	/** The address's networks when it may be one customer's own server; undefined for a shared one or when it cannot be told. */
 	const dedicatedNetwork = async (ip: string, signal: AbortSignal): Promise<number[] | undefined> => {
 		if (!isPublicIp(ip)) return undefined;
-		const { asns } = await networkOf(ip, signal).catch(() => ({ asns: [] as number[] }));
+		const { asns } = await networkOf(ip, signal);
 		return asns.length && !sharedAddressNetwork(ip, asns) ? asns : undefined;
 	};
 
-	const decide = async (host: string, brand: Brand, endpoint: boolean, signal: AbortSignal): Promise<BrandAffiliation | undefined> => {
+	const decide = async (host: string, brand: Brand, endpoint: boolean, signal: AbortSignal): Promise<BrandAffiliationResult> => {
 		const official = new URL(brand.officialUrl);
 		const officialHost = canonicalHost(official.hostname);
 		// Someone's page on a host of many owners' sites is never the brand's by what the host says, nor can such a host vouch.
 		if (isMultiTenantHost(host) || isMultiTenantHost(officialHost)) return undefined;
 		const sameSite = isSameOwnedSite(host, officialHost);
 		if (sameSite && !endpoint) return undefined;
-		const officialRegistration = await registrations.get(official.origin, () => registrationOf(officialHost));
-		if (!await corroborated(brand, officialHost, officialRegistration)) return undefined;
+		// A completed proof wins over a failing source. If none settles the question,
+		// preserve the difference between unavailable evidence and a negative check.
+		let unavailable = false;
+		const read = async <T>(work: Promise<T>): Promise<T | undefined> => work.catch(() => {
+			unavailable = true;
+			return undefined;
+		});
+		const noProof = () => unavailable ? "unavailable" as const : undefined;
+		const officialRegistration = await read(registrations.get(official.origin, () => lookupRegistration(officialHost)));
+		if (!established(brand, officialHost, officialRegistration)) {
+			const popular = await read(popularDomains());
+			if (!popular || !isPopularSite(officialHost, popular)) return noProof();
+		}
 		if (sameSite) return { signal: "same_site", evidence: `it is on ${siteOf(officialHost).site}, the brand's own domain` };
 
-		const page = await homePage(`${official.origin}/`, signal);
+		// A disclosed common registrant can still settle ownership during a site outage.
+		const page = await read(homePage(`${official.origin}/`, signal));
 		if (page) {
 			// The official site's own first answer sending its visitors to the host; a later hop may be anyone's open redirect.
 			const [first, next] = page.hops;
@@ -312,33 +316,33 @@ export function brandAffiliationCheck(dependencies: BrandAffiliationDependencies
 			if (link) return { signal: "backlink", evidence: `${page.url} ${link}` };
 		}
 
-		const hostHolder = holderKey(await registrationOf(host));
 		const officialHolder = holderKey(officialRegistration);
+		const hostHolder = officialHolder && holderKey(await read(lookupRegistration(host)));
 		if (hostHolder && officialHolder && hostHolder.key === officialHolder.key && nameKey(officialHolder.registrant).includes(nameKey(brand.name))) {
 			return { signal: "same_registrant", evidence: `its domain and ${siteOf(officialHost).site} are both registered to ${officialHolder.registrant} at ${officialHolder.registrar}` };
 		}
 
 		// Addresses and certificates say who runs a server only when no platform answers for the brand's site.
-		if (!page || platformOfResponse(page.headers) || isIP(host)) return undefined;
+		if (!page || platformOfResponse(page.headers) || isIP(host)) return noProof();
 		const covers = (names: string[] | undefined, name: string) => Boolean(names && certificateCovers(names, name));
 		const [hostAddresses, officialAddresses] = await Promise.all([resolve(host, signal), resolve(officialHost, signal)]);
 		for (const ip of hostAddresses.filter((address) => officialAddresses.includes(address))) {
-			const asns = await dedicatedNetwork(ip, signal);
+			const asns = await read(dedicatedNetwork(ip, signal));
 			if (!asns) continue;
 			// An address whose default certificate is the brand's serves the brand first: no shared host answers with one customer's.
-			const defaultNames = await certificateNames(ip, undefined, TLS_TIMEOUT_MS, { signal }).catch(() => undefined);
+			const defaultNames = await read(certificateNames(ip, undefined, TLS_TIMEOUT_MS, { signal }));
 			if (covers(defaultNames, officialHost)) {
 				return { signal: "shared_address", evidence: `it is served from ${ip} (AS${asns.join(", AS")}), ${officialHost}'s own address, whose default certificate is ${officialHost}'s` };
 			}
 		}
 		for (const ip of hostAddresses.slice(0, 2)) {
-			if (!await dedicatedNetwork(ip, signal)) continue;
-			const names = await certificateNames(ip, host, TLS_TIMEOUT_MS, { signal }).catch(() => undefined);
+			if (!await read(dedicatedNetwork(ip, signal))) continue;
+			const names = await read(certificateNames(ip, host, TLS_TIMEOUT_MS, { signal }));
 			if (covers(names, host) && covers(names, officialHost)) {
 				return { signal: "shared_certificate", evidence: `the publicly trusted certificate it presents at ${ip} also covers ${officialHost}` };
 			}
 		}
-		return undefined;
+		return noProof();
 	};
 
 	return async (rawHost, brand, options = {}) => {
@@ -347,10 +351,10 @@ export function brandAffiliationCheck(dependencies: BrandAffiliationDependencies
 		const timer = setTimeout(() => controller.abort(new Error(`Brand affiliation check of ${host} timed out.`)), dependencies.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS);
 		const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
 		try {
-			return await Promise.race([decide(host, brand, options.endpoint === true, signal), untilAborted(signal)]);
+			return await Promise.race([decide(host, brand, options.endpoint === true, signal), untilAborted(signal).then(() => "unavailable" as const)]);
 		} catch (error) {
 			console.warn(`Checking whether ${host} belongs to ${brand.officialUrl} failed: ${errorText(error)}`);
-			return undefined;
+			return "unavailable";
 		} finally {
 			clearTimeout(timer);
 			// Whatever is still open (a lookup that lost the race) is not waited for.
@@ -369,8 +373,9 @@ export const checkBrandAffiliation: BrandAffiliationCheck = brandAffiliationChec
  */
 const TENANT_APIS = new Set(["api.telegram.org", "discord.com", "discordapp.com", "hooks.slack.com"]);
 
-function isTenantEndpoint(host: string): boolean {
-	return TENANT_APIS.has(host) || isMultiTenantHost(host);
+export function isTenantEndpoint(host: string): boolean {
+	const canonical = canonicalHost(host);
+	return TENANT_APIS.has(canonical) || isMultiTenantHost(canonical);
 }
 
 /**
@@ -429,7 +434,7 @@ export async function brandOwnedEndpoints(classification: WebsiteSiteClassificat
 	const found = await Promise.all(hosts.map((host) => Promise.race([(async () => {
 		for (const brand of references) {
 			const affiliation = await check(host, brand, { signal, endpoint: true });
-			if (affiliation) return [host, { ...affiliation, brand: brand.name, officialUrl: brand.officialUrl }] as const;
+			if (affiliation && affiliation !== "unavailable") return [host, { ...affiliation, brand: brand.name, officialUrl: brand.officialUrl }] as const;
 		}
 		return undefined;
 	})(), untilAborted(signal)])));
@@ -451,6 +456,7 @@ export async function brandOwnSiteVerdict(classification: WebsiteSiteClassificat
 	const pageHost = canonicalHost(new URL(pageUrl).hostname);
 	const affiliation = await check(pageHost, brand);
 	if (!affiliation) return classification;
+	if (affiliation === "unavailable") return { ...classification, ownershipCheck: "unavailable" };
 	const ownSite: WebsiteSiteClassification = { finding: "benign", brandOwnSite: { ...affiliation, brand: brand.name, officialUrl: brand.officialUrl } };
 	const others = offSiteHosts(sent);
 	if (others.some(isTenantEndpoint)) return classification;

@@ -21,9 +21,11 @@ mock.module("../mail/reply", () => ({
 
 import { getDb } from "../../db";
 import { useTemporaryDatabase } from "../../db/test_helpers";
+import { recordSiteCheck } from "../../liveness/repository";
+import { DAY_MS, HOUR_MS } from "../../util/date_time";
 import { AbuseRepository } from "../repository";
 import { routeFixture } from "../providers/kit/testing";
-import { jobs } from "../schema";
+import { abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReports, jobs } from "../schema";
 import { AbuseWorker } from "./";
 import { JOB_POLICY } from "./jobs";
 import { classifyReply, ensureDecisionFollowUps } from "./mail";
@@ -64,6 +66,31 @@ async function decisionFollowUpJobs(routeId: bigint) {
 }
 
 describe("email reply classification and decision follow-up queueing", () => {
+	test("a generic mailbox reporting action schedules the same single recheck as a provider portal", async () => {
+		const { reportId, route } = await setupEmailRoute("abuse@host.example");
+		await AbuseRepository.setTargetResolution({ targetId: route.targetId, status: "resolved" });
+		// The next regular check is a day away. The action should bring it forward.
+		const now = Date.now();
+		(await getDb()).update(abuseReports).set({ createdAt: new Date(now - 2 * DAY_MS) }).where(eq(abuseReports.id, reportId)).run();
+		await recordSiteCheck({ reportId, targetId: route.targetId }, {
+			url: "https://studiofork.net/signin", state: "online", checkedAt: new Date(now - 60_000), domainStatuses: [], resolvedAddresses: [],
+		});
+		const checks = async () => (await AbuseRepository.listActiveJobsForReport(reportId)).filter((job) => job.jobType === "check_site_liveness");
+		nextClassification = { classification: "acknowledged", confidence: 1, rationale: "Only a receipt." };
+		await classifyReply(await ingestInboundReply({ reportId, routeId: route.id, textBody: "Thank you for the report." }));
+		expect(await checks()).toHaveLength(0);
+
+		nextClassification = { classification: "action_taken", confidence: 1, rationale: "The provider says it suspended the site." };
+		const messageId = await ingestInboundReply({ reportId, routeId: route.id, textBody: "Our team suspended this site." });
+		await classifyReply(messageId);
+		await classifyReply(messageId);
+		const message = await AbuseRepository.getMailMessage(messageId);
+		const scheduled = await checks();
+		expect(scheduled).toHaveLength(1);
+		expect(scheduled[0]!.nextAttemptAt.getTime()).toBe(message!.occurredAt.getTime() + HOUR_MS);
+		expect(await decisionFollowUpJobs(route.id)).toHaveLength(0);
+	});
+
 	test("auto-ack followed by needs_more_information enqueues decision follow-up once without rejecting the route", async () => {
 		const { reportId, route } = await setupEmailRoute();
 
@@ -319,5 +346,205 @@ describe("provider notification classification", () => {
 		// Second run is idempotent.
 		await ensureDecisionFollowUps();
 		expect(await decisionFollowUpJobs(route.id)).toHaveLength(1);
+	});
+});
+
+describe("unknown_external_state reconciliation security and precision", () => {
+	async function setupUnknownExternalEmailRoute(options: { email?: string; authority?: boolean; priorFailedSameReplyAddress?: boolean } = {}) {
+		const email = options.email ?? (options.authority ? "cybercrime@gensta-ba.bayern.de" : "abuse@nicenic.net");
+		const { created, route } = await routeFixture({ mailbox: email, providerName: options.authority ? "ZCB" : "NiceNIC" });
+		const db = await getDb();
+		if (options.authority) {
+			db.update(abuseProviderRoutes).set({
+				routeKey: `authority:by-zcb:${route.id.toString()}`,
+				providerRegistryKey: "authority:by-zcb",
+				resolutionSnapshot: {
+					approvalDraft: { subject: "Strafanzeige", body: "Text" },
+					authorityId: "by-zcb",
+					filingKind: "complaint",
+				},
+			}).where(eq(abuseProviderRoutes.id, route.id)).run();
+		}
+		const correlationKey = `email-run:${route.id.toString()}`;
+		const delivery = (await AbuseRepository.beginEmailDelivery({ routeId: route.id, providerPayload: { source: "test" }, correlationKey }))!;
+		const replyAddress = `abuse-${route.id.toString(16).padStart(24, "a")}@phishing.support`;
+		const saveRaw = (name: string) => AbuseRepository.saveArtifact({
+			reportId: created.reportId,
+			routeId: route.id,
+			runId: delivery.run.id,
+			name,
+			kind: "outbound_mail_mime",
+			mimeType: "message/rfc822",
+			buffer: Buffer.from("Subject: Abuse report\r\n\r\nBody"),
+		});
+		if (options.priorFailedSameReplyAddress) {
+			const attempt1Id = await AbuseRepository.createOutboundMail({
+				reportId: created.reportId,
+				routeId: route.id,
+				runId: delivery.run.id,
+				fromAddress: "support@phishing.support",
+				toAddresses: [email],
+				subject: "Abuse report",
+				textBody: "Attempt 1",
+				messageId: `<attempt-1-${route.id.toString()}@phishing.support>`,
+				replyAddress,
+				correlationKey,
+				rawArtifactId: await saveRaw(`attempt-1-${route.id.toString()}.eml`),
+				attachmentArtifactIds: [],
+			});
+			await AbuseRepository.settleOutboundMail({ messageId: attempt1Id, status: "failed", error: "451 temporary bounce" });
+		}
+		const pendingMessageId = `<pending-${route.id.toString()}@phishing.support>`;
+		const pendingOutboundId = await AbuseRepository.createOutboundMail({
+			reportId: created.reportId,
+			routeId: route.id,
+			runId: delivery.run.id,
+			fromAddress: "support@phishing.support",
+			toAddresses: [email],
+			subject: "Abuse report",
+			textBody: "Pending attempt",
+			messageId: pendingMessageId,
+			replyAddress,
+			correlationKey,
+			rawArtifactId: await saveRaw(`pending-${route.id.toString()}.eml`),
+			attachmentArtifactIds: [],
+		});
+		await AbuseRepository.markUnknownExternalState({
+			routeId: route.id,
+			runId: delivery.run.id,
+			error: "socket hang up after DATA",
+			reason: "smtp_ambiguous",
+		});
+		return { reportId: created.reportId, routeId: route.id, runId: delivery.run.id, replyAddress, pendingMessageId, pendingOutboundId };
+	}
+
+	test("forged reply from unrelated sender domain with exact replyAddress and In-Reply-To does NOT reconcile unknown_external_state", async () => {
+		const ctx = await setupUnknownExternalEmailRoute({ email: "abuse@nicenic.net" });
+		const uid = ++uidCounter;
+		const { id } = await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: ctx.reportId,
+			routeId: ctx.routeId,
+			kind: "reply",
+			fromAddress: "attacker@evil.example",
+			toAddresses: [ctx.replyAddress],
+			subject: "Re: Abuse report",
+			textBody: "Confirmed and suspended.",
+			messageId: `<forged-${uid}@evil.example>`,
+			inReplyTo: ctx.pendingMessageId,
+			references: [ctx.pendingMessageId],
+			mailbox: "INBOX",
+			uidValidity: 1,
+			uid,
+			rawMime: { name: `forged-${uid}.eml`, buffer: Buffer.from("From: attacker@evil.example\r\n\r\nConfirmed.") },
+			attachments: [],
+		});
+		nextClassification = { classification: "acknowledged", confidence: 0.99, rationale: "Acknowledged." };
+		await classifyReply(id);
+
+		expect((await AbuseRepository.getRoute(ctx.routeId))?.status).toBe("unknown_external_state");
+		expect((await AbuseRepository.getMailMessage(ctx.pendingOutboundId))?.status).toBe("pending");
+		const db = await getDb();
+		expect(db.select().from(abuseProviderRuns).where(eq(abuseProviderRuns.id, ctx.runId)).get()?.executionStatus).toBe("unknown_external_state");
+	});
+
+	test("header-stripped reply to shared replyAddress does NOT reconcile pending Attempt 2 when Attempt 1 failed with the same replyAddress", async () => {
+		const ctx = await setupUnknownExternalEmailRoute({ email: "abuse@nicenic.net", priorFailedSameReplyAddress: true });
+		const uid = ++uidCounter;
+		const { id } = await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: ctx.reportId,
+			routeId: ctx.routeId,
+			kind: "reply",
+			fromAddress: "abuse@nicenic.net",
+			toAddresses: [ctx.replyAddress],
+			subject: "Re: Abuse report",
+			textBody: "Ticket received.",
+			messageId: `<stripped-${uid}@nicenic.net>`,
+			mailbox: "INBOX",
+			uidValidity: 1,
+			uid,
+			rawMime: { name: `stripped-${uid}.eml`, buffer: Buffer.from("From: abuse@nicenic.net\r\n\r\nTicket received.") },
+			attachments: [],
+		});
+		nextClassification = { classification: "acknowledged", confidence: 0.99, rationale: "Acknowledged." };
+		await classifyReply(id);
+
+		expect((await AbuseRepository.getRoute(ctx.routeId))?.status).toBe("unknown_external_state");
+		expect((await AbuseRepository.getMailMessage(ctx.pendingOutboundId))?.status).toBe("pending");
+		const db = await getDb();
+		expect(db.select().from(abuseMailMessages).where(eq(abuseMailMessages.id, ctx.pendingOutboundId)).get()?.status).toBe("pending");
+
+		// A threaded reply referencing Attempt 2's exact Message-ID DOES reconcile Attempt 2.
+		const exactUid = ++uidCounter;
+		const { id: exactId } = await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: ctx.reportId,
+			routeId: ctx.routeId,
+			kind: "reply",
+			fromAddress: "abuse@nicenic.net",
+			toAddresses: [ctx.replyAddress],
+			subject: "Re: Abuse report",
+			textBody: "Ticket received for attempt 2.",
+			messageId: `<exact-${exactUid}@nicenic.net>`,
+			inReplyTo: ctx.pendingMessageId,
+			references: [ctx.pendingMessageId],
+			mailbox: "INBOX",
+			uidValidity: 1,
+			uid: exactUid,
+			rawMime: { name: `exact-${exactUid}.eml`, buffer: Buffer.from("From: abuse@nicenic.net\r\n\r\nTicket received.") },
+			attachments: [],
+		});
+		await classifyReply(exactId);
+		expect((await AbuseRepository.getRoute(ctx.routeId))?.status).toBe("acknowledged");
+		expect((await AbuseRepository.getMailMessage(ctx.pendingOutboundId))?.status).toBe("sent");
+	});
+
+	test("authority route in unknown_external_state maps rejected/not_monitored to provider_rejected and leaves ambiguous unchanged", async () => {
+		for (const classification of ["rejected", "not_monitored"] as const) {
+			const ctx = await setupUnknownExternalEmailRoute({ authority: true });
+			const uid = ++uidCounter;
+			const { id } = await AbuseRepository.persistInboundMailWithArtifacts({
+				reportId: ctx.reportId,
+				routeId: ctx.routeId,
+				kind: "reply",
+				fromAddress: "cybercrime@gensta-ba.bayern.de",
+				toAddresses: [ctx.replyAddress],
+				subject: "AW: Strafanzeige",
+				textBody: classification === "not_monitored" ? "Dieses Postfach wird nicht überwacht." : "Wir lehnen die Bearbeitung ab.",
+				messageId: `<auth-${classification}-${uid}@justiz.bayern.de>`,
+				inReplyTo: ctx.pendingMessageId,
+				references: [ctx.pendingMessageId],
+				mailbox: "INBOX",
+				uidValidity: 1,
+				uid,
+				rawMime: { name: `auth-${uid}.eml`, buffer: Buffer.from("AW: Strafanzeige") },
+				attachments: [],
+			});
+			nextClassification = { classification, confidence: 0.98, rationale: `Authority ${classification}.` };
+			await classifyReply(id);
+			expect((await AbuseRepository.getRoute(ctx.routeId))?.status).toBe("provider_rejected");
+		}
+
+		const ambiguousCtx = await setupUnknownExternalEmailRoute({ authority: true });
+		const uid = ++uidCounter;
+		const { id: ambiguousId } = await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: ambiguousCtx.reportId,
+			routeId: ambiguousCtx.routeId,
+			kind: "reply",
+			fromAddress: "cybercrime@gensta-ba.bayern.de",
+			toAddresses: [ambiguousCtx.replyAddress],
+			subject: "AW: Strafanzeige",
+			textBody: "Wir melden uns.",
+			messageId: `<auth-ambiguous-${uid}@justiz.bayern.de>`,
+			inReplyTo: ambiguousCtx.pendingMessageId,
+			references: [ambiguousCtx.pendingMessageId],
+			mailbox: "INBOX",
+			uidValidity: 1,
+			uid,
+			rawMime: { name: `auth-amb-${uid}.eml`, buffer: Buffer.from("AW: Strafanzeige") },
+			attachments: [],
+		});
+		nextClassification = { classification: "ambiguous", confidence: 0.2, rationale: "Unclear." };
+		await classifyReply(ambiguousId);
+		expect((await AbuseRepository.getRoute(ambiguousCtx.routeId))?.status).toBe("unknown_external_state");
+		expect((await AbuseRepository.getMailMessage(ambiguousCtx.pendingOutboundId))?.status).toBe("pending");
 	});
 });

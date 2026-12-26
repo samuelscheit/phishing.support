@@ -48,6 +48,11 @@ export const pngArtifact = (id: bigint, bytes = PNG, mimeType = "image/png") => 
 /** A browser form's answer carrying JSON. */
 export const formAnswer = (json: unknown, status = 200): BrowserFormResponse => ({ status, text: JSON.stringify(json), json, headers: { "content-type": "application/json" } });
 
+/** A non-JSON form response, optionally received after a redirect. */
+export const formTextAnswer = (text: string, status = 200, url?: string): BrowserFormResponse => ({
+	status, text, json: undefined, headers: {}, ...(url ? { url } : {}),
+});
+
 /** An HTTP JSON answer. */
 export const jsonResponse = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 

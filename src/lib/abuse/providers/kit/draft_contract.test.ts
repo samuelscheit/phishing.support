@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { SubmissionsEntity } from "../../../db/entities/submissions";
 import { getDb } from "../../../db";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
+import { banxaDrop } from "../../../payment_onramps/testing";
 import { reportExfiltrationBackend } from "../../../exfiltration/reporting";
 import { reportPaymentOnramp } from "../../../payment_onramps/reporting";
 import notchyAd from "../../../x_ads/fixtures/notchy_ad_post.json";
@@ -33,7 +34,6 @@ const ENVIRONMENT: Record<string, string> = {
 	DSA_REPORTER_COUNTRY: "Germany",
 	GNAME_REPORTER_EMAIL: "gname-codes@icloud.example",
 	ABUSE_REPORTER_PHONE: "+49 89 1234567",
-	ABUSE_TRACKING_TOKEN_SECRET: "draft-contract-test-secret-of-32-bytes",
 };
 const saved = new Map<string, string | undefined>();
 beforeAll(async () => {
@@ -85,23 +85,14 @@ const webhookFixture = (providerKey: string) => async () => {
 /** A Banxa payment-onramp value-drop report resolved to the native Banxa portal. */
 const banxaFixture = () => async () => {
 	const submissionId = 379996268098752599n;
+	const observedAt = new Date("2026-12-10T10:00:00.000Z");
 	await SubmissionsEntity.create({ id: submissionId, kind: "website", data: { kind: "website", website: { url: "https://whalewins.site/" } }, dedupeKey: "contract-banxa" });
 	const report = await reportPaymentOnramp({
 		submissionId,
 		sourceReportId: 1n,
-		drop: {
-			provider: "banxa",
-			key: "banxa:or2",
-			targetId: "or2",
-			merchantId: "or2",
-			endpointUrl: "https://or2.banxa.com/verification?coinType=BTC",
-			hostname: "or2.banxa.com",
-			walletAddresses: ["bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"],
-			cryptoAsset: "BTC",
-			fiatCurrency: "EUR",
-		},
+		drop: { ...banxaDrop(observedAt), fiatCurrency: "EUR" },
 		pageUrl: "https://whalewins.site/",
-		observedAt: new Date("2026-12-10T10:00:00.000Z"),
+		observedAt,
 		reasonSummary: "Unlicensed casino impersonating Curaçao license.",
 		reporter: {},
 	});

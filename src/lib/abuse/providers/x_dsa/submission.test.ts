@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { SubmissionsEntity } from "../../../db/entities/submissions";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
@@ -21,13 +21,6 @@ import { prepareXDsaExternalSubmission as rawPrepareXDsaExternalSubmission, subm
 const prepareXDsaExternalSubmission = verifiedPrepare(xDsaDraft, rawPrepareXDsaExternalSubmission);
 
 useTemporaryDatabase();
-
-const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-beforeAll(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "x-dsa-provider-test-secret-of-32-bytes"; });
-afterAll(() => {
-	if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-});
 
 const REPORTER = { DSA_REPORTER_NAME: "Samuel Scheit", DSA_REPORTER_COUNTRY: "Germany" };
 /** The promoted post that sent readers to the notchy.* ClickFix kit. */

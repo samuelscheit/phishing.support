@@ -3,6 +3,8 @@ import { describe, expect, test } from "bun:test";
 import type { Submission } from "@/lib/db/schema";
 import { truncateAtWord } from "../util/text";
 import { submissionSeo } from "./submission";
+import { submissionStatusLabel } from "@/components/SubmissionStatus";
+import { submissionFilterOf } from "@/lib/submissions/filters";
 
 const createdAt = new Date("2026-11-12T11:33:00Z");
 
@@ -15,6 +17,13 @@ function email(status: Submission["status"], subject: string | undefined, info?:
 }
 
 describe("submission page SEO", () => {
+	test("an unresolved ownership check stays visible as pending without a public accusation", () => {
+		const result = submissionSeo(website("review", {}, "Checking ownership"));
+		expect(result).toMatchObject({ tone: "pending", indexable: false, title: "login.x-com.email – Ownership under review" });
+		expect(submissionFilterOf("review")).toBe("running");
+		expect(submissionStatusLabel("review")).toBe("Under review");
+	});
+
 	test("a reported website is named by its host and called a confirmed phishing site, with what the analysis found", () => {
 		const seo = submissionSeo(website("reported", {}, "Phishing confirmed at https://login.x-com.email/verify; its evidence is being collected before the report is sent."));
 		// The host as searched for: "is login.x-com.email a scam".
@@ -50,19 +59,20 @@ describe("submission page SEO", () => {
 	});
 
 	test("a retracted case drops its analysis' verdict for the operator's, and keeps search engines away", () => {
-		const verdictOverride = { verdict: "benign" as const, reason: "dialogpay.net is the real DialogPay's: dialogpay.com links to dialogpay.net/register.", at: "2026-12-01T09:00:00.000Z" };
+		const verdictOverride = { verdict: "benign" as const, ownership: "verified" as const, reason: "dialogpay.net is the real DialogPay's: dialogpay.com links to dialogpay.net/register.", at: "2026-12-01T09:00:00.000Z" };
 		const phishing = { routes: [{ hops: [], siteAssessments: [{ hopIndex: 0, finding: "phishing" }] as never }] };
 		const site = { ...website("retracted", { ...phishing, url: "https://dialogpay.net/register" }, "Phishing confirmed at https://dialogpay.net/register."), verdictOverride };
+		expect(submissionSeo(site).description).not.toContain("every report");
 		expect(submissionSeo(site)).toEqual({
 			subject: "dialogpay.net",
-			verdict: "Report retracted: legitimate",
+			verdict: "Report withdrawn · ownership verified",
 			tone: "safe",
-			title: "dialogpay.net – Report retracted: legitimate",
-			description: "dialogpay.net was wrongly reported as a phishing site; we withdrew every report about it. dialogpay.net is the real DialogPay's: dialogpay.com links to…",
+			title: "dialogpay.net – Report withdrawn · ownership verified",
+			description: "dialogpay.net was reported in error. We verified ownership. dialogpay.net is the real DialogPay's: dialogpay.com links to dialogpay.net/register.",
 			indexable: false,
 		});
 		const mail = { ...email("retracted", "Your DialogPay invoice"), verdictOverride };
-		expect(submissionSeo(mail).title).toBe("“Your DialogPay invoice” – Report retracted: legitimate");
+		expect(submissionSeo(mail).title).toBe("“Your DialogPay invoice” – Report withdrawn · ownership verified");
 		// Until the operator's verdict is set the case reads as it was reported.
 		expect(submissionSeo(website("reported", phishing)).title).toBe("Is login.x-com.email a scam? Confirmed phishing site");
 	});

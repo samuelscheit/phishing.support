@@ -130,7 +130,6 @@ describe("compactDatabaseStorage", () => {
 		db.insert(abuseReports).values({
 			id: reportId,
 			submissionId,
-			trackingTokenHash: "track-hash",
 			requestPayloadHash: "payload-hash",
 			allegationCategory: "phishing",
 			description: "test",

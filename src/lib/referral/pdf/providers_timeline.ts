@@ -46,8 +46,8 @@ function highlightTag(h: ProviderTimelineEntry["highlight"]): { label: string; t
 	switch (h) {
 		case "origin_disclosure":
 			return { label: "Origin-Offenlegung", tone: "emerald" };
-		case "takedown_confirmed":
-			return { label: "Sperrung bestätigt", tone: "emerald" };
+		case "provider_action":
+			return { label: "Maßnahme gemeldet", tone: "blue" };
 		case "preservation_ack":
 			return { label: "Datensicherung", tone: "blue" };
 		case "rejected":
@@ -358,7 +358,7 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 		"Systematik dieser Anlage (ausschließlich datenhaltende Anbieter)",
 		[
 			"Diese Anlage führt ausschließlich Infrastruktur-, Hosting-, Domain- und Plattformanbieter auf, die Kunden-, Vertrags-, Zahlungs- oder Server-Zugriffsdaten zu den Tätern halten können. Reine Warn- und Sperrlisten (Blocklists) sind bewusst ausgeblendet.",
-			"Abschnitt 1 und 2 dokumentieren chronologisch alle ausgehenden Missbrauchsmeldungen sowie alle eingegangenen Anbieter-Antworten (einschließlich Benennungen von Origin-Servern und Sperrbestätigungen). Abschnitt 3 ordnet die Herausgabe-Adressaten nach Sitzstaat: Deutschland (§§ 95, 100j StPO) vorangestellt, danach EU-Mitgliedstaaten (Europäische Herausgabeanordnung nach VO (EU) 2023/1543) und Drittstaaten (Art. 29 Budapest-Konvention / Rechtshilfe).",
+			"Abschnitt 1 und 2 dokumentieren chronologisch alle ausgehenden Missbrauchsmeldungen sowie alle eingegangenen Anbieter-Antworten (einschließlich Angaben der Anbieter zu Origin-Servern und getroffenen Maßnahmen). Abschnitt 3 ordnet die Herausgabe-Adressaten nach Sitzstaat: Deutschland (§§ 95, 100j StPO) vorangestellt, danach EU-Mitgliedstaaten (Europäische Herausgabeanordnung nach VO (EU) 2023/1543) und Drittstaaten (Art. 29 Budapest-Konvention / Rechtshilfe).",
 			`Vollständiges Beweisarchiv mit Original-.eml-Nachrichten und vorbereiteten englischen Auslands-Anhängen: ${publicEvidenceUrl(dossier.campaignId)}`,
 		],
 		grouped[0]?.code === "DE" ? "emerald" : "blue",
@@ -375,9 +375,9 @@ export async function generateProvidersPreservationPdf(params: MjpPdfParams): Pr
 
 	drawKpiStrip(builder, [
 		{ label: "Meldungen", value: String(stats.totalReports), subtext: `an ${stats.uniqueProviders} Anbieter`, tone: "blue" },
-		{ label: "Bestätigt", value: String(stats.confirmed), subtext: "bestätigt / gesperrt", tone: "emerald" },
+		{ label: "Bestätigt", value: String(stats.confirmed), subtext: "Anbieterbestätigung", tone: "emerald" },
 		{ label: "Antwort offen", value: String(stats.pending), subtext: "in Bearbeitung", tone: stats.pending > 0 ? "amber" : "slate" },
-		{ label: "Antworten", value: String(stats.inboundReplies), subtext: `${stats.takedownConfirmations} Sperrbestätig.`, tone: stats.inboundReplies > 0 ? "emerald" : "slate" },
+		{ label: "Antworten", value: String(stats.inboundReplies), subtext: `${stats.providerActions} Maßnahmen gemeldet`, tone: stats.inboundReplies > 0 ? "emerald" : "slate" },
 		{ label: "Origin-Hoster", value: String(originDisclosures.length), subtext: "hinter CDN ermittelt", tone: originDisclosures.length > 0 ? "emerald" : "slate" },
 	]);
 

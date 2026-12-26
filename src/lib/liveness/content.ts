@@ -113,10 +113,11 @@ export type ContentVerificationDependencies = {
 /** The target whose primary reported URL is verified. */
 export type ContentTarget = { reportId: bigint; targetId: bigint; url: string };
 
-const verifiedEvents = (events: readonly AbuseEvent[], targetId: bigint) => events.filter((event) => event.eventType === CONTENT_VERIFIED_EVENT && event.targetId === targetId);
+type VerificationEvent = Pick<AbuseEvent, "eventType" | "targetId" | "data">;
+const verifiedEvents = (events: readonly VerificationEvent[], targetId: bigint) => events.filter((event) => event.eventType === CONTENT_VERIFIED_EVENT && event.targetId === targetId);
 
 /** The verifications recorded for the target, oldest first; a record of another shape is skipped. */
-export function contentVerificationsOf(events: readonly AbuseEvent[], targetId: bigint): ContentVerification[] {
+export function contentVerificationsOf(events: readonly VerificationEvent[], targetId: bigint): ContentVerification[] {
 	return verifiedEvents(events, targetId).flatMap((event) => {
 		const data = asRecord(event.data);
 		if (typeof data?.verdict !== "string" || typeof data.tier !== "string") return [];

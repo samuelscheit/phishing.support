@@ -165,12 +165,21 @@ export type AttachmentBudgetOptions = {
 	maxRawBytes?: number;
 	/** Injectable for deterministic unit tests; production compresses via sharp. */
 	compressImage?: (content: Buffer, pass: "standard" | "compact") => Promise<Buffer>;
+	/**
+	 * Optional predicate naming mandatory attachments (such as approved
+	 * referral CSV/evidence files) that must be kept intact byte-for-byte
+	 * ahead of optional files, never compressed or excerpted, and reported in
+	 * `droppedMandatory` if they cannot fit within `maxRawBytes`.
+	 */
+	isMandatory?: (attachment: AbuseMailAttachment, index: number) => boolean;
 };
 
 export type BudgetedAttachments = {
 	attachments: AbuseMailAttachment[];
 	compressedCount: number;
 	droppedCount: number;
+	/** Mandatory attachments that could not fit intact within `maxRawBytes`. */
+	droppedMandatory?: AbuseMailAttachment[];
 };
 
 /**
@@ -178,6 +187,7 @@ export type BudgetedAttachments = {
  * stays well under remote MX (20-25 MB) and Postfix (50 MiB) limits.
  *
  * Priority order:
+ * 0. Mandatory attachments (`options.isMandatory`), always kept intact byte-for-byte.
  * 1. Non-image critical evidence (`.eml`, JSON, text, PDF).
  * 2. Primary landing screenshot (first image).
  * 3. Remaining step screenshots.
@@ -185,7 +195,8 @@ export type BudgetedAttachments = {
  * When total size already fits, attachments are returned untouched. When over
  * budget, large PNG screenshots are compressed to JPEG (with a compact resize
  * pass for the primary screenshot if still needed) and excess step screenshots
- * are dropped.
+ * are dropped. Any mandatory attachment that cannot fit is reported in
+ * `droppedMandatory` so callers can refuse to send a silently truncated mail.
  */
 export async function fitAttachmentsToBudget(
 	attachments: readonly AbuseMailAttachment[],
@@ -198,14 +209,29 @@ export async function fitAttachmentsToBudget(
 	}
 
 	const compress = options.compressImage ?? compressImageToJpeg;
-	const indexed = attachments.map((attachment, index) => ({ attachment, index }));
-	const nonImages = indexed.filter(({ attachment }) => !isImageAttachment(attachment));
-	const images = indexed.filter(({ attachment }) => isImageAttachment(attachment));
+	const isMandatory = options.isMandatory ?? (() => false);
+	const indexed = attachments.map((attachment, index) => ({ attachment, index, mandatory: isMandatory(attachment, index) }));
+	const mandatoryItems = indexed.filter((item) => item.mandatory);
+	const nonImages = indexed.filter((item) => !item.mandatory && !isImageAttachment(item.attachment));
+	const images = indexed.filter((item) => !item.mandatory && isImageAttachment(item.attachment));
 
 	const kept: Array<{ attachment: AbuseMailAttachment; index: number }> = [];
+	const droppedMandatory: AbuseMailAttachment[] = [];
 	let usedBytes = 0;
 	let compressedCount = 0;
 	let droppedCount = 0;
+
+	// Mandatory attachments must fit intact byte-for-byte ahead of optional files.
+	for (const item of mandatoryItems) {
+		const remaining = maxRawBytes - usedBytes;
+		if (item.attachment.content.byteLength <= remaining) {
+			kept.push(item);
+			usedBytes += item.attachment.content.byteLength;
+		} else {
+			droppedMandatory.push(item.attachment);
+			droppedCount++;
+		}
+	}
 
 	// Tier 0: critical non-image evidence (.eml, JSON, text, PDF).
 	for (const item of nonImages) {
@@ -288,6 +314,7 @@ export async function fitAttachmentsToBudget(
 		attachments: kept.map(({ attachment }) => attachment),
 		compressedCount,
 		droppedCount,
+		...(droppedMandatory.length ? { droppedMandatory } : {}),
 	};
 }
 

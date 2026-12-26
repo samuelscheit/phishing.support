@@ -8,8 +8,11 @@ const CANARY_PASSWORD = "Xq7!canary-Password-91";
 
 function site(index: number, overrides: Partial<DossierSite> = {}): DossierSite {
 	const host = `dhl-paket-${index}.top`;
+	const key = overrides.key ?? `${index}:${index}`;
 	return {
-		key: `${index}:${index}`,
+		key,
+		memberKeys: [key],
+		observations: [],
 		submissionId: String(index),
 		reportId: String(index),
 		url: `https://${host}/login`,
@@ -74,8 +77,9 @@ describe("brand report", () => {
 	test("lists only the brand's own sites, counts the others, and keeps the linking indicators that touch the brand's sites", () => {
 		for (const one of dhlSites) expect(draft.body).toContain(one.url);
 		expect(draft.body).not.toContain("paypal-konto.top");
-		expect(draft.body).toContain("The same operator runs 1 more site imitating other brands; the campaign page lists them.");
-		expect(draft.body).toContain("What ties the sites to one operator");
+		expect(draft.body).toContain("The campaign page lists 1 more site imitating other brands.");
+		expect(draft.body).toContain("Technical matches are leads and do not establish common control.");
+		expect(draft.body).not.toContain("same operator");
 		expect(draft.body).toContain("Telegram bot 7001 (@dhl_paket_bot)");
 		expect(draft.body).toContain(`Identical kit file (script, 18000 bytes, SHA-256 ${"a".repeat(64)})`);
 		expect(draft.body).not.toContain("b".repeat(64));
@@ -149,7 +153,8 @@ describe("brand report", () => {
 		const one = site(8);
 		const many = Array.from({ length: 18 }, (_, index) => ({ ...kit, value: index.toString(16).padStart(64, "0"), sites: [one.url] }));
 		const draft = brandReportDraft({ dossier: dossier([one], many), owner: { name: "DHL Group" }, brandSites: [one], caseTag: "PS-5" });
-		expect(draft.body.match(/Identical kit file/g)).toHaveLength(15);
+		expect(draft.body.match(/Kit file/g)).toHaveLength(15);
+		expect(draft.body).not.toContain("Identical kit file");
 		expect(draft.body).toContain("- … and 3 more in the attached indicators.csv.");
 	});
 });
@@ -160,7 +165,7 @@ describe("brand supplement", () => {
 		const fresh = site(3);
 		const draft = brandSupplementDraft({ dossier: dossier([...old, fresh], [{ ...telegram, sites: [fresh.url, old[0]!.url] }]), owner: { name: "DHL Group" }, brandSites: [...old, fresh], newSites: [fresh], firstReportedAt: "2026-11-28T10:00:00.000Z", caseTag: "PS-0a1b2c3d" });
 		expect(draft.subject).toBe("Update to our report of 2026-11-28: 1 more site of the phishing campaign impersonating DHL Group [PS-0a1b2c3d]");
-		expect(draft.body).toContain("Since then we confirmed one more site of the same operator; the campaign now has 3 sites imitating DHL Group.");
+		expect(draft.body).toContain("Since then we confirmed one more site in this campaign. It now includes 3 sites imitating DHL Group.");
 		expect(draft.body).toContain(fresh.url);
 		expect(draft.body).not.toContain(old[1]!.url);
 		expect(draft.body).toContain("What ties the new sites to the campaign");

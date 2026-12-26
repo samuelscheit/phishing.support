@@ -284,14 +284,6 @@ function extractForwardedText(plainText: string | undefined): string {
 	return text.trim();
 }
 
-function bufferToUtf8String(value: unknown): string {
-	if (!value) return "";
-	if (Buffer.isBuffer(value)) return value.toString("utf-8");
-	if (value instanceof Uint8Array) return Buffer.from(value).toString("utf-8");
-	if (typeof value === "string") return value;
-	return "";
-}
-
 function looksLikeRfc822Message(raw: string): boolean {
 	if (!raw) return false;
 	// Heuristic: RFC822 message usually starts with a header block, then a blank line.
@@ -364,18 +356,21 @@ function composerAttachment(attachment: Attachment): Mail.Attachment {
 	};
 }
 
-export async function extractEmlsFromIncomingMessage(parsed: ParsedMail): Promise<string[]> {
-	const emls: string[] = [];
+type ForwardedMail = { kind: "attachment" | "inline"; content: Buffer };
+
+/** Attachments keep their original bytes. An inline forward has to be recomposed for analysis. */
+export async function extractEmlsFromIncomingMessage(parsed: ParsedMail): Promise<ForwardedMail[]> {
+	const emls: ForwardedMail[] = [];
 
 	for (const att of parsed.attachments ?? []) {
 		const filename = (att.filename ?? "").toLowerCase();
 		const contentType = (att.contentType ?? "").toLowerCase();
-		const raw = bufferToUtf8String(att.content);
+		const raw = att.content.toString("utf-8");
 		if (!raw.trim()) continue;
 
 		// Standard cases
 		if (filename.endsWith(".eml") || contentType === "message/rfc822") {
-			emls.push(raw);
+			emls.push({ kind: "attachment", content: att.content });
 			continue;
 		}
 
@@ -384,9 +379,9 @@ export async function extractEmlsFromIncomingMessage(parsed: ParsedMail): Promis
 		if (!looksLikeRfc822Message(raw)) continue;
 
 		try {
-			const parsedAttachment = await simpleParser(raw, { skipTextToHtml: true });
+			const parsedAttachment = await simpleParser(att.content, { skipTextToHtml: true });
 			if (parsedAttachment.from || parsedAttachment.subject || parsedAttachment.text || parsedAttachment.html) {
-				emls.push(raw);
+				emls.push({ kind: "attachment", content: att.content });
 			}
 		} catch {
 			// Not actually parseable as an email; ignore
@@ -431,7 +426,7 @@ export async function extractEmlsFromIncomingMessage(parsed: ParsedMail): Promis
 			.compile()
 			.build();
 
-		return [composed.toString()];
+		return [{ kind: "inline", content: composed }];
 	} catch {
 		// Not a recognizable forward either; the caller treats it as no analyzable mail.
 	}

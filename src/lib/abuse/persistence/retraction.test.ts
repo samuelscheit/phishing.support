@@ -9,11 +9,9 @@ import { retractedSiteGroup } from "../retraction/guard";
 import { retractSubmission } from "../retraction/retract";
 import { AbuseRepository } from "../repository";
 import { reportConfirmedEmailPhishing } from "../submission_reports";
-import { useTrackingTokenSecret } from "../security/test_helpers";
 import { liftRetractedSiteGroup, listRetractedSiteGroups, RetractedSiteError, unlessRetractedSite } from "./retraction";
 
 useTemporaryDatabase();
-useTrackingTokenSecret();
 
 const PASSWORD = "retraction-test-password-0123456789";
 const before = process.env.OPERATOR_PASSWORD;

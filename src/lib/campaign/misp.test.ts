@@ -336,7 +336,7 @@ describe("which sites and campaigns the feed holds", () => {
 		const view = (await loadPublicCampaign(campaignId))!.view;
 		const firstSeen = (url: string) => view.sites.find((each) => each.url === url)!.firstSeenAt;
 		expect(rows.slice(1)).toEqual([
-			["https://kit-one-test.com/", firstSeen("https://kit-one-test.com/"), "2026-11-20T10:00:00.000Z", "none", `https://phishing.support/campaigns/${campaignId}`, BRAND.name],
+			["https://kit-one-test.com/", firstSeen("https://kit-one-test.com/"), "2026-11-20T10:00:00.000Z", "responding", `https://phishing.support/campaigns/${campaignId}`, BRAND.name],
 			["https://kit-two-test.com/", firstSeen("https://kit-two-test.com/"), "", "taken_down", `https://phishing.support/campaigns/${campaignId}`, BRAND.name],
 		]);
 		// The check is a change the CSV shows, though the event's content and time stay.

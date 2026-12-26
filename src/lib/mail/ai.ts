@@ -1,22 +1,22 @@
 import { ArtifactsEntity } from "../db/entities/artifacts";
+import { getDb } from "../db";
+import { writeBlob } from "../db/blobs";
+import { parseJsonRecord } from "../util/values";
+import type { MailAttempt } from "./attempt";
 import { SubmissionsEntity } from "../db/entities/submissions";
 import { runStreamedAnalysisRun, type AnalysisClient } from "../analysis/run";
 import { simpleParser } from "mailparser";
 import { analyzeHeaders, getAddressesText, getMailImage, getMailWebsiteUrls } from "./parse";
 import { getInfo } from "../website/info/info";
-import { cleanPrivateInformation, isServiceAddress } from "./redaction";
+import { cleanPrivateInformation } from "./redaction";
 import * as toon from "@toon-format/toon";
 import { reportConfirmedEmailPhishing } from "../abuse/submission_reports";
-import { smtpReturnPath, smtpSender, smtpTransport } from "./config";
-import { createWebsiteSubmission } from "../submissions/website";
-import { fairKeyOfCaseId } from "../website/visit_queue/queue";
+import { handOffMailLinks, saveMailLinks, type CreateMailWebsite } from "./links";
 import { defaultReasoning, defaultResponseModel } from "../openai/client";
 import { isOwnServiceUrl, serviceIdentity } from "../network/service_identity";
-import { errorText } from "../util/error_text";
-import type { EmailSubmissionData } from "../db/schema";
 import type { ReporterMetadata } from "../http/reporter_headers";
-import { isLlmRateLimited, llmRateLimitRetryAfterMs, WAITING_FOR_AI_RATE_LIMIT_INFO } from "../openai/rate_limit";
-import { DAY_MS } from "../util/date_time";
+import { hasPermanentClientHttpStatus, isLlmRateLimited, WAITING_FOR_AI_RATE_LIMIT_INFO } from "../openai/rate_limit";
+import { errorText } from "../util/error_text";
 import { emitStep } from "../website/visit/progress";
 
 const MAX_MAIL_HEADER_FIELD_CHARS = 2_000;
@@ -32,11 +32,6 @@ const MAX_MAIL_HEADERS_CHARS = 12_000;
 const MAX_MAIL_WHOIS_CHARS = 8_000;
 /** Hard upper bound on any serialized email LLM prompt so oversized messages never exceed the model context window. */
 export const MAX_MAIL_PROMPT_CHARS = 80_000;
-/** How long an email analysis waits out LLM rate limits before giving up (matches worker `JOB_WAIT_LIMIT_MS`). */
-const EMAIL_RATE_LIMIT_WAIT_LIMIT_MS = DAY_MS;
-/** Heartbeat cadence while sleeping out an email LLM cooldown so live sleepers stay under `failRunningEmails`'s 10m stale threshold. */
-export const EMAIL_COOLDOWN_HEARTBEAT_MS = 5 * 60_000;
-const EMAIL_WAIT_INTERRUPTED_INFO = "Email analysis was interrupted while waiting for AI capacity; retry to analyze again.";
 
 function truncateText(value: string, maxChars: number): string {
 	if (value.length <= maxChars) return value;
@@ -123,7 +118,7 @@ export type ParseMailDependencies = {
 	getInfo?: typeof getInfo;
 };
 
-export async function parseMail(eml: string, dependencies: ParseMailDependencies = {}) {
+export async function parseMail(eml: string | Buffer, dependencies: ParseMailDependencies = {}) {
 	const parsedMail = await simpleParser(eml, {});
 
 	const headers = analyzeHeaders(parsedMail.headerLines.map((x) => x.line).join("\n"));
@@ -139,7 +134,7 @@ export async function parseMail(eml: string, dependencies: ParseMailDependencies
 	}
 
 	return {
-		eml,
+		eml: eml.toString(),
 		date: parsedMail.date?.getTime() || Date.now(),
 		from: getAddressesText(parsedMail.from),
 		from_object: parsedMail.from?.value[0],
@@ -164,39 +159,6 @@ export async function parseMail(eml: string, dependencies: ParseMailDependencies
 }
 
 export type MailData = Awaited<ReturnType<typeof parseMail>>;
-
-/**
- * Every page a confirmed phishing mail links to, or every site a takedown
- * request names (`urls`), is analyzed and, if confirmed, reported as its own
- * website. The returned links name the case each one landed in, so the email
- * case can show where its links went.
- */
-export async function handOffMailLinks(params: {
-	mail: MailData;
-	submissionId: bigint;
-	reporter: ReporterMetadata;
-	/** The pages to open cases for: every page the mail links to by default. */
-	urls?: readonly string[];
-	createWebsite?: typeof createWebsiteSubmission;
-}): Promise<NonNullable<EmailSubmissionData["linkedWebsites"]>> {
-	const createWebsite = params.createWebsite ?? createWebsiteSubmission;
-	const linked: NonNullable<EmailSubmissionData["linkedWebsites"]> = [];
-	// The email's links count against the share of whoever sent the email in.
-	const fairKey = await fairKeyOfCaseId(params.submissionId);
-	// Keep IP/country for geo-targeting, but drop the uploader's browser headers:
-	// the browser used to submit an email is not the environment a victim opens its links in.
-	const { reporterHeaders: _omittedHeaders, ...emailReporter } = params.reporter;
-	for (const url of params.urls ?? getMailWebsiteUrls(params.mail)) {
-		if (isOwnServiceUrl(url)) continue;
-		try {
-			const { id } = await createWebsite({ url, source: `email:${params.submissionId.toString()}`, ...emailReporter, fairKey });
-			linked.push({ url, submissionId: id.toString() });
-		} catch (error) {
-			console.error(`Failed to open a website case for ${url} linked from email ${params.submissionId.toString()}:`, error);
-		}
-	}
-	return linked;
-}
 
 const ANALYSIS_SYSTEM_PROMPT = `You are an expert email phishing analyst. Your task is to determine whether the email below is phishing, malicious, or legitimate.
 
@@ -248,60 +210,51 @@ export type MailAnalysisDependencies = {
 	analysisClient?: AnalysisClient;
 	/** Renders the mail for its screenshot. */
 	renderMail?: typeof getMailImage;
-	createWebsite?: typeof createWebsiteSubmission;
-	/** Test/runtime seam for sleeping out LLM rate-limit cooldowns. */
-	sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-	/** Abort signal that cancels cooldown waiting cleanly on shutdown or request cancellation. */
+	createWebsite?: CreateMailWebsite;
 	signal?: AbortSignal;
-	/** Clock seam for deterministic wait-budget enforcement. */
-	now?: () => number;
-	/** Maximum cumulative time to wait out LLM rate limits (0 defers by rethrowing immediately). */
-	rateLimitWaitLimitMs?: number;
-	/** Heartbeat interval for refreshing `updatedAt` during long cooldown waits (defaults to 5m). */
-	cooldownHeartbeatMs?: number;
 };
 
-type ReporterNotification = { subject: string; body: string };
+type MailWork = MailAnalysisDependencies & { attempt: MailAttempt };
 
-/**
- * The mail screenshot and the raw EML are evidence artifacts. A re-run reuses
- * the stored screenshot instead of re-rendering the mail; a fresh run renders
- * it (best effort, since a missing screenshot must not block analysis) and
- * stores both.
- */
-async function collectEvidenceArtifacts(submissionId: bigint, mail: MailData, reuseEvidenceArtifacts: boolean, renderMail: typeof getMailImage): Promise<Buffer | undefined> {
-	if (reuseEvidenceArtifacts) {
-		const stored = (await ArtifactsEntity.listForSubmission(submissionId)).find((artifact) => artifact.kind === "screenshot");
-		return stored ? (await ArtifactsEntity.get(stored.id))?.blob : undefined;
+/** Register each public artifact only with the current lease. The input itself is never served. */
+async function collectEvidenceArtifacts(submissionId: bigint, mail: MailData, { attempt, renderMail = getMailImage }: MailWork): Promise<Buffer | undefined> {
+	const stored = await ArtifactsEntity.listForSubmission(submissionId);
+	const db = await getDb();
+	const save = (name: string, kind: string, mimeType: string, bytes: Buffer) => {
+		attempt.assertCurrent();
+		const blob = writeBlob(bytes);
+		db.transaction((tx) => {
+			attempt.assertCurrent(tx);
+			ArtifactsEntity.registerBlob(tx, { submissionId, name, kind, mimeType, ...blob });
+		}, { behavior: "immediate" });
+	};
+	if (!stored.some((file) => file.kind === "eml")) {
+		save("mail.eml", "eml", "message/rfc822", Buffer.from(mail.eml));
 	}
+	const screenshot = stored.find((file) => file.kind === "screenshot");
+	if (screenshot) return (await ArtifactsEntity.get(screenshot.id))?.blob;
+	attempt.assertCurrent();
+	// Rendering is supplementary, but failing to commit evidence or losing the lease must stop processing.
+	const bytes = await renderMail(mail).catch(() => undefined);
+	if (bytes) save("mail.png", "screenshot", "image/png", bytes);
+	return bytes;
+}
 
-	let screenshotPng: Buffer | undefined;
-	try {
-		screenshotPng = await renderMail(mail);
-		await ArtifactsEntity.saveBuffer({
-			submissionId,
-			name: "mail.png",
-			kind: "screenshot",
-			mimeType: "image/png",
-			buffer: screenshotPng,
-		});
-	} catch {
-		// Screenshot generation is supplementary evidence and must not block analysis.
-	}
-
-	await ArtifactsEntity.saveBuffer({
-		submissionId,
-		name: "mail.eml",
-		kind: "eml",
-		mimeType: "message/rfc822",
-		buffer: Buffer.from(mail.eml, "utf-8"),
+async function modelStep(params: Parameters<typeof runStreamedAnalysisRun>[0], work: MailWork): Promise<string> {
+	const { attempt, analysisClient, signal } = work;
+	attempt.assertCurrent();
+	const completed = attempt.completed(params.analysisKind);
+	if (completed !== undefined) return completed;
+	const { result } = await runStreamedAnalysisRun(params, {
+		client: analysisClient, signal, assertCurrent: attempt.assertCurrent,
+		onCreated: (tx, runId) => attempt.recordRun(tx, params.analysisKind, runId),
 	});
-	return screenshotPng;
+	return result.output_text;
 }
 
 /** The first model run: a free-form web-searching analysis of the mail. */
-async function runMailAnalysis(submissionId: bigint, mail: MailData, client: AnalysisClient | undefined): Promise<string> {
-	const { result } = await runStreamedAnalysisRun({
+async function runMailAnalysis(submissionId: bigint, mail: MailData, work: MailWork): Promise<string> {
+	return modelStep({
 		submissionId,
 		analysisKind: "analysis",
 		options: {
@@ -314,13 +267,12 @@ async function runMailAnalysis(submissionId: bigint, mail: MailData, client: Ana
 			tools: [{ type: "web_search" }],
 			stream: true,
 		},
-	}, { client });
-	return result.output_text;
+	}, work);
 }
 
 /** The second model run: a strict verdict derived from the mail and the analysis. */
-async function classifyMail(submissionId: bigint, mail: MailData, analysisText: string, client: AnalysisClient | undefined): Promise<MailVerdict> {
-	const { result } = await runStreamedAnalysisRun({
+async function classifyMail(submissionId: bigint, mail: MailData, analysisText: string, work: MailWork): Promise<MailVerdict> {
+	const output = await modelStep({
 		submissionId,
 		analysisKind: "classification",
 		options: {
@@ -348,13 +300,13 @@ async function classifyMail(submissionId: bigint, mail: MailData, analysisText: 
 				verbosity: "low",
 			},
 		},
-	}, { client });
-	const { verdict, takedownSites } = result.output_parsed || ({} as { verdict?: unknown; takedownSites?: unknown });
+	}, work);
+	const { verdict, takedownSites } = parseJsonRecord(output) ?? {};
 	if (verdict === "phishing" || verdict === "benign") return { verdict };
 	if (verdict === "takedown_request" && Array.isArray(takedownSites)) {
 		return { verdict, sites: requestedSites(mail, takedownSites.filter((site): site is string => typeof site === "string")) };
 	}
-	throw new Error(`Failed to classify email: ${result.output_text}`);
+	throw Object.assign(new Error(`Failed to classify email: ${output}`), { retryable: false });
 }
 
 /** The reporter's metadata the case was submitted with. */
@@ -367,273 +319,53 @@ async function caseReporter(submissionId: bigint): Promise<ReporterMetadata> {
 	};
 }
 
-/** Files the provider reports and opens a case for every linked website. */
-async function reportConfirmedPhishing(params: { submissionId: bigint; mail: MailData; analysisText: string; screenshotPng?: Buffer; createWebsite?: typeof createWebsiteSubmission }) {
-	const { submissionId, mail } = params;
-	const reporter = await caseReporter(submissionId);
-	await reportConfirmedEmailPhishing({
-		submissionId,
-		analysisText: params.analysisText,
-		redactedEml: mail.eml,
-		sendingIp: mail.headers.routing.originatingIp,
-		screenshotPng: params.screenshotPng,
-		reporter,
-	});
-	const linkedWebsites = await handOffMailLinks({ mail, submissionId, reporter, ...(params.createWebsite ? { createWebsite: params.createWebsite } : {}) });
-	await SubmissionsEntity.update(submissionId, { status: "reported", info: undefined, data: { kind: "email", email: { ...mail, linkedWebsites } } });
+/** Once the report exists, recovery only has to finish the saved link handoffs. */
+export async function finishReportedMail(submissionId: bigint, mail: MailData, work: MailWork) {
+	const linked = await handOffMailLinks({ mail, submissionId, reporter: await caseReporter(submissionId), ...work });
+	await saveMailLinks(submissionId, mail, linked, true, work.attempt);
 }
 
-/**
- * A person's request to take down the sites it names: the mail itself is no
- * lure, so nothing is reported from it; each site is opened as its own case,
- * which visits it and reports what its page confirms. The email case is
- * collected into those cases.
- */
-async function collectTakedownRequest(params: { submissionId: bigint; mail: MailData; sites: readonly string[]; createWebsite?: typeof createWebsiteSubmission }): Promise<NonNullable<EmailSubmissionData["linkedWebsites"]>> {
-	const { submissionId, mail, sites } = params;
-	const linkedWebsites = await handOffMailLinks({ mail, submissionId, reporter: await caseReporter(submissionId), urls: sites, ...(params.createWebsite ? { createWebsite: params.createWebsite } : {}) });
-	await SubmissionsEntity.update(submissionId, {
-		status: linkedWebsites.length ? "collected" : "failed",
-		info: linkedWebsites.length
-			? `A request to take down ${linkedWebsites.length === 1 ? "the site it names" : `the ${linkedWebsites.length} sites it names`}, not a phishing mail itself: each site is visited and judged in its own case, which reports what its page confirms.`
-			: "A request to take down the sites it names, but no case could be opened for them; retry to open them again.",
-		data: { kind: "email", email: { ...mail, linkedWebsites } },
-	});
-	return linkedWebsites;
-}
-
-function reporterNotification(verdict: MailVerdict["verdict"], mail: MailData, submissionId: bigint, linkedWebsites: NonNullable<EmailSubmissionData["linkedWebsites"]> = []): ReporterNotification {
-	const date = mail.date ? new Date(mail.date).toLocaleString("en-US", { timeZone: "UTC" }) : undefined;
-	const submissionSubject = `"${mail.from_object?.name || mail.from_object?.address || mail.subject}" ${date ? "from " + date : ""}`;
-
-	if (verdict === "takedown_request") {
-		return {
-			subject: `Sites Received - ${submissionSubject}`,
-			body: [
-				`Thank you very much for your report!`,
-				"",
-				`Each site you asked us to take down is now visited and analyzed in its own case, and reported to the providers responsible for it once its page confirms phishing or fraud:`,
-				...linkedWebsites.map(({ url, submissionId: caseId }) => `- ${url}: ${serviceIdentity.url}/submissions/${caseId}`),
-				"",
-				`Your request: ${serviceIdentity.url}/submissions/${submissionId}`,
-				"",
-				`Thank you for helping to combat phishing!`,
-				`Your ${serviceIdentity.name} Team`,
-			].join("\n"),
-		};
-	}
-
-	if (verdict === "phishing") {
-		return {
-			subject: `Phishing Reported - ${submissionSubject}`,
-			body: [
-				`Thank you very much for your report!`,
-				"",
-				`We have analyzed the email you provided and determined that it is indeed a phishing attempt.`,
-				"",
-				`Your submission is being reported to the email providers and hosting services involved.`,
-				`You can follow each report at: ${serviceIdentity.url}/submissions/${submissionId}`,
-				"",
-				`Thank you for helping to combat phishing!`,
-				`Your ${serviceIdentity.name} Team`,
-			].join("\n"),
-		};
-	}
-
-	return {
-		subject: `Not Phishing - ${submissionSubject}`,
-		body: [
-			`Thank you for your report. We analyzed the email you provided and determined that it is not a phishing attempt.`,
-			"",
-			`As a result, we have marked this submission as invalid.`,
-			`You can view details at: ${serviceIdentity.url}/submissions/${submissionId}`,
-			"",
-			`If you believe this is an error, please feel free to reach out to us at ${serviceIdentity.mailbox}.`,
-			"",
-			`Thank you for helping to combat phishing!`,
-			`Your ${serviceIdentity.name} Team`,
-		].join("\n"),
-	};
-}
-
-/** Tells the reporter the verdict. Best effort: a failed notification must not fail the analysis. */
-async function notifyReporter(submissionId: bigint, to: string | undefined, { subject, body }: ReporterNotification) {
+export async function analyzeMail(emlContent: string | Buffer, submissionId: bigint, work: MailWork) {
+	const { attempt } = work;
+	const assertCurrent = attempt.assertCurrent;
 	try {
-		const from = `${serviceIdentity.name} <${smtpSender()}>`;
-		console.log(`Sending reporter notification email to ${to} from ${from} for submission ${submissionId}. Subject: ${subject} Body: ${body}`);
-		if (to) await smtpTransport()?.sendMail({ from, to, subject, text: body, envelope: { from: smtpReturnPath(), to: [to] } });
-	} catch (err) {
-		console.error("Failed to send reporter notification email:", err);
-	}
-}
+		attempt.assertCurrent();
+		const mail = cleanPrivateInformation(await parseMail(emlContent));
+		await emitStep(submissionId, "start", 0);
+		await SubmissionsEntity.update(submissionId, { status: "running", info: null, data: { kind: "email", email: mail } }, assertCurrent);
+		const screenshotPng = await collectEvidenceArtifacts(submissionId, mail, work);
 
-class EmailWaitStoppedError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "EmailWaitStoppedError";
-	}
-}
+		await emitStep(submissionId, "analysis_run", 30);
+		const analysisText = await runMailAnalysis(submissionId, mail, work);
+		await emitStep(submissionId, "structured_response", 70);
+		const classified = await classifyMail(submissionId, mail, analysisText, work);
+		attempt.assertCurrent();
 
-/**
- * Unreferenced, shutdown-aware sleep for background email cooldown waits:
- * calls `timer.unref?.()` and listens to `signal` as well as `SIGTERM`/`SIGINT`
- * so sleeping email analyses never block HTTP server shutdown.
- */
-function sleepForEmailCooldown(ms: number, signal?: AbortSignal): Promise<{ aborted: boolean }> {
-	return new Promise((resolve) => {
-		if (signal?.aborted) return resolve({ aborted: true });
-		const cleanup = () => {
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", onStop);
-			process.off("SIGTERM", onStop);
-			process.off("SIGINT", onStop);
-		};
-		const onStop = () => {
-			cleanup();
-			resolve({ aborted: true });
-		};
-		const timer = setTimeout(() => {
-			cleanup();
-			resolve({ aborted: false });
-		}, ms);
-		timer.unref?.();
-		signal?.addEventListener("abort", onStop, { once: true });
-		process.once("SIGTERM", onStop);
-		process.once("SIGINT", onStop);
-	});
-}
-
-/**
- * Waits out transient LLM gateway cooldowns / rate limits instead of failing
- * an email submission outright. Updates the submission to `queued` while
- * sleeping so operators see it is waiting for AI capacity, then atomically
- * re-claims `running` only if the row was not retried, failed, or superseded
- * while sleeping. When `rateLimitWaitLimitMs === 0`, leaves the submission
- * `queued` and rethrows so an external queue can defer it.
- */
-async function withEmailLlmRateLimitWait<T>(
-	submissionId: bigint,
-	state: { waitingSince?: number },
-	operation: () => Promise<T>,
-	dependencies: MailAnalysisDependencies,
-): Promise<T> {
-	const now = dependencies.now ?? Date.now;
-	const waitLimitMs = dependencies.rateLimitWaitLimitMs ?? EMAIL_RATE_LIMIT_WAIT_LIMIT_MS;
-	const heartbeatMs = Math.max(1, dependencies.cooldownHeartbeatMs ?? EMAIL_COOLDOWN_HEARTBEAT_MS);
-	const handleAbort = async () => {
-		await SubmissionsEntity.failQueuedWait(submissionId, WAITING_FOR_AI_RATE_LIMIT_INFO, EMAIL_WAIT_INTERRUPTED_INFO);
-		throw new EmailWaitStoppedError(`Email analysis ${submissionId.toString()} aborted during cooldown wait.`);
-	};
-	for (;;) {
-		if (dependencies.signal?.aborted) await handleAbort();
-		try {
-			return await operation();
-		} catch (error) {
-			const retryAfterMs = llmRateLimitRetryAfterMs(error, now());
-			if (retryAfterMs === undefined) throw error;
-			if (waitLimitMs <= 0) {
-				console.warn(`Email analysis ${submissionId.toString()} waits for AI capacity: ${errorText(error)}`);
-				await SubmissionsEntity.update(submissionId, { status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO });
-				throw error;
-			}
-			const currentMs = now();
-			state.waitingSince ??= currentMs;
-			const waitedMs = Math.max(0, currentMs - state.waitingSince);
-			if (waitedMs >= waitLimitMs) {
-				const waitedHours = Math.max(1, Math.round(waitedMs / (60 * 60_000)));
-				throw new Error(`The AI service stayed rate-limited for ${waitedHours} h: ${errorText(error)}`, { cause: error });
-			}
-			const delayMs = Math.min(retryAfterMs, waitLimitMs - waitedMs);
-			console.warn(`Email analysis ${submissionId.toString()} waits ${Math.round(delayMs / 1_000)}s for AI capacity: ${errorText(error)}`);
-			await SubmissionsEntity.update(submissionId, { status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO });
-			let remainingMs = delayMs;
-			while (remainingMs > 0) {
-				const chunkMs = Math.min(remainingMs, heartbeatMs);
-				if (dependencies.sleep) {
-					await dependencies.sleep(chunkMs, dependencies.signal);
-					if (dependencies.signal?.aborted) await handleAbort();
-				} else {
-					const waited = await sleepForEmailCooldown(chunkMs, dependencies.signal);
-					if (waited.aborted) await handleAbort();
-				}
-				remainingMs -= chunkMs;
-				if (remainingMs > 0) {
-					const stillWaiting = await SubmissionsEntity.touchQueuedWait(submissionId, WAITING_FOR_AI_RATE_LIMIT_INFO);
-					if (!stillWaiting) {
-						throw new EmailWaitStoppedError(`Email analysis ${submissionId.toString()} was superseded while waiting for AI capacity.`);
-					}
-				}
-			}
-			const claimed = await SubmissionsEntity.claimQueuedResume(submissionId, WAITING_FOR_AI_RATE_LIMIT_INFO);
-			if (!claimed) {
-				throw new EmailWaitStoppedError(`Email analysis ${submissionId.toString()} was superseded while waiting for AI capacity.`);
-			}
-		}
-	}
-}
-
-export async function analyzeMail(emlContent: string, stream_id: bigint, options: {
-	reuseEvidenceArtifacts?: boolean;
-	/** A retry of a case judged not phishing: the reporter heard that verdict already, so only a changed one is sent. */
-	reporterToldNotPhishing?: boolean;
-} = {}, dependencies: MailAnalysisDependencies = {}) {
-	try {
-		const originalMail = await parseMail(emlContent);
-		const mail = cleanPrivateInformation(originalMail);
-
-		await emitStep(stream_id, "start", 0);
-		await SubmissionsEntity.update(stream_id, { status: "running", info: null, data: { kind: "email", email: mail } });
-
-		const screenshotPng = await collectEvidenceArtifacts(stream_id, mail, options.reuseEvidenceArtifacts ?? false, dependencies.renderMail ?? getMailImage);
-		const rateLimitState: { waitingSince?: number } = {};
-
-		await emitStep(stream_id, "analysis_run", 30);
-		const analysisText = await withEmailLlmRateLimitWait(
-			stream_id,
-			rateLimitState,
-			() => runMailAnalysis(stream_id, mail, dependencies.analysisClient),
-			dependencies,
-		);
-
-		await emitStep(stream_id, "structured_response", 70);
-		const classified = await withEmailLlmRateLimitWait(
-			stream_id,
-			rateLimitState,
-			() => classifyMail(stream_id, mail, analysisText, dependencies.analysisClient),
-			dependencies,
-		);
-		const createWebsite = dependencies.createWebsite ? { createWebsite: dependencies.createWebsite } : {};
-
-		// A takedown request naming no site we can visit is judged as the mail it is.
-		let verdict: MailVerdict["verdict"] = classified.verdict;
-		let linkedWebsites: NonNullable<EmailSubmissionData["linkedWebsites"]> = [];
 		if (classified.verdict === "phishing") {
-			await emitStep(stream_id, "reporting", 90);
-			await reportConfirmedPhishing({ submissionId: stream_id, mail, analysisText, screenshotPng, ...createWebsite });
+			await emitStep(submissionId, "reporting", 90);
+			attempt.beginLinks(getMailWebsiteUrls(mail).filter((url) => !isOwnServiceUrl(url)), true);
+			await reportConfirmedEmailPhishing({
+				submissionId, analysisText, redactedEml: mail.eml, sendingIp: mail.headers.routing.originatingIp,
+				screenshotPng, reporter: await caseReporter(submissionId), assertCurrent,
+			});
+			await finishReportedMail(submissionId, mail, work);
 		} else if (classified.verdict === "takedown_request" && classified.sites.length) {
-			await emitStep(stream_id, "reporting", 90);
-			linkedWebsites = await collectTakedownRequest({ submissionId: stream_id, mail, sites: classified.sites, ...createWebsite });
+			await emitStep(submissionId, "reporting", 90);
+			const linked = await handOffMailLinks({ submissionId, mail, urls: classified.sites, reporter: await caseReporter(submissionId), ...work });
+			await saveMailLinks(submissionId, mail, linked, false, attempt);
 		} else {
-			verdict = "benign";
-			await SubmissionsEntity.update(stream_id, { status: "invalid" });
+			await SubmissionsEntity.update(submissionId, { status: "invalid" }, assertCurrent);
 		}
-
-		// A mail addressed to the service itself has no reporter mailbox to answer.
-		const reporterAddress = originalMail.to_object?.address;
-		const to = reporterAddress && !isServiceAddress(reporterAddress) ? reporterAddress : undefined;
-		if (verdict !== "benign" || !options.reporterToldNotPhishing) await notifyReporter(stream_id, to, reporterNotification(verdict, mail, stream_id, linkedWebsites));
-
-		await emitStep(stream_id, "completed", 100);
+		// Header addresses identify the message, never a verified subscriber. Opt-in updates observe the saved case.
+		await emitStep(submissionId, "completed", 100);
 	} catch (error) {
-		if (error instanceof EmailWaitStoppedError) {
-			console.warn(error.message);
-			return;
+		attempt.assertCurrent();
+		if (isLlmRateLimited(error)) {
+			await SubmissionsEntity.update(submissionId, { status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO }, assertCurrent);
+		} else if (hasPermanentClientHttpStatus(error)) {
+			throw Object.assign(new Error(errorText(error), { cause: error }), { retryable: false });
 		}
-		if ((dependencies.rateLimitWaitLimitMs ?? EMAIL_RATE_LIMIT_WAIT_LIMIT_MS) <= 0 && isLlmRateLimited(error)) {
-			throw error;
-		}
-		console.error("Email analysis failed:", error);
-		await SubmissionsEntity.update(stream_id, { status: "failed", info: errorText(error) });
-		await emitStep(stream_id, "failed", 100);
+		// The worker owns retry, interruption and terminal failure. A failed write is never a completed job.
+		throw error;
 	}
 }

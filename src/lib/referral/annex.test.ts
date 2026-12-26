@@ -6,6 +6,8 @@ import { OFFENCES } from "./offences";
 
 const site = (url: string, firstSeenAt: string) => ({
 	key: url,
+	memberKeys: [url],
+	observations: [],
 	submissionId: url,
 	reportId: url,
 	url,

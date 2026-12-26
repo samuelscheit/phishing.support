@@ -27,7 +27,6 @@ import { verifyLicenseClaims } from "./verify";
 import { eq } from "drizzle-orm";
 
 useTemporaryDatabase();
-process.env.ABUSE_TRACKING_TOKEN_SECRET ??= "0123456789abcdef0123456789abcdef";
 
 const PNG = await sharp({ create: { width: 32, height: 24, channels: 3, background: "#ffffff" } })
 	.composite([{ input: { create: { width: 16, height: 8, channels: 3, background: "#202124" } }, top: 8, left: 8 }])

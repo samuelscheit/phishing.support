@@ -43,8 +43,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 			return NextResponse.json({ ok: true, status: "queued" });
 		}
 		if (parsed) return NextResponse.json({ error: "Instructions apply only to website submissions" }, { status: 400 });
-		await retryEmailAnalysis(submissionId);
-		return NextResponse.json({ ok: true, status: "running" });
+		return NextResponse.json({ ok: true, ...await retryEmailAnalysis(submissionId) });
 	} catch (error) {
 		if (error instanceof SubmissionRetryError) return NextResponse.json({ error: error.message }, { status: 409 });
 		console.error("Failed to queue submission retry:", error);

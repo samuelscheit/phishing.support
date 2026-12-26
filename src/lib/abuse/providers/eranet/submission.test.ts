@@ -132,7 +132,7 @@ describe("Eranet abuse form", () => {
 			allegationCategory: "malware",
 			website: "https://phishing.support/submissions/1",
 			phone: undefined,
-			evidence: selectProviderEvidenceImageArtifact([artifact], ERANET_EVIDENCE_CONTRACT),
+			evidence: selectProviderEvidenceImageArtifact([artifact], ERANET_EVIDENCE_CONTRACT) ?? null,
 		})).toBeUndefined();
 	});
 

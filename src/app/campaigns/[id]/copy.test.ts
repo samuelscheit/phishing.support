@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
 import type { PublicCampaignVisitor } from "@/lib/campaign/public_view";
-import { COPY, guideSteps } from "./copy";
+import { COPY } from "./copy";
+import { exposureChoices, guidanceFor } from "./guidance";
 
 const google: PublicCampaignVisitor["brand"] = {
 	name: "Google",
@@ -11,39 +12,47 @@ const google: PublicCampaignVisitor["brand"] = {
 	links: { recover: "https://accounts.google.com/signin/recovery", devices: "https://myaccount.google.com/device-activity", security: "https://myaccount.google.com/security", activity: "https://myaccount.google.com/notifications" },
 };
 
-describe("guideSteps", () => {
-	test("start with only opening the page, then follow the kinds in their order", () => {
-		const steps = guideSteps("en", { brand: google, kinds: ["email", "password", "code", "phone"] }, "credentials");
-		expect(steps.map((step) => step.kind)).toEqual(["opened", "email", "password", "code", "phone"]);
-		expect(steps.map((step) => step.tone)).toEqual(["safe", "warn", "danger", "danger", "danger"]);
+describe("visitor help", () => {
+	test("observed fields appear first without hiding less obvious or overlapping exposures", () => {
+		const choices = exposureChoices({ brand: google, kinds: ["email", "password", "code", "phone"] });
+		expect(choices.slice(0, 5)).toEqual(["opened", "email", "password", "code", "phone"]);
+		expect(new Set(choices).size).toBe(choices.length);
+		expect(exposureChoices({ kinds: [] })).toEqual(expect.arrayContaining(["opened", "downloaded", "ran", "access", "password", "payment", "unsure"]));
 	});
 
-	test("on a sign-in page a code takes over the account and the brand's validated links are offered", () => {
-		const code = guideSteps("en", { brand: google, kinds: ["code"] }, "credentials")[1]!;
-		expect(code.gets).toContain("sign in as you");
-		expect(code.actions.map((action) => action.url).filter(Boolean)).toEqual([google!.links.devices, google!.links.recover]);
+	test("a sign-in code can expose the account and the brand's validated links are offered", () => {
+		const { now } = guidanceFor("en", { brand: google, kinds: ["code"] }, "credentials", ["code"]);
+		expect(now[0]?.text).toContain("sign in as you");
+		expect(now.map((action) => action.url).filter(Boolean)).toEqual([google!.links.devices, google!.links.recover]);
 	});
 
-	test("on a payment page the same kinds read as a payment, never as a sign-in", () => {
+	test("a bank code gets payment advice in both languages and unrelated selections do not imply account access", () => {
 		for (const locale of ["en", "de"] as const) {
-			const steps = guideSteps(locale, { brand: google, kinds: ["email", "code", "phone", "card"] }, "payment");
-			const text = steps.flatMap((step) => [step.did, step.gets, ...step.actions.map((action) => action.text)]).join(" ");
-			expect(text).not.toMatch(/sign in as you|anmelden\b.*als Sie|Wiederherstellungs-E-Mail|recovery email/i);
-			expect(steps.find((step) => step.kind === "code")!.gets).toMatch(locale === "en" ? /approve a payment/ : /Zahlung/);
+			const { now, account } = guidanceFor(locale, { brand: google, kinds: ["password", "code", "phone", "card"] }, "payment", ["code"]);
+			expect(account).toBe(false);
+			expect(now[0]!.text).toMatch(locale === "en" ? /approve a payment/ : /Zahlung/);
+			expect(now.some((action) => action.url)).toBe(false);
 		}
 	});
 
-	test("without a brand nothing names one or links anywhere", () => {
+	test("unconfirmed cases give useful choices with no brand links or unsupported reassurance", () => {
 		for (const locale of ["en", "de"] as const) {
-			const steps = guideSteps(locale, { kinds: ["email", "password", "code", "phone"] }, "credentials");
-			expect(steps.flatMap((step) => step.actions).some((action) => action.url)).toBe(false);
-			expect(JSON.stringify(steps)).not.toContain("undefined");
+			const visitor = { kinds: [] };
+			for (const choice of exposureChoices(visitor)) {
+				const { now, today } = guidanceFor(locale, visitor, "other", [choice]);
+				expect(now.length).toBeGreaterThan(0);
+				expect([...now, ...today].some((action) => action.url)).toBe(false);
+				expect(JSON.stringify(now)).not.toMatch(/undefined|nothing has happened|nichts passiert/i);
+			}
 		}
 	});
 });
 
-describe("afterwardsActions", () => {
-	const texts = (kinds: PublicCampaignVisitor["kinds"], basis: "credentials" | "payment" | "other") => COPY.en.afterwardsActions(google, kinds, basis).map((action) => action.text).join(" | ");
+describe("follow-up actions", () => {
+	const texts = (kinds: PublicCampaignVisitor["kinds"], basis: "credentials" | "payment" | "other") => {
+		const { now, today } = guidanceFor("en", { brand: google, kinds }, basis, kinds);
+		return [...now, ...today].map((action) => action.text).join(" | ");
+	};
 
 	test("account steps only where an account can be taken over", () => {
 		expect(texts(["email", "password"], "credentials")).toContain("2-step verification");

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 
 import { getDb } from "../../db";
@@ -13,13 +13,6 @@ import { reportConfirmedWebsiteAbuse } from "../submission_reports";
 import { approveDraftedMail, draftMailRoute, listDraftedMails } from "./drafted_mail";
 
 useTemporaryDatabase();
-
-const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-beforeAll(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "case-availability-test-secret-32-bytes"; });
-afterAll(() => {
-	if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-});
 
 async function createReportWithSubmission(domain = "stale-case.cc") {
 	const url = `https://${domain}/login`;
@@ -112,7 +105,7 @@ describe("approval queue availability checks", () => {
 
 		expect((await openEscalationSteps()).map((s) => s.reportId)).not.toContain(reportId.toString());
 		expect((await listDraftedMails()).map((m) => m.routeId)).not.toContain(route.id.toString());
-		await expect(approveDraftedMail(route.id)).rejects.toThrow(/no longer available/i);
+		await expect(approveDraftedMail(route.id, { revision: route.draftRevision })).rejects.toThrow(/no longer available/i);
 
 		// Deleting the underlying submission also removes everything cleanly.
 		await db.delete(submissions).where(eq(submissions.id, submissionId));
@@ -162,6 +155,6 @@ describe("approval queue availability checks", () => {
 		const remaining = (await listDraftedMails()).map((m) => m.routeId);
 		expect(remaining).not.toContain(escRoute.id.toString());
 		expect(remaining).toContain(refRoute.id.toString());
-		await expect(approveDraftedMail(escRoute.id)).rejects.toThrow(/no longer available/i);
+		await expect(approveDraftedMail(escRoute.id, { revision: escRoute.draftRevision })).rejects.toThrow(/no longer available/i);
 	});
 });

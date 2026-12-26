@@ -11,7 +11,7 @@ export default function ReportPhishingEmailPage() {
 		<GuidePage
 			slug="report-phishing-email"
 			heading="How to report a phishing email"
-			lead="Forward the email to report@phishing.support, or upload it below. It is analyzed within minutes, and if it is phishing, the network it was sent from and every phishing site it links to are reported to the providers that can shut them down."
+			lead="Forward the email to report@phishing.support, or upload it below. We analyze the message and report confirmed threats to the providers that can act. Upload for a direct link to the public case."
 			tool={<SubmissionForm defaultTab="email" />}
 			sections={[
 				{
@@ -35,11 +35,11 @@ export default function ReportPhishingEmailPage() {
 					heading: "2. What happens to the email",
 					body: (
 						<ol>
-							<li>Your own address and other personal details are removed from the email before it is stored.</li>
+							<li>We keep the original message for processing. The public copy removes known recipient details, but other identifying information can remain.</li>
 							<li>The headers are read for the server and network that sent it, and the sender's authentication (SPF, DKIM, DMARC) is checked against the brand it claims to be.</li>
 							<li>The text and every link are analyzed for impersonation, credential or payment requests, and fake invoices or delivery notices.</li>
-							<li>If it is phishing, the provider of the network it was sent from is sent an abuse report with the evidence, and every link is opened in an isolated browser and analyzed as its own case. Confirmed phishing sites are reported to their registrar, hosting provider, and takedown services.</li>
-							<li>You get a reply with the verdict and a link to the public case page, where you can follow each report.</li>
+							<li>If we confirm phishing, we report it to the relevant providers. The case shows which links were handed off for website checks and which need another attempt.</li>
+							<li>After uploading, save your case link to follow the verdict and provider replies. We only send updates if you request them and verify your address.</li>
 						</ol>
 					),
 				},
@@ -76,8 +76,8 @@ export default function ReportPhishingEmailPage() {
 			]}
 			questions={[
 				{ question: "Is reporting a phishing email free?", answer: "Yes. Phishing Support is free and open source; it is run by Samuel Scheit and funded by donations." },
-				{ question: "Is my email address published?", answer: "No. Your address and other personal details are removed before the email is stored. The case page shows the sender, the subject, the analysis, and the reports, so only forward emails you are allowed to share." },
-				{ question: "How long does the analysis take?", answer: "Usually a few minutes. The case page updates live while the email and its links are analyzed, and you get a reply by email with the verdict." },
+				{ question: "Is my email address published?", answer: "We remove known recipient addresses from the public copy. Email content, headers and attachments can still identify people. Only share messages you are allowed to make public." },
+				{ question: "How long does the analysis take?", answer: "It depends on the queue. The case page updates as we analyze the email and its links." },
 				{ question: "Should I forward the email or just delete it?", answer: "Forward it first, then delete it. A reported email gets the sending network and the phishing sites it links to reported, which protects the next people who receive it." },
 			]}
 		/>

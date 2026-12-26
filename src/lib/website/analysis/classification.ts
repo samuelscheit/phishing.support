@@ -404,7 +404,7 @@ export function buildWebsiteReportEvidence(
 				: PHISHING_BASIS_STATEMENTS[phishingBasis]
 			: undefined,
 		classification.impersonatedBrand
-			? `${classification.impersonatedBrand.name}'s official website is ${classification.impersonatedBrand.officialUrl}; the reported site is not part of it.`
+			? `The reference website for ${classification.impersonatedBrand.name} is ${classification.impersonatedBrand.officialUrl}`
 			: undefined,
 		// Before the rest: a reviewer who opens the reported URL directly sees only the decoy, and providers cut long reports.
 		...(capturedUrl ? accessGateStatements(capture.accessGate, capturedUrl, capture.caseUrl) : []),

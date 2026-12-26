@@ -16,7 +16,7 @@ import {
 	publicDomainRegistryReportedDomains,
 	publicDomainRegistryThreadToken,
 } from "./inbound";
-import { publicDomainRegistryProvider } from "./index";
+import { PUBLIC_DOMAIN_REGISTRY_PROVIDER } from "./definition";
 
 useTemporaryDatabase();
 
@@ -43,7 +43,7 @@ async function createSubmittedPdrRoute(params: {
 		routeStatus: "submitted",
 		confirmationId: params.trackingId,
 		confirmationText: "PublicDomainRegistry accepted the report",
-		finalUrl: publicDomainRegistryProvider.definition.formUrl,
+		finalUrl: PUBLIC_DOMAIN_REGISTRY_PROVIDER.formUrl,
 		submittedTargets: [params.host],
 	});
 	return { reportId: created.reportId, route: (await AbuseRepository.getRoute(route.id))!, run: execution!.run };
@@ -210,11 +210,11 @@ describe("publicdomainregistry reply matching & decision follow-up", () => {
 					}],
 				}),
 				tools: {
-					fetch: async () => new Response("<html><form>Sign in</form></html>", { status: 200, headers: { "content-type": "text/html" } }),
 					assertPublicHost: async () => undefined,
 					liveness: {
-						lookupDns: async () => ["203.0.113.10"],
-						lookupRdap: async () => ({ status: "ok", statuses: ["clientTransferProhibited"] }),
+						fetch: async () => new Response("<html><form>Sign in</form></html>", { headers: { "content-type": "text/html" } }),
+						dns: { resolve4: async () => ["203.0.113.10"], resolve6: async () => [], resolveCname: async () => [] },
+						rdap: { rdapLocator: async () => undefined },
 					},
 				},
 				send: async (params) => {

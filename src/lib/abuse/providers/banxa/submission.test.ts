@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { SubmissionsEntity } from "../../../db/entities/submissions";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
+import { banxaDrop } from "../../../payment_onramps/testing";
 import { PAYMENT_ONRAMP_EVIDENCE_NAME, reportPaymentOnramp } from "../../../payment_onramps/reporting";
 import { sha256Hex } from "../../../util/hash";
 import { AbuseRepository } from "../../repository";
@@ -32,6 +33,8 @@ import {
 const prepareExternal = verifiedPrepare(banxaDraft, rawPrepare);
 
 useTemporaryDatabase();
+
+const OBSERVED_AT = new Date("2026-12-10T10:00:00.000Z");
 
 const RENDERED_FIELDS: BrowserFormField[] = [
 	["utf8", "✓"],
@@ -105,17 +108,8 @@ function makeJsonEvidenceArtifact(id: bigint): AbuseArtifact {
 	const body = Buffer.from(JSON.stringify({
 		kind: "payment_onramp_drop",
 		pageUrl: "https://whalewins.site/",
-		observedAt: "2026-12-10T10:00:00.000Z",
-		drop: {
-			provider: "banxa",
-			key: "banxa:or2",
-			targetId: "or2",
-			merchantId: "or2",
-			endpointUrl: "https://or2.banxa.com/verification?coinType=BTC",
-			hostname: "or2.banxa.com",
-			walletAddresses: ["bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"],
-			cryptoAsset: "BTC",
-		},
+		observedAt: OBSERVED_AT.toISOString(),
+		drop: banxaDrop(OBSERVED_AT),
 	}));
 	return {
 		...pngArtifact(id, PNG),
@@ -184,18 +178,9 @@ describe("registry & routing", () => {
 		const created = await reportPaymentOnramp({
 			submissionId: 901n,
 			sourceReportId: 1n,
-			drop: {
-				provider: "banxa",
-				key: "banxa:or2",
-				targetId: "or2",
-				merchantId: "or2",
-				endpointUrl: "https://or2.banxa.com/verification?coinType=BTC",
-				hostname: "or2.banxa.com",
-				walletAddresses: ["bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"],
-				cryptoAsset: "BTC",
-			},
+			drop: banxaDrop(OBSERVED_AT),
 			pageUrl: "https://whalewins.site/",
-			observedAt: new Date("2026-12-10T10:00:00Z"),
+			observedAt: OBSERVED_AT,
 			reporter: {},
 		});
 		const [target] = await AbuseRepository.listTargets(created.reportId);

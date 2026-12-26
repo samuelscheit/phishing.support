@@ -2,31 +2,58 @@
 
 ![Phishing Support — Forward phishing. We take it down.](public/social-banner-4k.png)
 
-Phishing Support is an open-source tool to help automate the analysis, reporting, and tracking of phishing emails and malicious websites. It extracts indicators (links, domains, sender headers), performs quick automated checks, and helps to takedown by reporting it to the appropriate providers.
+Phishing Support analyzes suspicious websites and emails, reports confirmed abuse to the relevant providers and checks what happened afterward. Each case keeps its evidence, provider replies and independent site checks together.
 
-## Goal
+## Try it locally
 
-- Make it easy to inspect suspicious emails and websites.
-- Automate repetitive abuse-reporting tasks.
-- Provide a privacy-conscious, auditable record of reports and analysis.
+Install the locked dependencies once with Bun 1.4.2 (`bun install --frozen-lockfile`). From the project root, run the offline demo with one command.
 
-## Features
+```sh
+bun --no-env-file run demo
+```
 
-- Parse and analyze `.eml` email files and extract useful metadata and links.
-- Quick automated classification (e.g., likely phishing / probably safe).
-- Helpers to report phishing websites to hosting providers, registrars, and takedown services.
-- Web UI for submitting emails and URLs, and for reviewing saved reports.
+Open the loopback address printed in the terminal. Replay an interrupted email without losing its case, compare a provider’s reply with the next site check, and edit a draft in two tabs. The demo uses temporary SQLite data and synthetic cases. Delivery is disabled. Press Ctrl+C to stop and remove the temporary data. See the [walkthrough](docs/operations/demo.md) for what the demo runs.
 
-## Quick demo
+## Submit a live report
 
-1. Forward a phishing email to `report@phishing.support` or upload an `.eml` file via the [web UI](https://phishing.support/).
-2. Paste a suspicious website URL into the Website field and click Report.
-3. The app extracts indicators, performs automated checks, and attempts to report the issue.
+Use the [public form](https://phishing.support/) to submit a link or upload one or more `.eml` files. You can also forward mail as an attachment to `report@phishing.support`. **Live submissions can create public cases and trigger automatic reports to providers.** Submit only material you can share publicly.
+
+Keep your receipt. It distinguishes the address you submitted from the page that was actually checked. A site may already have a case for a different path. If your exact link has yet to be visited, you can request a check while keeping the existing case. Uploading a saved MHTML page and requesting a fresh visit are separate actions.
+
+**Optional case updates** go to an address you provide and verify separately. The service never infers a subscriber from the original message’s headers. Confirm within 24 hours. A verified subscription lasts up to 365 days and can be canceled using the unsubscribe link. Updates cover verified removal, changes in verification, confirmed returns of harmful content and corrections. An unfinished visit can prompt a request for optional context after automatic retries end. Subscribing has no effect on provider reporting.
+
+## Run the application
+
+| Command | What runs |
+| --- | --- |
+| `bun run dev` | Next.js development server. It can write cases to the configured database. Background processing needs a separate worker. |
+| `bun src/worker.ts` | A standalone worker that can contact external services and send mail. Use the same on-disk database and environment as the web process. |
+| `bun run build` then `bun run start` | The production server applies migrations, starts the web app and supervises a child worker. Set `DISABLE_EMBEDDED_WORKER=true` on the server if you run that worker separately. |
+
+The live application requires a persistent `DB_FILE_NAME` shared by both processes. Store the database and its adjacent `blobs/` directory on the same volume. The [Compose configuration](docker-compose.yml) uses `/app/data/phishing_reporter.sqlite` and an external Browser Fabric network. Set `NEXT_PUBLIC_SITE_URL` to the canonical HTTPS origin. Model analysis uses `OPENAI_API_KEY`, with `OPENAI_API_BASE_URL` and `OPENAI_MODEL` selecting the endpoint and model. See [Browser Fabric](#browser-fabric) and [mail configuration](#mail-configuration) for those integrations.
+
+**Before upgrading**, follow [Back up and restore case evidence](docs/operations/backup.md). A database copy alone omits the files it references, including original email inputs and reviewed filing documents. Verify the backup and restore it offline into a new directory before relying on it.
+
+## Operate the queue
+
+Sign in at `/login` using `OPERATOR_PASSWORD` (at least 16 characters). Browsers receive a signed session cookie. Programmatic operator requests can also use HTTP Basic authentication.
+
+| Operator page | What to check |
+| --- | --- |
+| `/operator/approvals` | The inbox separates decisions that need a person from scheduled work. Review disputed ownership, held reports, corrections, provider questions, unmatched receipts and drafts. A verified delivery to one provider can leave another route unresolved. |
+| `/operator/campaigns` | Review connected sites, earlier filings for each authority and the new sites eligible for a supplement. |
+| `/operator/health` | Inspect the supervised worker’s heartbeat, last successful poll, oldest eligible job, busy slots, pauses and optional task failures. A standalone worker has no heartbeat connection to the web process. |
+| `/operator/provider-feedback` | Compare requests for more evidence, replies and observed removals by provider, role, channel, allegation and target type. A UTC change date splits comparable deliveries before and after the change. |
+| `/operator/retries`, `/operator/watches`, `/operator/brands` | Inspect retried cases, monitor watched entry points and maintain verified reporting channels for impersonated brands. |
+
+If the queue cannot start, the worker exits so its supervisor can restart it. Optional listeners and maintenance tasks report their own startup failures. Use the [worker health guide](docs/operations/worker-health.md) to distinguish a stalled lane from an intentional pause or an idle queue.
+
+Review individual provider questions in the inbox. Preview the recipient, thread, subject and final reply before approving it. When a provider’s receipt is uncertain, verify delivery. Closing a verification task records an operator decision without resending the original submission.
 
 ## Browser Fabric
 
-Browser operations are mandatory Browser Fabric workloads. Phishing Support does
-not install, start, expose, or remotely debug Chromium. Fabric owns the browser
+Live browser operations run through Browser Fabric. Local browser tests use the
+fixture browser described in [Contributing](#contributing). Fabric owns the browser
 process, browser profile, egress policy, captcha solver, and the ephemeral
 CDP capability; the application retains only the report workflow and evidence
 logic.
@@ -55,9 +82,9 @@ the challenge set through the recipe, not per session: another set (for example
 `challenge_manual-handoff@1`) needs a deployment-catalog recipe that names it,
 set as `FABRIC_RECIPE_REF`.
 
-Only `FABRIC_API_URL` and `FABRIC_PROJECT` are required; every reference
-defaults to a Fabric built-in and is validated at startup (versioned refs must
-name their version, `name@1`):
+For the Fabric connection, configure `FABRIC_API_URL` and `FABRIC_PROJECT`.
+The application validates versioned references such as `name@1`. The standard
+settings below use the internal relay and the default profile.
 
 ```text
 FABRIC_API_URL=http://fabric-cdp-relay:8085/v1
@@ -186,9 +213,8 @@ or rejected fresh session requires human intervention. Success requires both
 `result: "success"` and an `abuse_rand` receipt. The public bearer-token API is
 not used because this account lacks its abuse-reports entitlement.
 
-Every confirmed site is linked into its campaign (`link_campaign`) by what
-only its operator has: exfiltration backends, payment receivers, and the kit's
-own code (scripts and hidden-frame documents the live capture received, at
+The `link_campaign` job compares indicators such as data destinations,
+payment receivers and the kit’s own code (scripts and hidden-frame documents the live capture received, at
 least 1 KiB, not a CDN or published library file). A site captured before
 captures recorded those files gets them from a urlscan.io scan of the site
 whose page text matches our analyzed page (a down, parked or replaced site's
@@ -391,49 +417,56 @@ captured requests is in `docs/providers/`.
 
 ## Reporting pipeline
 
-Every report goes through one durable reporting worker:
+The worker processes durable intake and reporting jobs. The website form posts to `/api/submissions/website`. Keep both `stream_id` and `receipt_id` from its response to return to `/submissions/<stream_id>?receipt=<receipt_id>`. The email form posts to `/api/submissions/email` and returns a result per file.
+
+Before acknowledging an email, the application stores the private source and commits its reference, the case and an analysis job together. The mailbox listener records each attachment separately by mailbox, UID validity, UID and item number. Replaying a partially accepted message resumes missing items. Duplicate input retains the existing case and provider history. A failed link can be retried without reclassifying the email or refiling successful reports.
 
 - A **website** confirmed as phishing becomes a report targeting the captured host, with the URL and archive screenshot as evidence.
 - A reported website is **visited** the way its victim would go through it: the browser task agent enters only unique synthetic values (at most ten form submissions) while an application-owned CDP recorder captures requests and downloads over the same Tor-egress Fabric session. An endpoint becomes reportable only when it actually receives a probe value; unrelated third parties and same-site requests are excluded. Telegram bots and Discord webhooks are modeled as service accounts rather than falsely reporting the shared service's registrar or hosting network. Telegram receives an abuse email after a read-only `getMe` identity lookup; Discord evidence is retained as `needs_human` because its supported report flows do not accept webhooks. Attacker-owned collector domains use the normal registrar/hosting resolver.
-- An **email** confirmed as phishing becomes a report with two targets: the message itself (filed with Netcraft's mail API) and the public IP of the first external `Received` hop, whose RDAP/WHOIS abuse contact receives the recipient-redacted `.eml`. Every linked page is analyzed as its own website submission.
-- The **public form** at `/abuse-reporting` reports domains or IPs directly and asks for the reporter's name and email. The `POST /api/abuse/reports` API it uses accepts `reporterName` and `reporterContactEmail` as optional fields; an integration that sends neither files the report as Phishing Support alone. A report naming a site group an open report already names is refused with `409` and the open report's public page in `existingReports`, instead of mailing the same providers a second time. Site groups are compared as the visit queue groups sites (`siteGroupOf`): the hosts of one registrable domain together, each tenant of a platform (kit.pages.dev, one docs.google.com form) apart; a host of path tenants named without a URL is compared with nothing. Only an open report our checks can see taken down (it names a URL), not ended, younger than 30 days, and, when it waits for the operator, one that reached a provider refuses; a retry under the same `idempotencyKey` still gets its own report back. `scripts/merge_duplicate_reports.ts` lists the duplicates made before this rule with the report that survives and why (active over stalled, its escalation running, more delivered routes, more evidence, then the older one) and the provider messages each leaves unanswered; with `--apply` it first copies the database next to it (or into `--backup-dir`), then cancels each duplicate as a retraction withdraws a report (pending routes canceled, queued provider work dropped, reply monitoring kept), referencing its correspondence on the survivor and sending nothing.
+- An **email** confirmed as phishing becomes a report with two targets: the message itself (filed with Netcraft's mail API) and the public IP of the first external `Received` hop, whose RDAP/WHOIS abuse contact receives the recipient-redacted `.eml`. Each accepted link has a website receipt. Failed handoffs remain visible for retry.
+- When an ordinary sign-in page is suspected of impersonation and the brand ownership check is unavailable, the worker holds that site unless independent evidence supports reporting it. It checks again after two minutes and then ten minutes later. Verified ownership can clear the case. An unresolved dispute needs an operator’s decision.
 
-The resolver turns each target into provider routes (registrar/hosting abuse mailboxes, Cloudflare, Alibaba Cloud, AWS, NameSilo, Tencent, Netcraft, Spamhaus, APWG). Each route is submitted, retried, or settled independently; the submission page's Reports tab shows every route with its sent report and provider replies. A report counts as submitted when at least one provider confirmed it, so one unreachable provider never hides the others.
+The resolver chooses provider routes for each target. Each route keeps its own delivery attempts, receipts, replies and follow-ups. An open report can cover several visits to the same site, including different paths. Shared hosting platforms with separate tenants use the [site grouping rules](src/lib/website/visit_queue/site_group.ts). The case’s Reports tab keeps individual outcomes visible.
+
+**Corrections** preserve the scope and ownership finding the operator reviewed. Check delivery separately for each provider. A withdrawal can be pending, sent, unconfirmed, failed or waiting on manual action. Sending the correction does not confirm that a provider reinstated anything.
+
+### Reading outcomes
+
+A provider may acknowledge receipt or say it acted. Independent checks distinguish a suspended site, a visible CDN warning, disabled data collection and a sustained outage. A sustained outage needs at least three consecutive failed reachability checks spanning at least 72 hours. Blocklisting and partial protection are shown separately. A responding address alone cannot establish that the harmful content returned.
+
+The [provider statistics page](https://phishing.support/providers) counts a successful resend once and excludes pending, bounced and undelivered routes from delivered totals. The separate protection measure counts each confirmed primary website incident once, including failed deliveries. On day eight, it uses the latest checks in the 24–30 hour and 168–192 hour windows after the first report. Both must show protection with no confirmed recurrence between them. Missing or inconclusive checks stay in the denominator. The withdrawal rate counts false-positive withdrawals per 1,000 externally delivered website and email incidents, excluding duplicate merges.
+
+The operator feedback comparison uses a different clock. It follows each delivered route for seven days after its first delivery. Choose a change date to compare mature deliveries on either side. Small samples suppress rates and medians. These observations cannot establish which provider acted or whether a particular change caused an improvement.
+
+### Provider routing
 
 A mailbox route reports to one abuse contact at a time; the target's other published contacts are its `fallbackContacts`, tried in order when a mailbox fails for good (`routeToNextContact` in `src/lib/abuse/worker/mail.ts`). For a domain they are the registrar's and WHOIS contacts. For an IP address (or a domain's hosting address) they come in this order (`src/lib/abuse/resolver/ip.ts`): the allocation's abuse contact (RDAP, else its port-43 WHOIS); those of up to four less-specific objects above it, found by asking RDAP for the prefix just larger than each range; the BGP-origin ASN's; and the abuse contact of the origin's dominant upstream transit provider (RIPEstat `asn-neighbours`, the left neighbour in the most paths). Registry mailboxes (APNIC, RIPE NCC, ARIN, LACNIC, AFRINIC) are never used: the RIRs do not investigate abuse. A mail to an upstream says which customer AS and prefix the address belongs to and which of its mailboxes bounced.
 
 Capture sessions explicitly request two external CDP connections: the capture's own client and the visiting agent. Every other Fabric session remains single-client. Network captures are capped at 2,000 requests, 256 KiB per value, and 10 MiB total.
 
-Providers always see the service identity defined in `src/lib/network/service_identity.ts` (Phishing Support, `support@phishing.support`, `https://phishing.support`); it is code, not configuration, because routes pin the provider definitions that embed it. When a public report names its submitter, the name and/or email appear only in the report text as the original reporter, and Cloudflare additionally receives the submitter's country when known.
+Provider reports use the [service identity](src/lib/network/service_identity.ts). Private case-update addresses stay separate from the case and provider correspondence.
 
 ## Campaigns and criminal referrals
 
-Takedown alone does not stop an operator, and a single phishing site with an unknown operator is closed by any prosecutor. Authorities act on a case that ties many sites to one operator, so every confirmed website is grouped into a **campaign** by what only one operator has: the Telegram bot, Discord webhook or collector host its visit sent the synthetic values to, an IBAN or crypto address the page names (checksums verified), or a script/hidden-frame file of the kit itself. A kit file counts only when it is at least 1 KiB, not served from a top-ranked site, and not third-party code: a published library file (checked by SHA-256 against jsDelivr), or a chunk a build tool emits identically for unrelated apps (Next.js's React `framework-*.js`, a webpack or Turbopack runtime, polyfill and vendor chunks). A build tool's framework, runtime and vendor chunk names count as such; otherwise the capture's reading of a webpack or Turbopack file decides (every module a known library that sends nothing, apart from re-exports, or a bundler runtime alone; anything else is the kit's code, whatever the file is called). A library's file name alone never counts: kits dress their code in such names. A page template counts only its drawn elements, so a framework's empty shell or default error page, filled with `<script>` tags, ties nothing. The server IP is recorded but never links sites. Grouping runs after every report resolution; `/operator/campaigns` can rebuild all campaigns, and a change of the rules relinks every site on the next start. To see what a rebuild would change, without changing anything: `docker exec -i -w /app <container> bun scripts/campaign_rebuild_dry_run.ts [database, default $DB_FILE_NAME] [--blobs <dir>] [--json]` (it links a copy of the database again, reads blobs from the app database's blob directory without writing any, and exits 1 when any site failed to link, the result then being incomplete).
+Campaigns group confirmed sites by shared observations. The [eight indicator types](src/lib/campaign/schema.ts) cover servers or service accounts, payment accounts, command templates, kit files or page structures, tracking pixels, advertising accounts, registered domains and server IPs. Server IPs are infrastructure context only. A shared file can be copied, and two sites can be connected indirectly through a third. The public record and filings distinguish these leads from established facts about control.
 
-Every campaign has a public page, `/campaigns/<id>`, that the submission list links as one tile per campaign. It is built from stored data for every campaign alike:
+The public page at `/campaigns/<id>` counts a site once and links its observations to the cases that supplied them. The Technical tab explains direct matches, single-site findings and context. Operators can rebuild grouping from `/operator/campaigns`. To inspect a proposed regrouping offline, see the [campaign rebuild dry run](scripts/campaign_rebuild_dry_run.ts).
 
-- a title and summary the model writes from the sites' analyses (with a fixed-wording fallback), rewritten when sites join;
-- each page with a preview cut to what the page drew, its language and its takedown history;
-- why the pages are one operator's, from the indicators that hold;
-- the technical record: where entered data went, bot tokens and accounts exactly as the kit published them, kit files, DNS, every report with its ticket, and every evidence file with its SHA-256;
-- `/campaigns/<id>/evidence.zip`, the whole dossier with its files.
+### Trace a finding to its evidence
 
-**Visit evidence.** When the visiting agent walks a site with synthetic values, the case keeps a timestamped record for use in court:
+Download `/campaigns/<id>/evidence.zip`. Start in `indicators.csv` and match the observation keys to `observations.csv`. Each key identifies a case and its site report. The index distinguishes when the case opened, when the indicator was recorded and when each file was captured. The listed paths and SHA-256 digests distinguish captures that used the same filename. A site with several observations still has one row in `sites.csv`.
 
-- `visit-record.json`: the synthetic values, each agent action with what it typed into which element and when, the pages shown, and every request the browser sent, with its body, the page that sent it, its headers and the server's answer;
-- `visit-protocol.txt`: the same as a dated chronology;
-- `visit-manifest.json`: both files by SHA-256;
-- `visit-manifest.tsr`: an RFC 3161 token over the manifest.
+The archive includes `dossier.txt`, `dossier.json`, site analyses, retained files and provider correspondence. A visit can include `visit-record.json`, a readable `visit-protocol.txt`, a hash manifest and an RFC 3161 timestamp. Check `missing-files.txt` when present for unavailable files or checksum mismatches.
 
-Nothing is injected into the page; only CDP's Network domain is used, because enabling Runtime is what anti-bot kits detect.
+### Review a filing
 
-A campaign's operator page (`/operator/campaigns/<id>`, behind HTTP Basic auth with `OPERATOR_PASSWORD`) drafts, for one authority at a time:
+Open `/operator/campaigns/<id>` and choose an authority. Email, Mein Justizpostfach (MJP) and manually recorded submissions share a filing history. A supplement requires an earlier complaint and at least one new site. Resolve any pending filing first. Once an authority assigns a case reference, the operator can prepare preservation notices for providers.
 
-- a **criminal complaint against persons unknown**, with every site, its takedown reports, the linking indicators, how an investigator reaches each provider's records, a link to the public evidence archive, and `Websites.csv`/`Merkmale.csv` attached;
-- a **supplement** with only the sites the authority has not received, under its file number;
-- once a file number exists, a **preservation notice** to each provider mailbox the sites were reported to.
+Review the recipient, subject, sites and evidence before approval. Saving, approving or discarding a mail checks its revision. If another tab changed it, compare both versions and review again.
 
-Nothing is sent without the operator approving that mail; an approved mail is sent exactly as approved, through the normal durable email route, and replies are correlated to it. A reply that names exactly one file number (Aktenzeichen, Tagebuch- or Vorgangsnummer) sets it; otherwise the operator chooses or types it (letters by post). Every takedown report asks the provider to suspend rather than delete and keep account, payment and access-log data for 90 days. Research and design: `docs/research/criminal-referral-routes.md`, `docs/design/criminal-referral.md`.
+Unapproved MJP previews expire after seven days. Approved filings retain the reviewed PDFs and a manifest binding their hashes to the recipient, subject, case reference and site selection. Queued delivery uses those stored bytes. A new site belongs in a later supplement. A withdrawn or reassigned site can require a new review. When delivery is uncertain, reconcile the stored message ID against the outbox before proceeding.
+
+Configure the operator and complainant for referrals. See the [referral design](docs/design/criminal-referral.md) for background.
 
 ```text
 OPERATOR_PASSWORD=<at least 16 characters>
@@ -443,6 +476,8 @@ REFERRAL_COMPLAINANT_PHONE=<optional>
 ```
 
 ## Mail configuration
+
+Provider reports and case updates have separate recipients. The optional update worker requires a configured SMTP transport, a valid `SMTP_FROM` and an HTTPS `NEXT_PUBLIC_SITE_URL` (HTTP is accepted on loopback). `SMTP_RETURN_PATH` defaults to the sender. A temporary SMTP rejection can be retried after five and thirty minutes. An ambiguous send is never retried automatically.
 
 Reports leave through our own relay, Postfix with DKIM on respond5 ([docker/mailer](docker/mailer/docker-compose.yml)); one mailbox receives everything:
 
@@ -546,14 +581,7 @@ partial model answer is never replayed into the same run. Permanent, authenticat
 and schema failures remain failed immediately, with the last error and attempt count
 stored in the analysis-run diagnostics.
 
-Set `OPENAI_ANALYSIS_MAX_ATTEMPTS` to tune the complete-attempt limit. The deployed
-Open-WebUI adapter routes the `gpt-5.5` alias to its `codex_ws` provider; make sure
-the alias is enabled and that at least one account has usable quota before retrying.
-Failed email and website analyses that have not crossed the reporting boundary can
-also be retried from the submission page. Email retries reuse the retained `.eml` artifact; website
-retries reuse a retained MHTML capture when one exists and recapture the URL only
-when the original attempt did not produce an archive. Both actions atomically claim
-the submission, so concurrent clicks cannot create duplicate analysis/report work.
+Set `OPENAI_ANALYSIS_MAX_ATTEMPTS` to tune the attempt limit. Model cooldowns are recorded on queued work. The case page can retry eligible failed or unreported analyses that have yet to create a report. Email retries reuse the stored source. Website retries can reuse an archive or request a fresh visit when new instructions are supplied. Concurrent requests share the same claim.
 
 ## Netcraft reporting
 
@@ -575,4 +603,21 @@ Only submit emails or links that you are allowed to share publicly. The project 
 
 ## Contributing
 
-Contributions, bug reports, and improvements are welcome. Please open issues or pull requests on the project's repository. When contributing, keep changes focused and include tests where appropriate.
+Run the following checks in a clean checkout with Bun 1.4.2 and `bsdtar` available. On Linux the archive reader is provided by `libarchive-tools`. Browser tests use the Chromium build selected by the installed Patchright version. On Linux, add `--with-deps` to the browser install command if system dependencies are missing.
+
+```sh
+bun install --frozen-lockfile
+(cd tools/cloudflare-origin-probe && bun install --frozen-lockfile)
+bunx --no-install patchright install chromium
+bun --no-env-file run typegen
+bun --no-env-file run typecheck
+bun --no-env-file run typecheck:test
+bun --no-env-file run test --timeout 30000 ./src ./tools/cloudflare-origin-probe
+bun --no-env-file run build
+```
+
+Set `PHISHING_TEST_CHROMIUM` to an executable path to override browser discovery. Some browser fixtures can skip locally when the browser is missing. The [release workflow](.github/workflows/verify.yml) requires the browser, limits test networking to loopback, builds the production Docker image and applies migrations twice to a fresh database. It runs on pull requests and pushes to `main`.
+
+For changes to classification or ownership review, run `bun --no-env-file scripts/evaluate_decisions.ts` to replay the synthetic controls offline. The [decision evaluation guide](docs/design/decision-evaluation.md) describes how to compare recorded answers on disjoint campaigns, include withdrawn and unreported cases, and interpret wrong targets, misses and review workload. These fixtures do not estimate production accuracy.
+
+Keep changes focused. Start with a failing test that exercises the user-visible behavior and use disposable fixtures. Never send live provider reports from tests.

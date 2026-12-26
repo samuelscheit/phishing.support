@@ -1,4 +1,5 @@
 import type { AbuseMailClassification, AbuseRouteStatus, AbuseRouteType } from "../abuse/schema";
+import { RETRACTION_KEY_PREFIX } from "../abuse/retraction/events";
 import { asRecord } from "../util/values";
 
 /**
@@ -23,8 +24,26 @@ import { asRecord } from "../util/values";
 export const routeVerdicts = ["action_taken", "acknowledged", "rejected", "not_monitored", "needs_more_information", "no_decision", "no_reply", "bounced", "not_delivered", "pending"] as const;
 export type RouteVerdict = (typeof routeVerdicts)[number];
 
-/** Verdicts that are the provider's own answer, and so count for or against it. */
-export const PROVIDER_VERDICTS: readonly RouteVerdict[] = ["action_taken", "acknowledged", "rejected", "not_monitored", "needs_more_information", "no_decision", "no_reply", "bounced"];
+/** A bounce timestamps the failed attempt. Only a successful resend can establish delivery. */
+export function wasDelivered(verdict: RouteVerdict): boolean {
+	return verdict !== "bounced" && verdict !== "not_delivered" && verdict !== "pending";
+}
+
+export const PROVIDER_VERDICTS = routeVerdicts.filter(wasDelivered);
+
+/** A notice withdrawing an accusation can never establish delivery of the original report. */
+export function outcomeBeforeWithdrawal(facts: RouteFacts, withdrawnAt?: Date): RouteOutcome {
+	if (!withdrawnAt) return routeOutcomeOf(facts);
+	const messages = facts.messages.filter((message) =>
+		message.occurredAt <= withdrawnAt && !message.correlationKey?.startsWith(RETRACTION_KEY_PREFIX));
+	const statusChanges = facts.statusChanges.filter((change) =>
+		change.at < withdrawnAt || (change.at.getTime() === withdrawnAt.getTime() && change.to !== "canceled"));
+	const priorStatus = [...statusChanges]
+		.sort((a, b) => a.at.getTime() - b.at.getTime())
+		.findLast((change): change is { to: AbuseRouteStatus; at: Date } => Object.hasOwn(UNDELIVERED_AS, change.to))?.to;
+	// Once a report is withdrawn only a recorded delivery or receipt predating it can count.
+	return routeOutcomeOf({ ...facts, messages, statusChanges, status: priorStatus ?? "canceled" });
+}
 
 export type RouteMessageFact = {
 	direction: "outbound" | "inbound";

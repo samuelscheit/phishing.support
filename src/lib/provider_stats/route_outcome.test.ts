@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { AbuseMailClassification } from "../abuse/schema";
-import { routeOutcomeOf, type RouteFacts, type RouteMessageFact } from "./route_outcome";
+import { outcomeBeforeWithdrawal, routeOutcomeOf, wasDelivered, type RouteFacts, type RouteMessageFact } from "./route_outcome";
 import { at } from "./test_helpers";
 
 const sent = (hours: number, correlationKey: string | null = "email-run:1"): RouteMessageFact => ({ direction: "outbound", kind: "report", status: "sent", classification: null, correlationKey, occurredAt: at(hours) });
@@ -185,5 +185,59 @@ describe("routeOutcomeOf", () => {
 	test("messages are read in time order whatever order they were stored in", () => {
 		const outcome = routeOutcomeOf(facts({ messages: [reply(20, "acknowledged"), reply(5, "rejected"), sent(0)] }));
 		expect(outcome).toMatchObject({ verdict: "acknowledged", decisionAt: at(5), firstReplyAt: at(5), sentAt: at(0) });
+	});
+});
+
+describe("outcomeBeforeWithdrawal", () => {
+	test("preserves an uncorrelated bounce before withdrawal instead of reclassifying it as delivered", () => {
+		const route = facts({
+			status: "canceled",
+			statusChanges: [
+				{ to: "awaiting_provider_reply", at: at(1) },
+				{ to: "provider_rejected", at: at(2) },
+				{ to: "canceled", at: at(5) },
+			],
+			messages: [sent(1), reply(2, "bounce", "bounce")],
+		});
+		for (const withdrawnAt of [at(4), at(5)]) {
+			const outcome = outcomeBeforeWithdrawal(route, withdrawnAt);
+			expect(outcome.verdict).toBe("bounced");
+			expect(wasDelivered(outcome.verdict)).toBe(false);
+		}
+	});
+
+	test("preserves status-only pre-withdrawal acknowledged and rejected verdicts for provider submissions", () => {
+		const acknowledged = outcomeBeforeWithdrawal(facts({
+			routeType: "provider_submission",
+			status: "canceled",
+			statusChanges: [
+				{ to: "canceled", at: at(5) },
+				{ to: "acknowledged", at: at(2) },
+				{ to: "submitted", at: at(1) },
+			],
+		}), at(5));
+		expect(acknowledged).toMatchObject({ verdict: "acknowledged", sentAt: at(1), decisionAt: at(2) });
+
+		const rejected = outcomeBeforeWithdrawal(facts({
+			routeType: "provider_submission",
+			status: "canceled",
+			statusChanges: [
+				{ to: "submitted", at: at(1) },
+				{ to: "provider_rejected", at: at(3) },
+				{ to: "canceled", at: at(5) },
+			],
+		}), at(4));
+		expect(rejected).toMatchObject({ verdict: "rejected", sentAt: at(1), decisionAt: at(3) });
+	});
+
+	test("still falls back to canceled when a stale submitted route has no pre-withdrawal status history", () => {
+		const stale = outcomeBeforeWithdrawal(facts({
+			routeType: "provider_submission",
+			status: "submitted",
+			statusChanges: [{ to: "submitted", at: at(5) }],
+		}), at(4));
+		expect(stale.verdict).toBe("not_delivered");
+		expect(stale.sentAt).toBeUndefined();
+		expect(wasDelivered(stale.verdict)).toBe(false);
 	});
 });

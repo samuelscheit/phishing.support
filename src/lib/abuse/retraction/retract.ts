@@ -5,6 +5,7 @@ import { SubmissionsEntity } from "../../db/entities/submissions";
 import type { Submission, SubmissionVerdictOverride } from "../../db/schema";
 import { routeEventFacts, routeOutcomeOf, type RouteMessageFact } from "../../provider_stats/route_outcome";
 import { MAX_RETRACTION_REASON } from "../../submissions/retraction";
+import { siteCorrections } from "../../submissions/site_corrections";
 import { siteGroupOf } from "../../network/registered_domain";
 import { errorText } from "../../util/error_text";
 import { asRecord } from "../../util/values";
@@ -14,14 +15,16 @@ import { planRouteNotice, sendRouteNotice, type RouteNotice } from "../followup/
 import { abuseCaseTag } from "../mail/correlation";
 import { abuseEmailCaseUrl, routeGreeting } from "../mail/draft";
 import type { sendAbuseEmailRoute } from "../mail/send";
-import { listHeldJobs, listOpenReportsInGroups, submissionRetraction, targetSiteGroup, withdrawRetractedCases } from "../persistence/retraction";
+import { cancelWithdrawnRoute, listHeldJobs, listOpenReportsInGroups, submissionRetraction, targetSiteGroup, withdrawRetractedCases } from "../persistence/retraction";
 import { getProviderSubmissionProvider } from "../providers";
 import { ProviderNoticeChannelUsedError } from "../providers/submission_contracts";
 import { AbuseRepository } from "../repository";
 import type { AbuseEvent, AbuseMailMessage, AbuseProviderRoute, AbuseProviderRun, AbuseReport, AbuseRunStatus, AbuseTarget, JobType } from "../schema";
 import { JOB_POLICY, PASSIVE_JOB_TYPES } from "../worker/jobs";
+import { UnknownExternalStateError } from "../worker/shared";
 import { RETRACTION_FAILED_EVENT, RETRACTION_MANUAL_EVENT, RETRACTION_SENT_EVENT, retractionKey } from "./events";
 import { retractionNotice, retractionSubject } from "./notice";
+import { correctionVerdict, recordedCorrection, type CorrectionDecision } from "./decision";
 
 /** A run in these states may have crossed its provider's boundary: its route is treated as delivered. */
 const MAY_HAVE_REACHED: ReadonlySet<AbuseRunStatus> = new Set(["task_started", "submission_started", "delivered", "completed", "unknown_external_state"]);
@@ -79,6 +82,8 @@ export type RetractionParams = {
 	dryRun?: boolean;
 	/** Site groups (`spinpanda17.com`), the first the site the notices name. */
 	sites?: readonly string[];
+	/** Explicitly withdraw the remaining case after a previous site-only correction. */
+	wholeCase?: boolean;
 	/**
 	 * Of `sites`, the groups found to be the brand's own, also blocked from
 	 * being reported again by the run that first withdraws something; the
@@ -151,6 +156,7 @@ type RouteContext = {
 	site: string;
 	/** The operator found `site` to be the legitimate brand's (not `notLegitimate`). */
 	legitimate: boolean;
+	reason: string;
 	route: AbuseProviderRoute;
 	runs: AbuseProviderRun[];
 	messages: AbuseMailMessage[];
@@ -188,6 +194,7 @@ function planRoute(context: RouteContext, heldRoutes: ReadonlySet<bigint>): Rout
 	const { route, runs } = context;
 	if (route.status === "canceled") return "canceled";
 	if (heldRoutes.has(route.id)) return "in_flight";
+	if (context.messages.some((mail) => mail.correlationKey === retractionKey(route.id) && mail.direction === "outbound" && mail.status !== "failed" && mail.status !== "sent")) return "in_flight";
 	const latest = runs.find((run) => run.routeId === route.id);
 	if (latest && UNSETTLED_RUNS.has(latest.executionStatus)) return "in_flight";
 	if (latest?.executionStatus === "unknown_external_state" && !latest.confirmationId && context.queuedJobTypes.includes("find_provider_receipt")) return "in_flight";
@@ -236,17 +243,17 @@ function messagesOf(contexts: readonly RouteContext[], providerFor: typeof getPr
 const urlsOf = (contexts: readonly RouteContext[]) => [...new Set(contexts.flatMap(({ target }) => target?.observedUrls ?? []))];
 
 /** The message that already told a one-message form's submission, sent through any route of it (this run's or an earlier one's). */
-async function priorMessage(context: RouteContext, providerFor: typeof getProviderSubmissionProvider): Promise<CoveringMessage | undefined> {
+async function priorMessage(context: RouteContext, providerFor: typeof getProviderSubmissionProvider): Promise<CoveringMessage | "in_flight" | undefined> {
 	const submission = sharedSubmission(context, providerFor);
 	const prior = submission ? await submissionRetraction(submission) : undefined;
-	return prior && { routeId: prior.routeId, messageId: prior.messageId.toString() };
+	return prior && (prior.sent ? { routeId: prior.routeId, messageId: prior.messageId.toString() } : "in_flight");
 }
 
 /** The message, through a route, that told a provider about a whole submission. */
 type CoveringMessage = { routeId: bigint; messageId: string };
 
-function retractionNoticeOf(context: RouteContext, reason: string, providerFor: typeof getProviderSubmissionProvider): RouteNotice {
-	const { report, target, route, runs, site, legitimate } = context;
+function retractionNoticeOf(context: RouteContext, providerFor: typeof getProviderSubmissionProvider): RouteNotice {
+	const { report, target, route, runs, site, legitimate, reason } = context;
 	const reported = target?.normalizedTarget ?? site;
 	const facts = {
 		url: target?.observedUrls[0] ?? `https://${reported}/`,
@@ -349,8 +356,25 @@ async function loadReports(reports: readonly AbuseReport[]) {
 			AbuseRepository.listEvents(report.id),
 			AbuseRepository.listQueuedJobsForReport(report.id),
 		]);
-		return { report, targets, routes, runs, messages, events, queued };
+		return { report, targets, routes, runs, messages, events, queued, correction: recordedCorrection(events) };
 	}));
+}
+
+type LoadedReport = Awaited<ReturnType<typeof loadReports>>[number];
+
+function routePlans(loaded: LoadedReport[], heldRoutes: ReadonlySet<bigint>, decision?: { reason: string; site: string; ownership?: string }): RoutePlan[] {
+	return loaded.flatMap(({ report, targets, routes, runs, messages, events, queued, correction }) => {
+		const original = correction ?? decision;
+		if (!original) return [];
+		return routes.map((route) => {
+			const context: RouteContext = {
+				report, target: targets.find((target) => target.id === route.targetId), route, runs, messages, events,
+				site: original.site, legitimate: original.ownership === "verified", reason: original.reason,
+				queuedJobTypes: queued.filter((job) => job.routeId === route.id).map((job) => job.jobType),
+			};
+			return { context, plan: planRoute(context, heldRoutes) };
+		});
+	});
 }
 
 const describe = ({ report, target, route }: RouteContext) => ({ routeId: route.id.toString(), reportId: report.id.toString(), provider: route.providerDisplayName, target: target?.normalizedTarget ?? "" });
@@ -392,6 +416,10 @@ const describe = ({ report, target, route }: RouteContext) => ({ routeId: route.
  */
 export async function retractSubmission(params: RetractionParams, dependencies: RetractionDependencies = {}): Promise<RetractionOutcome> {
 	if (params.dryRun) return runRetraction(params, dependencies);
+	return withRetractionClaim(params, dependencies, () => runRetraction(params, dependencies));
+}
+
+async function withRetractionClaim<T>(params: { submissionId: bigint }, dependencies: RetractionDependencies, run: () => Promise<T>): Promise<T> {
 	const claim = `retraction:${params.submissionId.toString()}`;
 	const owner = randomUUID();
 	const { leaseMs, heartbeatMs } = dependencies.claim ?? RETRACTION_CLAIM;
@@ -403,11 +431,53 @@ export async function retractSubmission(params: RetractionParams, dependencies: 
 		void AbuseRepository.renewLock(claim, owner, leaseMs).catch((error) => console.error(`Failed to renew the retraction claim of case ${params.submissionId.toString()}:`, error));
 	}, heartbeatMs);
 	try {
-		return await runRetraction(params, dependencies);
+		return await run();
 	} finally {
 		clearInterval(heartbeat);
 		await AbuseRepository.releaseLock(claim, owner);
 	}
+}
+
+/** Reconcile one withdrawn provider submission, without authorizing any new withdrawal. */
+export async function retryCorrection(submissionId: bigint, routeId: bigint, dependencies: RetractionDependencies = {}): Promise<RouteRetraction> {
+	return withRetractionClaim({ submissionId }, dependencies, async () => {
+		const providerFor = dependencies.providerFor ?? getProviderSubmissionProvider;
+		const reports = (await AbuseRepository.listReportsForSubmission(submissionId)).filter((report) => report.status === "canceled");
+		const held = await listHeldJobs(reports.map((report) => report.id));
+		const plans = routePlans(await loadReports(reports), new Set(held.flatMap((job) => job.routeId === null ? [] : [job.routeId])));
+		const selected = plans.find(({ context }) => context.route.id === routeId);
+		if (!selected) throw new OperatorActionError("Select a route of a withdrawn report in this case.");
+		const { context, plan } = selected;
+		if (plan === "cancel") {
+			const canceled = await cancelWithdrawnRoute(context.route, PASSIVE_JOB_TYPES);
+			return { ...describe(context), action: canceled ? "canceled" : "in_flight" };
+		}
+		if (plan !== "tell") return { ...describe(context), action: plan };
+		// A one-message form takes a single correction for every route sharing the same receipt.
+		const group = messagesOf(plans.filter((item) => item.plan === "tell").map((item) => item.context), providerFor)
+			.find((routes) => routes.includes(context))!;
+		const told = await tellSubmission(group, { ...dependencies, providerFor });
+		return told.find((item) => item.routeId === routeId.toString())!;
+	});
+}
+
+/** A missing optional field on replay cannot broaden an earlier correction. Never infer intent from prose. */
+async function correctionScope(params: RetractionParams, submission: Submission): Promise<{
+	scope?: Set<string>;
+	prior?: CorrectionDecision & { reason: string };
+	previous: Array<CorrectionDecision & { reason: string; sites: string[] }>;
+}> {
+	const selected = params.sites?.length ? new Set(params.sites.map(validSite)) : undefined;
+	if (selected && params.wholeCase) throw new OperatorActionError("Select either a whole case or individual sites. A correction cannot target both.");
+	const previous = await siteCorrections(submission.id);
+	if (params.wholeCase || (!selected && submission.status === "retracted")) return { previous };
+	if (!previous.length) return { scope: selected, previous: [] };
+	const scope = selected ?? new Set(previous[0]!.sites);
+	const matches = (item: (typeof previous)[number]) => item.sites.length === scope.size && item.sites.every((site) => scope.has(site));
+	if (!selected && !previous.every(matches)) {
+		throw new OperatorActionError("This case has several site withdrawals. Choose the provider correction to retry, name the affected sites, or explicitly select the whole case.");
+	}
+	return { scope, prior: previous.find(matches), previous };
 }
 
 async function runRetraction(params: RetractionParams, dependencies: RetractionDependencies): Promise<RetractionOutcome> {
@@ -415,19 +485,19 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 	const submission = await SubmissionsEntity.get(params.submissionId);
 	if (!submission) throw new OperatorActionError(`Case ${params.submissionId.toString()} does not exist.`);
 	if (BUSY.has(submission.status)) throw new OperatorActionError(`Case ${submission.id.toString()} is ${submission.status}; retract it once its analysis has finished.`);
-	const scope = params.sites?.length ? new Set(params.sites.map(validSite)) : undefined;
+	const { scope, prior: scopedDecision, previous } = await correctionScope(params, submission);
 	const blocked = (params.block ?? []).map(validSite);
 	const outside = blocked.filter((group) => !scope?.has(group));
 	if (outside.length) throw new OperatorActionError(`Only a site whose reports are withdrawn is blocked: name ${outside.join(", ")} as a site too.`);
 	if (params.notLegitimate && blocked.length) throw new OperatorActionError(`A site not found legitimate is not blocked: drop the block on ${blocked.join(", ")}, or say it is the brand's own.`);
 	const at = dependencies.now?.() ?? new Date();
-	// A case retracted before keeps the verdict it was retracted with: a second run only finishes what the first left.
-	const verdict: SubmissionVerdictOverride = !scope && submission.status === "retracted" && submission.verdictOverride
-		? submission.verdictOverride
-		: { verdict: "benign", reason: validReason(params.reason), at: at.toISOString() };
-
 	const inScope = ({ targets }: { targets: AbuseTarget[] }) => !scope || scope.has(reportGroup(targets) ?? "");
 	const loaded = (await loadReports(await AbuseRepository.listReportsForSubmission(submission.id))).filter(inScope);
+	// Each withdrawn report keeps its decision even when a later correction covers more of its case.
+	const prior = scope ? scopedDecision : loaded.map((item) => item.correction).find((item) => item?.sites === null);
+	const verdict = prior ? correctionVerdict(prior.reason, prior.ownership, prior.at)
+		: !scope && submission.status === "retracted" && submission.verdictOverride ? submission.verdictOverride
+		: correctionVerdict(validReason(params.reason), params.notLegitimate ? "unverified" : "verified", at.toISOString());
 	const joined = await Promise.all((await AbuseRepository.listJoinedReportLinksForSubmission(submission.id)).map(async ({ report, role }) => ({ report, role, targets: await AbuseRepository.listTargets(report.id) })));
 	const left = scope ? joined.filter(inScope) : [];
 	const { falling, standing } = await joinedCases(loaded, submission.id, scope !== undefined);
@@ -435,21 +505,51 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 		throw new OperatorActionError(`Its reports also name ${standing.map((item) => `case ${item.submissionId}`).join(", ")}, of another site group, which stand${standing.length === 1 ? "s" : ""} on ${standing.length === 1 ? "its" : "their"} own verdict. Retract ${standing.length === 1 ? "it" : "them"} first if wrong, then run this again.`);
 	}
 	const cases = scope ? [] : [submission, ...falling];
-	const site = scope ? [...scope][0]! : caseSite(submission, loaded, joined);
+	// A later withdrawal of the remaining reports must not endorse or block a site
+	// previously withdrawn without an ownership finding.
+	const remaining = loaded.filter(({ report, correction }) => !correction && report.status !== "canceled");
+	const previouslyWithdrawn = new Set([
+		...previous.flatMap((item) => item.sites),
+		...loaded.filter(({ correction }) => Boolean(correction)).flatMap(({ targets }) => reportGroup(targets) ?? []),
+	]);
+	const previouslyUnverified = new Set([
+		...previous.flatMap((item) => item.ownership === "unverified"
+			? item.sites
+			: item.sites.filter((group) => group !== item.site && !item.blocked.includes(group))),
+		...loaded.filter(({ correction }) => correction?.ownership === "unverified").flatMap(({ targets }) => reportGroup(targets) ?? []),
+	]);
+	const unverifiedBlocked = blocked.filter((group) => previouslyUnverified.has(group));
+	if (unverifiedBlocked.length) {
+		throw new OperatorActionError(`Cannot block ${unverifiedBlocked.join(", ")}: already withdrawn without verified ownership.`);
+	}
+	const unverifiedOpen = verdict.ownership === "verified"
+		? [...new Set([...remaining, ...left].flatMap(({ targets }) => {
+			const group = reportGroup(targets);
+			return group && previouslyUnverified.has(group) ? [group] : [];
+		}))]
+		: [];
+	if (unverifiedOpen.length) {
+		throw new OperatorActionError(`Cannot withdraw open reports for ${unverifiedOpen.join(", ")} with verified ownership: already withdrawn without verified ownership. Withdraw them separately without claiming ownership.`);
+	}
+	const newlyWithdrawnGroups = new Set([...remaining, ...left].flatMap(({ targets }) => reportGroup(targets) ?? []));
+	const newScope = scope ? [...scope].filter((group) => !previouslyWithdrawn.has(group) && newlyWithdrawnGroups.has(group)) : undefined;
+	if (scope && !prior && previous.length > 0 && !newScope!.length) {
+		throw new OperatorActionError("Selected sites are already withdrawn and do not match a prior withdrawal scope. Retry an exact prior site scope or an individual route.");
+	}
+	const effectiveScope = scope ? (newScope!.length ? newScope! : [...scope]) : undefined;
+	const remainingSite = remaining.length < loaded.length ? remaining[0]?.targets[0]?.normalizedTarget : undefined;
+	const site = prior?.site ?? (effectiveScope ? effectiveScope[0]! : remainingSite ?? caseSite(submission, remaining, joined));
+	const primaryGroups = remaining.filter(({ report }) => report.idempotencyKey === null).flatMap(({ targets }) => reportGroup(targets) ?? []);
+	const newlyBlocked = blocked.filter((group) => newScope?.includes(group));
+	const siteGroups = prior?.blocked ?? [...new Set(scope ? newlyBlocked : verdict.ownership === "verified" ? primaryGroups : [])];
+	const correction: CorrectionDecision = { site, sites: effectiveScope ?? null, blocked: siteGroups, ownership: verdict.ownership ?? "unverified", at: verdict.at };
 	const held = await listHeldJobs(loaded.map(({ report }) => report.id));
 	const heldRoutes = new Set(held.flatMap((job) => (job.routeId === null ? [] : [job.routeId])));
 	// A report job running right now (its resolution, its investigation) may add routes after they were read here.
 	const inFlightReports = [...new Set(held.filter((job) => job.routeId === null && job.reportId !== null && !JOB_POLICY[job.jobType].passive).map((job) => job.reportId!.toString()))];
-	const plans: RoutePlan[] = loaded.flatMap(({ report, targets, routes, runs, messages, events, queued }) => routes.map((route) => {
-		const context: RouteContext = {
-			report, target: targets.find((target) => target.id === route.targetId), site, legitimate: !params.notLegitimate, route, runs, messages, events,
-			queuedJobTypes: queued.filter((job) => job.routeId === route.id).map((job) => job.jobType),
-		};
-		return { context, plan: planRoute(context, heldRoutes) };
-	}));
-	const siteGroups = scope ? [...new Set(blocked)] : params.notLegitimate ? [] : [...new Set(loaded.filter(({ report }) => report.idempotencyKey === null).flatMap(({ targets }) => reportGroup(targets) ?? []))];
+	const plans = routePlans(loaded, heldRoutes, { ...verdict, site });
 	// A group is blocked by the run that first withdraws it, never again after an operator lifted it.
-	const firstRun = scope ? loaded.some(({ report }) => report.status !== "canceled") || left.length > 0 : submission.status !== "retracted";
+	const firstRun = !prior && (scope ? loaded.some(({ report }) => report.status !== "canceled") || left.length > 0 : submission.status !== "retracted");
 	const joinedReports = joined.map(({ report }) => report.id.toString());
 	const campaigns = [...new Set((await Promise.all(cases.map((item) => CampaignRepository.listCaseMemberships(item.id)))).flat().map((member) => member.campaignId.toString()))];
 	const outcome = (routes: RouteRetraction[], otherReports: string[] = []): RetractionOutcome => ({
@@ -474,7 +574,7 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 	if (params.dryRun) {
 		const planned: RouteRetraction[] = toCancel.map((context) => ({ ...describe(context), action: "canceled" }));
 		const plan = async (context: RouteContext): Promise<RouteRetraction> => {
-			const notice = retractionNoticeOf(context, verdict.reason, providerFor);
+			const notice = retractionNoticeOf(context, providerFor);
 			const planned = await planRouteNotice(context.route, notice, { providerFor });
 			return planned.status === "would_send"
 				? { ...describe(context), action: "would_send", to: planned.to, subject: planned.subject, text: notice.body }
@@ -483,6 +583,10 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 		for (const [lead, ...rest] of messagesOf(toTell, providerFor)) {
 			const prior = rest.length || sharedSubmission(lead!, providerFor) ? await priorMessage(lead!, providerFor) : undefined;
 			for (const context of [lead!, ...rest]) {
+				if (prior === "in_flight") {
+					planned.push({ ...describe(context), action: "in_flight" });
+					continue;
+				}
 				const by = prior ?? (context === lead ? undefined : { routeId: lead!.route.id });
 				planned.push(by && by.routeId !== context.route.id
 					? { ...describe(context), action: "covered", coveredBy: by.routeId.toString(), ...("messageId" in by ? { messageId: by.messageId } : {}) }
@@ -502,6 +606,7 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 		listGroups: siteGroups,
 		keepJobTypes: PASSIVE_JOB_TYPES,
 		override: verdict,
+		correction,
 		submissionId: submission.id,
 		at,
 	});
@@ -514,7 +619,7 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
 		if (current !== undefined) await AbuseRepository.enqueueJob({ jobType: "describe_campaign", payload: { campaignId: current.toString() }, dedupeKey: `campaign-describe:${current.toString()}` });
 	}
 
-	for (const message of messagesOf(toTell, providerFor)) done.push(...await tellSubmission(message, verdict.reason, { ...dependencies, providerFor }));
+	for (const message of messagesOf(toTell, providerFor)) done.push(...await tellSubmission(message, { ...dependencies, providerFor }));
 	return outcome([...settled, ...done], withdrawn.otherReports.map((id) => id.toString()));
 }
 
@@ -525,11 +630,12 @@ async function runRetraction(params: RetractionParams, dependencies: RetractionD
  * submission (now or in an earlier run) already told it: then each is
  * covered by that message, and nothing is sent.
  */
-async function tellSubmission(routes: RouteContext[], reason: string, dependencies: RetractionDependencies & { providerFor: typeof getProviderSubmissionProvider }): Promise<RouteRetraction[]> {
+async function tellSubmission(routes: RouteContext[], dependencies: RetractionDependencies & { providerFor: typeof getProviderSubmissionProvider }): Promise<RouteRetraction[]> {
 	const [lead, ...rest] = routes as [RouteContext, ...RouteContext[]];
 	const prior = await priorMessage(lead, dependencies.providerFor);
-	if (prior) return Promise.all(routes.map((context) => (context.route.id === prior.routeId ? tellProvider(context, reason, dependencies) : cover(context, prior))));
-	const told = await tellProvider(lead, reason, dependencies, rest.length ? urlsOf(routes) : undefined);
+	if (prior === "in_flight") return routes.map((context) => ({ ...describe(context), action: "in_flight" }));
+	if (prior) return Promise.all(routes.map((context) => (context.route.id === prior.routeId ? tellProvider(context, dependencies) : cover(context, prior))));
+	const told = await tellProvider(lead, dependencies, rest.length ? urlsOf(routes) : undefined);
 	const message: CoveringMessage | undefined = rest.length && told.messageId && (told.action === "retraction_sent" || told.action === "covered")
 		? { routeId: BigInt(told.coveredBy ?? told.routeId), messageId: told.messageId }
 		: undefined;
@@ -577,9 +683,9 @@ function openManualSteps(context: RouteContext): AbuseEvent[] {
  * went (now, or by an earlier run), a step left open for the route is
  * settled, so the operator never sends it a second time.
  */
-async function tellProvider(context: RouteContext, reason: string, dependencies: RetractionDependencies & { providerFor: typeof getProviderSubmissionProvider }, reportedUrls?: readonly string[]): Promise<RouteRetraction> {
+async function tellProvider(context: RouteContext, dependencies: RetractionDependencies & { providerFor: typeof getProviderSubmissionProvider }, reportedUrls?: readonly string[]): Promise<RouteRetraction> {
 	const { route } = context;
-	const notice = { ...retractionNoticeOf(context, reason, dependencies.providerFor), ...(reportedUrls ? { reportedUrls } : {}) };
+	const notice = { ...retractionNoticeOf(context, dependencies.providerFor), ...(reportedUrls ? { reportedUrls } : {}) };
 	const owner = { reportId: route.reportId, routeId: route.id, ...(context.target ? { targetId: context.target.id } : {}) };
 	const manualStep = async (): Promise<RouteRetraction> => {
 		if (!context.events.some((event) => event.routeId === route.id && event.eventType === RETRACTION_MANUAL_EVENT)) {
@@ -606,10 +712,12 @@ async function tellProvider(context: RouteContext, reason: string, dependencies:
 		}
 		return await manualStep();
 	} catch (error) {
+		if (error instanceof UnknownExternalStateError) return { ...describe(context), action: "in_flight" };
 		// The form took its one message about the submission already: ours told it, or (a message of another kind took
 		// it) only the operator can, by another way.
 		if (error instanceof ProviderNoticeChannelUsedError) {
 			const prior = await priorMessage(context, dependencies.providerFor);
+			if (prior === "in_flight") return { ...describe(context), action: "in_flight" };
 			return prior && prior.routeId !== route.id ? cover(context, prior) : manualStep();
 		}
 		const message = errorText(error);

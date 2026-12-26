@@ -73,8 +73,12 @@ describe("grouping the upcoming escalation steps", () => {
 describe("grouping the steps only the operator can take", () => {
 	const open = (kind: OpenEscalationStep["kind"], id: number): OpenEscalationStep => ({ eventId: String(id), kind, reportId: String(id), target: `site${id}.example`, at: hours(-id), caseHref: `/reports/${id}` });
 
-	test("every decision is one group; each ICANN complaint and retraction stands alone", () => {
-		const steps = [open("icann_complaint", 1), open("decision", 2), open("retraction", 3), open("decision", 4), open("retraction", 5)];
-		expect(groupOpenSteps(steps).map((group) => group.steps.map((member) => member.eventId))).toEqual([["1"], ["2", "4"], ["3"], ["5"]]);
+	test("only exhausted decisions in the same live campaign form a group", () => {
+		const steps = [
+			open("icann_complaint", 1), { ...open("decision", 2), campaignId: "123" }, open("retraction", 3),
+			{ ...open("decision", 4), campaignId: "456" }, { ...open("decision", 5), campaignId: "123" },
+			open("decision", 6), open("decision", 7), { ...open("icann_complaint", 8), campaignId: "456" },
+		];
+		expect(groupOpenSteps(steps).map((group) => group.steps.map((member) => member.eventId))).toEqual([["1"], ["2", "5"], ["3"], ["4"], ["6"], ["7"], ["8"]]);
 	});
 });

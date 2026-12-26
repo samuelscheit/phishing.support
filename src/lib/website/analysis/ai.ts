@@ -8,12 +8,14 @@ import { started } from "../../util/async";
 import { errorText } from "../../util/error_text";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { retractedSiteGroup } from "../../abuse/retraction/guard";
+import { holdOwnership } from "../../abuse/approval/ownership";
+import { disputedSignIn, type OwnershipEvidence } from "./ownership_decision";
 import { unlessRetractedSite } from "../../abuse/persistence/retraction";
 import { ArtifactsEntity } from "../../db/entities/artifacts";
 import { getInfo } from "../info/info";
 import { runStreamedAnalysisRun } from "../../analysis/run";
 import { reportConfirmedWebsiteAbuse } from "../../abuse/submission_reports";
-import type { CreatedAbuseReport } from "../../abuse/repository";
+import { joinedCollection, reportOutcome, type JoinedWebsiteReport } from "./filing";
 import type { ReporterMetadata } from "../../http/reporter_headers";
 import { defaultReasoning, defaultResponseModel } from "../../openai/client";
 import { analyzedCaptureStep, routeNames } from "../visit/capture_files";
@@ -23,7 +25,7 @@ import { accessGateOf, checkBareVisit, type BareVisitDependencies } from "../vis
 import { abuseEmailCaseUrl } from "../../abuse/mail/draft";
 import { buildWebsiteAnalysisInput } from "./narrative";
 import { buildWebsiteReportEvidence, classifiedHiddenFrame, copiedTexts, hiddenCopiedCommands } from "./classification";
-import type { ReportableWebsiteFinding, WebsiteDevice, WebsiteFunnel, WebsiteHiddenFrame, WebsiteKitResource, WebsiteNavigationHop, WebsiteRoute, WebsiteRouteVisitor, WebsiteVisitRecord } from "../types";
+import type { WebsiteDevice, WebsiteFunnel, WebsiteHiddenFrame, WebsiteKitResource, WebsiteNavigationHop, WebsiteRoute, WebsiteRouteVisitor, WebsiteVisitRecord } from "../types";
 import { emitStep } from "../visit/progress";
 import { collectSiblingsOf } from "../visit_queue/collect";
 import { capturedArchiveHop, reportableFinding, reportableWebsiteHop, unreportedVerdict, websiteReportUrls } from "../info/report_hops";
@@ -298,6 +300,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			...(dependencies.signal ? { signal: dependencies.signal } : {}),
 		}) : undefined;
 
+		const disputed = separateDisputedSignIns(walked);
 		const found = walked.some((route) => route.confirmed.length > 0 || route.deceptive !== undefined || route.licenseVerification?.impersonationConfirmed === true);
 		// The case's headline: the first route with a reportable site, else confirmed license impersonation, else a deceptive funnel, else the first walk.
 		const headlineRoute = walked.find((route) => route.confirmed.length)
@@ -353,6 +356,12 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			},
 		});
 
+		if (disputed.length && !found) {
+			await holdOwnership(submissionId, disputed, true);
+			await step("completed", 100);
+			return submissionId;
+		}
+
 		if (!found && visited.inconclusive && inconclusive) {
 			// The visit did not finish (e.g. blocked by a challenge or dead browser session):
 			// skip the expensive narrative LLM stream and schedule an automatic retry.
@@ -384,13 +393,20 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			const outcomes: string[] = [];
 			let filed = false;
 			let createdNew = false;
-			let firstJoined: { reportId: bigint; submissionId: bigint; pageUrl: string } | undefined;
+			let firstJoined: JoinedWebsiteReport | undefined;
 			for (const route of walked) {
 				const reported = await reportRoute(route, { submissionId, reporter, headline: route === headlineRoute, dependencies });
 				outcomes.push(...reported.outcomes.map((outcome) => `${routeName(route)}${outcome}`));
 				filed ||= reported.filed;
 				createdNew ||= reported.createdNew;
 				firstJoined ??= reported.firstJoined;
+			}
+			if (disputed.length) {
+				await holdOwnership(submissionId, disputed, !filed);
+				if (!filed) {
+					await step("completed", 100);
+					return submissionId;
+				}
 			}
 			// A case whose every finding was left out (each business of its funnel) is reported nowhere: it says so instead.
 			if (!filed) {
@@ -400,15 +416,7 @@ export async function analyzeWebsite(options: AnalyzeWebsiteOptions, dependencie
 			}
 			if (!createdNew && firstJoined) {
 				const current = await SubmissionsEntity.get(submissionId);
-				const collected = {
-					reason: "redirector_joined" as const,
-					destinationUrl: firstJoined.pageUrl,
-					destinationSite: websiteSite(firstJoined.pageUrl),
-					reportId: firstJoined.reportId.toString(),
-					intoSubmissionId: firstJoined.submissionId.toString(),
-					at: new Date().toISOString(),
-					visited: true,
-				};
+				const collected = joinedCollection(firstJoined);
 				await SubmissionsEntity.update(submissionId, {
 					status: "collected",
 					info: outcomes.join("\n"),
@@ -491,6 +499,36 @@ type WalkedRoute = {
 	paymentOnramps?: PaymentOnrampDrop[];
 };
 
+/** Keep an uncertain allegation out of reports, public verdicts and the narrative. */
+function separateDisputedSignIns(walked: WalkedRoute[]): OwnershipEvidence[] {
+	const held = new Map<string, OwnershipEvidence>();
+	const confirmed = new Set<string>();
+	for (const route of walked) {
+		route.confirmed = route.confirmed.filter((site) => {
+			const url = site.capturedHop.url;
+			const name = websiteSite(url);
+			if (!disputedSignIn(site.classification, url, site.dataDrops)) {
+				confirmed.add(name);
+				return true;
+			}
+			if (!held.has(name)) held.set(name, {
+				urls: websiteReportUrls(route.visited.chain, site.capturedHop),
+				route: route.route,
+				step: analyzedCaptureStep(site.archive.navigationHops),
+				assessment: site.classification,
+				analysisText: buildWebsiteReportEvidence(site.classification, { ...site.capture, accessSteps: route.visited.record.accessSteps }),
+				userAgent: site.archive.userAgent,
+			});
+			route.visited.assessments = route.visited.assessments.map((assessment) => assessment.judgedHopIndex === site.capturedHop.index
+				? { hopIndex: assessment.hopIndex, judgedHopIndex: assessment.judgedHopIndex, finding: "insufficient_evidence", ownershipCheck: "unavailable" }
+				: assessment);
+			return false;
+		});
+	}
+	for (const site of confirmed) held.delete(site);
+	return [...held.values()];
+}
+
 /**
  * Report what one route found: each reportable site, deduplicated across
  * cases (and across this case's own routes: a site another route already
@@ -502,7 +540,7 @@ type WalkedRoute = {
 async function reportRoute(
 	walked: WalkedRoute,
 	context: { submissionId: bigint; reporter: ReporterMetadata; headline: boolean; dependencies: WebsiteAnalysisDependencies },
-): Promise<{ outcomes: string[]; filed: boolean; createdNew: boolean; firstJoined?: { reportId: bigint; submissionId: bigint; pageUrl: string } }> {
+): Promise<{ outcomes: string[]; filed: boolean; createdNew: boolean; firstJoined?: JoinedWebsiteReport }> {
 	const { submissionId, reporter, dependencies } = context;
 	const { visited, route } = walked;
 	const chain = visited.chain;
@@ -511,7 +549,7 @@ async function reportRoute(
 	const outcomes: string[] = [];
 	let filed = false;
 	let createdNew = false;
-	let firstJoined: { reportId: bigint; submissionId: bigint; pageUrl: string } | undefined;
+	let firstJoined: JoinedWebsiteReport | undefined;
 	let primarySourceReportId: bigint | undefined;
 	const primaryReasons: string[] = [];
 	let primaryLegalBrandUrl: string | undefined;
@@ -649,17 +687,6 @@ function findingCapture(site: WebsiteChainSite) {
 		linkedExtensions: archive.linkedExtensions,
 		dataDrops: site.dataDrops,
 	};
-}
-
-/** What the case says about one confirmed site: its report collecting evidence, or the open report of another case it joined. */
-function reportOutcome(finding: ReportableWebsiteFinding, pageUrl: string, reportUrls: readonly string[], created: CreatedAbuseReport): string {
-	const label = finding.finding === "malware" ? "Malware distribution" : "Phishing";
-	const site = websiteSite(pageUrl);
-	if (created.joined) return `${label} confirmed at ${pageUrl}; ${site} is already being reported in case ${created.joined.submissionId.toString()}, whose report now names this case too.`;
-	const leading = reportUrls.length - 1;
-	return leading === 0
-		? `${label} confirmed at ${pageUrl}; its evidence is being collected before the report is sent.`
-		: `${label} confirmed at ${pageUrl}; evidence for it and the ${leading} URL${leading === 1 ? "" : "s"} on ${site} that lead${leading === 1 ? "s" : ""} to it is being collected before the report is sent.`;
 }
 
 /**

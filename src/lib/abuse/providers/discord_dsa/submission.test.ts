@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { SubmissionsEntity } from "../../../db/entities/submissions";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
@@ -19,13 +19,6 @@ import { defineProvider } from "../kit/provider";
 const prepareDiscordDsaExternalSubmission = verifiedPrepare(discordDsaDraft, rawPrepareDiscordDsaExternalSubmission);
 
 useTemporaryDatabase();
-
-const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-beforeAll(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "discord-dsa-provider-test-secret-32-bytes"; });
-afterAll(() => {
-	if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-});
 
 /** The roblox2365.github.io kit (submission 379996268098752545) and the webhook its probe caught. */
 const WEBHOOK_ID = "1547121100977344622";

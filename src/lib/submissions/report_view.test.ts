@@ -110,6 +110,10 @@ describe("the reports of case 384401854580134038 as the case page reads them", (
 		const down = takedownSummary([{ ...site!, latestCheck: { state: "domain_suspended", checkedAt } }, payloadHost!], String(CASE));
 		expect(down.takenDown).toMatchObject({ state: "domain_suspended", checkedAt, report: { target: "trylevo.app" } });
 		expect(down.latestCheck).toEqual({ state: "domain_suspended", checkedAt });
+		expect(down.protection).toBe("taken_down");
+		expect(takedownSummary([site!]).protection).toBe("pending");
+		expect(takedownSummary([{ ...site!, latestCheck: { state: "online", checkedAt } }]).protection).toBe("responding");
+		expect(takedownSummary([{ ...site!, latestCheck: { state: "cdn_blocked", checkedAt } }]).protection).toBe("warning");
 
 		// Non-takedown states expose latestCheck without claiming takenDown.
 		for (const state of ["online", "unreachable", "removed", "parked"] as const) {
@@ -124,6 +128,7 @@ describe("the reports of case 384401854580134038 as the case page reads them", (
 			{ ...site!, id: 2n, latestCheck: { state: "online", checkedAt } },
 		], String(CASE));
 		expect(partial.takenDown).toBeUndefined();
+		expect(partial.protection).toBe("partial");
 		expect(partial.latestCheck).toEqual({ state: "domain_suspended", checkedAt });
 
 		// Primary destination taken down, but linked redirector or payload host is confirmed still online -> partiallyTakenDown.
@@ -136,7 +141,8 @@ describe("the reports of case 384401854580134038 as the case page reads them", (
 			primary: { state: "cdn_blocked", checkedAt },
 			liveLinked: [{ target: "macstorehub.download", state: "online" }],
 		});
-		expect(liveRedirector.partiallyTakenDown?.reason).toContain("macstorehub.download still live");
+		expect(liveRedirector.partiallyTakenDown?.reason).toContain("macstorehub.download");
+		expect(liveRedirector.protection).toBe("partial");
 
 		// Submitted entry host differs from taken-down primary destination and has no taken-down report -> partiallyTakenDown.
 		const liveEntry = takedownSummary(
@@ -146,11 +152,12 @@ describe("the reports of case 384401854580134038 as the case page reads them", (
 		);
 		expect(liveEntry.takenDown).toBeUndefined();
 		expect(liveEntry.partiallyTakenDown?.unmitigatedEntryHost).toBe("macfilemegaz.com");
-		expect(liveEntry.partiallyTakenDown?.reason).toContain("macfilemegaz.com still live");
+		expect(liveEntry.partiallyTakenDown?.reason).toContain("macfilemegaz.com");
+		expect(liveEntry.partiallyTakenDown?.reason).not.toContain("still live");
 
 		// Watch follow-up detected a live rotated destination -> partiallyTakenDown.
 		const rotated = takedownSummary(
-			[{ ...site!, target: "macorax.com", latestCheck: { state: "cdn_blocked", checkedAt } }],
+			[{ ...site!, target: "macorax.com", rotations: { total: 1, unresolved: 1 }, latestCheck: { state: "cdn_blocked", checkedAt } }],
 			String(CASE),
 			{ submittedHost: "macorax.com", watchFollowUps: [{ id: "999", destinationHost: "macos-app.org" }] },
 		);
@@ -160,7 +167,7 @@ describe("the reports of case 384401854580134038 as the case page reads them", (
 		// Once entry doorway, redirector, destination, and rotated follow-up are all taken down -> full takenDown.
 		const allDown = takedownSummary(
 			[
-				{ ...site!, target: "macorax.com", latestCheck: { state: "cdn_blocked", checkedAt } },
+				{ ...site!, target: "macorax.com", rotations: { total: 1, unresolved: 0 }, latestCheck: { state: "cdn_blocked", checkedAt } },
 				{ ...payloadHost!, id: 4n, primary: false, subject: "doorway", target: "macfilemegaz.com", latestCheck: { state: "domain_suspended", checkedAt } },
 				{ ...payloadHost!, id: 5n, primary: false, subject: "redirector", target: "macstorehub.download", latestCheck: { state: "cdn_blocked", checkedAt } },
 			],
@@ -233,7 +240,7 @@ function message(fields: Partial<SubmissionReportMessage> & { at: string }): Sub
 	const { at, ...rest } = fields;
 	return {
 		id: BigInt(trylevoAt(at).getTime()), direction: "inbound", kind: "provider_api", status: "received", classification: null, fromAddress: null, toAddresses: [], subject: null,
-		text: null, providerState: null, decision: null, messageId: null, replyAddress: null, rawArtifactId: null, attachmentArtifactIds: [], decisionReply: false, moveNotice: false, retraction: false, occurredAt: trylevoAt(at),
+		text: null, providerState: null, decision: null, rawArtifactId: null, attachmentArtifactIds: [], decisionReply: false, moveNotice: false, retraction: false, occurredAt: trylevoAt(at),
 		...rest,
 	};
 }
@@ -386,7 +393,7 @@ describe("routeStanding and the timeline from a route's own record", () => {
 });
 
 describe("a planned step in words", () => {
-	const step = (fields: Partial<PlannedEscalationStep>): PlannedEscalationStep => ({ key: "route:1:1", targetId: 1n, step: "follow_up", routeId: 1n, at: trylevoAt("19:00:00"), advanced: false, due: false, ...fields });
+	const step = (fields: Partial<PlannedEscalationStep>): PlannedEscalationStep => ({ key: "route:1:1", targetId: 1n, target: "trylevo.app", step: "follow_up", routeId: 1n, at: trylevoAt("19:00:00"), advanced: false, due: false, ...fields });
 
 	test("each step says whom it reaches and on what condition; a provider's form is written through, a mailbox at", () => {
 		expect(plannedStepText(step({ to: { name: "Eranet", address: "Eranet's supplement form" } }), "Eranet").sentence).toBe("We'll write to Eranet again through Eranet's supplement form, on its own report, with proof that the site still serves the reported content.");

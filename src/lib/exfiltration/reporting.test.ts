@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { getDb } from "../db";
 import { SubmissionsEntity } from "../db/entities/submissions";
@@ -86,13 +86,6 @@ describe("exfiltration backend reports", () => {
 
 describe("exfiltration backend deduplication across submissions", () => {
 	useTemporaryDatabase();
-
-	const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	beforeAll(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "exfiltration-dedupe-test-secret-32-bytes!"; });
-	afterAll(() => {
-		if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-		else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-	});
 
 	async function makeSubmission(id: bigint, url: string) {
 		await SubmissionsEntity.create({

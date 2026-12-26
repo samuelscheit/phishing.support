@@ -1,4 +1,5 @@
 import { simpleParser } from "mailparser";
+import { getDb, type DbExecutor } from "@/lib/db";
 
 import { MailIngestEntity } from "@/lib/db/entities/mail_ingest";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
@@ -6,6 +7,7 @@ import { matchProviderReply, storeProviderReply } from "@/lib/abuse/reply_ingest
 import { normalizeMailbox } from "@/lib/abuse/mail/shared";
 import { extractEmlsFromIncomingMessage } from "@/lib/mail/forwarded";
 import { createEmailSubmissionFromEml, type EmailSubmissionOptions } from "@/lib/submissions/email";
+import { sha256Hex } from "@/lib/util/hash";
 
 import { headerStrings, isSeen, recipients, type FetchedMail } from "./rfc";
 import { errorText } from "../util/error_text";
@@ -17,7 +19,7 @@ export type MailIngestConfig = {
 	intakeAddress: string;
 };
 
-export type IntakeSubmissionCreator = (emlContent: string, options: EmailSubmissionOptions) => Promise<bigint>;
+export type IntakeSubmissionCreator = (emlContent: Buffer, options: EmailSubmissionOptions) => Promise<bigint>;
 
 export type MailIngestResult =
 	| { disposition: "terminal"; route: "reply" | "intake" | "ignored"; reason: string; messageId?: bigint }
@@ -26,17 +28,34 @@ export type MailIngestResult =
 
 async function ingestIntake(params: {
 	parsed: Awaited<ReturnType<typeof simpleParser>>;
+	raw: Buffer;
 	config: MailIngestConfig;
 	uid: number;
 	createIntakeSubmission: IntakeSubmissionCreator;
 }) {
-	const sourcePrefix = `imap:${encodeURIComponent(params.config.mailbox)}:${params.config.uidValidity}:${params.uid}`;
-	if (await SubmissionsEntity.findIdBySourcePrefix(sourcePrefix)) return;
+	const { mailbox, uidValidity } = params.config;
+	const key = { mailbox, uidValidity, uid: params.uid };
+	const sourcePrefix = `imap:${encodeURIComponent(mailbox)}:${uidValidity}:${params.uid}`;
+	const recorded = new Set((await MailIngestEntity.items(key)).map(({ itemIndex }) => itemIndex));
 	const emls = await extractEmlsFromIncomingMessage(params.parsed);
-	for (let index = 0; index < emls.length; index++) {
-		await params.createIntakeSubmission(emls[index]!, {
-			source: `${sourcePrefix}${emls.length > 1 ? `:att${index + 1}` : ""}`,
-		});
+	const db = await getDb();
+	for (const [index, eml] of emls.entries()) {
+		const itemIndex = index + 1;
+		if (recorded.has(itemIndex)) continue;
+		const source = `${sourcePrefix}${emls.length > 1 ? `:att${itemIndex}` : ""}`;
+		const accept = (tx: DbExecutor, submissionId: bigint) => {
+			MailIngestEntity.recordItemIn(tx, { ...key, itemIndex, submissionId });
+			recorded.add(itemIndex);
+		};
+		// The composer gives an inline forward a new Message-ID on every parse.
+		// Identify it by the received bytes, and attachments by their own bytes.
+		const submissionId = SubmissionsEntity.findEmailBySource(db, source)
+			?? await params.createIntakeSubmission(eml.content, {
+				source, onAccepted: accept,
+				...(eml.kind === "inline" ? { intakeKey: sha256Hex(params.raw) } : {}),
+			});
+		// A case already committed by its source or another submitter still needs this position.
+		if (!recorded.has(itemIndex)) accept(db, submissionId);
 	}
 }
 
@@ -53,6 +72,7 @@ export async function ingestFetchedMail(
 ): Promise<MailIngestResult> {
 	const ledgerKey = { mailbox: config.mailbox, uidValidity: config.uidValidity, uid: message.uid };
 	let rawMessageId: string | undefined;
+	let intake = false;
 	try {
 		const existing = await MailIngestEntity.get(ledgerKey);
 		if (existing?.terminal) return { disposition: "terminal", route: existing.route as "reply" | "intake" | "ignored", reason: "terminal_ledger_record" };
@@ -87,10 +107,13 @@ export async function ingestFetchedMail(
 		}
 
 		if (recipientAddresses.includes(normalizeMailbox(config.intakeAddress) ?? config.intakeAddress)) {
-			// Already-read intake mail was handled (or deliberately skipped) by a
-			// person; never resubmit it. Replies above are processed regardless.
-			if (isSeen(message.flags)) return { disposition: "skipped", route: "intake", reason: "already_seen" };
-			await ingestIntake({ parsed, config, uid: message.uid, createIntakeSubmission: dependencies.createIntakeSubmission ?? createEmailSubmissionFromEml });
+			// Reading a message cannot abandon a batch we already began accepting.
+			if (isSeen(message.flags) && existing?.route !== "intake" && !(await MailIngestEntity.items(ledgerKey)).length) {
+				return { disposition: "skipped", route: "intake", reason: "already_seen" };
+			}
+			intake = true;
+			await MailIngestEntity.beginIntake({ ...ledgerKey, messageId: rawMessageId });
+			await ingestIntake({ parsed, raw, config, uid: message.uid, createIntakeSubmission: dependencies.createIntakeSubmission ?? createEmailSubmissionFromEml });
 			await MailIngestEntity.recordTerminal({ ...ledgerKey, messageId: rawMessageId, route: "intake", reason: "processed_intake" });
 			return { disposition: "terminal", route: "intake", reason: "processed_intake" };
 		}
@@ -100,7 +123,7 @@ export async function ingestFetchedMail(
 	} catch (error) {
 		const reason = errorText(error);
 		try {
-			await MailIngestEntity.recordFailure({ ...ledgerKey, messageId: rawMessageId, reason });
+			await MailIngestEntity.recordFailure({ ...ledgerKey, messageId: rawMessageId, reason, intake });
 		} catch (ledgerError) {
 			console.error(`Failed to record retryable IMAP ingest failure for UID ${message.uid}:`, ledgerError);
 		}

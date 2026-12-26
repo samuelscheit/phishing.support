@@ -6,6 +6,7 @@ import { chromium as patchrightChromium, type Browser as PatchrightBrowser } fro
 import puppeteer, { type Browser } from "rebrowser-puppeteer-core";
 
 import { localChromium as chromiumExecutable } from "../local_chromium";
+import { envBool } from "../../util/env";
 import type { ChatModel, ChatRequest } from "./agent";
 import type { ChatResponse, ToolCall } from "browser-fabric/packages/task-agent/src/index";
 
@@ -15,7 +16,10 @@ import type { ChatResponse, ToolCall } from "browser-fabric/packages/task-agent/
  * the agent's turns by reading element refs from each observation.
  */
 
-export const chromiumAvailable = await Bun.file(chromiumExecutable).exists();
+export const chromiumAvailable = Boolean(Bun.which(chromiumExecutable));
+if (!chromiumAvailable && (envBool("CI", false) || process.env.PHISHING_TEST_CHROMIUM?.trim())) {
+	throw new Error(`Missing Chromium at ${chromiumExecutable}. Run bunx patchright install chromium or set PHISHING_TEST_CHROMIUM to an executable.`);
+}
 
 /**
  * A headless Chromium with a throwaway profile; `hosts` maps `name:443` to

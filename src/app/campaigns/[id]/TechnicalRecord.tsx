@@ -10,8 +10,10 @@
 import { useCopy } from "@/components/useCopy";
 import { ChevronDown, Copy, Download } from "lucide-react";
 
+import { INDICATOR_LABELS, SCOPE_LABEL } from "@/lib/campaign/display";
 import type { PublicCampaign, PublicCampaignSite } from "@/lib/campaign/public_view";
-import type { Locale } from "@/lib/i18n/locale";
+import { formatDate, type Locale } from "@/lib/i18n/locale";
+import { formatUtcDateTime } from "@/lib/util/date_time";
 import { plural } from "@/lib/util/values";
 import { cn } from "@/lib/util/cn";
 import { COPY } from "./copy";
@@ -65,10 +67,48 @@ function TableShell({ head, children }: { head: string[]; children: React.ReactN
 	);
 }
 
+function Connections({ technical, locale }: { technical: PublicCampaign["technical"]; locale: Locale }) {
+	const de = locale === "de";
+	if (!technical.indicators.length) return null;
+	return (
+		<section lang={locale} className="space-y-2">
+			<h3 className="font-semibold">{de ? "Merkmale und Fundstellen" : "Indicators and supporting cases"}</h3>
+			<p className="text-sm text-muted-foreground">{technical.explanation[locale]}</p>
+			<details className="group/indicators">
+				<summary className="flex w-fit cursor-pointer list-none items-center gap-1 py-1 text-sm font-medium hover:underline [&::-webkit-details-marker]:hidden">
+					{de ? plural(technical.indicators.length, "Merkmal", "Merkmale") : plural(technical.indicators.length, "indicator", "indicators")}
+					<ChevronDown className="size-4 transition-transform group-open/indicators:rotate-180" />
+				</summary>
+				<ul className="mt-1 divide-y rounded-xl border bg-card">
+					{technical.indicators.map(({ kind, value, scope, sources }) => (
+						<li key={`${kind}:${value}`} className="space-y-1 px-3 py-3 text-sm">
+							<div className="flex flex-wrap items-baseline gap-x-3">
+								<strong className="font-medium">{INDICATOR_LABELS[kind][locale]}</strong>
+								<span className="text-xs text-muted-foreground">{SCOPE_LABEL[scope][locale]}</span>
+							</div>
+							<div className="break-all font-mono text-xs">{value}</div>
+							<ul className="flex flex-wrap gap-x-4 gap-y-1">
+								{sources.map((source) => (
+									<li key={source.key}>
+										<a href={`/submissions/${source.submissionId}`} className="inline-block break-all py-1 text-xs text-primary underline-offset-2 hover:underline">
+											{source.site} · {de ? "Fall" : "Case"} {source.submissionId} · <time dateTime={source.caseCreatedAt}>{formatDate(source.caseCreatedAt, locale)}</time>
+										</a>
+									</li>
+								))}
+							</ul>
+						</li>
+					))}
+				</ul>
+			</details>
+		</section>
+	);
+}
+
 export function TechnicalRecord({ campaign, locale }: { campaign: PublicCampaign; locale: Locale }) {
 	const { technical } = campaign;
 	return (
 		<div lang="en" className="space-y-6">
+			<Connections technical={technical} locale={locale} />
 			<EnglishOnly locale={locale} />
 			<div className="space-y-2">
 				<h3 className="font-semibold">Where the entered data goes</h3>
@@ -96,7 +136,7 @@ export function TechnicalRecord({ campaign, locale }: { campaign: PublicCampaign
 				{technical.deliveries.map((delivery) => (
 					<div key={delivery.template} className="rounded-xl border bg-card p-4">
 						<p className="mb-2 font-medium">Command visitors are made to paste <span className="text-sm font-normal text-muted-foreground">· {plural(delivery.siteCount, "site", "sites")}</span></p>
-						<p className="mb-1 text-sm text-muted-foreground">Same steps on every site; the server, the path and the decoy name differ.</p>
+						<p className="mb-1 text-sm text-muted-foreground">The template omits addresses, encoded values and decoy names so the recorded steps can be compared.</p>
 						<pre className="whitespace-pre-wrap break-all font-mono text-xs leading-5">{delivery.template}</pre>
 					</div>
 				))}
@@ -109,8 +149,8 @@ export function TechnicalRecord({ campaign, locale }: { campaign: PublicCampaign
 
 			{technical.kitFiles.length > 0 && (
 				<div className="space-y-2">
-					<h3 className="font-semibold">Kit files shared by the sites</h3>
-					<p className="text-sm text-muted-foreground">Identical bytes on several sites. None of them is third-party code: no published library (checked against jsDelivr) and no framework, bundler or vendor chunk.</p>
+					<h3 className="font-semibold">Kit files and page fingerprints</h3>
+					<p className="text-sm text-muted-foreground">File hashes identify identical content. Page fingerprints can also match templates with different text or addresses.</p>
 					<TableShell head={["SHA-256", "Size", "File", "Sites"]}>
 						{technical.kitFiles.map((file) => (
 							<tr key={file.sha256}><td><Hash value={file.sha256} /></td><td className="whitespace-nowrap">{kb(file.size)}</td><td className="break-all font-mono text-xs">{file.path}</td><td>{file.siteCount} / {campaign.sites.length}</td></tr>
@@ -145,8 +185,8 @@ export function EvidenceRecord({ campaign, locale }: { campaign: PublicCampaign;
 			<EnglishOnly locale={locale} />
 			<a className="inline-flex items-center gap-2 rounded-md bg-foreground px-3 py-2 text-sm font-medium text-background hover:bg-foreground/90" href={`/campaigns/${campaign.campaignId}/evidence.zip`}><Download className="size-4" />Download the whole evidence archive (ZIP)</a>
 			<div className="space-y-2">
-				<h3 className="font-semibold">Per site: evidence files</h3>
-				<p className="text-sm text-muted-foreground">Each capture is an MHTML archive, a screenshot, the screenshot with address and time stamped in, a manifest of SHA-256 hashes, and an RFC 3161 timestamp token over that manifest from an independent authority.</p>
+				<h3 className="font-semibold">Evidence by site</h3>
+				<p className="text-sm text-muted-foreground">Each observation pairs a case with its report. Use that key in observations.csv to find the original files, capture times and SHA-256 hashes in the archive.</p>
 				<div>
 					{campaign.sites.map((site) => (
 						<details key={site.key} className="group/site border-b first:border-t">
@@ -155,9 +195,18 @@ export function EvidenceRecord({ campaign, locale }: { campaign: PublicCampaign;
 								<span className="flex shrink-0 items-center gap-1 text-muted-foreground">{plural(site.evidence.length, "file", "files")}<ChevronDown className="size-3.5 transition-transform group-open/site:rotate-180" /></span>
 							</summary>
 							<div className="border-t p-4">
-								<TableShell head={["Evidence file", "Size", "SHA-256", ""]}>
+								<TableShell head={["Evidence file", "Observation", "Size", "SHA-256", ""]}>
 									{site.evidence.map((file) => (
-										<tr key={file.url}><td className="font-mono text-xs">{file.name}</td><td className="whitespace-nowrap">{kb(file.size)}</td><td><Hash value={file.sha256} /></td><td><a className="inline-flex items-center gap-1 text-xs text-primary hover:underline" href={file.url} download><Download className="size-3" />download</a></td></tr>
+										<tr key={file.url}>
+											<td className="break-all font-mono text-xs">{file.name}</td>
+											<td className="break-all text-xs">
+												<span className="font-mono">{file.observationKey}</span>
+												{file.archivedAt && <time dateTime={file.archivedAt} className="block text-muted-foreground">{formatUtcDateTime(file.archivedAt)}</time>}
+											</td>
+											<td className="whitespace-nowrap">{kb(file.size)}</td>
+											<td><Hash value={file.sha256} /></td>
+											<td><a className="inline-flex items-center gap-1 text-xs text-primary hover:underline" href={file.url} download aria-label={`Download ${file.name} from observation ${file.observationKey}`}><Download className="size-3" />download</a></td>
+										</tr>
 									))}
 								</TableShell>
 							</div>

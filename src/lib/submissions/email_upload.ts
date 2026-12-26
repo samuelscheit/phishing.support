@@ -6,7 +6,7 @@ export type EmailUploadEntry =
 	| { name: string; stream_id: string }
 	| { name: string; error: string };
 
-type CreateEmailSubmission = (emlContent: string, options?: EmailSubmissionOptions) => Promise<bigint>;
+type CreateEmailSubmission = (emlContent: Buffer, options?: EmailSubmissionOptions) => Promise<bigint>;
 
 function extractUploadedFiles(formData: FormData): File[] {
 	const entries = [...formData.getAll("files"), ...formData.getAll("file")];
@@ -32,9 +32,7 @@ export async function handleEmailUpload(
 		for (const file of files) {
 			const bytes = await file.arrayBuffer();
 			const buffer = Buffer.from(bytes);
-			const emlContent = buffer.toString("utf-8");
-
-			if (emlContent.trim().length === 0) {
+			if (buffer.toString("utf-8").trim().length === 0) {
 				emptyCount++;
 				submissions.push({ name: file.name, error: "Email file is empty" });
 				continue;
@@ -42,7 +40,7 @@ export async function handleEmailUpload(
 
 			try {
 				console.log("Email submission received, name:", file.name, "size:", buffer.length);
-				const streamId = await createSubmission(emlContent, { source: "web-upload", ...reporter });
+				const streamId = await createSubmission(buffer, { source: "web-upload", ...reporter });
 				submissions.push({ name: file.name, stream_id: streamId.toString() });
 			} catch (err) {
 				console.error("Submission error for", file.name, err);

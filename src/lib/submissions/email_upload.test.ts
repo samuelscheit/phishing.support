@@ -23,7 +23,7 @@ describe("POST /api/submissions/email", () => {
 		const req = uploadRequest([{ field: "file", name: "lure.eml", content: "Subject: Verify\r\n\r\nHello" }]);
 
 		const res = await handleEmailUpload(req, async (eml, options) => {
-			seen.push({ eml, source: options?.source });
+			seen.push({ eml: eml.toString(), source: options?.source });
 			return 101n;
 		});
 
@@ -45,7 +45,7 @@ describe("POST /api/submissions/email", () => {
 		]);
 
 		const res = await handleEmailUpload(req, async (eml) => {
-			seen.push(eml);
+			seen.push(eml.toString());
 			return ++nextId;
 		});
 

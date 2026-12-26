@@ -10,7 +10,6 @@ import type { WebsiteSubmissionData } from "../db/schema";
 import { useTemporaryDatabase } from "../db/test_helpers";
 import { AbuseRepository } from "../abuse/repository";
 import { jobs } from "../abuse/schema";
-import { useTrackingTokenSecret } from "../abuse/security/test_helpers";
 import { reportExfiltrationBackend } from "../exfiltration/reporting";
 import type { ExfiltrationBackend } from "../exfiltration/types";
 import type { WebsiteNavigationHop, WebsiteSiteAssessment } from "../website/types";
@@ -27,7 +26,6 @@ import { buildDossier } from "../referral/dossier";
 import { unreportedSites } from "../referral/service";
 
 useTemporaryDatabase();
-useTrackingTokenSecret();
 
 const IBAN = "DE89 3704 0044 0532 0130 00";
 const WALLET = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
@@ -196,6 +194,10 @@ describe("a chain's sites as members", () => {
 		await CampaignRepository.recordIndicators(lure, [bot]);
 		const campaignId = (await CampaignRepository.recordIndicators(kit, [bot]))!;
 		const view = (await getPublicCampaign(campaignId))!;
+		expect(view.sites.map((site) => site.evidence.map((file) => file.name).sort())).toEqual([
+			["website-stamped.png", "website.png"],
+			["website-step2-stamped.png", "website-step2.png"],
+		]);
 		const files = new Map((await ArtifactsEntity.listForSubmission(1n)).map((artifact) => [`/api/artifacts/${artifact.id.toString()}`, artifact.name]));
 		expect(view.sites.map((site) => ({
 			key: site.key,

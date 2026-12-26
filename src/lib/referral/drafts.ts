@@ -1,3 +1,4 @@
+import { connectionText } from "./connections";
 import { serviceIdentity } from "../network/service_identity";
 import { publicCampaignUrl, publicEvidenceUrl } from "../campaign/urls";
 import type { Authority } from "./authorities";
@@ -79,13 +80,13 @@ export function complaintDraft(context: DraftContext & { authority: Authority })
 		`hiermit erstatten wir für ${SERVICE} Strafanzeige gegen Unbekannt wegen des Verdachts des Computerbetrugs und seiner Vorbereitung (§ 263a Abs. 1 und 3 StGB), der Fälschung beweiserheblicher Daten (§ 269 StGB), des Ausspähens und Abfangens von Daten (§§ 202a, 202b StGB) sowie aller weiteren in Betracht kommenden Straftaten. Anzeigeerstatter und Ansprechpartner ist der Unterzeichnende.`,
 		"",
 		"Sachverhalt",
-		`${SERVICE} nimmt Meldungen zu Phishing-Seiten an, sichert die Seiten als Beweis und meldet sie den Hostern, Registraren und CDN-Anbietern zur Sperrung. Die folgenden Websites werden nach den unten genannten Merkmalen von denselben Tätern betrieben. ${campaignSummary(dossier, sites)}`,
+		`${SERVICE} nimmt Meldungen zu Phishing-Seiten an, sichert die Seiten als Beweis und meldet sie den Hostern, Registraren und CDN-Anbietern zur Sperrung. ${connectionText(dossier, "de")} ${campaignSummary(dossier, sites)}`,
 		"",
 		"Bei unserer Prüfung wurden ausschließlich synthetische, eigens erzeugte Werte eingegeben; Daten von Opfern wurden weder abgerufen noch verwendet.",
 		"",
 		`Eine laufend aktualisierte Übersicht aller Websites der Kampagne mit dem Stand der Sperrungen: ${publicCampaignUrl(dossier.campaignId)}`,
 		"",
-		...(linking.length ? ["Verbindende Merkmale", ...linking, ""] : []),
+		...(linking.length ? ["Merkmale und Fundstellen", ...linking, ""] : []),
 		"Websites",
 		...siteList(sites),
 		"",
@@ -125,7 +126,8 @@ export function supplementDraft(context: DraftContext & { authority: Authority; 
 		"",
 		`zu ${reference} übersenden wir ${newSites.length === 1 ? "eine weitere Website" : `${newSites.length} weitere Websites`} derselben Kampagne. ${campaignSummary(dossier, newSites)} Die Kampagne umfasst damit ${dossier.sites.length} Websites; die Übersicht aller Websites: ${publicCampaignUrl(dossier.campaignId)}`,
 		"",
-		...(newIndicators.length ? ["Merkmale, die die neuen Websites mit der Kampagne verbinden", ...indicatorLines(newIndicators), ""] : []),
+		connectionText(dossier, "de"),
+		...(newIndicators.length ? ["Merkmale der neuen Websites", ...indicatorLines(newIndicators), ""] : []),
 		"Neue Websites",
 		...siteList(newSites),
 		"",
@@ -160,8 +162,11 @@ export function preservationNoticeDraft(params: {
 }): ReferralDraft {
 	const { sites } = params;
 	const subject = `Data preservation request – criminal case ${params.caseReference} – ${sites.length === 1 ? sites[0]!.host : `${sites.length} phishing sites`} [${params.caseTag}]`;
+	const recipient = params.recipient.toLowerCase();
 	const reported = sites.map((site) => {
-		const report = site.reports.find((candidate) => candidate.contact?.toLowerCase() === params.recipient.toLowerCase());
+		const delivered = site.reports.filter((candidate) =>
+			candidate.channel === "email" && Boolean(candidate.reportedAt) && candidate.contact?.toLowerCase() === recipient);
+		const report = delivered.find((candidate) => Boolean(candidate.confirmationId)) ?? delivered[0];
 		return `- ${site.url}${report?.reportedAt ? ` (reported to you on ${report.reportedAt.slice(0, 10)}${report.confirmationId ? `, ticket ${report.confirmationId}` : ""})` : ""}`;
 	});
 	const body = [

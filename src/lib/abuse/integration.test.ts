@@ -2,6 +2,7 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
 import { getDb, resetDatabaseForTesting } from "../db";
+import { SubmissionsEntity } from "../db/entities/submissions";
 import { useTemporaryDatabase } from "../db/test_helpers";
 import { validateAbuseReportRequest, type ValidatedAbuseReportRequest } from "./contracts";
 import { sendAbuseEmailRoute } from "./mail/send";
@@ -13,14 +14,12 @@ import { sha256Hex } from "../util/hash";
 useTemporaryDatabase();
 
 const environmentNames = [
-	"ABUSE_TRACKING_TOKEN_SECRET",
 	"SMTP_FROM",
 	"REPLY_DOMAIN",
 ] as const;
 const originalEnvironment = Object.fromEntries(environmentNames.map((name) => [name, process.env[name]]));
 
 beforeEach(() => {
-	process.env.ABUSE_TRACKING_TOKEN_SECRET = "01234567890123456789012345678901";
 	process.env.SMTP_FROM = "Phishing Support <support@phishing.support>";
 	process.env.REPLY_DOMAIN = "phishing.support";
 });
@@ -113,11 +112,12 @@ describe("abuse persistence boundary", () => {
 		expect(reopenedClient.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'abuse_reports'").all()).toHaveLength(1);
 	});
 
-	test("uses the same deterministic bearer token only for the same idempotent immutable request", async () => {
+	test("an immutable report request can be replayed without a tracking secret and queues only one resolution", async () => {
 		const first = await createPublicReport({ idempotencyKey: "abuse-idempotency-key-001" });
 		const second = await createPublicReport({ idempotencyKey: "abuse-idempotency-key-001" });
 		expect(first.created).toBeTrue();
-		expect(second).toMatchObject({ reportId: first.reportId, trackingToken: first.trackingToken, created: false });
+		expect(second).toEqual({ reportId: first.reportId, created: false });
+		expect((await AbuseRepository.listQueuedJobsForReport(first.reportId)).map((job) => job.jobType)).toEqual(["resolve_report"]);
 
 		await expect(createPublicReport({
 			idempotencyKey: "abuse-idempotency-key-001",
@@ -127,6 +127,20 @@ describe("abuse persistence boundary", () => {
 		const report = await AbuseRepository.getReport(first.reportId);
 		expect(report).toMatchObject({ status: "accepted", id: first.reportId });
 		expect(await AbuseRepository.listTargets(first.reportId)).toMatchObject([{ normalizedTarget: "example.com" }]);
+	});
+
+	test("a worker that lost its claim cannot create or take credit for an existing report", async () => {
+		const submissionId = await SubmissionsEntity.create({
+			id: 700n, kind: "email", data: { kind: "email" }, dedupeKey: "lease-guard", status: "running",
+		});
+		const params = { submissionId, request: await validateAbuseReportRequest(reportPayload), reporter: {} };
+		const stale = () => AbuseRepository.createReport({ ...params, assertCurrent: () => { throw new Error("Claim expired"); } });
+		await expect(stale()).rejects.toThrow("Claim expired");
+		expect(await AbuseRepository.listReportsForSubmission(submissionId)).toEqual([]);
+		const { reportId } = await AbuseRepository.createReport(params);
+		await expect(stale()).rejects.toThrow("Claim expired");
+		expect((await AbuseRepository.listReportsForSubmission(submissionId)).map((row) => row.id)).toEqual([reportId]);
+		expect((await AbuseRepository.listQueuedJobsForReport(reportId)).map((job) => job.jobType)).toEqual(["resolve_report"]);
 	});
 
 	test("retains repeated bytes as independent immutable artifact occurrences", async () => {

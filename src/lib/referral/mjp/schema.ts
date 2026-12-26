@@ -3,6 +3,7 @@ import { index, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import { campaigns } from "../../campaign/schema";
 import { sqliteBigint, sqliteInteger, sqliteTimestamp } from "../../db/sqlite_types";
+import type { MjpPdfKind } from "../pdf/types";
 
 export const mjpSessionStatus = ["active", "expired", "disconnected"] as const;
 export type MjpSessionStatus = (typeof mjpSessionStatus)[number];
@@ -40,8 +41,24 @@ export type MjpSession = InferSelectModel<typeof mjpSessions>;
 export const mjpSubmissionKind = ["complaint", "supplement"] as const;
 export type MjpSubmissionKind = (typeof mjpSubmissionKind)[number];
 
-export const mjpSubmissionStatus = ["queued", "sending", "sent", "failed"] as const;
+export const mjpSubmissionStatus = ["prepared", "queued", "sending", "sent", "failed", "paused", "discarded"] as const;
 export type MjpSubmissionStatus = (typeof mjpSubmissionStatus)[number];
+
+/** An immutable reference to the files shown for approval. One row per filing, one blob per unique document. */
+export type FilingDocument = { kind: MjpPdfKind; fileName: string; sha256: string; artifactId: string };
+export type ApprovedFiling = {
+	parentFiling?: string;
+	reportId: string;
+	authorityId: string;
+	readerSafeId: string;
+	subject: string;
+	caseReference: string | null;
+	caseReferenceSource?: "inherited" | "override";
+	kind: MjpSubmissionKind;
+	sites: Array<{ url: string; memberKeys: string[]; newlyReported: boolean }>;
+	documents: FilingDocument[];
+	sha256: string;
+};
 
 /**
  * One operator-approved criminal referral (Strafanzeige or Nachtrag) filed or
@@ -65,6 +82,9 @@ export const mjpSubmissions = sqliteTable(
 		remoteStatus: text("remote_status"),
 		caseReference: text("case_reference"),
 		attachmentNames: text("attachment_names", { mode: "json" }).$type<string[]>().notNull().default(sql`'[]'`),
+		approvedFiling: text("approved_filing", { mode: "json" }).$type<ApprovedFiling>(),
+		/** A dispatcher must still own its claim when it crosses the send boundary. */
+		dispatchToken: text("dispatch_token"),
 		/** Campaign member keys covered by this filing, for supplement diffing. */
 		memberKeys: text("member_keys", { mode: "json" }).$type<string[]>().notNull().default(sql`'[]'`),
 		siteCount: sqliteInteger("site_count").notNull().default(0),

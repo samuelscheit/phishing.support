@@ -1,7 +1,8 @@
 import { Uint8ArrayReader, ZipWriter } from "@zip.js/zip.js";
-import sanitizeFilename from "sanitize-filename";
+import { archiveSite, observationsCsv } from "./archive_layout";
 
 import { AbuseRepository } from "../abuse/repository";
+import { MissingBlobError } from "../db/blobs";
 import { ArtifactsEntity } from "../db/entities/artifacts";
 import type { Dossier } from "./dossier";
 import { countryAnnexes } from "./annex";
@@ -19,7 +20,7 @@ export type DossierArchiveDependencies = {
 export function dossierAttachments(dossier: Dossier): Array<{ name: string; mimeType: string; content: Buffer }> {
 	return [
 		{ name: "sites.csv", mimeType: "text/csv", content: Buffer.from(sitesCsv(dossier.sites), "utf8") },
-		{ name: "indicators.csv", mimeType: "text/csv", content: Buffer.from(indicatorsCsv(dossier.indicators), "utf8") },
+		{ name: "indicators.csv", mimeType: "text/csv", content: Buffer.from(indicatorsCsv(dossier.indicators, dossier.sites), "utf8") },
 	];
 }
 
@@ -53,25 +54,24 @@ async function writeDossierArchive(writer: ZipWriter<unknown>, dossier: Dossier,
 	for (const attachment of dossierAttachments(dossier)) await add(attachment.name, attachment.content);
 	await add("dossier.json", Buffer.from(JSON.stringify(dossier, null, 2), "utf8"));
 	for (const annex of countryAnnexes(dossier)) await add(annex.fileName, Buffer.from(annex.text, "utf8"));
+	const layout = dossier.sites.map(archiveSite);
+	await add("observations.csv", Buffer.from(observationsCsv(layout), "utf8"));
 	const missing: string[] = [];
-	for (const [index, site] of dossier.sites.entries()) {
-		const folder = `evidence/${String(index + 1).padStart(3, "0")}-${sanitizeFilename(site.host) || site.submissionId}`;
+	const addVerified = async (path: string, hash: string, stored: Promise<{ blob: Uint8Array } | undefined>) => {
+		const artifact = await stored.catch((error: unknown) => {
+			if (error instanceof MissingBlobError) return undefined;
+			throw error;
+		});
+		if (!artifact || sha256Hex(artifact.blob) !== hash) {
+			missing.push(`${path}: ${artifact ? "the stored bytes do not match the recorded SHA-256" : "no longer stored"}`);
+			return;
+		}
+		await add(path, artifact.blob);
+	};
+	for (const { site, folder, files } of layout) {
 		await add(`${folder}/analysis.txt`, Buffer.from(siteAnalysisText(site), "utf8"));
-		const used = new Set<string>();
-		// A case captured again keeps every capture: a repeated name gets its artifact id, the newest keeps the plain name.
-		const newestFirst = [...site.evidence].sort((a, b) => (BigInt(b.artifactId) > BigInt(a.artifactId) ? 1 : -1));
-		for (const file of newestFirst) {
-			const artifact = await loadArtifact(BigInt(file.artifactId));
-			const bytes = artifact ? Buffer.from(artifact.blob) : undefined;
-			const hash = bytes ? sha256Hex(bytes) : undefined;
-			if (!bytes || hash !== file.sha256) {
-				missing.push(`${folder}/${file.name}: ${bytes ? "the stored bytes do not match the recorded SHA-256" : "no longer stored"}`);
-				continue;
-			}
-			const name = sanitizeFilename(file.name) || file.artifactId;
-			const unique = used.has(name) ? name.replace(/(\.[^.]*)?$/, (extension) => `.${file.artifactId}${extension}`) : name;
-			used.add(unique);
-			await add(`${folder}/${unique}`, bytes);
+		for (const { file, path } of files.values()) {
+			await addVerified(path, file.sha256, loadArtifact(BigInt(file.artifactId)));
 		}
 		// The mails with the providers as they were sent and received: the original message where it is stored, its text otherwise.
 		if (site.correspondence.length) {
@@ -82,13 +82,7 @@ async function writeDossierArchive(writer: ZipWriter<unknown>, dossier: Dossier,
 					await add(name, Buffer.from(mail.text ?? "", "utf8"));
 					continue;
 				}
-				const stored = await loadMail(BigInt(mail.reportId), BigInt(mail.raw.artifactId));
-				const bytes = stored ? Buffer.from(stored.blob) : undefined;
-				if (!bytes || sha256Hex(bytes) !== mail.raw.sha256) {
-					missing.push(`${name}: ${bytes ? "the stored bytes do not match the recorded SHA-256" : "no longer stored"}`);
-					continue;
-				}
-				await add(name, bytes);
+				await addVerified(name, mail.raw.sha256, loadMail(BigInt(mail.reportId), BigInt(mail.raw.artifactId)));
 			}
 		}
 	}

@@ -89,7 +89,7 @@ async function singleSite(id: bigint, host: string, country = "US") {
 }
 
 async function sendShared(route: AbuseProviderRoute): Promise<string> {
-	await approveDraftedMail(route.id);
+	await approveDraftedMail(route.id, { revision: route.draftRevision });
 	return deliver(route.id);
 }
 
@@ -218,8 +218,8 @@ describe("sharing a campaign with CERT-Bund", () => {
 		const route = await drafted(campaignId);
 		const { subject, body } = draftOf(route);
 		const edited = body.replace("Hello CERT-Bund team,", "Hello CERT-Bund team,\n\nAs announced by phone.");
-		await saveDraftedMail(route.id, { subject, body: edited });
-		await approveDraftedMail(route.id);
+		const saved = await saveDraftedMail(route.id, { subject, body: edited, revision: route.draftRevision });
+		await approveDraftedMail(route.id, { revision: saved.revision });
 		expect(await sendJobs(route.id)).toHaveLength(1);
 		const raw = await deliver(route.id);
 		expect(raw).toContain("To: certbund@bsi.bund.de");
@@ -341,7 +341,7 @@ describe("sharing a campaign with CERT-Bund", () => {
 	test("a discarded draft shares nothing: the next draft is a first mail with every site again", async () => {
 		const campaignId = await campaignWithThreeSites();
 		const discarded = await drafted(campaignId);
-		await discardDraftedMail(discarded.id);
+		await discardDraftedMail(discarded.id, discarded.draftRevision);
 		const again = await drafted(campaignId);
 		expect(again.id).not.toBe(discarded.id);
 		expect(again.routeKey).toBe("share:certbund:2");

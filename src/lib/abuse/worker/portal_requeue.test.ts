@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { eq } from "drizzle-orm";
 
@@ -14,14 +14,6 @@ import { genericPortalCorrelationKey } from "./portal";
 import { requeueGenericPortalRun } from "./portal_requeue";
 
 useTemporaryDatabase();
-
-// Exfiltration reports carry an idempotency key, which needs the tracking secret.
-const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-beforeAll(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "test-secret-that-is-at-least-thirty-two-bytes-long"; });
-afterAll(() => {
-	if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-});
 
 const DOMAIN = "squarespace.com";
 const ENTRY_URL = "https://support.squarespace.com/hc/en-us/requests/new?ticket_form_id=23532118441357";

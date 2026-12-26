@@ -8,6 +8,12 @@ export function providerApiCorrelationKey(providerRegistryKey: string, providerM
 	return `provider-api:${providerRegistryKey}:${providerMessageId}`;
 }
 
+/** One automated follow-up per route and decision, shared by queueing and delivery. */
+export const decisionFollowUpKey = (routeId: bigint, state: string) => `decision-follow-up:${routeId}:${state}`;
+
+/** One reviewed reply per distinct question, even across a lost HTTP response. */
+export const questionReplyKey = (routeId: bigint, questionId: bigint) => `follow-up:${routeId}:question:${questionId}`;
+
 const CASE_TAG_PREFIX = "PS-";
 /** Twelve hex characters: unique per report in practice, short enough for ticket subjects. */
 const CASE_TAG_LENGTH = 12;

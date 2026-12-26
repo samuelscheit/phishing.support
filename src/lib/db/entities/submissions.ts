@@ -1,6 +1,12 @@
-import { and, desc, eq, inArray, lt, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { SQLiteUpdateSetSource } from "drizzle-orm/sqlite-core";
-import { getDb } from "../index";
+import { getDb, type DbExecutor } from "../index";
+import { guardedWrite, type WriteGuard } from "../guard";
+import { abuseReports } from "../../abuse/schema";
+import { correctionHistory } from "../../abuse/retraction/history";
+import { activeJobByDedupeKey } from "../../abuse/persistence/jobs";
+import { emailJobKey, queueEmailIn } from "../../mail/queue";
+import { emailSourceRef } from "../../mail/input";
 import { analysisRuns, submissions, type Submission, type SubmissionData, type SubmissionKind, type SubmissionStatus } from "../schema";
 import { generateId } from "../ids";
 import type { ReporterMetadata } from "../../http/reporter_headers";
@@ -82,223 +88,159 @@ function newestKey(createdAt: SQL, id: SQL): SQL {
 	return sql`printf('%013d%019d', ${createdAt}, ${id})`;
 }
 
+export type CreateSubmission = ReporterMetadata & {
+	kind: SubmissionKind;
+	source?: string;
+	data: SubmissionData;
+	dedupeKey: string;
+	status?: SubmissionStatus;
+	info?: string;
+	id?: bigint;
+	siteGroup?: string | null;
+};
+
 export class SubmissionsEntity {
-    static async create(params: {
-        kind: SubmissionKind;
-        source?: string;
-        data: SubmissionData;
-        dedupeKey: string;
-        status?: SubmissionStatus;
-        info?: string;
-        id?: bigint;
-        siteGroup?: string | null;
-    } & ReporterMetadata) {
-        const db = await getDb();
-        const id = params.id ?? generateId();
+	static async create(params: CreateSubmission): Promise<bigint> {
+		const db = await getDb();
+		return db.transaction((tx) => this.createIn(tx, params), { behavior: "immediate" });
+	}
 
-        const exists = await db
-            .select({
-                id: submissions.id,
-                status: submissions.status,
-                reporterIp: submissions.reporterIp,
-                reporterCountry: submissions.reporterCountry,
-                reporterHeaders: submissions.reporterHeaders,
-            })
-            .from(submissions)
-            .where(eq(submissions.dedupeKey, params.dedupeKey))
-            .limit(1);
+	/** Resolve one case in the same write as its input and any jobs. A failed analysis still owns its evidence and history. */
+	static createIn(tx: DbExecutor, params: CreateSubmission): bigint {
+		const existing = tx.select({
+			id: submissions.id,
+			status: submissions.status,
+			reporterIp: submissions.reporterIp,
+			reporterCountry: submissions.reporterCountry,
+			reporterHeaders: submissions.reporterHeaders,
+		}).from(submissions).where(eq(submissions.dedupeKey, params.dedupeKey)).get();
+		if (existing) {
+			// A later web submission can fill gaps left by internal intake, never replace the first reporter.
+			const metadata: Partial<typeof submissions.$inferInsert> = {};
+			if (!existing.reporterIp && params.reporterIp) metadata.reporterIp = params.reporterIp;
+			if (!existing.reporterCountry && params.reporterCountry) metadata.reporterCountry = params.reporterCountry;
+			if (!existing.reporterHeaders && params.reporterHeaders) metadata.reporterHeaders = params.reporterHeaders;
+			if (Object.keys(metadata).length > 0) {
+				tx.update(submissions).set({ ...metadata, updatedAt: new Date() }).where(eq(submissions.id, existing.id)).run();
+			}
+			if (existing.status === "failed" && this.hasReport(tx, existing.id)) this.reconcileReport(tx, existing.id);
+			return existing.id;
+		}
 
-        if (exists.length > 0) {
-            if (exists[0].status === "failed") {
-                await db.delete(submissions).where(eq(submissions.id, exists[0].id));
-            } else {
-                // A submission may first be created by an internal source and later
-                // encountered through the HTTP endpoint. Fill only missing metadata so
-                // the original reporter remains authoritative for deduplicated rows.
-                const existing = exists[0];
-                const metadata: Partial<typeof submissions.$inferInsert> = {};
-                if (!existing.reporterIp && params.reporterIp) metadata.reporterIp = params.reporterIp;
-                if (!existing.reporterCountry && params.reporterCountry) metadata.reporterCountry = params.reporterCountry;
-                if (!existing.reporterHeaders && params.reporterHeaders) metadata.reporterHeaders = params.reporterHeaders;
-                if (Object.keys(metadata).length > 0) {
-                    await db.update(submissions).set({ ...metadata, updatedAt: new Date() }).where(eq(submissions.id, existing.id));
-                }
-                return exists[0].id;
-            }
-        }
+		const id = params.id ?? generateId();
+		const status = params.status ?? "running";
+		tx.insert(submissions).values({
+			...params,
+			id,
+			status,
+			title: submissionTitle(params.data, params.dedupeKey),
+			reportedAs: submissionReportedAs(params.data, status),
+			updatedAt: new Date(),
+		}).run();
+		return id;
+	}
 
-        const status = params.status ?? "running";
-        const [row] = await db
-            .insert(submissions)
-            .values([
-                {
-                    id,
-                    kind: params.kind,
-                    source: params.source,
-                    data: params.data,
-                    dedupeKey: params.dedupeKey,
-                    // Analysis starts right after insertion; a restart fails what is still running.
-                    status,
-                    info: params.info,
-                    reporterIp: params.reporterIp,
-                    reporterCountry: params.reporterCountry,
-                    reporterHeaders: params.reporterHeaders,
-                    siteGroup: params.siteGroup,
-                    title: submissionTitle(params.data, params.dedupeKey),
-                    reportedAs: submissionReportedAs(params.data, status),
-                    updatedAt: new Date(),
-                },
-            ])
-            .returning({ id: submissions.id });
-        return row!.id;
-    }
+	/** The report may have committed just before an interrupted analysis wrote its verdict. */
+	static hasReport(tx: DbExecutor, submissionId: bigint): boolean {
+		return !!tx.select({ id: abuseReports.id }).from(abuseReports).where(eq(abuseReports.submissionId, submissionId)).get();
+	}
 
-    /**
-     * Fail the email analyses a restart cut off (`running` emails, plus `queued`
-     * emails whose heartbeat has gone stale past `staleQueuedMs`, default 10 min),
-     * with their runs. Actively-queued emails that heartbeat every ≤5 min in
-     * another process are left untouched, while SIGKILL'd sleepers are recovered.
-     * Website cases are not touched: their visit jobs resume them (website/visit_queue).
-     */
-    static async failRunningEmails(params?: { info?: string; staleQueuedMs?: number }) {
-        const db = await getDb();
-        const info = params?.info ?? "Marked as failed (previous run did not complete).";
-        const staleQueuedBefore = new Date(Date.now() - (params?.staleQueuedMs ?? 10 * 60_000));
-        const rows = await db
-            .update(submissions)
-            .set({ status: "failed", info, reportedAs: null, updatedAt: new Date() })
-            .where(and(
-                eq(submissions.kind, "email"),
-                or(
-                    eq(submissions.status, "running"),
-                    and(eq(submissions.status, "queued"), lt(submissions.updatedAt, staleQueuedBefore)),
-                ),
-            ))
-            .returning({ id: submissions.id });
-        for (const { id } of rows) await SubmissionsEntity.failRunningAnalysisRuns(id, info);
-        return rows;
-    }
+	/** Preserve the receipt. An interrupted email can still have links to hand off after its report committed. */
+	private static reconcileReport(tx: DbExecutor, id: bigint): void {
+		const saved = tx.select({ id: submissions.id, data: submissions.data, reporterIp: submissions.reporterIp, source: submissions.source })
+			.from(submissions).where(eq(submissions.id, id)).get()!;
+		if (saved.data.kind === "email" && !saved.data.email?.linkedWebsites && (saved.data.email || emailSourceRef(tx, id))) {
+			this.updateIn(tx, id, { status: "queued", info: "Restoring links from the reported email." });
+			queueEmailIn(tx, saved);
+		} else {
+			this.updateIn(tx, id, { status: "reported", reportedAs: submissionReportedAs(saved.data, "reported"), info: null });
+		}
+	}
 
-    /**
-     * Fail only `queued` email analyses whose heartbeat has gone stale past
-     * `staleQueuedMs` (default 10 min), leaving active `running` HTTP uploads
-     * and fresh `queued` sleepers untouched. Called periodically by the worker
-     * so a SIGKILL'd sleeper whose heartbeat was fresh on immediate restart is
-     * still recovered once its heartbeat ages out.
-     */
-    static async failStaleQueuedEmails(params?: { info?: string; staleQueuedMs?: number }) {
-        const db = await getDb();
-        const info = params?.info ?? "Marked as failed (previous run did not complete).";
-        const staleQueuedBefore = new Date(Date.now() - (params?.staleQueuedMs ?? 10 * 60_000));
-        const rows = await db
-            .update(submissions)
-            .set({ status: "failed", info, reportedAs: null, updatedAt: new Date() })
-            .where(and(
-                eq(submissions.kind, "email"),
-                eq(submissions.status, "queued"),
-                lt(submissions.updatedAt, staleQueuedBefore),
-            ))
-            .returning({ id: submissions.id });
-        for (const { id } of rows) await SubmissionsEntity.failRunningAnalysisRuns(id, info);
-        return rows;
-    }
+	/** Fail only orphaned emails with no recoverable source. Jobs, even expired ones, belong to lease recovery. */
+	static async failRunningEmails() {
+		const db = await getDb();
+		return db.transaction((tx) => {
+			const pending = tx.select({ id: submissions.id, source: submissions.source, reporterIp: submissions.reporterIp })
+				.from(submissions).where(and(eq(submissions.kind, "email"), inArray(submissions.status, ["running", "queued"]))).all();
+			const failed: Array<{ id: bigint }> = [];
+			for (const item of pending) {
+				const { id } = item;
+				if (activeJobByDedupeKey(tx, emailJobKey(id))) continue;
+				this.failRunningAnalysisRunsIn(tx, id, "The email analysis was interrupted before its worker recorded an outcome.");
+				if (this.hasReport(tx, id)) {
+					this.reconcileReport(tx, id);
+					continue;
+				}
+				if (emailSourceRef(tx, id)) {
+					queueEmailIn(tx, item);
+					continue;
+				}
+				const info = "Interrupted before the original email was saved. Submit it again to recover this case.";
+				tx.update(submissions).set({ status: "failed", info, reportedAs: null, updatedAt: new Date() })
+					.where(eq(submissions.id, id)).run();
+				failed.push({ id });
+			}
+			return failed;
+		}, { behavior: "immediate" });
+	}
 
-    /**
-     * Refreshes `updatedAt` while a submission is still waiting in `queued`
-     * with `expectedInfo` so live sleepers stay fresh past `failRunningEmails`'s
-     * stale threshold. Returns false if the row was superseded.
-     */
-    static async touchQueuedWait(id: bigint, expectedInfo: string): Promise<boolean> {
-        const db = await getDb();
-        const rows = await db
-            .update(submissions)
-            .set({ updatedAt: new Date() })
-            .where(and(eq(submissions.id, id), eq(submissions.status, "queued"), eq(submissions.info, expectedInfo)))
-            .returning({ id: submissions.id });
-        return rows.length > 0;
-    }
+	/** Fail a case's analysis runs that are still marked running: their process is gone. */
+	static async failRunningAnalysisRuns(submissionId: bigint, info: string) {
+		this.failRunningAnalysisRunsIn(await getDb(), submissionId, info);
+	}
 
-    /**
-     * Atomically transitions an interrupted queued wait to `failed` only if it
-     * still holds `status === "queued"` and `expectedInfo`. Prevents graceful
-     * restarts from stranding queued email analyses without clobbering a retry.
-     */
-    static async failQueuedWait(id: bigint, expectedInfo: string, failureInfo: string): Promise<boolean> {
-        const db = await getDb();
-        const rows = await db
-            .update(submissions)
-            .set({ status: "failed", info: failureInfo, updatedAt: new Date() })
-            .where(and(eq(submissions.id, id), eq(submissions.status, "queued"), eq(submissions.info, expectedInfo)))
-            .returning({ id: submissions.id });
-        for (const { id: failedId } of rows) await SubmissionsEntity.failRunningAnalysisRuns(failedId, failureInfo);
-        return rows.length > 0;
-    }
+	static failRunningAnalysisRunsIn(tx: DbExecutor, submissionId: bigint, info: string) {
+		tx.update(analysisRuns).set({ status: "failed", data: { lastError: info, failedAt: new Date().toISOString() } })
+			.where(and(eq(analysisRuns.submissionId, submissionId), eq(analysisRuns.status, "running"))).run();
+	}
 
-    /**
-     * Atomically transitions a queued submission back to `running` only if it
-     * still holds `status === "queued"` and the expected waiting `info`.
-     * Returns false if a manual retry, operator action, or restart changed it.
-     */
-    static async claimQueuedResume(id: bigint, expectedInfo: string): Promise<boolean> {
-        const db = await getDb();
-        const rows = await db
-            .update(submissions)
-            .set({ status: "running", info: null, updatedAt: new Date() })
-            .where(and(eq(submissions.id, id), eq(submissions.status, "queued"), eq(submissions.info, expectedInfo)))
-            .returning({ id: submissions.id });
-        return rows.length > 0;
-    }
+	/** Update a case; a new `data`, `status` (for emails), or `dedupeKey` brings its `title` and `reportedAs` along. */
+	static async update(id: bigint, values: Partial<typeof submissions.$inferInsert>, assertCurrent?: WriteGuard) {
+		await guardedWrite(assertCurrent, (tx) => this.updateIn(tx, id, values));
+	}
 
-    /** Fail a case's analysis runs that are still marked running: their process is gone. */
-    static async failRunningAnalysisRuns(submissionId: bigint, info: string) {
-        const db = await getDb();
-        await db
-            .update(analysisRuns)
-            .set({ status: "failed", data: { lastError: info, failedAt: new Date().toISOString() } })
-            .where(and(eq(analysisRuns.submissionId, submissionId), eq(analysisRuns.status, "running")));
-    }
+	static updateIn(db: DbExecutor, id: bigint, values: Partial<typeof submissions.$inferInsert>) {
+		const derived: SQLiteUpdateSetSource<typeof submissions> = {};
+		if (!("reportedAs" in values)) {
+			if (values.data && values.status !== undefined) {
+				derived.reportedAs = submissionReportedAs(values.data, values.status);
+			} else if (values.data) {
+				derived.reportedAs = values.data.kind === "email"
+					? sql`CASE WHEN ${submissions.status} = 'reported' THEN 'phishing' ELSE NULL END`
+					: submissionReportedAs(values.data);
+			} else if (values.status !== undefined) {
+				const emailReportedAs = values.status === "reported" ? "phishing" : null;
+				derived.reportedAs = sql`CASE WHEN ${submissions.kind} = 'email' THEN ${emailReportedAs} ELSE ${submissions.reportedAs} END`;
+			}
+		}
+		if ((values.data || values.dedupeKey) && !("title" in values)) {
+			const dedupeKey: SQL | string = values.dedupeKey ?? sql`${submissions.dedupeKey}`;
+			// A new dedupe key alone renames only a case named by its key: read its stored URL or subject.
+			derived.title = values.data
+				? titleOf(values.data) ?? dedupeKey
+				: sql`coalesce(nullif(json_extract(${submissions.data}, '$.website.url'), ''), nullif(json_extract(${submissions.data}, '$.email.subject'), ''), ${dedupeKey})`;
+		}
+		// A case's X posts are reporter input, like its URL: a visit's write of the case's data keeps them.
+		if (values.data?.kind === "website" && !values.data.website.xPosts) {
+			const written = JSON.stringify(values.data);
+			derived.data = sql`CASE WHEN json_type(${submissions.data}, '$.website.xPosts') = 'array' THEN json_set(${written}, '$.website.xPosts', json(json_extract(${submissions.data}, '$.website.xPosts'))) ELSE ${written} END`;
+		}
+		db
+			.update(submissions)
+			.set({ ...values, ...derived, updatedAt: new Date() })
+			.where(eq(submissions.id, id)).run();
+	}
 
-    /** Update a case; a new `data`, `status` (for emails), or `dedupeKey` brings its `title` and `reportedAs` along. */
-    static async update(id: bigint, values: Partial<typeof submissions.$inferInsert>) {
-        const db = await getDb();
-        const derived: SQLiteUpdateSetSource<typeof submissions> = {};
-        if (!("reportedAs" in values)) {
-            if (values.data && values.status !== undefined) {
-                derived.reportedAs = submissionReportedAs(values.data, values.status);
-            } else if (values.data) {
-                derived.reportedAs = values.data.kind === "email"
-                    ? sql`CASE WHEN ${submissions.status} = 'reported' THEN 'phishing' ELSE NULL END`
-                    : submissionReportedAs(values.data);
-            } else if (values.status !== undefined) {
-                const emailReportedAs = values.status === "reported" ? "phishing" : null;
-                derived.reportedAs = sql`CASE WHEN ${submissions.kind} = 'email' THEN ${emailReportedAs} ELSE ${submissions.reportedAs} END`;
-            }
-        }
-        if ((values.data || values.dedupeKey) && !("title" in values)) {
-            const dedupeKey: SQL | string = values.dedupeKey ?? sql`${submissions.dedupeKey}`;
-            // A new dedupe key alone renames only a case named by its key: read its stored URL or subject.
-            derived.title = values.data
-                ? titleOf(values.data) ?? dedupeKey
-                : sql`coalesce(nullif(json_extract(${submissions.data}, '$.website.url'), ''), nullif(json_extract(${submissions.data}, '$.email.subject'), ''), ${dedupeKey})`;
-        }
-        // A case's X posts are reporter input, like its URL: a visit's write of the case's data keeps them.
-        if (values.data?.kind === "website" && !values.data.website.xPosts) {
-            const written = JSON.stringify(values.data);
-            derived.data = sql`CASE WHEN json_type(${submissions.data}, '$.website.xPosts') = 'array' THEN json_set(${written}, '$.website.xPosts', json(json_extract(${submissions.data}, '$.website.xPosts'))) ELSE ${written} END`;
-        }
-        await db
-            .update(submissions)
-            .set({ ...values, ...derived, updatedAt: new Date() })
-            .where(eq(submissions.id, id));
-    }
-
-	/** The newest submissions' ids and change times, for the sitemap; a retracted case's page is not for search engines. */
+	/** Withhold withdrawn reports and unverified sign-ins from the sitemap. */
 	static async listSitemapEntries(limit: number) {
 		const db = await getDb();
+		const history = correctionHistory(db);
+		const withdrawn = db.select({ id: sql`cast(${history.submissionId} as integer)` }).from(history).where(isNotNull(history.submissionId));
 		return db
 			.select({ id: submissions.id, createdAt: submissions.createdAt, updatedAt: submissions.updatedAt })
 			.from(submissions)
-			.where(ne(submissions.status, "retracted"))
+			.where(and(ne(submissions.status, "retracted"), ne(submissions.status, "review"), notInArray(submissions.id, withdrawn)))
 			.orderBy(desc(submissions.createdAt))
 			.limit(limit);
 	}
@@ -530,20 +472,11 @@ export class SubmissionsEntity {
 		return row?.id;
 	}
 
-    /**
-     * Finds a submission created from a given source.
-     * Useful for sources like `imap:<account>:<mailbox>:<uidValidity>:<uid>` that may also create derived submissions like
-     * `imap:<account>:<mailbox>:<uidValidity>:<uid>:att1`.
-     */
-    static async findIdBySourcePrefix(sourcePrefix: string): Promise<bigint | undefined> {
-        const db = await getDb();
-        const [row] = await db
-            .select({ id: submissions.id })
-            .from(submissions)
-            .where(or(eq(submissions.source, sourcePrefix), sql`${submissions.source} like ${sourcePrefix + ":%"}`))
-            .limit(1);
-        return row?.id;
-    }
+	/** The exact IMAP item, never another attachment in the same envelope. */
+	static findEmailBySource(db: DbExecutor, source: string): bigint | undefined {
+		return db.select({ id: submissions.id }).from(submissions)
+			.where(and(eq(submissions.kind, "email"), eq(submissions.source, source))).get()?.id;
+	}
 
     /** Submissions created from any of the exact `sources`, newest first (e.g. redirector-watch follow-ups). */
     static async listBySources(sources: readonly string[]) {

@@ -1,15 +1,18 @@
+import { eq } from "drizzle-orm";
 import { checkRedirector, enqueueFeederWatch } from "@/lib/abuse/origin/redirector_watch";
-import { discardQueuedJob, enqueueJobOnce, latestJobByDedupeKey } from "@/lib/abuse/persistence/jobs";
-import { collectCaseIntoReport, getReportForSubmission, listTargets, releaseCollectedCase, siteGroupReport } from "@/lib/abuse/persistence/reports";
+import { activeJobByDedupeKey, discardQueuedJob, discardQueuedJobIn, enqueueJobOnceIn, insertQueuedJob, latestJobByDedupeKey, replaceQueuedJobIn } from "@/lib/abuse/persistence/jobs";
+import { getReportForSubmission, listTargets } from "@/lib/abuse/persistence/report_records";
+import { collectCaseIntoReport, joinCase, releaseCollectedCaseIn, siteGroupReport, siteGroupReportIn } from "@/lib/abuse/persistence/reports";
 import { normalizePublicHttpUrl } from "@/lib/abuse/security/security";
-import { queueCaseSiteLinks } from "@/lib/campaign/queue";
+import { linkJob, queueCaseSiteLinks } from "@/lib/campaign/queue";
 import { CampaignRepository } from "@/lib/campaign/repository";
+import { getDb, type DbExecutor } from "@/lib/db";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
-import type { Submission, WebsiteCollection, WebsiteSubmissionData } from "@/lib/db/schema";
+import { submissions, type Submission, type WebsiteCollection, type WebsiteSubmissionData } from "@/lib/db/schema";
 import { verifyReportedContent } from "@/lib/liveness/content";
 import { siteGroupOf } from "@/lib/network/registered_domain";
 import { websiteSite } from "@/lib/website/info/site";
-import { enqueueWebsiteVisit, visitJobKey } from "./queue";
+import { fairKeyOfCase, requiresOwnVisit, visitJobKey, websiteVisitJob } from "./queue";
 import { caseSiteGroup } from "./site_group";
 
 /**
@@ -22,15 +25,17 @@ export const SIBLING_TRIAL_LIMIT = 5;
 
 export type WebsiteCase = Submission & { data: { kind: "website"; website: WebsiteSubmissionData } };
 
+type SiblingCandidate = Pick<WebsiteCase, "id" | "dedupeKey" | "siteGroup" | "data">;
+
 export function isWebsiteCase(submission: Submission | undefined): submission is WebsiteCase {
 	return submission?.kind === "website" && submission.data.kind === "website";
 }
 
-/** A case of its own beside its site's (a re-report, a redirector watch's daily visit): it always visits. */
+/** A case of its own beside its site's (a path check or a redirector watch's daily visit): it always visits. */
 const isExtraVisit = (submission: Pick<Submission, "dedupeKey">) => submission.dedupeKey.includes("#");
 
 /** The registrable domain a case's site group is, undefined for a platform tenant or an address. */
-function groupDomain(submission: WebsiteCase): string | undefined {
+function groupDomain(submission: SiblingCandidate): string | undefined {
 	try {
 		return siteGroupOf(submission.data.website.url).domain;
 	} catch {
@@ -59,7 +64,7 @@ export type SiblingDecision =
 	| { kind: "inconclusive"; tried: number };
 
 /** The distinct other hosts of the group whose visit showed nothing (invalid) or failed, a failure awaiting its retry included. */
-function triedHosts(siblings: readonly Submission[], submission: WebsiteCase): number {
+function triedHosts(siblings: readonly Submission[], submission: SiblingCandidate): number {
 	const own = hostOf(submission.data.website.url);
 	const hosts = new Set<string>();
 	for (const sibling of siblings) {
@@ -75,10 +80,10 @@ function triedHosts(siblings: readonly Submission[], submission: WebsiteCase): n
  * Whether a host of a registrable domain is visited. Once a host of its
  * domain is reported (or taken down), it is collected into that report
  * instead; once `SIBLING_TRIAL_LIMIT` other hosts were visited without a
- * finding, it is left unvisited. A platform tenant, an address, a re-report
+ * finding, it is left unvisited. A platform tenant, an address, a path check
  * and a redirector's daily visit always visit.
  */
-export async function decideSiblingVisit(submission: WebsiteCase): Promise<SiblingDecision> {
+export async function decideSiblingVisit(submission: SiblingCandidate): Promise<SiblingDecision> {
 	if (!submission.siteGroup || isExtraVisit(submission) || !groupDomain(submission)) return { kind: "visit" };
 	const report = await siteGroupReport(submission.siteGroup);
 	if (report && report.submissionId !== submission.id) return { kind: "collect", report };
@@ -90,43 +95,43 @@ export async function decideSiblingVisit(submission: WebsiteCase): Promise<Sibli
 export const probeJobKey = (submissionId: bigint, reportId: bigint) => `probe-collected:${submissionId.toString()}:${reportId.toString()}`;
 
 /**
- * Collect a host into its site group's report: the report names the case
- * (`abuse_report_cases`), so it is a member of the report's campaign and the
- * registrar hears of the host; its waiting visit is dropped, and one plain
- * fetch checks it serves the same content.
+ * A case skipped by the browser must still have a durable outcome. Its membership,
+ * verification job, campaign work and public receipt commit together at intake.
  */
-export async function collectIntoReport(submission: WebsiteCase, report: { reportId: bigint; submissionId: bigint }): Promise<void> {
-	const { website } = submission.data;
+export function applySiblingDecisionIn(tx: DbExecutor, submission: SiblingCandidate, decision: SiblingDecision): boolean {
+	if (decision.kind === "visit") return false;
+	const { id, data: { website } } = submission;
 	const group = submission.siteGroup!;
-	await collectCaseIntoReport(report.reportId, submission.id, website.url);
-	const collected: WebsiteCollection = { reason: "sibling_reported", siteGroup: group, reportId: report.reportId.toString(), intoSubmissionId: report.submissionId.toString(), at: new Date().toISOString() };
-	await SubmissionsEntity.update(submission.id, {
-		status: "collected",
-		info: `Not visited: ${group} is already reported; this host was added to that report.`,
+	const at = new Date().toISOString();
+	let collected: WebsiteCollection;
+	let info: string;
+	if (decision.kind === "collect") {
+		const { reportId, submissionId } = decision.report;
+		// The draft decision may predate a withdrawal or a superseding report.
+		if (siteGroupReportIn(tx, group)?.reportId !== reportId) return false;
+		joinCase(tx, reportId, id, [website.url], { collected: true }, "primary");
+		collected = { reason: "sibling_reported", siteGroup: group, reportId: String(reportId), intoSubmissionId: String(submissionId), at };
+		info = `Not visited: ${group} is already reported; this host was added to that report.`;
+		const link = linkJob({ reportId, submissionId: id });
+		if (!activeJobByDedupeKey(tx, link.dedupeKey)) insertQueuedJob(tx, link);
+		enqueueJobOnceIn(tx, {
+			jobType: "probe_collected_host", reportId, payload: { submissionId: String(id) }, dedupeKey: probeJobKey(id, reportId),
+		});
+	} else {
+		collected = { reason: "siblings_inconclusive", siteGroup: group, tried: decision.tried, at };
+		info = `Not visited: ${decision.tried} other hosts of ${group} were visited and none showed a threat. Analyze it again to visit this host too.`;
+	}
+	SubmissionsEntity.updateIn(tx, id, {
+		status: decision.kind === "collect" ? "collected" : "invalid", info,
 		data: { kind: "website", website: { ...website, autoRetry: undefined, collected } },
 	});
-	await discardQueuedJob(visitJobKey(submission.id));
-	await queueCaseSiteLinks(submission.id);
-	await enqueueJobOnce({ jobType: "probe_collected_host", reportId: report.reportId, payload: { submissionId: submission.id.toString() }, dedupeKey: probeJobKey(submission.id, report.reportId) });
+	discardQueuedJobIn(tx, visitJobKey(id));
+	return true;
 }
 
-/** Leave a host unvisited because enough other hosts of its group showed nothing; a report of the group later collects it. */
-export async function markSiblingsInconclusive(submission: WebsiteCase, tried: number): Promise<void> {
-	const { website } = submission.data;
-	const group = submission.siteGroup!;
-	await SubmissionsEntity.update(submission.id, {
-		status: "invalid",
-		info: `Not visited: ${tried} other hosts of ${group} were visited and none showed a threat. Analyze it again to visit this host too.`,
-		data: { kind: "website", website: { ...website, autoRetry: undefined, collected: { reason: "siblings_inconclusive", siteGroup: group, tried, at: new Date().toISOString() } } },
-	});
-	await discardQueuedJob(visitJobKey(submission.id));
-}
-
-/** Carry out a decision that is not a visit; false when the case is to be visited. */
 export async function applySiblingDecision(submission: WebsiteCase, decision: SiblingDecision): Promise<boolean> {
-	if (decision.kind === "collect") await collectIntoReport(submission, decision.report);
-	else if (decision.kind === "inconclusive") await markSiblingsInconclusive(submission, decision.tried);
-	return decision.kind !== "visit";
+	if (decision.kind === "visit") return false;
+	return (await getDb()).transaction((tx) => applySiblingDecisionIn(tx, submission, decision), { behavior: "immediate" });
 }
 
 export type RedirectorCollectionMatch = {
@@ -215,14 +220,15 @@ export async function collectSiteGroup(group: string, options: { includeSettled?
 	for (const sibling of await SubmissionsEntity.listSiteGroupCases(group)) {
 		if (!isWebsiteCase(sibling) || sibling.id === report.submissionId || isExtraVisit(sibling) || !groupDomain(sibling)) continue;
 		const { website } = sibling.data;
-		const waiting = (sibling.status === "queued" && (await latestJobByDedupeKey(visitJobKey(sibling.id)))?.status !== "running")
+		const job = sibling.status === "queued" ? await latestJobByDedupeKey(visitJobKey(sibling.id)) : undefined;
+		if (job && (job.status === "running" || requiresOwnVisit(job.payload))) continue;
+		const waiting = sibling.status === "queued"
 			|| (sibling.status === "failed" && Boolean(website.autoRetry))
 			|| (sibling.status === "invalid" && website.collected?.reason === "siblings_inconclusive");
 		const settled = options.includeSettled === true && (sibling.status === "failed" || sibling.status === "invalid");
 		if (!waiting && !settled) continue;
 		if (await getReportForSubmission(sibling.id)) continue;
-		await collectIntoReport(sibling, report);
-		collected++;
+		if (await applySiblingDecision(sibling, { kind: "collect", report })) collected++;
 	}
 	return collected;
 }
@@ -238,12 +244,12 @@ export async function collectSiblingsOf(submissionId: bigint): Promise<number> {
  * longer names it and its campaign membership through the report ends.
  * Returns the case's data without the collection.
  */
-export async function releaseCollection(submission: WebsiteCase): Promise<WebsiteSubmissionData> {
+export function releaseCollectionIn(tx: DbExecutor, submission: WebsiteCase): WebsiteSubmissionData {
 	const { collected, ...website } = submission.data.website;
 	if (collected?.reason === "sibling_reported" || collected?.reason === "redirector_joined") {
 		const reportId = BigInt(collected.reportId);
-		await releaseCollectedCase(reportId, submission.id);
-		await CampaignRepository.removeMember({ submissionId: submission.id, reportId });
+		releaseCollectedCaseIn(tx, reportId, submission.id);
+		CampaignRepository.removeMemberIn(tx, { submissionId: submission.id, reportId });
 	}
 	return website;
 }
@@ -278,20 +284,29 @@ export async function probeCollectedHost(submissionId: bigint, dependencies: Col
 	// An apex/`www.` alias of the already-reported host itself (e.g. `bestdog.cfd` under `www.bestdog.cfd`)
 	// is never un-collected into a separate visit just because its root path differed from the reported path.
 	const sameApexWww = isWwwEquivalentHost(hostOf(submission.data.website.url), target.normalizedTarget);
-	if (verdict === "unknown" && !sameApexWww) {
-		const reference = await verify({ reportId, targetId: target.id, url: target.observedUrls[0] ?? `https://${target.normalizedTarget}/` }, options);
-		if (reference.verdict === "served") {
-			const website = await releaseCollection(submission);
-			await SubmissionsEntity.update(submission.id, {
+	const reference = verdict === "unknown" && !sameApexWww
+		? await verify({ reportId, targetId: target.id, url: target.observedUrls[0] ?? `https://${target.normalizedTarget}/` }, options)
+		: undefined;
+	const release = reference?.verdict === "served";
+	const fairKey = release ? await fairKeyOfCase(submission) : undefined;
+	return (await getDb()).transaction((tx) => {
+		// A manual retry, regrouping or withdrawal may have won while the check was in flight.
+		const current = tx.select().from(submissions).where(eq(submissions.id, submissionId)).get();
+		if (!isWebsiteCase(current) || current.status !== "collected") return;
+		const member = current.data.website.collected;
+		if (member?.reason !== "sibling_reported" || member.reportId !== collected.reportId || member.at !== collected.at) return;
+		if (release) {
+			const website = releaseCollectionIn(tx, current);
+			SubmissionsEntity.updateIn(tx, submissionId, {
 				status: "queued",
 				info: `This host served other content than ${target.normalizedTarget}, the reported host of ${collected.siteGroup}; it is visited on its own.`,
 				data: { kind: "website", website },
 			});
-			await enqueueWebsiteVisit({ submission, trigger: "initial", revisit: true });
-			return undefined;
+			replaceQueuedJobIn(tx, websiteVisitJob({ submission: current, trigger: "initial", revisit: true, fairKey }));
+			return;
 		}
-	}
-	const probed: WebsiteCollection = { ...collected, probe: { verdict, at: new Date().toISOString() } };
-	await SubmissionsEntity.update(submission.id, { data: { kind: "website", website: { ...submission.data.website, collected: probed } } });
-	return probed;
+		const probed: WebsiteCollection = { ...member, probe: { verdict, at: new Date().toISOString() } };
+		SubmissionsEntity.updateIn(tx, submissionId, { data: { kind: "website", website: { ...current.data.website, collected: probed } } });
+		return probed;
+	}, { behavior: "immediate" });
 }

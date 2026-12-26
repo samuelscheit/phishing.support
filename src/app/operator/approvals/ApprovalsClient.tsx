@@ -1,413 +1,216 @@
 "use client";
 
-import { useMemo, useState, type ReactNode } from "react";
-import { Check, Copy, ExternalLink, Flag, Mail, Send, ShieldAlert, Undo2, X } from "lucide-react";
+import { useState, type KeyboardEvent } from "react";
+import { useRouter } from "next/navigation";
+import { AlertCircle, ArrowUpRight, CheckCircle2, Clock, ExternalLink, Gavel, Inbox, Mail, MessageSquare, RefreshCw, ShieldQuestion, Undo2, X } from "lucide-react";
 
+import { formatMinutes } from "@/components/provider_stats/labels";
 import { SearchInput } from "@/components/SearchInput";
-import { useCopy } from "@/components/useCopy";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Textarea } from "@/components/ui/textarea";
-import type { DraftedMailView } from "@/lib/abuse/approval/drafted_mail";
-import type { MalwareProofHoldView } from "@/lib/abuse/approval/malware_proof";
-import type { OpenEscalationStep, UpcomingEscalationStep } from "@/lib/abuse/escalation/manual";
-import { groupOpenSteps } from "@/lib/abuse/escalation/step_groups";
-import { payloadLookupUrl } from "@/lib/malware/payload_evidence";
-import { formatUtcDateTime } from "@/lib/util/date_time";
-import { DraftEditor, ErrorLine, useOperatorAction } from "../DraftedMail";
-import { SegmentedFilter } from "../OperatorUI";
+import type { OperatorInbox, OperatorTask } from "@/lib/abuse/approval/inbox";
+import { cn } from "@/lib/util/cn";
+import { plural } from "@/lib/util/values";
+import { formatUtcDateTime, minutesBetween } from "@/lib/util/date_time";
+import { DraftEditor, MAIL_KIND_LABEL } from "../DraftedMail";
+import { OperatorPageHeader, SegmentedFilter } from "../OperatorUI";
+import { ManualReview, ReferralReview } from "./EscalationReview";
+import { CorrectionReview, MalwareReview, OwnershipReview, type Notice } from "./EvidenceReview";
+import { ProviderReview } from "./ProviderReview";
 import { UpcomingSteps } from "./UpcomingSteps";
 
-const KIND_LABEL: Record<string, string> = {
-	upstream: "BGP-connected network",
-	cert: "National CERT",
-	dsa_notice: "DSA notice to the host",
-	complaint: "Criminal complaint",
-	supplement: "Supplement",
-	preservation_notice: "Preservation notice",
-	brand_report: "Brand report",
-	brand_supplement: "Brand supplement",
-	sharing_report: "Campaign shared with a CERT",
-	sharing_supplement: "Campaign update to a CERT",
-};
+const CATEGORIES = { all: "All tasks", correction: "Corrections", provider: "Providers", evidence: "Evidence", mail: "Drafts", escalation: "Escalations" } as const;
+type Category = keyof typeof CATEGORIES;
+type Workspace = "review" | "scheduled";
 
-type SectionFilter = "all" | "malware" | "mails" | "steps" | "upcoming";
-
-function ContextLink({ href, label }: { href: string; label: string }) {
-	return <a href={href} className="text-primary underline-offset-4 hover:underline">{label}</a>;
+function describeTask(task: OperatorTask) {
+	switch (task.kind) {
+		case "correction":
+			return { group: "correction", title: task.correction.status === "in_flight" ? "Verify correction" : "Retry correction", icon: Undo2, context: task.correction.provider };
+		case "provider": {
+			const question = task.route.kind === "question";
+			const title = question ? "Provider question" : task.route.kind === "blocked" ? "Manual submission" : task.route.kind === "reply_receipt" ? "Verify reply" : "Verify receipt";
+			return { group: "provider", title, icon: question ? MessageSquare : AlertCircle, context: task.route.provider, keywords: [task.route.routeId, task.route.reason] };
+		}
+		case "ownership":
+			return { group: "evidence", title: "Verify ownership", icon: ShieldQuestion, context: task.ownership.brand };
+		case "malware":
+			return { group: "evidence", title: "Review malware evidence", icon: ShieldQuestion, context: "Independent proof missing", keywords: task.hold.payloads.flatMap((p) => [p.sha256, p.fileName]) };
+		case "mail":
+			return { group: "mail", title: MAIL_KIND_LABEL[task.mail.kind] ?? "Draft mail", icon: Mail, context: task.mail.recipientLabel, keywords: [task.mail.subject, task.mail.recipient] };
+		case "manual":
+			return task.step.kind === "retraction"
+				? { group: "correction", title: "Send correction", icon: Undo2, context: task.step.provider ?? "Manual withdrawal", keywords: [task.step.contact] }
+				: { group: "escalation", title: "ICANN complaint", icon: Gavel, context: task.step.registrar ?? "Registrar" };
+		case "referral":
+			return { group: "escalation", title: "Review referral", icon: Gavel,
+				context: task.campaignId ? `Campaign #${task.campaignId}` : "Escalation exhausted",
+				keywords: [...task.steps.map((step) => step.target), ...task.authorities.filter((recipient) => recipient.hasComplaint).flatMap((recipient) => [recipient.name, recipient.caseReference])] };
+	}
 }
 
-/** One mail waiting: whom it goes to and why at a glance; the mail itself opens to be read, edited and approved. */
-function MailCard({ mail }: { mail: DraftedMailView }) {
-	return (
-		<Card className="min-w-0 overflow-hidden shadow-2xs">
-			<CardHeader className="gap-1.5 p-4 pb-3">
-				<CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-					<Mail className="size-4 shrink-0 text-muted-foreground" />
-					<span>{KIND_LABEL[mail.kind] ?? mail.kind}</span>
-					{mail.target && <Badge variant="secondary" className="max-w-full truncate font-mono">{mail.target}</Badge>}
-				</CardTitle>
-				<p className="min-w-0 break-words text-sm">
-					To <span className="font-medium">{mail.recipientLabel}</span> &lt;{mail.recipient}&gt;
-				</p>
-				{mail.reason && <CardDescription className="min-w-0 break-words text-xs">{mail.reason}</CardDescription>}
-				<CardDescription className="text-xs">
-					Drafted {formatUtcDateTime(mail.createdAt)}
-					{" · "}<ContextLink href={mail.context.href} label={mail.context.label === "campaign" ? "Open campaign (attachments)" : "Open case"} />
-				</CardDescription>
-			</CardHeader>
-			<CardContent className="min-w-0 p-4 pt-0">
-				<details className="group min-w-0 overflow-hidden rounded-lg border bg-muted/25">
-					<summary className="cursor-pointer truncate px-3 py-2 text-xs">
-						<span className="font-medium text-foreground">Review and approve</span>{" "}
-						<span className="text-muted-foreground">· {mail.subject}</span>
-					</summary>
-					<div className="border-t bg-background p-3">
-						<DraftEditor mail={mail} />
-					</div>
-				</details>
-			</CardContent>
-		</Card>
-	);
+function taskSummary(task: OperatorTask) {
+	const { keywords, ...labels } = describeTask(task);
+	const search = [task.target, labels.title, labels.context, task.key, ...(keywords ?? [])].join(" ").toLowerCase();
+	return { task, search, ...labels };
 }
 
-/** Settling steps, after the steps' own tools (`children`): one step, or a group of them, each on its own (`operatorBatch`). */
-function StepActions({ steps, filed, scope, action, children }: { steps: OpenEscalationStep[]; filed?: string; scope?: string; action?: ReturnType<typeof useOperatorAction>; children?: ReactNode }) {
-	const own = useOperatorAction();
-	const { busy, error, run } = action ?? own;
-	const settle = (resolution: "filed" | "dismissed") => run("/api/operator/escalation-steps", { resolution, eventIds: steps.map((step) => step.eventId) });
-	return (
-		<div className="space-y-2">
-			<div className="flex flex-wrap items-center gap-2">
-				{children}
-				{filed && <Button size="sm" disabled={busy} onClick={() => settle("filed")}><Check className="size-3.5" />{filed}</Button>}
-				<Button size="sm" variant="ghost" disabled={busy} onClick={() => settle("dismissed")}><X className="size-3.5" />Dismiss{scope}</Button>
-			</div>
-			<ErrorLine error={error} />
-		</div>
-	);
+function TaskPanel({ task, selected, notify }: { task: OperatorTask; selected: boolean; notify: (notice: Notice) => void }) {
+	switch (task.kind) {
+		case "provider": return <ProviderReview route={task.route} selected={selected} notify={notify} />;
+		case "correction": return <CorrectionReview correction={task.correction} notify={notify} />;
+		case "ownership": return <OwnershipReview review={task.ownership} />;
+		case "malware": return <MalwareReview hold={task.hold} notify={notify} />;
+		case "referral": return <ReferralReview task={task} />;
+		case "manual": return <ManualReview step={task.step} />;
+		case "mail": return <div className="space-y-4 text-sm">
+			<p>To <strong>{task.mail.recipientLabel}</strong> &lt;{task.mail.recipient}&gt;</p>
+			{task.mail.reason && <p className="text-muted-foreground">{task.mail.reason}</p>}
+			{task.mail.context.label === "campaign" && <a className="inline-flex items-center gap-1 text-primary hover:underline" href={`${task.caseHref}#mail-${task.mail.routeId}`} target="_blank" rel="noreferrer">Review campaign attachments <ExternalLink className="size-3.5" /></a>}
+			<DraftEditor mail={task.mail} />
+		</div>;
+	}
 }
 
-function IcannCard({ step }: { step: OpenEscalationStep }) {
-	const { copied, copy } = useCopy();
-	return (
-		<Card className="min-w-0 overflow-hidden shadow-2xs">
-			<CardHeader className="gap-1 p-4 pb-3">
-				<CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-					<Flag className="size-4 shrink-0 text-muted-foreground" />
-					<span>ICANN complaint against {step.registrar ?? "the registrar"}</span>
-					<Badge variant="secondary" className="max-w-full truncate font-mono">{step.target}</Badge>
-				</CardTitle>
-				<CardDescription className="text-xs">
-					Prepared {formatUtcDateTime(step.at)} · <ContextLink href={step.caseHref} label="Open case" />
-				</CardDescription>
-			</CardHeader>
-			<CardContent className="min-w-0 space-y-3 p-4 pt-0">
-				<ol className="list-decimal space-y-1 pl-5 text-xs leading-relaxed text-muted-foreground">
-					<li>Check that {step.registrar ?? "the registrar"} is the ICANN-accredited registrar of {step.target}, not a reseller (lookup.icann.org).</li>
-					<li>Open ICANN&apos;s form and choose &quot;Abuse/DNS Abuse (Registrar)&quot;; ICANN takes no complaints by mail.</li>
-					<li>Paste the text below and attach the screenshots from the case.</li>
-				</ol>
-				<label className="block space-y-1">
-					<span className="text-xs font-medium text-muted-foreground">Complaint text (read-only, copy it into the form)</span>
-					<Textarea readOnly value={step.text ?? ""} className="max-h-[60vh] [field-sizing:content] font-mono text-xs leading-relaxed" />
-				</label>
-				<StepActions steps={[step]} filed="Mark as filed">
-					<Button size="sm" variant="outline" onClick={() => copy(step.text ?? "")}>{copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}{copied ? "Copied" : "Copy text"}</Button>
-					{step.formUrl && <Button size="sm" variant="outline" asChild><a href={step.formUrl} target="_blank" rel="noreferrer"><ExternalLink className="size-3.5" />Open ICANN form</a></Button>}
-				</StepActions>
-			</CardContent>
-		</Card>
-	);
+function taskName(task: OperatorTask) {
+	return task.kind === "referral" && task.steps.length > 1 ? `${task.steps.length} sites still online` : task.target;
 }
 
-function RetractionCard({ step }: { step: OpenEscalationStep }) {
-	const { copied, copy } = useCopy();
-	return (
-		<Card className="min-w-0 overflow-hidden shadow-2xs">
-			<CardHeader className="gap-1 p-4 pb-3">
-				<CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-					<Undo2 className="size-4 shrink-0 text-muted-foreground" />
-					<span>Withdraw the report at {step.provider ?? "the provider"}</span>
-					<Badge variant="secondary" className="max-w-full truncate font-mono">{step.target}</Badge>
-				</CardTitle>
-				<CardDescription className="min-w-0 break-words text-xs">
-					The case was retracted as a false positive, and {step.provider ?? "this provider"} takes no message about a filed report. Tell it by hand{step.contact ? <> ({step.contact})</> : null}. Since {formatUtcDateTime(step.at)} · <ContextLink href={step.caseHref} label="Open case" />
-				</CardDescription>
-			</CardHeader>
-			<CardContent className="min-w-0 space-y-3 p-4 pt-0">
-				<label className="block space-y-1">
-					<span className="text-xs font-medium text-muted-foreground">Retraction text (read-only, copy it)</span>
-					<Textarea readOnly value={step.text ?? ""} className="max-h-[60vh] [field-sizing:content] font-mono text-xs leading-relaxed" />
-				</label>
-				<StepActions steps={[step]} filed="Mark as sent">
-					<Button size="sm" variant="outline" onClick={() => copy(step.text ?? "")}>{copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}{copied ? "Copied" : "Copy text"}</Button>
-				</StepActions>
-			</CardContent>
-		</Card>
-	);
-}
-
-const STEP_CARDS = { icann_complaint: IcannCard, decision: DecisionCard, retraction: RetractionCard } satisfies Record<OpenEscalationStep["kind"], (props: { step: OpenEscalationStep }) => ReactNode>;
-
-function DecisionCard({ step }: { step: OpenEscalationStep }) {
-	return (
-		<Card className="min-w-0 overflow-hidden shadow-2xs">
-			<CardHeader className="gap-1 p-4 pb-3">
-				<CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-					<Flag className="size-4 shrink-0 text-muted-foreground" />
-					<span>Still online after every escalation</span>
-					<Badge variant="secondary" className="max-w-full truncate font-mono">{step.target}</Badge>
-				</CardTitle>
-				<CardDescription className="text-xs">
-					Two weeks after the first report the site still serves what was reported, and nothing automatic is left. Consider a criminal referral of its campaign. Since {formatUtcDateTime(step.at)}.
-				</CardDescription>
-			</CardHeader>
-			<CardContent className="p-4 pt-0">
-				<StepActions steps={[step]}>
-					<Button size="sm" variant="outline" asChild><a href={step.caseHref}><ExternalLink className="size-3.5" />Open case</a></Button>
-				</StepActions>
-			</CardContent>
-		</Card>
-	);
-}
-
-/** One site of a decision group: its case, since when, and its own Dismiss. */
-function DecisionMember({ step, refusal }: { step: OpenEscalationStep; refusal?: string }) {
-	const action = useOperatorAction();
-	return (
-		<li className="flex min-w-0 flex-col gap-1.5 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
-			<div className="min-w-0 space-y-1">
-				<div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-					<Badge variant="secondary" className="max-w-full truncate font-mono">{step.target}</Badge>
-					<ContextLink href={step.caseHref} label="Open case" />
-					<span>since {formatUtcDateTime(step.at)}</span>
+function Scheduled({ inbox, notify }: { inbox: OperatorInbox; notify: (notice: Notice) => void }) {
+	const [query, setQuery] = useState("");
+	const text = query.trim().toLowerCase();
+	const visible = (fields: (string | undefined)[]) => fields.join(" ").toLowerCase().includes(text);
+	const steps = inbox.scheduled.filter((step) => visible([step.target, step.provider, step.to?.name, step.to?.address, step.step]));
+	const checks = inbox.checks.filter((hold) => visible([hold.target, hold.reportId, ...hold.payloads.flatMap((p) => [p.sha256, p.fileName])]));
+	return <div className="space-y-5">
+		<SearchInput value={query} onChange={setQuery} placeholder="Search scheduled work" ariaLabel="Search scheduled work" shortcut className="max-w-md" />
+		{!checks.length && !steps.length && <p className="rounded-lg border border-dashed py-10 text-center text-sm text-muted-foreground">{text ? "No scheduled work matches your search." : "No automatic checks or escalations scheduled."}</p>}
+		{checks.length > 0 && <section className="space-y-2">
+			<h2 className="font-semibold">Malware checks</h2>
+			<p className="text-sm text-muted-foreground">These reports stay on hold while independent checks run.</p>
+			{checks.map((hold) => <details key={hold.reportId} className="rounded-lg border bg-background p-4">
+				<summary className="cursor-pointer text-sm"><span className="font-medium">{hold.target}</span> · {hold.checking ? "Checking now" : formatUtcDateTime(hold.nextCheckAt)}</summary>
+				<div className="mt-4 space-y-3">
+					<a className="text-sm text-primary hover:underline" href={hold.caseHref}>Open case</a>
+					<MalwareReview hold={hold} notify={notify} />
 				</div>
-				<ErrorLine error={action.error ?? refusal} />
-			</div>
-			<Button size="sm" variant="ghost" className="self-start sm:self-auto" disabled={action.busy} onClick={() => action.run("/api/operator/escalation-steps", { resolution: "dismissed", eventIds: [step.eventId] })}><X className="size-3.5" />Dismiss</Button>
-		</li>
-	);
+			</details>)}
+		</section>}
+		{steps.length > 0 && <UpcomingSteps steps={steps} now={inbox.now} />}
+	</div>;
 }
 
-/** Every site still online after its whole ladder, as one decision: each site with its case, Dismiss for all or one. */
-function DecisionGroupCard({ steps }: { steps: OpenEscalationStep[] }) {
-	const action = useOperatorAction();
-	return (
-		<Card className="min-w-0 overflow-hidden shadow-2xs">
-			<CardHeader className="gap-1 p-4 pb-3">
-				<CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-					<Flag className="size-4 shrink-0 text-muted-foreground" />
-					<span>Still online after every escalation</span>
-					<Badge variant="outline" className="tabular-nums">{steps.length} sites</Badge>
-				</CardTitle>
-				<CardDescription className="text-xs">
-					Two weeks after the first report these sites still serve what was reported, and nothing automatic is left. Consider a criminal referral of their campaigns.
-				</CardDescription>
-			</CardHeader>
-			<CardContent className="min-w-0 space-y-3 p-4 pt-0">
-				<ul className="divide-y rounded-lg border bg-muted/25">
-					{steps.map((step) => <DecisionMember key={step.eventId} step={step} refusal={action.failures.get(step.eventId)} />)}
-				</ul>
-				<StepActions steps={steps} scope={` all (${steps.length})`} action={action} />
-			</CardContent>
-		</Card>
-	);
-}
-
-function MalwareProofCard({ hold }: { hold: MalwareProofHoldView }) {
-	const { busy, error, run } = useOperatorAction();
-	const url = `/api/operator/malware-proof/${hold.reportId}`;
-	return (
-		<Card className="min-w-0 overflow-hidden shadow-2xs">
-			<CardHeader className="gap-1.5 p-4 pb-3">
-				<CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-					<ShieldAlert className="size-4 shrink-0 text-amber-600" />
-					<span>Malware report held for proof</span>
-					{hold.target && <Badge variant="secondary" className="max-w-full truncate font-mono">{hold.target}</Badge>}
-				</CardTitle>
-				<p className="min-w-0 break-words text-sm">{hold.reason}</p>
-				<CardDescription className="text-xs">
-					Held {formatUtcDateTime(hold.heldAt)}
-					{hold.lastCheckedAt && <> · Last checked {formatUtcDateTime(hold.lastCheckedAt)} ({hold.checkCount})</>}
-					{hold.nextCheckAt && <> · Next check {formatUtcDateTime(hold.nextCheckAt)}</>}
-					{" · "}<ContextLink href={hold.caseHref} label="Open case" />
-				</CardDescription>
-			</CardHeader>
-			<CardContent className="min-w-0 space-y-3 p-4 pt-0">
-				{hold.payloads.length > 0 && (
-					<ul className="space-y-1 text-xs text-muted-foreground">
-						{hold.payloads.map((payload) => (
-							<li key={payload.sha256} className="break-all">
-								{payload.fileName ? <span className="font-medium text-foreground">{payload.fileName}</span> : null}
-								{payload.fileName ? " · " : null}
-								<a href={payloadLookupUrl(payload.sha256)} target="_blank" rel="noreferrer" className="font-mono text-primary underline-offset-4 hover:underline">
-									{payload.sha256}
-								</a>
-							</li>
-						))}
-					</ul>
-				)}
-				<div className="space-y-2">
-					<div className="flex flex-wrap items-center gap-2">
-						<Button size="sm" disabled={busy} onClick={() => run(url, { action: "bypass" })}>
-							<Send className="size-3.5" />Send anyway (bypass proof)
-						</Button>
-						<Button size="sm" variant="ghost" disabled={busy} onClick={() => run(url, { action: "dismiss" })}>
-							<X className="size-3.5" />Dismiss
-						</Button>
-					</div>
-					<ErrorLine error={error} />
-				</div>
-			</CardContent>
-		</Card>
-	);
-}
-
-function matchesQuery(fields: Array<string | undefined | null>, query: string): boolean {
-	if (!query) return true;
-	const q = query.toLowerCase();
-	return fields.some((field) => field?.toLowerCase().includes(q));
-}
-
-export function ApprovalsClient({
-	malwareHolds,
-	mails,
-	steps,
-	upcoming,
-	now,
-}: {
-	malwareHolds: MalwareProofHoldView[];
-	mails: DraftedMailView[];
-	steps: OpenEscalationStep[];
-	upcoming: UpcomingEscalationStep[];
-	now: string;
-}) {
-	const [section, setSection] = useState<SectionFilter>("all");
+export function ApprovalsClient({ inbox }: { inbox: OperatorInbox }) {
+	const router = useRouter();
+	const [workspace, setWorkspace] = useState<Workspace>("review");
+	const [category, setCategory] = useState<Category>("all");
 	const [search, setSearch] = useState("");
-	const query = search.trim();
+	const [selection, setSelection] = useState<string>();
+	const [visited, setVisited] = useState<Set<string>>(new Set());
+	const [notice, notify] = useState<Notice>();
+	const entries = inbox.tasks.map(taskSummary);
+	const query = search.trim().toLowerCase();
+	const shown = entries.filter((entry) => (category === "all" || category === entry.group) && entry.search.includes(query));
+	const selected = shown.find(({ task }) => task.key === selection) ?? shown[0];
+	const scheduled = inbox.checks.length + inbox.scheduled.length;
+	const { metrics, now } = inbox;
+	const age = (at: string) => formatMinutes(minutesBetween(at, now));
 
-	const filteredHolds = useMemo(
-		() =>
-			malwareHolds.filter((hold) =>
-				matchesQuery([hold.target, hold.reason, hold.reportId, ...hold.payloads.flatMap((p) => [p.fileName, p.sha256])], query),
-			),
-		[malwareHolds, query],
-	);
-	const filteredMails = useMemo(
-		() =>
-			mails.filter((mail) =>
-				matchesQuery([mail.target, mail.recipient, mail.recipientLabel, mail.subject, mail.reason, KIND_LABEL[mail.kind]], query),
-			),
-		[mails, query],
-	);
-	const filteredSteps = useMemo(
-		() =>
-			steps.filter((step) =>
-				matchesQuery([step.target, step.provider, step.registrar, step.contact, step.kind], query),
-			),
-		[steps, query],
-	);
-	const filteredUpcoming = useMemo(
-		() =>
-			upcoming.filter((step) =>
-				matchesQuery([step.target, step.provider, step.to?.name, step.to?.address, step.step], query),
-			),
-		[upcoming, query],
-	);
+	// Keep edited panels mounted when switching tasks, applying a filter or
+	// checking the schedule. The server still owns the latest task list.
+	const remember = (key: string) => setVisited((current) => current.has(key) ? current : new Set([...current, key]));
+	const choose = (key: string) => {
+		setSelection(key);
+		remember(key);
+	};
+	const navigate = (event: KeyboardEvent<HTMLDivElement>) => {
+		if (!selected || event.altKey || event.metaKey || event.ctrlKey) return;
+		const index = shown.indexOf(selected);
+		const last = shown.length - 1;
+		const next = { ArrowDown: Math.min(last, index + 1), ArrowUp: Math.max(0, index - 1), Home: 0, End: last }[event.key];
+		if (next === undefined) return;
+		event.preventDefault();
+		choose(shown[next]!.task.key);
+		event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="option"]')[next]?.focus();
+	};
 
-	const totalCount = malwareHolds.length + mails.length + steps.length + upcoming.length;
-	const showHolds = (section === "all" || section === "malware") && filteredHolds.length > 0;
-	const showMails = (section === "all" || section === "mails") && filteredMails.length > 0;
-	const showSteps = (section === "all" || section === "steps") && filteredSteps.length > 0;
-	const showUpcoming = (section === "all" || section === "upcoming") && filteredUpcoming.length > 0;
-	const hasAnyVisible = showHolds || showMails || showSteps || showUpcoming;
-
-	return (
-		<div className="min-w-0 space-y-6">
-			<div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-				<SegmentedFilter
-					value={section}
-					onChange={setSection}
-					ariaLabel="Filter approval sections"
-					options={[
-						{ value: "all", label: "All", count: totalCount },
-						...(malwareHolds.length > 0 ? [{ value: "malware" as const, label: "Malware holds", count: malwareHolds.length }] : []),
-						...(mails.length > 0 ? [{ value: "mails" as const, label: "Mails", count: mails.length }] : []),
-						...(steps.length > 0 ? [{ value: "steps" as const, label: "Manual steps", count: steps.length }] : []),
-						...(upcoming.length > 0 ? [{ value: "upcoming" as const, label: "Upcoming", count: upcoming.length }] : []),
-					]}
-				/>
-				<SearchInput
-					value={search}
-					onChange={setSearch}
-					placeholder="Search target, recipient, provider, hash…"
-					ariaLabel="Search approvals"
-					shortcut
-					className="w-full sm:w-80"
-				/>
-			</div>
-
-			{!hasAnyVisible ? (
-				<div className="rounded-xl border border-dashed bg-background py-12 text-center text-sm text-muted-foreground space-y-2">
-					<p>{query ? `No approval items match “${query}”.` : "No items in this section."}</p>
-					{(query || section !== "all") && (
-						<button
-							type="button"
-							onClick={() => {
-								setSearch("");
-								setSection("all");
-							}}
-							className="text-xs font-medium text-primary underline underline-offset-4 hover:text-primary/80"
-						>
-							Clear filters
-						</button>
-					)}
-				</div>
-			) : (
-				<div className="min-w-0 space-y-8">
-					{showHolds && (
-						<section className="min-w-0 space-y-3">
-							<h2 className="text-base font-semibold tracking-tight">
-								Malware reports awaiting third-party proof{" "}
-								<span className="font-normal text-muted-foreground">({filteredHolds.length})</span>
-							</h2>
-							<div className="space-y-3">
-								{filteredHolds.map((hold) => <MalwareProofCard key={hold.reportId} hold={hold} />)}
-							</div>
-						</section>
-					)}
-					{showMails && (
-						<section className="min-w-0 space-y-3">
-							<h2 className="text-base font-semibold tracking-tight">
-								Drafted mails awaiting approval{" "}
-								<span className="font-normal text-muted-foreground">({filteredMails.length})</span>
-							</h2>
-							<div className="space-y-3">
-								{filteredMails.map((mail) => <MailCard key={mail.routeId} mail={mail} />)}
-							</div>
-						</section>
-					)}
-					{showSteps && (
-						<section className="min-w-0 space-y-3">
-							<h2 className="text-base font-semibold tracking-tight">
-								Manual steps{" "}
-								<span className="font-normal text-muted-foreground">({filteredSteps.length})</span>
-							</h2>
-							<div className="space-y-3">
-								{groupOpenSteps(filteredSteps).map(({ key, steps: group }) => {
-									if (group.length > 1) return <DecisionGroupCard key={key} steps={group} />;
-									const [step] = group as [OpenEscalationStep];
-									const StepCard = STEP_CARDS[step.kind];
-									return <StepCard key={key} step={step} />;
-								})}
-							</div>
-						</section>
-					)}
-					{showUpcoming && <UpcomingSteps steps={filteredUpcoming} now={now} />}
-				</div>
-			)}
+	return <div className="min-w-0 space-y-5">
+		<OperatorPageHeader title="Inbox"
+			meta={<div className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
+				{metrics.oldestAt && <span>Oldest open task · {age(metrics.oldestAt)}</span>}
+				{metrics.decisions > 0 && <span title="Elapsed time between opening a task and the recorded decision. Includes manual steps, provider reviews and mail decisions.">
+					Median wait · {formatMinutes(metrics.medianMinutes)} across {plural(metrics.decisions, "decision", "decisions")} in 7 days
+				</span>}
+				{metrics.providerReview && <span title="Estimated from foreground interaction on provider reviews and replies over 7 days. Gaps between interactions count for at most a minute.">
+					Active provider review · ~{metrics.providerReview.minutesPerCase} min per case ({metrics.providerReview.cases})
+				</span>}
+			</div>}
+		/>
+		<div className="flex min-w-0 items-center justify-between gap-2">
+			<SegmentedFilter<Workspace> ariaLabel="Inbox view" value={workspace} onChange={setWorkspace} options={[
+				{ value: "review", label: "Needs review", icon: <Inbox className="size-3.5" />, count: entries.length },
+				{ value: "scheduled", label: "Scheduled", icon: <Clock className="size-3.5" />, count: scheduled },
+			]} />
+			<Button size="sm" variant="outline" onClick={() => router.refresh()} aria-label="Refresh inbox"><RefreshCw /><span className="hidden sm:inline">Refresh</span></Button>
 		</div>
-	);
+		{notice && <div role="status" className="flex items-center gap-2 rounded-lg border bg-background p-3 text-sm">
+			<CheckCircle2 className="size-4 shrink-0" />
+			<div className="flex-1">{notice.text} {notice.href && <a className="text-primary underline" href={notice.href}>Open existing report</a>}</div>
+			<Button size="icon" variant="ghost" aria-label="Dismiss notice" onClick={() => notify(undefined)}><X /></Button>
+		</div>}
+		{workspace === "scheduled" && <Scheduled inbox={inbox} notify={notify} />}
+		<div hidden={workspace !== "review"}>
+			{!entries.length ? <div className="rounded-xl border border-dashed py-12 text-center">
+				<CheckCircle2 className="mx-auto mb-2 size-6 text-muted-foreground" />
+				<p className="font-medium">Nothing needs your review.</p>
+				{scheduled > 0 && <button className="mt-2 text-sm text-primary hover:underline" onClick={() => setWorkspace("scheduled")}>View scheduled work</button>}
+			</div> : <div className="grid min-w-0 overflow-hidden rounded-xl border bg-background shadow-2xs lg:grid-cols-[minmax(19rem,34%)_1fr]">
+				<div className="min-w-0 border-b lg:border-r lg:border-b-0">
+					<div className="flex flex-wrap gap-2 border-b p-3">
+						<SearchInput value={search} onChange={setSearch} placeholder="Search inbox" ariaLabel="Search inbox" shortcut={workspace === "review"} className="min-w-32 flex-1" />
+						<select aria-label="Filter by task type" value={category} onChange={(event) => setCategory(event.target.value as Category)} className="h-9 max-w-full rounded-lg border bg-background px-2 text-sm">
+							{Object.entries(CATEGORIES).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+						</select>
+					</div>
+					<div role="listbox" aria-label="Tasks needing review" onKeyDown={navigate} className="max-h-[34vh] divide-y overflow-y-auto overscroll-contain lg:max-h-[65vh]">
+						{shown.map(({ task, title, icon: Icon, context, group }) => {
+							const active = task.key === selected?.task.key;
+							return <button key={task.key} role="option" aria-selected={active} tabIndex={active ? 0 : -1}
+								onClick={() => choose(task.key)}
+								className={cn("flex w-full min-w-0 items-start gap-2.5 border-l-[3px] p-3 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary",
+									active ? "border-l-primary bg-primary/5" : "border-l-transparent hover:bg-muted/50")}>
+								<Icon className={cn("mt-0.5 size-4 shrink-0", group === "correction" ? "text-destructive" : active ? "text-primary" : "text-muted-foreground")} />
+								<span className="min-w-0 flex-1 space-y-0.5">
+									<span className="flex items-center justify-between gap-2">
+										<span className="truncate text-sm font-medium">{title}</span>
+										<time className="shrink-0 text-xs tabular-nums text-muted-foreground" dateTime={task.at} title={formatUtcDateTime(task.at)}>{age(task.at)}</time>
+									</span>
+									<span className="block truncate text-sm">{taskName(task)}</span>
+									<span className="block truncate text-xs text-muted-foreground">{context}</span>
+								</span>
+							</button>;
+						})}
+					</div>
+					{!shown.length && <button onClick={() => { setSearch(""); setCategory("all"); }} className="p-3 text-sm text-primary hover:underline">Clear filters</button>}
+				</div>
+				<div className="min-w-0 p-4 sm:p-5">
+					{!selected && <p className="text-sm text-muted-foreground">No tasks match these filters.</p>}
+					{entries.map(({ task, title }) => {
+						const active = task.key === selected?.task.key;
+						if (!active && !visited.has(task.key)) return null;
+						return <section key={task.key} hidden={!active} aria-label={title} onFocusCapture={() => remember(task.key)}>
+							<div className="mb-4 space-y-2 border-b pb-4">
+								<div className="flex flex-wrap items-center justify-between gap-2">
+									<h2 className="font-semibold">{title}</h2>
+									<a className="inline-flex items-center gap-1 text-sm text-primary hover:underline" href={task.caseHref} target="_blank" rel="noreferrer">{(task.kind === "referral" && task.campaignId) || task.caseHref.startsWith("/operator/campaigns/") ? "Open campaign" : "Open case"}<ArrowUpRight className="size-4" /></a>
+								</div>
+								<p className="font-mono text-sm">{taskName(task)}</p>
+								<p className="text-xs text-muted-foreground">Waiting since {formatUtcDateTime(task.at)}</p>
+							</div>
+							<TaskPanel task={task} selected={active && workspace === "review"} notify={notify} />
+						</section>;
+					})}
+				</div>
+			</div>}
+		</div>
+	</div>;
 }

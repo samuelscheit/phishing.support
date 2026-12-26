@@ -1,30 +1,38 @@
-const INDICATOR_FORMS: Record<string, readonly [singular: string, plural: string]> = {
-	kit_fingerprint: ["kit file", "kit files"],
-	registered_domain: ["domain", "domains"],
-	operator_server: ["server", "servers"],
-	payment_receiver: ["payment", "payments"],
-	delivery_command: ["delivery", "deliveries"],
-	ad_pixel: ["ad pixel", "ad pixels"],
-	ad_account: ["advertiser", "advertisers"],
-	origin_ip: ["origin IP", "origin IPs"],
-};
+import type { Locale } from "../i18n/locale";
+import type { DossierIndicator } from "../referral/dossier";
+import type { CampaignIndicatorKind } from "./schema";
 
-export const INDICATOR_DETAIL_LABEL: Record<string, string> = {
-	operator_server: "Operator server",
-	payment_receiver: "Payment receiver",
-	delivery_command: "Delivery command",
-	kit_fingerprint: "Kit file",
-	ad_pixel: "Ad pixel",
-	ad_account: "Advertiser account",
-	registered_domain: "Registered domain",
-	origin_ip: "Origin server",
-};
+/** All site evidence uses the same labels, whether shown as a count, in a public record or in a filing. */
+export const INDICATOR_LABELS = {
+	operator_server: { de: "Server oder Dienstkonto", en: "Server or service account", count: ["server", "servers"] },
+	payment_receiver: { de: "Zahlungsempfänger", en: "Payment account", count: ["payment", "payments"] },
+	delivery_command: { de: "Befehl zur Ausführung", en: "Delivery command", count: ["delivery", "deliveries"] },
+	kit_fingerprint: { de: "Kit-Datei oder Seitenvorlage", en: "Kit file or page template", count: ["kit file", "kit files"] },
+	ad_pixel: { de: "Tracking-Pixel", en: "Tracking pixel", count: ["ad pixel", "ad pixels"] },
+	ad_account: { de: "Werbekonto", en: "Advertiser account", count: ["advertiser", "advertisers"] },
+	origin_ip: { de: "Server-IP", en: "Server IP", count: ["origin IP", "origin IPs"] },
+	registered_domain: { de: "Registrierte Domain", en: "Registered domain", count: ["domain", "domains"] },
+} satisfies Record<CampaignIndicatorKind, { de: string; en: string; count: [string, string] }>;
+
+export const INDICATOR_DETAIL_LABEL = Object.fromEntries(Object.entries(INDICATOR_LABELS).map(([kind, label]) => [kind, label.en]));
+
+/** Eligibility for clustering and an actual match between distinct sites are different facts. */
+export function indicatorScope(indicator: Pick<DossierIndicator, "kind" | "links" | "sites">) {
+	if (!indicator.links || indicator.kind === "origin_ip") return "context";
+	return indicator.sites.length > 1 ? "direct" : "single";
+}
+
+export const SCOPE_LABEL = {
+	direct: { en: "Direct match", de: "Direkter Treffer" },
+	single: { en: "One site", de: "Einzelfund" },
+	context: { en: "Context only", de: "Nur Kontext" },
+} satisfies Record<ReturnType<typeof indicatorScope>, Record<Locale, string>>;
 
 const UTC_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
 
 /** Human-readable indicator count, e.g. `2 domains`, `31 kit files`, `1 server`. */
 export function formatCampaignIndicator(kind: string, count: number): string {
-	const forms = INDICATOR_FORMS[kind];
+	const forms = Object.hasOwn(INDICATOR_LABELS, kind) ? INDICATOR_LABELS[kind as CampaignIndicatorKind].count : undefined;
 	if (forms) return `${count} ${count === 1 ? forms[0] : forms[1]}`;
 	const fallback = kind.replaceAll("_", " ");
 	return `${count} ${fallback}${count === 1 ? "" : "s"}`;

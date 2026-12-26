@@ -702,7 +702,7 @@ describe("abuse resolver", () => {
 				assertPublicHost: async () => undefined,
 				resolveDomainAddresses: async () => { lookups += 1; return []; },
 				rdapLocator: async () => { lookups += 1; return undefined; },
-				queryPort43: async () => { lookups += 1; return ""; },
+				port43Query: async () => { lookups += 1; return ""; },
 				fetch: async () => { lookups += 1; return new Response(null, { status: 404 }); },
 			},
 		);

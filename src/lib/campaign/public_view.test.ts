@@ -8,6 +8,7 @@ import { AbuseRepository } from "../abuse/repository";
 import { validateAbuseReportRequest } from "../abuse/contracts";
 import { HOST_MOVED_EVENT, hostMoveText, type HostMove } from "../liveness/moves";
 import { recordSiteCheck } from "../liveness/repository";
+import { CONTENT_VERIFIED_EVENT } from "../liveness/content";
 import type { WebsiteSiteAssessment } from "../website/types";
 import type { ExtractedIndicator } from "./indicators";
 import { getPublicCampaign, siteTakedown, type PublicSiteReport } from "./public_view";
@@ -37,6 +38,37 @@ async function site(id: bigint, host: string, assessment: Partial<WebsiteSiteAss
 const field = (placeholder: string) => ({ ref: placeholder, control: "input[type=text]", placeholder });
 
 describe("what the public page tells a campaign's visitors", () => {
+	test("a closed site with an unchecked watched destination is only partially protected", async () => {
+		const campaign = await site(1n, "watched-test.org");
+		const { reportId } = memberOf(1n);
+		const [target] = await AbuseRepository.listTargets(reportId);
+		const url = "https://watched-test.org/";
+		const next = "https://new-target.pages.dev/";
+		await recordSiteCheck({ reportId, targetId: target!.id }, { url, state: "host_suspended", resolvedAddresses: [], domainStatuses: [], checkedAt: new Date() });
+		await confirmedCase(2n, { url, routes: [{ hops: [
+			{ index: 0, url, hostname: "watched-test.org", status: 302, contentCaptured: false },
+			{ index: 1, url: next, hostname: "new-target.pages.dev", status: 200, contentCaptured: true },
+		] }] }, { source: `redirector-watch:${reportId}`, sites: [next] });
+		expect((await getPublicCampaign(campaign))!.sites[0]!.takedown).toBe("partial");
+	});
+
+	test("a reported site retains its first removal while a verified return has a separate time", async () => {
+		const campaign = await site(1n, "return-test.org");
+		const { reportId } = memberOf(1n);
+		const [target] = await AbuseRepository.listTargets(reportId);
+		const owner = { reportId, targetId: target!.id };
+		const url = "https://return-test.org/";
+		const removed = new Date();
+		const returned = new Date(removed.getTime() + 60_000);
+		await recordSiteCheck(owner, { url, state: "host_suspended", resolvedAddresses: [], domainStatuses: [], checkedAt: removed });
+		await AbuseRepository.appendEvent({ ...owner, eventType: CONTENT_VERIFIED_EVENT, data: {
+			url, verdict: "changed_malicious", tier: "analysis", finding: "phishing", state: "online", checkedAt: returned.toISOString(),
+		} });
+		expect((await getPublicCampaign(campaign))!.sites[0]).toMatchObject({
+			firstDownAt: removed.toISOString(), takedown: "recurrence", latestCheck: { state: "online", checkedAt: returned.toISOString() },
+		});
+	});
+
 	test("without guidance: the brand with its domain and no links, and what the pages ask for in page order", async () => {
 		const campaign = await site(1n, "samtjo-test.com", { impersonatedBrand: GOOGLE, collectionFields: [field("Mật khẩu"), field("Email or phone")] });
 		await site(2n, "other-test.com", { impersonatedBrand: GOOGLE, collectionFields: [field("Enter code")] });
@@ -83,8 +115,8 @@ describe("what the public page tells a campaign's visitors", () => {
 		await seedTrylevoReports(TRYLEVO);
 		const loadSiteReports = async () => (await getReportsForSubmission(TRYLEVO)).filter((report) => report.subject === "site");
 		const [view] = (await getPublicCampaign(campaign, { loadSiteReports }))!.sites;
-		// Cloudflare, a CDN, restricted access: the site counts as taken down, not merely blocklisted.
-		expect(view!.takedown).toBe("taken_down");
+		// Cloudflare reported a restriction. No independent observation has verified it yet.
+		expect(view!.takedown).toBe("pending");
 		expect(view!.reports.map((report) => [report.organisation, report.role, report.bucket])).toEqual([
 			["Cloudflare", "cdn", "action_taken"],
 			["NameSilo", "registrar", "received"],
@@ -127,6 +159,18 @@ describe("what the public page tells a campaign's visitors", () => {
 		expect(view!.takedown).toBe("reported");
 		// No evidence of the check leaves the server.
 		expect(JSON.stringify(view!.moved)).not.toContain("85.137.52.128");
+
+		// With an earlier verified suspension on record, the same recorded match is evidence of recurrence.
+		await recordSiteCheck(owner, { url: "https://trylevo.app/", state: "host_suspended", resolvedAddresses: [], domainStatuses: [], checkedAt: trylevoAt("20:30:00") });
+		const [recurred] = (await getPublicCampaign(campaign, { loadSiteReports }))!.sites;
+		expect(recurred!.takedown).toBe("recurrence");
+		expect(recurred!.latestCheck).toEqual({ state: "online", checkedAt: move.at });
+		await AbuseRepository.appendEvent({ ...owner, eventType: CONTENT_VERIFIED_EVENT, data: {
+			url: "https://trylevo.app/", verdict: "not_malicious", tier: "analysis", state: "online", checkedAt: trylevoAt("22:30:00").toISOString(),
+		} });
+		const [replaced] = (await getPublicCampaign(campaign, { loadSiteReports }))!.sites;
+		expect(replaced!.takedown).toBe("replaced");
+		expect(replaced!.moved).toBeUndefined();
 
 		// A later check found the new host took it down: the move is settled.
 		await recordSiteCheck(owner, { url: "https://trylevo.app/", state: "host_suspended", resolvedAddresses: ["85.137.52.128"], domainStatuses: [], checkedAt: trylevoAt("23:30:00") });
@@ -209,16 +253,24 @@ describe("what the public page tells a campaign's visitors", () => {
 
 describe("how far a site's takedown got", () => {
 	const report = (role: PublicSiteReport["role"], bucket: PublicSiteReport["bucket"]) => ({ role, bucket });
-	test("a host, registrar, CDN or platform acting takes it down; a blocklist acting only blocklists it", () => {
-		for (const role of ["host", "registrar", "cdn", "platform"] as const) expect(siteTakedown([report("blocklist", "action_taken"), report(role, "action_taken")])).toBe("taken_down");
+	test("provider claims stay separate from an observed suspension, including after a later response", () => {
+		for (const role of ["host", "registrar", "cdn", "platform"] as const) {
+			const acted = [report(role, "action_taken")];
+			expect(siteTakedown(acted)).toBe("pending");
+			expect(siteTakedown(acted, { state: "online", checkedAt: new Date() })).toBe("responding");
+			expect(siteTakedown(acted, { state: "host_suspended", checkedAt: new Date() })).toBe("taken_down");
+		}
 		expect(siteTakedown([report("blocklist", "action_taken"), report("host", "waiting")])).toBe("blocklisted");
 	});
 
-	test("a confirmed liveness takedown state marks the site taken_down even without a provider reply; non-takedown states do not", () => {
+	test("independent checks distinguish removal, CDN warnings, a disabled backend and a lasting outage", () => {
 		const check = (state: NonNullable<Parameters<typeof siteTakedown>[1]>["state"]) => ({ state, checkedAt: "2026-11-30T17:22:14.000Z" });
-		for (const state of ["domain_suspended", "domain_gone", "host_suspended", "cdn_blocked", "backend_down", "persistently_unreachable"] as const) {
-			expect(siteTakedown([report("blocklist", "action_taken"), report("host", "waiting")], check(state))).toBe("taken_down");
-			expect(siteTakedown([report("host", "waiting")], check(state))).toBe("taken_down");
+		for (const [state, expected] of [
+			["domain_suspended", "taken_down"], ["domain_gone", "taken_down"], ["host_suspended", "taken_down"],
+			["cdn_blocked", "warning"], ["backend_down", "disabled"], ["persistently_unreachable", "outage"],
+		] as const) {
+			expect(siteTakedown([report("blocklist", "action_taken"), report("host", "waiting")], check(state))).toBe(expected);
+			expect(siteTakedown([report("host", "waiting")], check(state))).toBe(expected);
 		}
 		for (const state of ["online", "redirected", "unreachable", "removed", "parked"] as const) {
 			expect(siteTakedown([report("blocklist", "action_taken"), report("host", "waiting")], check(state))).toBe("blocklisted");

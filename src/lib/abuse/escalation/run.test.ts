@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { and, eq } from "drizzle-orm";
 
 import { getDb } from "../../db";
@@ -21,13 +21,6 @@ import { listSiteChecksForTargets, livenessJobKey } from "../../liveness/reposit
 import { runLivenessCheck, scheduleLivenessChecks } from "../../liveness/schedule";
 
 useTemporaryDatabase();
-
-const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-beforeAll(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "escalation-test-secret-32-bytes-long!!"; });
-afterAll(() => {
-	if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-});
 
 const steps = async (reportId: bigint) => (await AbuseRepository.listEvents(reportId)).filter((event) => event.eventType === ESCALATION_EVENT).map((event) => `${(event.data as { step: string }).step}${event.routeId ? `@${event.routeId}` : ""}:${(event.data as { action: string }).action}`);
 const queued = async (targetId: bigint) => (await getDb()).select().from(jobs).where(eq(jobs.dedupeKey, escalationJobKey(targetId))).all().filter((job) => job.status === "queued").map((job) => job.nextAttemptAt);
@@ -110,8 +103,9 @@ describe("escalating a report nobody acts on", () => {
 		expect((oversight.data as { manual: Array<{ text: string }> }).manual[0]!.text).toContain("RAA §3.18.1");
 		// Nothing goes out before the operator approves it.
 		expect(sent).toHaveLength(1);
-		await approveDraftedMail(drafts.find((route) => route.providerRegistryKey === "escalation:cert")!.id);
-		expect((await AbuseRepository.getRoute(drafts.find((route) => route.providerRegistryKey === "escalation:cert")!.id))!.status).toBe("verified");
+		const certRoute = drafts.find((route) => route.providerRegistryKey === "escalation:cert")!;
+		await approveDraftedMail(certRoute.id, { revision: certRoute.draftRevision });
+		expect((await AbuseRepository.getRoute(certRoute.id))!.status).toBe("verified");
 
 		// Day 14: nothing automatic is left; the operator decides. The ladder is done.
 		await work(targetId, dependencies(day(14)));
@@ -315,7 +309,7 @@ describe("escalating a report nobody acts on", () => {
 		await CampaignRepository.recordIndicators({ submissionId: report.submissionId!, reportId }, [{ kind: "origin_ip", value: "203.0.113.10", links: false, evidence: { country: "DE", network: "EXAMPLE-HOSTING", asns: [] } }]);
 		const campaignId = (await CampaignRepository.campaignForMember({ submissionId: report.submissionId!, reportId }))!;
 		const shared = await draftCertBundMail(campaignId);
-		await approveDraftedMail(shared.id);
+		await approveDraftedMail(shared.id, { revision: shared.draftRevision });
 
 		const { send } = relay();
 		await work(targetId, { verify: { site: { ...site("kit"), now: () => day(7) }, isShared: async () => false }, send, providerFor: () => undefined, countryOf: async () => "DE", now: () => day(7) });

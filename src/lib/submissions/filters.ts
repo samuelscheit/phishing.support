@@ -5,8 +5,8 @@ import type { SubmissionStatus } from "@/lib/db/schema";
  * statuses it groups; every status belongs to exactly one chip.
  */
 export const SUBMISSION_FILTERS = {
-	/** Waiting in the visit queue or being analyzed now. */
-	running: ["queued", "running"],
+	/** Waiting in the visit queue, being analyzed or awaiting a decision. */
+	running: ["queued", "running", "review"],
 	/** Reported, or a host collected into its domain's report. */
 	reported: ["reported", "collected"],
 	/** Nothing found, or reported in error and retracted. */

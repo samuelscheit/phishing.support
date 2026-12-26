@@ -57,15 +57,22 @@ export function nextReceiptLookupDelayMs(sinceSubmittedMs: number): number | und
 	return next === undefined ? undefined : next - Math.max(0, sinceSubmittedMs);
 }
 
-/** Queue the next receipt lookup for an ambiguous run; one pending lookup per run. */
-export async function queueReceiptLookup(route: { id: bigint; reportId: bigint }, runId: bigint, options: { delayMs: number; successorOf?: bigint }): Promise<void> {
-	await AbuseRepository.enqueueJob({
-		jobType: "find_provider_receipt",
+/** A read-only receipt check, whether scheduled automatically or requested by an operator. */
+export function receiptLookupJob(route: { id: bigint; reportId: bigint }, runId: bigint, nextAttemptAt: Date) {
+	return {
+		jobType: "find_provider_receipt" as const,
 		reportId: route.reportId,
 		routeId: route.id,
 		runId,
 		dedupeKey: `find-provider-receipt:${runId.toString()}`,
-		nextAttemptAt: new Date(Date.now() + options.delayMs),
+		nextAttemptAt,
+	};
+}
+
+/** Queue the next receipt lookup for an ambiguous run; one pending lookup per run. */
+export async function queueReceiptLookup(route: { id: bigint; reportId: bigint }, runId: bigint, options: { delayMs: number; successorOf?: bigint }): Promise<void> {
+	await AbuseRepository.enqueueJob({
+		...receiptLookupJob(route, runId, new Date(Date.now() + options.delayMs)),
 		...(options.successorOf === undefined ? {} : { successorOf: options.successorOf }),
 	});
 }

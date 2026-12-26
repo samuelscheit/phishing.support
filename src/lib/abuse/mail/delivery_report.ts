@@ -15,19 +15,43 @@ export type DeliveryOutcome = "permanent" | "temporary";
 const FAILURE_SUBJECT = /undeliver|delivery (?:status|fail|problem|incomplete|has failed)|mail delivery|returned (?:mail|to sender)|returning message|failure notice|non[- ]?delivery|non remis|non recapitabile|unzustellbar/i;
 
 /**
+ * Extract Message-ID header values matching our own domain from returned
+ * `message/rfc822` / `text/rfc822-headers` parts only, ignoring `In-Reply-To`
+ * and `References` so a follow-up DSN does not pull earlier thread messages
+ * into `bouncedMessageIds`.
+ */
+function returnedHeaderMessageIds(parts: readonly string[], ownMessageId: RegExp): string[] {
+	const ids = new Set<string>();
+	for (const part of parts) {
+		const headerEnd = part.search(/\r?\n\r?\n/);
+		const headerBlock = (headerEnd >= 0 ? part.slice(0, headerEnd) : part).replace(/\r?\n[ \t]+/g, " ");
+		for (const match of headerBlock.matchAll(/^message-id:\s*(.*)$/gim)) {
+			for (const idMatch of match[1]!.matchAll(ownMessageId)) {
+				ids.add(idMatch[0]!.toLowerCase());
+			}
+		}
+	}
+	return [...ids];
+}
+
+/**
  * A delivery report (RFC 3464 DSN, or an MTA's own plain-text bounce) for
  * mail we sent: the Message-IDs of the returned mail, which we generated and
  * which bind it to exactly one route.
  */
 export function deliveryFailure(parsed: ParsedMail): { messageIds: string[] } | undefined {
 	if (!isDeliveryReport(parsed)) return undefined;
-	const returned = parsed.attachments
-		.filter((attachment) => /^(?:message\/rfc822|text\/rfc822-headers|message\/rfc822-headers)$/i.test(attachment.contentType))
-		.map((attachment) => attachment.content.toString("utf8"))
-		.join("\n");
-	const text = `${parsed.text ?? ""}\n${returned}`;
 	const ownDomain = new URL(serviceIdentity.url).hostname.replace(/[.]/g, "\\.");
-	return { messageIds: [...new Set([...text.matchAll(new RegExp(`<[^<>\\s@]+@${ownDomain}>`, "gi"))].map((match) => match[0]!.toLowerCase()))] };
+	const ownMessageId = new RegExp(`<[^<>\\s@]+@${ownDomain}>`, "gi");
+	const returnedParts = parsed.attachments
+		.filter((attachment) => /^(?:message\/rfc822|text\/rfc822-headers|message\/rfc822-headers)$/i.test(attachment.contentType))
+		.map((attachment) => attachment.content.toString("utf8"));
+
+	const fromReturnedHeaders = returnedHeaderMessageIds(returnedParts, ownMessageId);
+	if (fromReturnedHeaders.length > 0) return { messageIds: fromReturnedHeaders };
+
+	const text = `${parsed.text ?? ""}\n${returnedParts.join("\n")}`;
+	return { messageIds: [...new Set([...text.matchAll(ownMessageId)].map((match) => match[0]!.toLowerCase()))] };
 }
 
 function isDeliveryReport(parsed: ParsedMail): boolean {

@@ -33,7 +33,7 @@ export function submissionVisitor(sites: readonly ConfirmedSite[]): { visitor: P
 		: kinds.has("password") || kinds.has("email")
 			? "credentials"
 			: "other";
-	const sorted = kinds.size ? sortKinds(kinds) : (["email", "password"] as VisitorKind[]);
+	const sorted = sortKinds(kinds);
 	return {
 		visitor: { ...(brand ? { brand } : {}), kinds: sorted },
 		basis,

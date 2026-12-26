@@ -2,9 +2,10 @@
 
 # Multi-stage build for Next.js (Bun)
 
-FROM oven/bun:1.4.2-debian AS deps
+FROM oven/bun:1.4.2-debian AS base
 WORKDIR /app
 
+FROM base AS deps
 # System deps needed for some native modules during install (kept in build
 # stage). The browser-fabric dependency (github:samuelscheit/browser, public) is
 # fetched as a GitHub tarball and needs no git.
@@ -13,22 +14,21 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 
 COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile
+RUN test "bun@$(bun --version)" = "$(bun -p 'require("./package.json").packageManager')" \
+  && bun install --frozen-lockfile
 
-FROM oven/bun:1.4.2-debian AS builder
-WORKDIR /app
+FROM base AS builder
 
 COPY --from=deps /app/node_modules ./node_modules
 
 COPY . .
 
 # Ensure Next builds in production mode
-ENV NODE_ENV=production
-RUN bun run build
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1
+RUN --network=none bun run build
 
 
-FROM oven/bun:1.4.2-debian AS runner
-WORKDIR /app
+FROM base AS runner
 
 # Fonts: evidence screenshots carry an address bar rendered from SVG text;
 # without a font every glyph renders as an empty box.

@@ -165,16 +165,16 @@ export async function domainRegistration(hostname: string, dependencies: Resolve
 const REGISTRATION_TTL_MS = 60 * 60_000;
 const registrations = new Map<string, { at: number; registration: Promise<DomainRegistration | undefined> }>();
 
-/** The production lookup, cached per host: evidence, so a failure only leaves it out (and is not cached). */
+/** Keep a missing record distinct from an unavailable lookup. Only completed lookups are cached. */
 export const lookupDomainRegistration: DomainRegistrationLookup = (hostname) => {
 	const now = Date.now();
 	for (const [host, entry] of registrations) if (now - entry.at > REGISTRATION_TTL_MS) registrations.delete(host);
 	const cached = registrations.get(hostname);
 	if (cached) return cached.registration;
-	const registration = domainRegistration(hostname).catch((error) => {
-		registrations.delete(hostname);
+	const registration: Promise<DomainRegistration | undefined> = domainRegistration(hostname).catch((error) => {
+		if (registrations.get(hostname)?.registration === registration) registrations.delete(hostname);
 		console.warn(`Domain registration lookup for ${hostname} failed: ${errorText(error)}`);
-		return undefined;
+		throw error;
 	});
 	registrations.set(hostname, { at: now, registration });
 	return registration;

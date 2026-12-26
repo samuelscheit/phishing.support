@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { homedir } from "node:os";
-import puppeteer from "rebrowser-puppeteer-core";
 
+import { chromiumAvailable, launchTestChromium } from "../../../browser/task/test_helpers";
 import { useTemporaryDatabase } from "../../../db/test_helpers";
+import { raceTimeout } from "../../../util/async";
 import { validateAbuseReportRequest } from "../../contracts";
 import { AbuseRepository } from "../../repository";
 import { contactRoute } from "../../resolver/routes";
@@ -132,10 +132,6 @@ describe("Google Cloud abuse report payload", () => {
 	});
 });
 
-const chromiumExecutable = process.env.PHISHING_TEST_CHROMIUM
-	?? `${homedir()}/Library/Caches/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-mac-arm64/chrome-headless-shell`;
-const chromiumAvailable = await Bun.file(chromiumExecutable).exists();
-
 type FormAnswer = { status: number; body: string } | "never";
 const ACCEPTED = { status: 200, body: `)]}'\n{"header":[],"result":["SUCCESS"],"case_id":"9-1234567890123","submit_error":[]}` };
 const CAPTCHA_REQUIRED = { status: 200, body: `{"header":[],"result":["REQUIRED_RECAPTCHA:"],"submit_error":[]}` };
@@ -245,7 +241,7 @@ async function googleCloudRoute() {
 /** A local headless Chrome; `browsers` records each launch and whether it was closed. */
 function launcher(browsers: Array<{ closed: boolean }> = [], onClose?: () => void): NonNullable<GoogleCloudSubmissionDependencies["openPage"]> {
 	return async () => {
-		const browser = await puppeteer.launch({ executablePath: chromiumExecutable, headless: true, args: ["--no-first-run"] });
+		const browser = await launchTestChromium();
 		const record = { closed: false };
 		browsers.push(record);
 		browser.on("disconnected", () => { record.closed = true; onClose?.(); });
@@ -382,12 +378,18 @@ describe.skipIf(!chromiumAvailable)("Google Cloud abuse form, in a real browser"
 			const { created, route } = await googleCloudRoute();
 			const browsers: Array<{ closed: boolean }> = [];
 			const controller = new AbortController();
-			const provider = browserProvider(form, undefined, launcher(browsers));
-			setTimeout(() => controller.abort(), 1_500);
+			// Anchor the abort to the form loading. On slow machines a fixed timer can
+			// fire while Chromium is still starting, which is a different case below.
+			const closed = Promise.withResolvers<void>();
+			const open = launcher(browsers, closed.resolve);
+			const provider = browserProvider(form, undefined, async () => {
+				const session = await open();
+				session.page.once("domcontentloaded", () => controller.abort());
+				return session;
+			});
 			await expect(executeProviderSubmission({ routeId: route.id, provider, signal: controller.signal })).rejects.toThrow("Google Cloud abuse report submission was canceled.");
 			expect(form.posts).toHaveLength(0);
-			// The abort closes it at once, not when the form-ready wait would have timed out.
-			await Bun.sleep(200);
+			await raceTimeout(closed.promise, 5_000, () => new Error("The browser stayed open after cancellation."));
 			expect(browsers).toEqual([{ closed: true }]);
 			await expectRetryable(created.reportId, route.id);
 		} finally {

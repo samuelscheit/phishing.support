@@ -1,5 +1,4 @@
-import { SubmissionsEntity } from "@/lib/db/entities/submissions";
-import { parseId } from "@/lib/db/ids";
+import { getPublicCase } from "@/lib/submissions/site_corrections";
 import { shareCard, SHARE_CARD_SIZE } from "@/lib/seo/share_card";
 import { submissionSeo } from "@/lib/seo/submission";
 
@@ -10,8 +9,7 @@ export const contentType = "image/png";
 /** The share card of a submission: the site or email it checked, and the verdict. */
 export default async function Image({ params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
-	const submissionId = parseId(id);
-	const submission = submissionId !== undefined ? await SubmissionsEntity.get(submissionId).catch(() => undefined) : undefined;
+	const submission = await getPublicCase(id);
 	if (!submission) return shareCard({ eyebrow: "Phishing check", headline: "Submission not found" });
 	const seo = submissionSeo(submission);
 	return shareCard({

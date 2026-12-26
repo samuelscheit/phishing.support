@@ -1,35 +1,27 @@
+import { confirmedMjpFiling } from "./mjp/history";
 import { abuseCaseTag } from "../abuse/mail/correlation";
-import { OperatorActionError } from "../abuse/approval/drafted_mail";
+import { getDb } from "../db";
+import { assertFilingSelection, filingCoverage, planFiling, ReferralError, type CaseReferenceSource } from "./filing";
+export { ReferralError, unreportedSites } from "./filing";
 import { AbuseRepository } from "../abuse/repository";
 import type { AbuseProviderRoute } from "../abuse/schema";
 import { draftCampaignMail, ensureCampaignReport, nextRouteKey } from "../campaign/mail";
 import { CampaignRepository } from "../campaign/repository";
 import { authorityById, type Authority } from "./authorities";
+import type { ApprovedFiling } from "./mjp/schema";
 import { MjpRepository } from "./mjp/repository";
 import { dossierAttachments } from "./archive";
 import { configuredComplainant, type Complainant } from "./complainant";
-import { buildReferralDossier, type Dossier, type DossierDependencies } from "./dossier";
+import { buildReferralDossier, type DossierDependencies } from "./dossier";
 import { complaintDraft, preservationNoticeDraft, supplementDraft } from "./drafts";
 import {
 	authorityIdOf,
 	authorityRegistryKey,
 	isAuthorityRoute,
 	isPreservationRoute,
-	isSiteReported,
 	preservationRegistryKey,
 	LIVE_STATUSES,
-	referralMailKind,
-	reportedMembers,
-	SENT_STATUSES,
-	type ReferralMailKind,
 } from "./routes";
-
-export class ReferralError extends OperatorActionError {
-	constructor(message: string) {
-		super(message);
-		this.name = "ReferralError";
-	}
-}
 
 export type ReferralDependencies = {
 	dossier?: DossierDependencies;
@@ -53,9 +45,24 @@ async function referralRoutes(reportId: bigint): Promise<AbuseProviderRoute[]> {
 }
 
 /** Store one referral mail as a route of the campaign report that waits for approval. */
-function draftRoute(params: Omit<Parameters<typeof draftCampaignMail>[0], "snapshot"> & { kind: ReferralMailKind }): Promise<AbuseProviderRoute> {
-	const { kind, ...mail } = params;
-	return draftCampaignMail({ ...mail, snapshot: { referralMailKind: kind } });
+function draftRoute(params: Omit<Parameters<typeof draftCampaignMail>[0], "snapshot" | "memberKeys"> & (
+	| { kind: "complaint" | "supplement"; filingSites: ApprovedFiling["sites"]; parentFiling?: string; caseReference?: string | null; caseReferenceSource?: CaseReferenceSource }
+	| { kind: "preservation_notice"; memberKeys: string[] }
+)): Promise<AbuseProviderRoute> {
+	if (params.kind === "preservation_notice") return draftCampaignMail({ ...params, snapshot: { referralMailKind: params.kind } });
+	const { kind, filingSites, parentFiling, caseReference, caseReferenceSource, ...mail } = params;
+	const { siteCount, memberKeys } = filingCoverage(filingSites);
+	return draftCampaignMail({
+		...mail,
+		memberKeys,
+		snapshot: {
+			referralMailKind: kind,
+			filingSites,
+			parentFiling,
+			siteCount,
+			...(caseReferenceSource ? { caseReferenceSource, inheritedCaseReference: caseReference ?? null } : {}),
+		},
+	});
 }
 
 /** Draft the criminal complaint of a campaign to one authority. */
@@ -68,9 +75,7 @@ export async function prepareComplaint(campaignId: bigint, authorityId: string, 
 	if (!dossier.sites.length) throw new ReferralError("The campaign has no sites.");
 	const { reportId, targetId } = await ensureCampaignReport(current);
 	const routes = await referralRoutes(reportId);
-	if (routes.some((route) => authorityIdOf(route) === authority.id && referralMailKind(route) === "complaint" && LIVE_STATUSES.has(route.status))) {
-		throw new ReferralError(`A complaint to ${authority.name} is already drafted or sent; send new sites as a supplement.`);
-	}
+	const { selection } = planFiling(await getDb(), current, authority, "complaint", dossier.sites);
 	const draft = complaintDraft({ dossier, complainant, authority, caseTag: abuseCaseTag(reportId) });
 	return draftRoute({
 		reportId,
@@ -80,23 +85,12 @@ export async function prepareComplaint(campaignId: bigint, authorityId: string, 
 		recipient: authority.email,
 		recipientLabel: authority.name,
 		kind: "complaint",
+		beforeStore: (tx) => assertFilingSelection(tx, { campaignId: current, authorityId, kind: "complaint", sites: selection }),
 		draft,
-		memberKeys: dossier.sites.map((site) => site.key),
+		filingSites: selection,
 		provenance: { source: "authority_registry", authorityId: authority.id, authoritySource: authority.source },
 		attachments: dossierAttachments(dossier),
 	});
-}
-
-/** The authority's file number for this campaign, newest first. */
-function caseReferenceFor(routes: readonly AbuseProviderRoute[], authorityId: string): string | undefined {
-	return routes
-		.filter((route) => authorityIdOf(route) === authorityId && route.caseReference)
-		.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())[0]?.caseReference ?? undefined;
-}
-
-/** Sites of the campaign that are not among the `reported` members (`reportedMembers`). */
-export function unreportedSites(dossier: Dossier, reported: ReadonlySet<string>) {
-	return dossier.sites.filter((site) => !isSiteReported(site, reported));
 }
 
 /** Draft a supplement with the sites the authority has not received yet. */
@@ -107,15 +101,8 @@ export async function prepareSupplement(campaignId: bigint, authorityId: string,
 	const current = await currentCampaign(campaignId);
 	const { reportId, targetId } = await ensureCampaignReport(current);
 	const routes = await referralRoutes(reportId);
-	const complaint = routes.find((route) => authorityIdOf(route) === authority.id && referralMailKind(route) === "complaint" && SENT_STATUSES.has(route.status));
-	if (!complaint) throw new ReferralError(`No complaint to ${authority.name} was sent yet.`);
-	if (routes.some((route) => authorityIdOf(route) === authority.id && route.status === "awaiting_approval")) {
-		throw new ReferralError(`A mail to ${authority.name} still waits for approval; approve or discard it first.`);
-	}
 	const dossier = await buildReferralDossier(current, dependencies.dossier);
-	const newSites = unreportedSites(dossier, await reportedMembers(authorityRegistryKey(authority.id)));
-	if (!newSites.length) throw new ReferralError(`${authority.name} has received every site of this campaign.`);
-	const caseReference = caseReferenceFor(routes, authority.id);
+	const { newSites, selection, parentFiling, caseReference, complaintSentAt } = planFiling(await getDb(), current, authority, "supplement", dossier.sites);
 	const draft = supplementDraft({
 		dossier,
 		complainant,
@@ -123,7 +110,7 @@ export async function prepareSupplement(campaignId: bigint, authorityId: string,
 		caseTag: abuseCaseTag(reportId),
 		newSites,
 		...(caseReference ? { caseReference } : {}),
-		complaintSentAt: (typeof complaint.resolutionSnapshot.approvedAt === "string" ? complaint.resolutionSnapshot.approvedAt : complaint.updatedAt.toISOString()),
+		complaintSentAt,
 	});
 	return draftRoute({
 		reportId,
@@ -133,8 +120,20 @@ export async function prepareSupplement(campaignId: bigint, authorityId: string,
 		recipient: authority.email,
 		recipientLabel: authority.name,
 		kind: "supplement",
+		beforeStore: (tx) => assertFilingSelection(tx, {
+			campaignId: current,
+			authorityId,
+			kind: "supplement",
+			sites: selection,
+			parentFiling,
+			caseReference: caseReference ?? null,
+			caseReferenceSource: "inherited",
+		}),
+		parentFiling,
+		caseReference: caseReference ?? null,
+		caseReferenceSource: "inherited",
 		draft,
-		memberKeys: newSites.map((site) => site.key),
+		filingSites: selection,
 		provenance: { source: "authority_registry", authorityId: authority.id, authoritySource: authority.source },
 		attachments: dossierAttachments(dossier),
 	});
@@ -156,7 +155,7 @@ export async function preparePreservationNotices(campaignId: bigint, dependencie
 			.filter((route) => isAuthorityRoute(route) && Boolean(route.caseReference) && Boolean(authorityIdOf(route)))
 			.map((route) => ({ authorityId: authorityIdOf(route)!, caseReference: route.caseReference!, updatedAt: route.updatedAt.getTime() })),
 		...mjpSubs
-			.filter((sub) => Boolean(sub.caseReference))
+			.filter((sub) => confirmedMjpFiling(sub) && Boolean(sub.caseReference))
 			.map((sub) => ({ authorityId: sub.authorityId, caseReference: sub.caseReference!, updatedAt: sub.updatedAt.getTime() })),
 	].sort((a, b) => b.updatedAt - a.updatedAt);
 	const withReference = refCandidates[0];

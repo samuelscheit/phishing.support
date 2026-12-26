@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 
 import { PRODUCTION_URLS } from "../../abuse/funnel/test_fixtures";
 import { AbuseRepository } from "../../abuse/repository";
-import { useTrackingTokenSecret } from "../../abuse/security/test_helpers";
 import { ArtifactsEntity } from "../../db/entities/artifacts";
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { useTemporaryDatabase } from "../../db/test_helpers";
@@ -22,7 +21,6 @@ import { firstWalkBrowser, knownRoute, rotationBrowsers, routePageSites, sampleR
 import { PROD_ROTATION_LINK, PROD_ROUTE_1_HOPS, PROD_ROUTE_2_HOPS } from "./rotation_fixtures";
 
 useTemporaryDatabase();
-useTrackingTokenSecret();
 
 const LINK = PRODUCTION_URLS.everflowLink;
 

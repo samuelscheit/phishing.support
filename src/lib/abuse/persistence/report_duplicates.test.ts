@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterAll, describe, expect, setSystemTime, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
@@ -18,13 +18,7 @@ import { cancelDuplicateReport, chooseSurvivor, listDuplicateReports, type Repor
 
 useTemporaryDatabase();
 
-const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-beforeEach(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "duplicate-report-test-secret-32-bytes!!"; });
-afterAll(() => {
-	setSystemTime();
-	if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-});
+afterAll(() => { setSystemTime(); });
 
 const PANEL = "panel.nunezi27.xyz";
 
@@ -42,7 +36,7 @@ describe("merging the duplicates made before the API refused them", () => {
 	async function reportOf(targets: string[], status: AbuseReportStatus, createdAt: Date, submissionId: bigint | null = null, urlOf: (target: string) => string = (target) => `https://${target}/`): Promise<bigint> {
 		const db = await getDb();
 		const id = generateId();
-		db.insert(abuseReports).values({ id, submissionId, trackingTokenHash: `seed-${id}`, requestPayloadHash: `payload-${id}`, allegationCategory: "malware", description: "WARDEN Stealer panel C2", status, createdAt, updatedAt: createdAt }).run();
+		db.insert(abuseReports).values({ id, submissionId, requestPayloadHash: `payload-${id}`, allegationCategory: "malware", description: "WARDEN Stealer panel C2", status, createdAt, updatedAt: createdAt }).run();
 		for (const [ordinal, target] of targets.entries()) db.insert(abuseTargets).values({ id: generateId(), reportId: id, ordinal, originalInput: target, originalInputs: [target], normalizedTarget: target, targetType: "domain", observedUrls: [urlOf(target)], resolutionStatus: "resolved" }).run();
 		return id;
 	}
@@ -94,7 +88,7 @@ describe("merging the duplicates made before the API refused them", () => {
 		expect(listed[0]!.reason).toStartWith("active over stalled: waiting_provider, escalating, 1 delivered route(s), 7 evidence file(s)");
 		expect(listed[0]!.reason).toContain(" vs needs_human, 1 delivered route(s), 0 evidence file(s)");
 
-		const { exitCode, stdout } = Bun.spawnSync(["bun", "scripts/merge_duplicate_reports.ts"], { env: { ...process.env } });
+		const { exitCode, stdout } = Bun.spawnSync(["bun", "--no-env-file", "scripts/merge_duplicate_reports.ts"], { env: { ...process.env } });
 		expect(exitCode).toBe(0);
 		const out = stdout.toString();
 		expect(out).toContain(`${PANEL}\tcancel ${stalled} (needs_human) /reports/${stalled}\tkeep ${active} (waiting_provider) /reports/${active}\twhy: active over stalled: `);
@@ -116,7 +110,7 @@ describe("merging the duplicates made before the API refused them", () => {
 		await AbuseRepository.enqueueJob({ jobType: "monitor_provider_reply", reportId: stalled, routeId: stalledMail.routeId, dedupeKey: `monitor:${stalledMail.routeId}` });
 		const backups = mkdtempSync(join(tmpdir(), "merge-backup-"));
 
-		const { exitCode, stdout } = Bun.spawnSync(["bun", "scripts/merge_duplicate_reports.ts", "--apply", "--backup-dir", backups], { env: { ...process.env } });
+		const { exitCode, stdout } = Bun.spawnSync(["bun", "--no-env-file", "scripts/merge_duplicate_reports.ts", "--apply", "--backup-dir", backups], { env: { ...process.env } });
 		expect(exitCode).toBe(0);
 		expect(stdout.toString()).toContain("1 of 1 duplicate report(s) canceled.");
 		// The backup holds the database as it was before.

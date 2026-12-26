@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 
 import { getDb } from "../../db";
@@ -143,13 +143,6 @@ describe("the report of a redirector", () => {
 		expect(malware.description).toStartWith("This URL forwards visitors to a confirmed malware distribution page:");
 		expect(build(STILL_FORWARDING, { finding: "phishing", phishingBasis: "payment_fraud" }).description).toStartWith("This URL forwards visitors to a confirmed payment fraud page:");
 	});
-});
-
-const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-beforeAll(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "redirector-test-secret-at-least-32-bytes!"; });
-afterAll(() => {
-	if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
 });
 
 const X_PAGE = { finding: "phishing" as const, phishingBasis: "credential_theft" as const, evidenceQuote: "Email or username" };

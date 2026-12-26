@@ -115,6 +115,9 @@ export function writeBlob(buffer: Buffer, fileName: string = databaseFileName())
 	return { sha256, size };
 }
 
+/** A missing file can be listed in an evidence export. Other storage failures must still abort it. */
+export class MissingBlobError extends Error {}
+
 /**
  * The stored bytes of blob `sha256`, as they are: a caller that must trust
  * them compares their hash with the one its row names. Throws when the blob
@@ -125,14 +128,14 @@ export function readBlob(sha256: string, fileName: string = databaseFileName()):
 	const directory = readOnlyDirectory ?? blobDirectory(fileName);
 	if (!directory) {
 		const stored = memoryBlobs.get(sha256);
-		if (!stored) throw new Error(`Blob ${sha256} is missing from the in-memory blob store.`);
+		if (!stored) throw new MissingBlobError(`Blob ${sha256} is missing from the in-memory blob store.`);
 		return Buffer.from(stored);
 	}
 	const path = pathIn(directory, sha256);
 	try {
 		return readFileSync(path);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`Blob ${sha256} is missing: ${path} does not exist.`, { cause: error });
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new MissingBlobError(`Blob ${sha256} is missing: ${path} does not exist.`, { cause: error });
 		throw error;
 	}
 }

@@ -1,3 +1,4 @@
+import { confirmedMjpFiling } from "./mjp/history";
 import { AbuseRepository } from "../abuse/repository";
 import { approvalDraftOf } from "../abuse/persistence/approvals";
 import { CampaignRepository } from "../campaign/repository";
@@ -15,13 +16,14 @@ import { buildDossier, type Dossier } from "./dossier";
 import type { InfrastructureNode } from "./infrastructure";
 import { MjpRepository, toSubmissionView, type MjpSessionPublicView, type MjpSubmissionView } from "./mjp/repository";
 import { describeIndicatorEnglish } from "./archive_text";
-import { authorityIdOf, authorityRegistryKey, isAuthorityRoute, referralMailKind, reportedMemberKeys, reportedMembers } from "./routes";
-import { unreportedSites } from "./service";
+import { authorityIdOf, isAuthorityRoute, referralMailKind, reportedMemberKeys } from "./routes";
+import { dossierFilingSummaries } from "./filing";
 import { brandMailKind } from "../brand_report/routes";
 import { campaignBrandsView, type CampaignBrandsView } from "../brand_report/overview";
 import { certBundSharingView, sharingMailKind } from "../sharing/certbund";
 
 export type ReferralMailView = {
+	draftRevision: number;
 	routeId: string;
 	kind: string;
 	recipient: string;
@@ -66,6 +68,9 @@ export type CampaignOverview = {
 		hasComplaint: boolean;
 		hasDraftAwaitingApproval: boolean;
 		unreportedSiteCount: number;
+		reportedSiteCount: number;
+		filingPending: boolean;
+		filingNeedsReview: boolean;
 		caseReference?: string;
 	}>;
 	/** Who the campaign can be shared with; empty for a merged campaign, whose sites now live in the one it merged into. */
@@ -101,6 +106,7 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 		const attachments = await AbuseRepository.listRouteArtifacts(route.id, ["referral_attachment"]);
 		mails.push({
 			routeId: route.id.toString(),
+			draftRevision: route.draftRevision,
 			kind: referralMailKind(route) ?? brandMailKind(route) ?? sharingMailKind(route) ?? "mail",
 			recipient: route.verifiedEmail ?? "",
 			recipientLabel: route.providerDisplayName,
@@ -108,7 +114,7 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 			status: route.status,
 			...(route.caseReference ? { caseReference: route.caseReference } : {}),
 			...(draft ? { subject: draft.subject, body: draft.body } : {}),
-			siteCount: reportedMemberKeys(route).length,
+			siteCount: typeof route.resolutionSnapshot.siteCount === "number" ? route.resolutionSnapshot.siteCount : reportedMemberKeys(route).length,
 			createdAt: route.createdAt.toISOString(),
 			updatedAt: route.updatedAt.toISOString(),
 			...(typeof route.resolutionSnapshot.approvedAt === "string" ? { approvedAt: route.resolutionSnapshot.approvedAt } : {}),
@@ -139,15 +145,9 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 		MjpRepository.listSubmissionsForCampaign(campaignId),
 	]);
 	const mjpSubmissions = mjpRows.map(toSubmissionView);
-	const authorities = await Promise.all(AUTHORITIES.map(async (authority) => {
-		const own = routes.filter((route) => authorityIdOf(route) === authority.id);
-		const ownMjp = mjpRows.filter((sub) => sub.authorityId === authority.id);
-		const caseReference = own.find((route) => route.caseReference)?.caseReference
-			?? ownMjp.find((sub) => sub.caseReference)?.caseReference
-			?? undefined;
-		const reportedViaMail = await reportedMembers(authorityRegistryKey(authority.id));
-		const reportedViaMjp = new Set(ownMjp.filter((sub) => sub.status === "sent").flatMap((sub) => sub.memberKeys ?? []));
-		const reportedAll = new Set([...reportedViaMail, ...reportedViaMjp]);
+	const filingHistory = await dossierFilingSummaries(dossier);
+	const authorities = AUTHORITIES.map((authority) => {
+		const { hasComplaint, pending, draft, reported, newSites, caseReference, ambiguous } = filingHistory.get(authority.id)!;
 		return {
 			id: authority.id,
 			name: authority.name,
@@ -160,13 +160,15 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 			mjpSearchQuery: authority.mjpSearchQuery,
 			scope: authority.scope,
 			source: authority.source,
-			hasComplaint: own.some((route) => referralMailKind(route) === "complaint" && !["discarded"].includes(route.status))
-				|| ownMjp.some((sub) => sub.kind === "complaint" && sub.status !== "failed"),
-			hasDraftAwaitingApproval: own.some((route) => route.status === "awaiting_approval"),
-			unreportedSiteCount: unreportedSites(dossier, reportedAll).length,
+			hasComplaint,
+			filingPending: pending,
+			filingNeedsReview: ambiguous,
+			hasDraftAwaitingApproval: draft,
+			unreportedSiteCount: newSites,
+			reportedSiteCount: reported,
 			...(caseReference ? { caseReference } : {}),
 		};
-	}));
+	});
 	const sharing = campaign.mergedInto ? [] : [await certBundSharingView(campaign.id, dossier)];
 	const germanInfra = germanInfrastructureFromDossier(dossier);
 	const suggestionInput = [...germanInfra, ...dossier.infrastructure];
@@ -182,7 +184,7 @@ export async function getCampaignOverview(campaignId: bigint): Promise<CampaignO
 		sharing,
 		canPreparePreservation:
 			routes.some((route) => isAuthorityRoute(route) && Boolean(route.caseReference) && Boolean(authorityById(authorityIdOf(route) ?? "")))
-			|| mjpRows.some((sub) => Boolean(sub.caseReference) && Boolean(authorityById(sub.authorityId))),
+			|| mjpRows.some((sub) => confirmedMjpFiling(sub) && Boolean(sub.caseReference) && Boolean(authorityById(sub.authorityId))),
 		hasGermanInfrastructure: germanInfra.length > 0,
 		germanInfrastructure: germanInfra,
 		suggestedAuthorities: suggestGermanAuthorities(suggestionInput),

@@ -1,4 +1,5 @@
 import { websiteSite } from "../info/site";
+import { disputedSignIn } from "../analysis/ownership_decision";
 import type { VisitDataSent, WebsiteSiteClassification } from "../types";
 
 /** Why a navigation lure that nothing proved is not reported. */
@@ -25,9 +26,15 @@ type JudgedSite = { position: number; classification: WebsiteSiteClassification 
  * on its own.
  */
 export function provenLures<Site extends JudgedSite>(verdicts: ReadonlyMap<string, Site>, pages: ReadonlyArray<{ url: string; dataSent?: readonly VisitDataSent[] }>): Map<string, Site> {
-	const sent = new Set(pages.filter((page) => page.dataSent?.length).map((page) => websiteSite(page.url)));
-	const collects = (site: string, { classification }: Site) => classification.finding === "phishing" && (Boolean(classification.collectionFields?.length) || sent.has(site));
-	const proven = (site: string, lure: Site) => sent.has(site) || [...verdicts].some(([other, later]) => later.position > lure.position && collects(other, later));
+	const bySite = Map.groupBy(pages, (page) => websiteSite(page.url));
+	const sent = (site: string) => bySite.get(site)?.some((page) => page.dataSent?.length);
+	const collects = (site: string, { classification }: Site) => {
+		if (classification.finding !== "phishing" || (!classification.collectionFields?.length && !sent(site))) return false;
+		// A sign-in under review cannot be the sole evidence against the page that linked to it.
+		const observed = bySite.get(site);
+		return !classification.ownershipCheck || Boolean(observed?.length && !disputedSignIn(classification, observed[0]!.url, observed.flatMap((page) => page.dataSent ?? [])));
+	};
+	const proven = (site: string, lure: Site) => sent(site) || [...verdicts].some(([other, later]) => later.position > lure.position && collects(other, later));
 	return new Map([...verdicts].map(([site, verdict]) => [site, isNavigationLure(verdict.classification) && !proven(site, verdict)
 		? { ...verdict, classification: { finding: "insufficient_evidence", rejectedClaim: UNPROVEN_LURE_CLAIM } }
 		: verdict]));

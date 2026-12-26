@@ -1,3 +1,4 @@
+import { connectionText } from "./connections";
 import { publicCampaignUrl } from "../campaign/urls";
 import { describeIndicatorEnglish, fieldLabel } from "./archive_text";
 import { countryName, countryRoutes, directComplaint, isEuMemberState } from "./countries";
@@ -122,7 +123,7 @@ export function countryAnnexes(dossier: Dossier): CountryAnnex[] {
 			"",
 			"The campaign",
 			`  ${campaignFacts(dossier)}`,
-			...linking.length ? ["  What ties the sites to one operator:", ...linking.map((indicator) => `    - ${describeIndicatorEnglish(indicator)}`)] : [],
+			...linking.length ? ["  Indicators and connections", `  ${connectionText(dossier, "en")}`, ...linking.map((indicator) => `    - ${describeIndicatorEnglish(indicator)}`)] : [],
 			"",
 			`Routes from Germany to ${within}`,
 			...countryRoutes(country).map((route) => `  - ${route.en}`),

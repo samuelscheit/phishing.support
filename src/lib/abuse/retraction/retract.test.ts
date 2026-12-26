@@ -13,10 +13,10 @@ import { generateId } from "@/lib/db/ids";
 import { useTemporaryDatabase } from "@/lib/db/test_helpers";
 import { submissionSeo } from "@/lib/seo/submission";
 import { submissionFilterOf } from "@/lib/submissions/filters";
+import { publicCase, siteCorrections } from "@/lib/submissions/site_corrections";
 import { getReportsForSubmission } from "@/lib/submissions/abuse_details";
 import { routeTimeline } from "@/lib/submissions/report_view";
 import { getRetryableSubmission, SubmissionRetryError } from "@/lib/submissions/retry";
-import { seedTrylevoReports } from "@/lib/submissions/trylevo_reports.fixtures";
 import { decideSiblingVisit, type WebsiteCase } from "@/lib/website/visit_queue/collect";
 import { siteGroupReport } from "../persistence/reports";
 import { OperatorActionError } from "../approval/drafted_mail";
@@ -24,88 +24,21 @@ import { openEscalationSteps, resolveEscalationStep } from "../escalation/manual
 import { recordingSend } from "../host_move/report.fixtures";
 import { abuseCaseTag } from "../mail/correlation";
 import type { sendAbuseEmailRoute } from "../mail/send";
-import { getProviderSubmissionProvider } from "../providers";
-import { ProviderNoticeChannelUsedError, type DecisionAnswer } from "../providers/submission_contracts";
+import { ProviderNoticeChannelUsedError } from "../providers/submission_contracts";
 import { AbuseRepository } from "../repository";
 import { validateAbuseReportRequest } from "../contracts";
-import { abuseLocks, abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReportCases, abuseReports, jobs, type AbuseRouteStatus, type Job, type JobType } from "../schema";
+import { abuseLocks, abuseMailMessages, abuseProviderRoutes, abuseProviderRuns, abuseReportCases, abuseReports, jobs, type Job } from "../schema";
 import { sendRouteNotice } from "../followup/route_notice";
 import { MAX_RETRACTION_REASON } from "@/lib/submissions/retraction";
 import { POST } from "@/app/api/operator/submissions/[id]/retraction/route";
-import { useTrackingTokenSecret } from "../security/test_helpers";
 import { AbuseWorker } from "../worker";
 import { CASE_LEFT_REPORT_EVENT, RETRACTION_FAILED_EVENT, RETRACTION_MANUAL_EVENT, RETRACTION_SENT_EVENT, REPORT_RETRACTED_EVENT } from "./events";
 import { retractedSiteGroup } from "./guard";
+import { correctionProgress } from "./progress";
+import { AT, CASE, REASON, insertRoute, providers, seedCase } from "./test_helpers";
 import { retractSubmission, type RetractionOutcome } from "./retract";
 
 useTemporaryDatabase();
-useTrackingTokenSecret();
-
-const CASE = 382288122546756522n;
-const REASON = "trylevo.app is operated by Levo itself: levo.app links to trylevo.app/register, and both share the dedicated IP 100.25.19.69.";
-const AT = new Date("2026-12-01T09:00:00.000Z");
-
-type Owner = { reportId: bigint; targetId: bigint };
-
-/** A route straight into the store, as the resolver leaves one that never reached its provider. */
-async function insertRoute(owner: Owner, key: string, status: AbuseRouteStatus, job?: { type: JobType; running?: boolean }): Promise<bigint> {
-	const db = await getDb();
-	const id = generateId();
-	db.insert(abuseProviderRoutes).values({
-		id, reportId: owner.reportId, targetId: owner.targetId, routeKey: `${key}:${id}`, providerRegistryKey: key, providerDisplayName: `${key} abuse`,
-		routeType: "email", verifiedEmail: `abuse@${key}.example`, resolverProvenance: {}, resolutionSnapshot: {}, status,
-	}).run();
-	if (job) {
-		db.insert(jobs).values({
-			id: generateId(), jobType: job.type, reportId: owner.reportId, routeId: id, payload: {},
-			status: job.running ? "running" : "queued", leaseOwner: job.running ? "other-worker" : null,
-			leaseExpiresAt: job.running ? new Date(Date.now() + 3_600_000) : null, nextAttemptAt: AT,
-		}).run();
-	}
-	return id;
-}
-
-/**
- * Case 382288122546756522 with the trylevo reports: of the site's routes,
- * Cloudflare (its abusereply@ channel), the host (a mail thread), NameSilo
- * (no follow-up channel) and Netcraft (its issue report) were reached; of
- * the payload host's, Eranet (a form that needs a screenshot), Cloudflare
- * (an answer lost, no receipt) and Netcraft. Three of the site's routes
- * never reached anyone: a mail still queued, a drafted mail, and a mail
- * whose job is running right now.
- */
-async function seedCase() {
-	await SubmissionsEntity.create({ id: CASE, kind: "website", data: { kind: "website", website: { url: "https://trylevo.app/" } }, dedupeKey: "website-trylevo.app", status: "reported", siteGroup: "trylevo.app" });
-	const { site, payloadHost } = await seedTrylevoReports(CASE);
-	const queued = await insertRoute(site, "queued-host", "queued", { type: "send_email" });
-	const drafted = await insertRoute(site, "drafted-cert", "awaiting_approval");
-	const busy = await insertRoute(site, "busy-host", "running", { type: "send_email", running: true });
-	await AbuseRepository.enqueueJob({ jobType: "escalate_target", reportId: site.reportId, payload: { targetId: site.targetId.toString() }, dedupeKey: `escalation:${site.targetId}` });
-	return { site, payloadHost, queued, drafted, busy };
-}
-
-/** Netcraft's issue report, one per submission, recorded instead of posted (or refused with `refuse`); every other provider as registered. */
-function providers(refuse?: () => Error) {
-	const issues: DecisionAnswer[] = [];
-	const providerFor = ((key: string) => {
-		const provider = getProviderSubmissionProvider(key);
-		if (key !== "netcraft" || !provider) return provider;
-		return {
-			...provider,
-			noticeChannel: {
-				kind: "form" as const,
-				name: "Netcraft's issue report",
-				onePerSubmission: true,
-				submit: async (answer: DecisionAnswer, markSending: () => Promise<void>) => {
-					await markSending();
-					if (refuse) throw refuse();
-					issues.push(answer);
-				},
-			},
-		};
-	}) as typeof getProviderSubmissionProvider;
-	return { issues, providerFor };
-}
 
 /** The Netcraft route of a report. */
 async function netcraftRoute(reportId: bigint): Promise<bigint> {
@@ -201,13 +134,14 @@ describe("retracting a false positive", () => {
 		// The case shows the operator's verdict.
 		const retracted = (await SubmissionsEntity.get(CASE))!;
 		expect(retracted.status).toBe("retracted");
-		expect(retracted.verdictOverride).toEqual({ verdict: "benign", reason: REASON, at: AT.toISOString() });
+		expect(retracted.verdictOverride).toEqual({ verdict: "benign", ownership: "verified", reason: REASON, at: AT.toISOString() });
 
 		// Its reports are canceled, with the reason on record.
 		expect((await AbuseRepository.listReportsForSubmission(CASE)).map((report) => report.status)).toEqual(["canceled", "canceled"]);
+		const correction = { site: "trylevo.app", sites: null, blocked: ["trylevo.app"], ownership: "verified", at: AT.toISOString() };
 		expect((await eventsOfType(REPORT_RETRACTED_EVENT)).map((event) => event.data)).toEqual([
-			{ from: "waiting_provider", to: "canceled", reason: REASON },
-			{ from: "submitted", to: "canceled", reason: REASON },
+			{ from: "waiting_provider", to: "canceled", reason: REASON, correction },
+			{ from: "submitted", to: "canceled", reason: REASON, correction },
 		]);
 
 		// Unsent routes are canceled; the one whose job runs right now is left for a later run.
@@ -284,7 +218,7 @@ describe("retracting a false positive", () => {
 			"payload:Cloudflare Abuse": "in_flight",
 			"payload:Netcraft": "already_retracted",
 		});
-		expect(again.verdict).toEqual({ verdict: "benign", reason: REASON, at: AT.toISOString() });
+		expect(again.verdict).toEqual({ verdict: "benign", ownership: "verified", reason: REASON, at: AT.toISOString() });
 		expect((await SubmissionsEntity.get(CASE))!.verdictOverride!.reason).toBe(REASON);
 		expect(sent.sent).toHaveLength(2);
 		expect(issues).toHaveLength(2);
@@ -318,6 +252,27 @@ describe("retracting a false positive", () => {
 		expect(second.routes.filter((route) => route.action === "retraction_sent")).toHaveLength(1);
 		expect(ok.sent.map((mail) => mail.recipient)).toEqual(["abusereply@cloudflare.com", "abuse-ams@v-sys.org"]);
 		expect(refusing.sent).toHaveLength(1);
+	});
+
+	test("a retry after a failed correction cannot vouch for a site the first decision did not verify", async () => {
+		await seedCase();
+		const { providerFor } = providers();
+		const reason = "The sign-in was not corroborated. The owner is unknown.";
+		const first = await retractSubmission({ submissionId: CASE, reason, notLegitimate: true },
+			{ send: recordingSend({ refuse: "550 mailbox unavailable" }).send, providerFor, now: () => AT });
+		expect(first.routes.some((route) => route.action === "failed")).toBeTrue();
+		const sent = recordingSend();
+		const retry = await retractSubmission({ submissionId: CASE, reason: "Changed after a restart." }, { send: sent.send, providerFor });
+		expect(sent.sent.length).toBeGreaterThan(0);
+		for (const { body } of sent.sent) {
+			expect(body).toContain(reason);
+			expect(body).not.toContain("legitimate brand");
+		}
+		expect(retry.verdict).toEqual({ verdict: "insufficient_evidence", ownership: "unverified", reason, at: AT.toISOString() });
+		expect(retry.siteGroups).toEqual([]);
+		expect(await retractedSiteGroup("https://trylevo.app/")).toBeUndefined();
+		const retracted = (await SubmissionsEntity.get(CASE))!;
+		expect(submissionSeo(retracted)).toMatchObject({ verdict: "Report withdrawn", tone: "neutral", indexable: false });
 	});
 
 	test("the worker drops every job that would act for the retracted case, whenever it was queued, and keeps reading providers' answers", async () => {
@@ -669,11 +624,20 @@ describe("retracting some sites of a case whose other findings stand", () => {
 		const left = await retractSubmission({ submissionId: funnel, reason: REASON, sites: ["trylevo.app"] }, deps);
 		expect(left).toMatchObject({ cases: [], reports: [], leftReports: [site.reportId.toString()], routes: [] });
 		expect((await SubmissionsEntity.get(funnel))!.status).toBe("reported");
-		expect(await AbuseRepository.listJoinedCases(site.reportId)).toEqual([]);
+		expect(await AbuseRepository.listJoinedCaseLinks(site.reportId)).toEqual([]);
 		// Withdrawn, not blocked: no `block` named it.
 		expect(left.siteGroups).toEqual([]);
 		expect(await retractedSiteGroup("https://trylevo.app/")).toBeUndefined();
-		expect((await eventsOfType(CASE_LEFT_REPORT_EVENT)).map((event) => event.data)).toEqual([{ submissionId: funnel.toString(), reason: REASON }]);
+		expect((await eventsOfType(CASE_LEFT_REPORT_EVENT)).map((event) => event.data)).toEqual([{
+			submissionId: funnel.toString(), reason: REASON,
+			correction: { site: "trylevo.app", sites: ["trylevo.app"], blocked: [], ownership: "verified", at: AT.toISOString() },
+		}]);
+		expect(await siteCorrections(funnel)).toEqual([{ site: "trylevo.app", sites: ["trylevo.app"], blocked: [], ownership: "verified", reason: REASON, at: AT.toISOString() }]);
+		expect(await siteCorrections(CASE)).toEqual([]);
+		const replay = await retractSubmission({ submissionId: funnel, reason: "Changed after the case left the report.", notLegitimate: true }, deps);
+		expect(replay.verdict).toEqual(left.verdict);
+		expect(replay.cases).toEqual([]);
+		expect(replay.routes).toEqual([]);
 
 		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON }, deps);
 		expect(outcome.standingCases).toEqual([]);
@@ -693,9 +657,405 @@ describe("retracting some sites of a case whose other findings stand", () => {
 		expect(netcraft.text).toContain("hostsync.pro was reported as part of trylevo.app, which belongs to the legitimate brand.");
 		expect(netcraft.text).not.toContain("track.example.net");
 	});
+
+	test("an overlapping site withdrawal never certifies or blocks a site previously withdrawn with notLegitimate", async () => {
+		await seedCase();
+		await SubmissionsEntity.update(CASE, {
+			data: {
+				kind: "website",
+				website: {
+					url: "https://trylevo.app/",
+					routes: [{
+						hops: [
+							{ index: 0, url: "https://trylevo.app/", hostname: "trylevo.app", status: 200, contentCaptured: true },
+							{ index: 1, url: "https://hostsync.pro/hgp03m/LNcf8Kpm6qWr", hostname: "hostsync.pro", status: 200, contentCaptured: true },
+						],
+						analyzedHopIndex: 0,
+						siteAssessments: [
+							{ hopIndex: 0, judgedHopIndex: 0, finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to Levo" },
+							{ hopIndex: 1, judgedHopIndex: 1, finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "HostSync payload" },
+						],
+					}],
+				},
+			},
+		});
+		const { providerFor } = providers();
+		const sent = recordingSend();
+		const deps = { send: sent.send, providerFor, now: () => AT };
+
+		await retractSubmission({ submissionId: CASE, reason: "trylevo.app collects nothing; owner unverified.", sites: ["trylevo.app"], notLegitimate: true }, deps);
+		expect(await retractedSiteGroup("https://trylevo.app/")).toBeUndefined();
+		const afterFirst = (await publicCase((await SubmissionsEntity.get(CASE))!))!;
+		expect(afterFirst.data.kind === "website" ? afterFirst.data.website.routes![0]!.siteAssessments![0]!.finding : undefined).toBe("insufficient_evidence");
+
+		// Passing block on the previously unverified site must be refused without blocking it.
+		await expect(retractSubmission({
+			submissionId: CASE,
+			reason: "hostsync.pro belongs to HostSync.",
+			sites: ["trylevo.app", "hostsync.pro"],
+			block: ["trylevo.app"],
+		}, deps)).rejects.toBeInstanceOf(OperatorActionError);
+		expect(await retractedSiteGroup("https://trylevo.app/")).toBeUndefined();
+
+		// Overlapping site withdrawal with default verified ownership must only certify newly withdrawn hostsync.pro.
+		const dry = await retractSubmission({
+			submissionId: CASE,
+			reason: "hostsync.pro belongs to HostSync.",
+			sites: ["trylevo.app", "hostsync.pro"],
+			dryRun: true,
+		}, deps);
+		const dryHostsyncNotice = dry.routes.find((route) => route.target === "hostsync.pro" && route.text)?.text ?? "";
+		expect(dryHostsyncNotice).toContain("hostsync.pro belongs to the legitimate brand.");
+		expect(dryHostsyncNotice).not.toContain("trylevo.app, which belongs to the legitimate brand");
+
+		const second = await retractSubmission({
+			submissionId: CASE,
+			reason: "hostsync.pro belongs to HostSync.",
+			sites: ["trylevo.app", "hostsync.pro"],
+		}, deps);
+		const manualHostsync = second.routes.find((route) => route.target === "hostsync.pro" && route.text)?.text ?? "";
+		expect(manualHostsync).toContain("hostsync.pro belongs to the legitimate brand.");
+		expect(manualHostsync).not.toContain("trylevo.app, which belongs to the legitimate brand");
+		expect(await retractedSiteGroup("https://trylevo.app/")).toBeUndefined();
+
+		const shown = (await publicCase((await SubmissionsEntity.get(CASE))!))!;
+		const assessments = shown.data.kind === "website" ? shown.data.website.routes![0]!.siteAssessments! : [];
+		expect(assessments[0]!.finding).toBe("insufficient_evidence");
+		expect(assessments[1]!.finding).toBe("benign");
+		expect(await siteCorrections(CASE)).toMatchObject([
+			{ site: "trylevo.app", sites: ["trylevo.app"], ownership: "unverified" },
+			{ site: "hostsync.pro", sites: ["hostsync.pro"], ownership: "verified" },
+		]);
+	});
+
+	test("a superseded non-retraction canceled report does not poison previouslyWithdrawn when blocking and recording a site", async () => {
+		const { site, payloadHost } = await seedCase();
+		await SubmissionsEntity.update(CASE, {
+			data: {
+				kind: "website",
+				website: {
+					url: "https://trylevo.app/",
+					routes: [{
+						hops: [
+							{ index: 0, url: "https://trylevo.app/", hostname: "trylevo.app", status: 200, contentCaptured: true },
+							{ index: 1, url: "https://hostsync.pro/hgp03m/LNcf8Kpm6qWr", hostname: "hostsync.pro", status: 200, contentCaptured: true },
+						],
+						analyzedHopIndex: 0,
+						siteAssessments: [
+							{ hopIndex: 0, judgedHopIndex: 0, finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign in to Levo" },
+							{ hopIndex: 1, judgedHopIndex: 1, finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "HostSync payload" },
+						],
+					}],
+				},
+			},
+		});
+		const db = await getDb();
+		// Simulate a superseded canceled report (no report.retracted event) for trylevo.app.
+		db.update(abuseReports).set({ status: "canceled" }).where(eq(abuseReports.id, site.reportId)).run();
+		db.update(abuseProviderRoutes).set({ status: "canceled" }).where(eq(abuseProviderRoutes.reportId, site.reportId)).run();
+
+		// Case joins a surviving open report for trylevo.app owned by another case.
+		const otherCase = 382288122546757010n;
+		await SubmissionsEntity.create({ id: otherCase, kind: "website", data: { kind: "website", website: { url: "https://www.trylevo.app/" } }, dedupeKey: "website-www.trylevo.app-surviving", status: "reported", siteGroup: "trylevo.app" });
+		const surviving = await AbuseRepository.createReport({
+			submissionId: otherCase,
+			request: await validateAbuseReportRequest({
+				targets: ["trylevo.app"],
+				allegationCategory: "phishing",
+				description: "Surviving trylevo report.",
+				observedUrls: [{ target: "trylevo.app", urls: ["https://trylevo.app/"] }],
+			}),
+			reporter: {},
+		});
+		db.insert(abuseReportCases).values({ id: generateId(), reportId: surviving.reportId, submissionId: CASE }).run();
+
+		const deps = { send: recordingSend().send, providerFor: providers().providerFor, now: () => AT };
+		const outcome = await retractSubmission({
+			submissionId: CASE,
+			reason: REASON,
+			sites: ["trylevo.app", "hostsync.pro"],
+			block: ["trylevo.app"],
+		}, deps);
+
+		expect(outcome.siteGroups).toEqual(["trylevo.app"]);
+		expect(outcome.leftReports).toEqual([surviving.reportId.toString()]);
+		expect((await AbuseRepository.getReport(payloadHost.reportId))!.status).toBe("canceled");
+		expect(await retractedSiteGroup("https://trylevo.app/")).toMatchObject({ siteGroup: "trylevo.app", reason: REASON });
+		expect(await siteCorrections(CASE)).toMatchObject([
+			{ site: "trylevo.app", sites: ["trylevo.app", "hostsync.pro"], blocked: ["trylevo.app"], ownership: "verified" },
+			{ site: "trylevo.app", sites: ["trylevo.app", "hostsync.pro"], blocked: ["trylevo.app"], ownership: "verified" },
+		]);
+
+		const shown = (await publicCase((await SubmissionsEntity.get(CASE))!))!;
+		const assessments = shown.data.kind === "website" ? shown.data.website.routes![0]!.siteAssessments! : [];
+		expect(assessments[0]!.finding).toBe("benign");
+		expect(assessments[1]!.finding).toBe("insufficient_evidence");
+	});
+
+	test("refuses an overlapping verified call when an open subdomain report exists in a previously unverified site group", async () => {
+		await seedCase();
+		const { issues, providerFor } = providers();
+		const sent = recordingSend();
+		const deps = { send: sent.send, providerFor, now: () => AT };
+
+		await retractSubmission({
+			submissionId: CASE,
+			reason: "trylevo.app collects nothing; owner unverified.",
+			sites: ["trylevo.app"],
+			notLegitimate: true,
+		}, deps);
+
+		// An open report for a subdomain of trylevo.app with a delivered route remains open.
+		const apiReport = await AbuseRepository.createReport({
+			submissionId: CASE,
+			request: await validateAbuseReportRequest({
+				idempotencyKey: `exfil:${CASE}:api.trylevo.app`,
+				targets: ["api.trylevo.app"],
+				allegationCategory: "phishing",
+				description: "API collector on trylevo subdomain.",
+				observedUrls: [{ target: "api.trylevo.app", urls: ["https://api.trylevo.app/collect"] }],
+			}),
+			reporter: {},
+		});
+		expect(apiReport.created).toBeTrue();
+		const [apiTarget] = await AbuseRepository.listTargets(apiReport.reportId);
+		const apiRoute = await insertRoute({ reportId: apiReport.reportId, targetId: apiTarget!.id }, "api-host", "awaiting_provider_reply");
+		(await getDb()).insert(abuseProviderRuns).values({
+			id: generateId(),
+			reportId: apiReport.reportId,
+			routeId: apiRoute,
+			providerPayload: {},
+			payloadHash: "h-api",
+			correlationKey: `run:${apiRoute}`,
+			executionStatus: "delivered",
+		}).run();
+
+		const sentBefore = sent.sent.length;
+		const issuesBefore = issues.length;
+
+		await expect(retractSubmission({
+			submissionId: CASE,
+			reason: "hostsync.pro belongs to HostSync.",
+			sites: ["trylevo.app", "hostsync.pro"],
+			dryRun: true,
+		}, deps)).rejects.toBeInstanceOf(OperatorActionError);
+
+		await expect(retractSubmission({
+			submissionId: CASE,
+			reason: "hostsync.pro belongs to HostSync.",
+			sites: ["trylevo.app", "hostsync.pro"],
+		}, deps)).rejects.toBeInstanceOf(OperatorActionError);
+
+		expect(sent.sent).toHaveLength(sentBefore);
+		expect(issues).toHaveLength(issuesBefore);
+		expect((await AbuseRepository.getReport(apiReport.reportId))!.status).not.toBe("canceled");
+	});
+
+	test("refuses a mismatched sites union containing only already-withdrawn sites while preserving exact retries", async () => {
+		await seedCase();
+		const { providerFor } = providers();
+		const sent = recordingSend();
+		const deps = { send: sent.send, providerFor, now: () => AT };
+
+		const unverifiedReason = "trylevo.app collects nothing; owner unverified.";
+		const verifiedReason = "hostsync.pro belongs to HostSync.";
+		await retractSubmission({ submissionId: CASE, reason: unverifiedReason, sites: ["trylevo.app"], notLegitimate: true }, deps);
+		await retractSubmission({ submissionId: CASE, reason: verifiedReason, sites: ["hostsync.pro"] }, deps);
+
+		// A mismatched union covering only already-withdrawn sites must be refused.
+		await expect(retractSubmission({
+			submissionId: CASE,
+			reason: "Combined follow-up.",
+			sites: ["trylevo.app", "hostsync.pro"],
+		}, deps)).rejects.toBeInstanceOf(OperatorActionError);
+		await expect(retractSubmission({
+			submissionId: CASE,
+			reason: "Combined follow-up.",
+			sites: ["trylevo.app", "hostsync.pro"],
+			dryRun: true,
+		}, deps)).rejects.toBeInstanceOf(OperatorActionError);
+
+		// Exact retry of a single prior scope still works cleanly and preserves its recorded verdict.
+		const retryUnverified = await retractSubmission({
+			submissionId: CASE,
+			reason: "Different text should be ignored on exact retry.",
+			sites: ["trylevo.app"],
+		}, deps);
+		expect(retryUnverified.verdict).toEqual({
+			verdict: "insufficient_evidence",
+			ownership: "unverified",
+			reason: unverifiedReason,
+			at: AT.toISOString(),
+		});
+		expect(retryUnverified.siteGroups).toEqual([]);
+
+		const retryVerified = await retractSubmission({
+			submissionId: CASE,
+			reason: "Different text should be ignored on exact retry.",
+			sites: ["hostsync.pro"],
+		}, deps);
+		expect(retryVerified.verdict).toEqual({
+			verdict: "benign",
+			ownership: "verified",
+			reason: verifiedReason,
+			at: AT.toISOString(),
+		});
+	});
+
+	test("wholeCase: true refuses to endorse an open subdomain report in a support-infrastructure site previously withdrawn unblocked", async () => {
+		await seedCase();
+		const { issues, providerFor } = providers();
+		const sent = recordingSend();
+		const deps = { send: sent.send, providerFor, now: () => AT };
+
+		// Withdraw trylevo.app (verified + blocked) alongside support-infrastructure hostsync.pro (unblocked).
+		await retractSubmission({
+			submissionId: CASE,
+			reason: REASON,
+			sites: ["trylevo.app", "hostsync.pro"],
+			block: ["trylevo.app"],
+		}, deps);
+
+		// A separate open report for cdn.hostsync.pro remains open on the case.
+		const cdnReport = await AbuseRepository.createReport({
+			submissionId: CASE,
+			request: await validateAbuseReportRequest({
+				idempotencyKey: `exfil:${CASE}:cdn.hostsync.pro`,
+				targets: ["cdn.hostsync.pro"],
+				allegationCategory: "phishing",
+				description: "CDN asset host on hostsync.pro.",
+				observedUrls: [{ target: "cdn.hostsync.pro", urls: ["https://cdn.hostsync.pro/bundle.js"] }],
+			}),
+			reporter: {},
+		});
+		expect(cdnReport.created).toBeTrue();
+		const [cdnTarget] = await AbuseRepository.listTargets(cdnReport.reportId);
+		await insertRoute({ reportId: cdnReport.reportId, targetId: cdnTarget!.id }, "cdn-host", "awaiting_provider_reply");
+
+		const sentBefore = sent.sent.length;
+		const issuesBefore = issues.length;
+
+		await expect(retractSubmission({
+			submissionId: CASE,
+			reason: REASON,
+			wholeCase: true,
+			dryRun: true,
+		}, deps)).rejects.toBeInstanceOf(OperatorActionError);
+
+		await expect(retractSubmission({
+			submissionId: CASE,
+			reason: REASON,
+			wholeCase: true,
+		}, deps)).rejects.toBeInstanceOf(OperatorActionError);
+
+		expect(sent.sent).toHaveLength(sentBefore);
+		expect(issues).toHaveLength(issuesBefore);
+		expect((await AbuseRepository.getReport(cdnReport.reportId))!.status).not.toBe("canceled");
+		expect((await SubmissionsEntity.get(CASE))!.status).toBe("reported");
+	});
+
+	test("wholeCase: true refuses to endorse or block an open primary report in a site group previously left with notLegitimate", async () => {
+		const otherOwner = 382288122546757020n;
+		await SubmissionsEntity.create({
+			id: otherOwner,
+			kind: "website",
+			data: { kind: "website", website: { url: "https://trylevo.app/" } },
+			dedupeKey: "website-trylevo.app-other-owner",
+			status: "reported",
+			siteGroup: "trylevo.app",
+		});
+		const sharedReport = await AbuseRepository.createReport({
+			submissionId: otherOwner,
+			request: await validateAbuseReportRequest({
+				targets: ["trylevo.app"],
+				allegationCategory: "phishing",
+				description: "Shared trylevo.app report.",
+				observedUrls: [{ target: "trylevo.app", urls: ["https://trylevo.app/"] }],
+			}),
+			reporter: {},
+		});
+
+		await SubmissionsEntity.create({
+			id: CASE,
+			kind: "website",
+			data: { kind: "website", website: { url: "https://trylevo.app/login" } },
+			dedupeKey: "website-trylevo.app-joiner-case",
+			status: "reported",
+			siteGroup: "trylevo.app",
+		});
+		(await getDb()).insert(abuseReportCases).values({ id: generateId(), reportId: sharedReport.reportId, submissionId: CASE }).run();
+
+		const { issues, providerFor } = providers();
+		const sent = recordingSend();
+		const deps = { send: sent.send, providerFor, now: () => AT };
+
+		// Case leaves the joined trylevo.app report with notLegitimate: true (records CASE_LEFT_REPORT_EVENT on the other case's report).
+		const left = await retractSubmission({
+			submissionId: CASE,
+			reason: "trylevo.app collects nothing; owner unverified.",
+			sites: ["trylevo.app"],
+			notLegitimate: true,
+		}, deps);
+		expect(left.leftReports).toEqual([sharedReport.reportId.toString()]);
+		expect(await retractedSiteGroup("https://trylevo.app/")).toBeUndefined();
+
+		// Case now owns an open primary report for api.trylevo.app (same site group trylevo.app).
+		const apiPrimary = await AbuseRepository.createReport({
+			submissionId: CASE,
+			request: await validateAbuseReportRequest({
+				targets: ["api.trylevo.app"],
+				allegationCategory: "phishing",
+				description: "Primary report for api.trylevo.app.",
+				observedUrls: [{ target: "api.trylevo.app", urls: ["https://api.trylevo.app/auth"] }],
+			}),
+			reporter: {},
+		});
+		expect(apiPrimary.created).toBeTrue();
+		const [apiTarget] = await AbuseRepository.listTargets(apiPrimary.reportId);
+		await insertRoute({ reportId: apiPrimary.reportId, targetId: apiTarget!.id }, "api-primary-host", "awaiting_provider_reply");
+
+		const sentBefore = sent.sent.length;
+		const issuesBefore = issues.length;
+
+		await expect(retractSubmission({
+			submissionId: CASE,
+			reason: REASON,
+			wholeCase: true,
+			dryRun: true,
+		}, deps)).rejects.toBeInstanceOf(OperatorActionError);
+
+		await expect(retractSubmission({
+			submissionId: CASE,
+			reason: REASON,
+			wholeCase: true,
+		}, deps)).rejects.toBeInstanceOf(OperatorActionError);
+
+		expect(sent.sent).toHaveLength(sentBefore);
+		expect(issues).toHaveLength(issuesBefore);
+		expect((await AbuseRepository.getReport(apiPrimary.reportId))!.status).not.toBe("canceled");
+		expect((await SubmissionsEntity.get(CASE))!.status).toBe("reported");
+		expect(await retractedSiteGroup("https://trylevo.app/")).toBeUndefined();
+		expect(await retractedSiteGroup("https://api.trylevo.app/")).toBeUndefined();
+	});
 });
 
 describe("a Netcraft submission several routes share", () => {
+	test("an interrupted correction with an unknown receipt covers no route and cannot be sent again", async () => {
+		const { payloadHost } = await seedCase();
+		const payloadRoute = await netcraftRoute(payloadHost.reportId);
+		await shareSubmission(payloadRoute, SITE_RECEIPT);
+		let attempts = 0;
+		const { providerFor } = providers(() => { attempts++; return new Error("lost receipt"); });
+		const deps = { send: recordingSend().send, providerFor, now: () => AT };
+		for (const dryRun of [false, true, false]) {
+			const outcome = await retractSubmission({ submissionId: CASE, reason: REASON, dryRun }, deps);
+			expect(outcome.routes.filter((route) => route.provider === "Netcraft").map(({ action }) => action)).toEqual(["in_flight", "in_flight"]);
+			expect((await correctionProgress(CASE)).filter(({ provider }) => provider === "Netcraft").map(({ status }) => status)).toEqual(["in_flight", "in_flight"]);
+		}
+		expect(attempts).toBe(1);
+		expect((await eventsOfType(RETRACTION_SENT_EVENT)).some((event) => event.routeId === payloadRoute)).toBeFalse();
+	});
+
 	// Netcraft takes one issue report per submission; reports it answered as duplicates share the earlier one's
 	// (SpinPanda: 8 of 14 retractions refused with "Only one issue report per submission is permitted.").
 	const SITE_RECEIPT = "B7nnhdCJv4yA4vbQKULKY9Uyns6TakMs";
@@ -740,7 +1100,7 @@ describe("a Netcraft submission several routes share", () => {
 		// The site's route turns out to share that submission; its own earlier attempt was refused.
 		await shareSubmission(siteRoute, "bBcsuHcDjgHGckx13NQPQQkvWGAyfzB6");
 
-		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON }, deps);
+		const outcome = await retractSubmission({ submissionId: CASE, reason: REASON, wholeCase: true }, deps);
 		expect(issues).toHaveLength(1);
 		expect(outcome.routes.find((route) => route.routeId === siteRoute.toString())).toMatchObject({ action: "covered", coveredBy: payloadRoute.toString() });
 	});
@@ -781,6 +1141,15 @@ describe("the operator API", () => {
 			expect((await call(8n, { reason: "It collects nothing.", notLegitimate: "yes" })).status).toBe(400);
 			expect((await SubmissionsEntity.get(8n))!.status).toBe("reported");
 			expect((await call(8n, {})).status).toBe(400);
+			// A recipient retry uses the recorded decision, never replacement text.
+			const { busy } = await seedCase();
+			expect((await call(CASE, { retryRouteId: "not-an-id" })).status).toBe(400);
+			expect((await call(CASE, { retryRouteId: busy.toString(), reason: REASON })).status).toBe(400);
+			expect((await call(CASE, { retryRouteId: busy.toString() })).status).toBe(409);
+			await retractSubmission({ submissionId: CASE, reason: REASON }, { send: recordingSend().send, providerFor: providers().providerFor });
+			const check = await call(CASE, { retryRouteId: busy.toString() });
+			expect(check.status).toBe(200);
+			expect(await check.json()).toMatchObject({ ok: true, action: "in_flight", routeId: busy.toString() });
 		} finally {
 			if (before === undefined) delete process.env.OPERATOR_PASSWORD;
 			else process.env.OPERATOR_PASSWORD = before;
@@ -873,10 +1242,10 @@ describe("how a retracted case is shown", () => {
 		const seo = submissionSeo(retracted);
 		expect(seo).toEqual({
 			subject: "trylevo.app",
-			verdict: "Report retracted: legitimate",
+			verdict: "Report withdrawn · ownership verified",
 			tone: "safe",
-			title: "trylevo.app – Report retracted: legitimate",
-			description: expect.stringMatching(/^trylevo\.app was wrongly reported as a phishing site; we withdrew every report about it\. trylevo\.app is operated by Levo itself/),
+			title: "trylevo.app – Report withdrawn · ownership verified",
+			description: expect.stringMatching(/^trylevo\.app was reported in error\. We verified ownership\. trylevo\.app is operated by Levo itself/),
 			indexable: false,
 		});
 		expect(seo.title).not.toContain("scam");

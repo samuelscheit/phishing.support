@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import type { Takedown } from "../liveness/layer";
 import { distributionOf, LOW_DATA_THRESHOLD, percent, providerStatsOf, routeTakedownOf, statsOf, type ProviderRouteRecord } from "./aggregate";
 import type { ProviderRole } from "./role";
-import type { RouteOutcome } from "./route_outcome";
+import { routeOutcomeOf, type RouteOutcome } from "./route_outcome";
 import { overviewOf, providerDetailOf, reportFeedOf, reportFilterOf, pageOf, siteStateOf, PAGE_SIZE } from "./views";
 import type { ReportSummary } from "./repository";
 import { at } from "./test_helpers";
@@ -41,9 +41,10 @@ describe("routeTakedownOf", () => {
 		expect(routeTakedownOf({ role: "cdn", outcome: outcome(), takedown: down(5, "cdn") })?.byThisLayer).toBe(true);
 	});
 
-	test("roles that control no layer are credited with any takedown", () => {
-		for (const role of ["blocklist", "authority", "email", "platform", "other"] as const) {
-			expect(routeTakedownOf({ role, outcome: outcome(), takedown: down(1, "registrar") })?.byThisLayer).toBe(true);
+	test("contacts without a matching layer never earn credit for somebody else's suspension", () => {
+		for (const role of ["blocklist", "authority", "brand", "email", "platform", "other"] as const) {
+			const [stats] = providerStatsOf([record({ role, takedown: down(1, "registrar") })]);
+			expect(stats).toMatchObject({ checked: 1, siteDown: 1, takenDown: 0, takedownMinutes: { count: 0 } });
 		}
 	});
 
@@ -74,6 +75,24 @@ describe("distributionOf", () => {
 });
 
 describe("statsOf", () => {
+	test("a bounced email earns no delivery or suspension, even though its bounce has a timestamp", () => {
+		const bounced = routeOutcomeOf({
+			routeType: "email", status: "delivery_failed", createdAt: at(0), statusChanges: [], unansweredDecisions: 0,
+			messages: [
+				{ direction: "outbound", kind: "report", status: "failed", correlationKey: null, classification: null, occurredAt: at(0) },
+				{ direction: "inbound", kind: "bounce", status: "received", correlationKey: null, classification: "bounce", occurredAt: at(1) },
+			],
+		});
+		const failed = record({ outcome: bounced, takedown: { ...down(2, "host"), state: "host_suspended" } });
+		expect(providerStatsOf([failed])[0]).toMatchObject({
+			delivered: 0, notDelivered: 1, verdicts: { bounced: 1 }, checked: 0, siteDown: 0, takenDown: 0,
+		});
+		expect(routeTakedownOf(failed)).toBeUndefined();
+		expect(overviewOf({ records: [failed], reports: [summary(failed.reportId, 0, {
+			sites: [{ site: failed.target, latest: { state: "host_suspended", checkedAt: at(2) } }],
+		})] }).sitesDown).toBe(1);
+	});
+
 	test("rates are over delivered reports only; our failures and work in flight are counted apart", () => {
 		const stats = statsOf([
 			record({ outcome: outcome({ verdict: "acknowledged", firstReplyAt: at(1), decisionAt: at(2) }), takedown: down(3, "host") }),
@@ -137,7 +156,9 @@ describe("providerStatsOf", () => {
 	});
 });
 
-const summary = (reportId: bigint, hours: number, overrides: Partial<ReportSummary> = {}): ReportSummary => ({ reportId, submissionId: null, status: "submitted", allegationCategory: "phishing", createdAt: at(hours), targets: [`site${reportId}.example`], ...overrides });
+const summary = (reportId: bigint, hours: number, overrides: Partial<ReportSummary> = {}): ReportSummary => ({ reportId, submissionId: null, status: "submitted", allegationCategory: "phishing", createdAt: at(hours), targets: [`site${reportId}.example`], sites: [], ...overrides });
+const suspended = [{ site: "a.example", latest: { state: "domain_suspended" as const, checkedAt: at(6) } }];
+const responding = [{ site: "b.example", latest: { state: "online" as const, checkedAt: at(7) } }];
 
 describe("views", () => {
 	test("the overview ranks providers within each role, in the fixed role order, and counts sites once", () => {
@@ -146,7 +167,7 @@ describe("views", () => {
 			record({ slug: "registrar-x", role: "registrar", reportId: 1n, target: "a.example", takedown: down(1, "registrar") }),
 			record({ slug: "host-y", role: "host", reportId: 2n, target: "b.example", takedown: online }),
 		];
-		const overview = overviewOf({ records, reports: [summary(1n, 0), summary(2n, 1), summary(3n, 2)] });
+		const overview = overviewOf({ records, reports: [summary(1n, 0, { sites: suspended }), summary(2n, 1, { sites: responding }), summary(3n, 2)] });
 		expect(overview.roles.map((entry) => entry.role)).toEqual(["registrar", "host", "blocklist"]);
 		expect(overview.roles[0]!.total).toMatchObject({ delivered: 1, takenDown: 1 });
 		expect(overview).toMatchObject({ reports: 3, providers: 3, sitesChecked: 2, sitesDown: 1 });
@@ -170,7 +191,7 @@ describe("views", () => {
 			record({ reportId: 1n, slug: "host-y", role: "host", outcome: outcome({ verdict: "rejected" }), takedown: down(2, "registrar") }),
 			record({ reportId: 2n, slug: "host-y", role: "host", outcome: outcome({ verdict: "no_reply" }), takedown: online }),
 		];
-		const dataset = { records, reports: [summary(3n, 5), summary(2n, 4), summary(1n, 3)] };
+		const dataset = { records, reports: [summary(3n, 5), summary(2n, 4, { sites: responding }), summary(1n, 3, { sites: suspended })] };
 		expect(reportFeedOf(dataset, {}, 1).entries.map((entry) => [entry.reportId, entry.routes.length])).toEqual([[3n, 0], [2n, 1], [1n, 2]]);
 		// Role and verdict must hold for the same route: report 1's host rejected, its blocklist accepted.
 		expect(reportFeedOf(dataset, { role: "host", verdict: "acknowledged" }, 1).total).toBe(0);
@@ -195,8 +216,11 @@ describe("views", () => {
 		expect([pageOf("3"), pageOf("0"), pageOf("-1"), pageOf("abc"), pageOf(undefined), pageOf(["2"])]).toEqual([3, 1, 1, 1, 1, 1]);
 	});
 
-	test("a site that went down and came back is online", () => {
-		expect(siteStateOf([record({ takedown: { downAt: at(1), lastOnlineAt: at(0), layer: "host", stillOnline: true, exactTime: true, state: "online" } })])).toBe("online");
-		expect(siteStateOf([record({})])).toBe("unchecked");
+	test("site filters distinguish current observations, missing checks and partial protection", () => {
+		expect(siteStateOf(responding)).toBe("online");
+		expect(siteStateOf([{ site: "a.example" }])).toBe("unchecked");
+		expect(siteStateOf([...suspended, { site: "b.example" }])).toBe("partial");
+		expect(siteStateOf([{ site: "a.example", latest: { state: "unreachable", checkedAt: at(2) } }])).toBe("inconclusive");
+		expect(siteStateOf([{ site: "a.example", latest: { state: "cdn_blocked", checkedAt: at(3) } }])).toBe("warning");
 	});
 });

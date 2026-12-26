@@ -21,6 +21,8 @@ const dossier: Dossier = {
 	indicators: [{ kind: "operator_server", value: "telegram-bot:7001", links: true, evidence: { roles: ["receives_data"], backendKind: "telegram_bot", telegram: { token: "7001:AAE", chatId: "-1" } }, sites: ["https://dhl-a.com/"] }],
 	sites: [{
 		key: "11:21",
+		memberKeys: ["11:21"],
+		observations: [],
 		submissionId: "11",
 		reportId: "21",
 		url: "https://dhl-a.com/",
@@ -72,6 +74,57 @@ function siteWithCaptures(count: number, blob: Buffer) {
 }
 
 describe("dossier archive", () => {
+	test("prepared and failed mail files retain their real disposition and cannot be mistaken for sent mail", async () => {
+		const site = { ...dossier.sites[0]!, evidence: [], correspondence: ["sending", "failed", "sent"].map((status) => ({
+			reportId: "21", direction: "outbound" as const, status, occurredAt: "2026-11-10T09:00:00.000Z",
+			provider: "Provider", to: ["abuse@example.org"], text: "Recorded provider draft",
+		})) };
+		const files = await entries(dossierArchive({ ...dossier, sites: [site] }));
+		const folder = "evidence/001-dhl-a.com/correspondence";
+		const index = files.get(`${folder}/index.txt`)!.toString();
+		expect(index).toContain("delivery unconfirmed for abuse@example.org");
+		expect(index).toContain("delivery failed for abuse@example.org");
+		expect(index.match(/sent to abuse@example.org/g)).toHaveLength(1);
+		expect(files.has(`${folder}/001-20261110-0900-unconfirmed-Provider.txt`)).toBeTrue();
+		expect(files.has(`${folder}/002-20261110-0900-failed-Provider.txt`)).toBeTrue();
+	});
+
+	test("trace every indicator to the dated observation and exact file even when two cases stored website.png", async () => {
+		const host = "dhl-a.com";
+		const one = Buffer.from("first screenshot");
+		const two = Buffer.from("second screenshot");
+		const rows = [one, two].map((bytes, index) => {
+			const submissionId = String(11 + index);
+			const key = `${submissionId}:21`;
+			const recordedAt = `2026-11-1${index}T08:30:00.000Z`;
+			const indicator = { kind: "ad_account" as const, value: `x-account:${submissionId}`, links: true, evidence: {}, recordedAt };
+			return {
+				observation: { key, submissionId, reportId: "21", url: `https://${host}/${submissionId}`, caseCreatedAt: recordedAt, artifactIds: [submissionId], indicators: [indicator] },
+				file: { artifactId: submissionId, name: "website.png", kind: "website_png", size: bytes.length, sha256: sha256Hex(bytes), archivedAt: recordedAt },
+				indicator: { ...indicator, sites: [dossier.sites[0]!.url] },
+			};
+		});
+		const site = { ...dossier.sites[0]!, memberKeys: rows.map((row) => row.observation.key), observations: rows.map((row) => row.observation), evidence: rows.map((row) => row.file) };
+		const files = await entries(dossierArchive({ ...dossier, sites: [site], indicators: rows.map((row) => row.indicator) }, {
+			loadArtifact: async (id) => ({ blob: id === 11n ? one : two }),
+		}));
+		const observations = files.get("observations.csv")!.toString().trim().split("\r\n");
+		const indicators = files.get("indicators.csv")!.toString().trim().split("\r\n");
+		expect(observations).toHaveLength(3);
+		expect(files.get("sites.csv")!.toString().trim().split("\r\n")).toHaveLength(2);
+		for (const { observation, file, indicator } of rows) {
+			const line = observations.find((row) => row.includes(observation.key))!;
+			const path = `evidence/001-${host}/case-${observation.submissionId}-21/website.png`;
+			expect(line).toContain(observation.caseCreatedAt);
+			expect(line).toContain(observation.url);
+			expect(line).toContain(path);
+			expect(line).toContain(file.sha256);
+			expect(sha256Hex(files.get(path)!)).toBe(file.sha256);
+			expect(indicators.find((row) => row.includes(indicator.value))).toContain(observation.key);
+			expect(files.get(`evidence/001-${host}/analysis.txt`)!.toString()).toContain(observation.key);
+		}
+	});
+
 	test("ships the dossier and each evidence file byte for byte, under a safe name", async () => {
 		const blobs = new Map<string, Buffer>([["1", mhtml], ["2", png], ["3", Buffer.from("{}")], ["4", png]]);
 		const files = await entries(dossierArchive(dossier, { loadArtifact: async (id) => ({ blob: blobs.get(id.toString())! }) }));
@@ -85,6 +138,7 @@ describe("dossier archive", () => {
 			"evidence/001-dhl-a.com/website.png",
 			"indicators.csv",
 			"missing-files.txt",
+			"observations.csv",
 			"sites.csv",
 		]);
 		expect(sha256Hex(files.get("evidence/001-dhl-a.com/website.mhtml")!)).toBe(sha256Hex(mhtml));
@@ -152,7 +206,7 @@ describe("dossier archive", () => {
 		const sent = Buffer.from("From: report@phishing.support\r\nTo: abuse@hostinger.com\r\nSubject: Phishing\r\n\r\nPlease take it down.");
 		const reply = Buffer.from("From: abuse@hostinger.com\r\nSubject: Re: Phishing\r\n\r\nSuspended.");
 		const site = { ...dossier.sites[0]!, evidence: [], correspondence: [
-			{ reportId: "70", direction: "outbound" as const, occurredAt: "2026-11-10T09:00:00.000Z", provider: "Hostinger International Ltd.", from: "report@phishing.support", to: ["abuse@hostinger.com"], subject: "Phishing", raw: { artifactId: "81", sha256: sha256Hex(sent), size: sent.length } },
+			{ reportId: "70", direction: "outbound" as const, status: "sent", occurredAt: "2026-11-10T09:00:00.000Z", provider: "Hostinger International Ltd.", from: "report@phishing.support", to: ["abuse@hostinger.com"], subject: "Phishing", raw: { artifactId: "81", sha256: sha256Hex(sent), size: sent.length } },
 			{ reportId: "70", direction: "inbound" as const, occurredAt: "2026-11-10T11:30:00.000Z", provider: "Hostinger International Ltd.", from: "abuse@hostinger.com", to: ["report@phishing.support"], subject: "Re: Phishing", raw: { artifactId: "82", sha256: sha256Hex(reply), size: reply.length } },
 			{ reportId: "70", direction: "inbound" as const, occurredAt: "2026-11-11T08:00:00.000Z", provider: "Hostinger International Ltd.", from: "abuse@hostinger.com", to: [], text: "Closed." },
 			{ reportId: "70", direction: "inbound" as const, occurredAt: "2026-11-12T08:00:00.000Z", provider: "Hostinger International Ltd.", to: [], raw: { artifactId: "83", sha256: "0".repeat(64), size: 3 } },

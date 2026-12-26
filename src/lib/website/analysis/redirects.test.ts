@@ -15,6 +15,7 @@ import { WebsiteCaptureFailedError, WebsiteHostOfflineError, WebsiteUnreachableE
 import { BrowserUnavailableError } from "../../browser/fabric";
 import { scriptedSiteVisit, type ScriptedPage, type ScriptedVisit } from "../../site_visit/test_helpers";
 import { analyzeWebsite } from "./ai";
+import { benignModel, phishingModel, scriptedModel } from "./redirect_fixtures";
 import type { WebsiteAnalysisDependencies } from "./analysis_types";
 import { BROWSER_OUTAGE_RETRY_DELAYS_MS, withBrowserBackoff } from "./failure";
 import { chainSiteAssessments, websiteReportUrls } from "../info/report_hops";
@@ -30,11 +31,9 @@ import { reportConfirmedEmailPhishing } from "../../abuse/submission_reports";
 import { readInvestigationJobPayload } from "../../investigation/payload";
 import { runJoinedCaseInvestigation } from "../../investigation/run";
 import { AbuseWorker } from "../../abuse/worker";
-import { useTrackingTokenSecret } from "../../abuse/security/test_helpers";
 import { retractSubmission } from "../../abuse/retraction/retract";
 
 useTemporaryDatabase();
-useTrackingTokenSecret();
 
 const NETFLIX_TEXT = "Netflix\nSign In\nEmail or phone number\nPassword\nSign In";
 const NETFLIX_HTML = '<html><head><title>Netflix</title></head><body><h1>Sign In</h1><input type="text" id="iduserLoginId" aria-label="Email or phone number"><input type="password" id="idpassword" aria-label="Password"><button>Sign In</button></body></html>';
@@ -62,51 +61,6 @@ function archiveOf(hops: WebsiteNavigationHop[], walk: ScriptedVisit = {}): Scri
 		text: Buffer.from(NETFLIX_TEXT, "utf8"),
 		walk,
 	};
-}
-
-/** Streams the classification the production model returned for submission 373426928255766528, then the narrative. */
-function phishingModel(): AnalysisClient {
-	return scriptedModel([
-		JSON.stringify({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Sign In Email or phone number Password", collectionFieldRefs: ["f1", "f2"], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false }),
-		"The captured page impersonates Netflix and asks for an email and password.",
-	]);
-}
-
-/** Classifies the captured page as harmless, as the model did for the Wikipedia decoy of submission 376291398434951215. */
-function benignModel(): AnalysisClient {
-	const benign = JSON.stringify({ finding: "benign", phishingBasis: "none", evidenceQuote: "", collectionFieldRefs: [], lureKind: "none", hiddenFrameRef: "", mobileHandoff: false });
-	let call = 0;
-	return {
-		responses: {
-			create: async (options: { text?: unknown }) => {
-				const text = options.text ? benign : "The page is a Wikipedia language and search landing page.";
-				call++;
-				return (async function* () {
-					yield {
-						type: "response.completed",
-						response: { id: `response-${call}`, status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage: { total_tokens: 10 } },
-					};
-				})();
-			},
-		},
-	} as unknown as AnalysisClient;
-}
-
-function scriptedModel(outputs: string[]): AnalysisClient {
-	let call = 0;
-	return {
-		responses: {
-			create: async () => {
-				const text = outputs[call++]!;
-				return (async function* () {
-					yield {
-						type: "response.completed",
-						response: { id: `response-${call}`, status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage: { total_tokens: 10 } },
-					};
-				})();
-			},
-		},
-	} as unknown as AnalysisClient;
 }
 
 function dependencies(archive: ScriptedPage, archiveCalls: SiteVisitOptions[] = []): WebsiteAnalysisDependencies {
@@ -163,7 +117,7 @@ describe("a submitted address that serves a file, not a page", () => {
 		const source = "const root = location.origin;\nconst lg = `${root}/gmail-login`;\nfetch(lg).then((r) => r.text()).then((html) => document.write(html));";
 		const archive = { ...archiveOf([{ ...hop(0, url, 200), contentType: "text/javascript; charset=utf-8" }]), html: Buffer.from(`<html><body><pre>${source}</pre></body></html>`), text: Buffer.from(source) };
 		const requests: Array<{ text?: { format?: unknown } }> = [];
-		const recording = scriptedModel(["The address serves a JavaScript file."]);
+		const recording = scriptedModel(() => "The address serves a JavaScript file.");
 		const analysisClient = { responses: { create: async (options: { text?: { format?: unknown } }) => { requests.push(options); return recording.responses.create(options as never); } } } as unknown as AnalysisClient;
 		const id = await websiteSubmission(381800243735303166n, url);
 
@@ -374,7 +328,7 @@ describe("one report per site across cases", () => {
 		// The second case owns no report of its own; the first one's is linked to it and says so.
 		expect(await AbuseRepository.listReportsForSubmission(second)).toEqual([]);
 		expect((await AbuseRepository.listJoinedReportsForSubmission(second)).map(({ id }) => id)).toEqual([report!.id]);
-		expect(await AbuseRepository.listJoinedCases(report!.id)).toEqual([second]);
+		expect(await AbuseRepository.listJoinedCaseLinks(report!.id)).toEqual([{ reportId: report!.id, submissionId: second, role: "primary" }]);
 		const joined = (await AbuseRepository.listEvents(report!.id)).filter((event) => event.eventType === "report.case_joined");
 		expect(joined.map(({ data }) => data)).toEqual([{ submissionId: second.toString(), urls: [kitPage] }]);
 		// Its redirector is watched under the shared report: another lure of the same kit.
@@ -387,7 +341,7 @@ describe("one report per site across cases", () => {
 		// A replayed analysis of either case adds nothing: no second report, link or event.
 		await reachKit(second, lure(2));
 		await reachKit(first, lure(1));
-		expect(await AbuseRepository.listJoinedCases(report!.id)).toEqual([second]);
+		expect(await AbuseRepository.listJoinedCaseLinks(report!.id)).toEqual([{ reportId: report!.id, submissionId: second, role: "primary" }]);
 		expect((await AbuseRepository.listEvents(report!.id)).filter((event) => event.eventType === "report.case_joined")).toHaveLength(1);
 		expect(await AbuseRepository.listReportsForSubmission(first)).toHaveLength(1);
 	});

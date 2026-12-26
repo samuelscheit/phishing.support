@@ -80,15 +80,15 @@ export function StripPlot({ distribution, label }: { distribution: Distribution;
 }
 
 /** From delivered to taken down, each step a share of the delivered reports. */
-export function Funnel({ stats, takedownLabel }: { stats: ProviderStats; takedownLabel: string }) {
-	const answered = stats.delivered - stats.verdicts.no_reply - stats.verdicts.bounced;
+export function Funnel({ stats, takedownLabel }: { stats: ProviderStats; takedownLabel?: string }) {
+	const answered = stats.delivered - stats.verdicts.no_reply;
 	const steps: Array<{ label: string; value: number; base: number; note?: string }> = [
 		{ label: "Delivered", value: stats.delivered, base: stats.delivered },
 		{ label: "Answered", value: answered, base: stats.delivered },
 		{ label: "Acknowledged", value: stats.verdicts.acknowledged + stats.verdicts.action_taken, base: stats.delivered, note: "or acted" },
 		{ label: "Acted", value: stats.verdicts.action_taken, base: stats.delivered },
-		{ label: takedownLabel, value: stats.takenDown, base: stats.checked, note: `of ${stats.checked} sites checked${stats.siteDown > stats.takenDown ? ` · ${stats.siteDown - stats.takenDown} more went down through another layer` : ""}` },
 	];
+	if (takedownLabel) steps.push({ label: takedownLabel, value: stats.takenDown, base: stats.checked, note: `of ${stats.checked} deliveries with eligible checks` });
 	return (
 		<div className="space-y-2">
 			{steps.map((step) => {

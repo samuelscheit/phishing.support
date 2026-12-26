@@ -1,3 +1,6 @@
+import { artifactSources, indicatorKey, indicatorSources, representativeEvidence } from "../referral/observations";
+import { connectionText } from "../referral/connections";
+import { indicatorScope } from "./display";
 import { getDomain } from "tldts";
 
 import { withoutBackendSecrets } from "../exfiltration/secrets";
@@ -9,15 +12,17 @@ import { CANARY_FIELD_LABEL, type CanaryField } from "../website/types";
 import { campaignBrand, sameBrand, type GuidancePurpose, type VisitorGuidance } from "./guidance";
 import { campaignVisitorKinds, type VisitorKind } from "./kinds";
 import { factsFromDossier } from "./link";
-import { comparePages, memberKey, screenshotPage } from "./members";
+import { comparePages, memberKey, screenshotPage, siteOf } from "./members";
 import { CampaignRepository, type CampaignMemberView } from "./repository";
-import { operatorServerRoles } from "./schema";
-import { fallbackDescription } from "./summary";
+import { operatorServerRoles, type CampaignIndicatorKind } from "./schema";
+import { fallbackDescription, publishableCampaignText } from "./summary";
 import type { ProviderRole } from "../provider_stats/role";
 import { getReportsByIds, type SubmissionReport } from "../submissions/abuse_details";
-import { nextStep, rankedRoutes, takedownSummary, type RouteBucket, type RouteStanding } from "../submissions/report_view";
+import { withRotations } from "../submissions/rotations";
+import { nextStep, rankedRoutes, takedownSummary, type RouteBucket, type RouteStanding, type TakedownSummary } from "../submissions/report_view";
 import type { HostMove } from "../liveness/moves";
-import { TAKEN_DOWN_STATES, type SiteCheckState } from "../liveness/schema";
+import type { SiteCheckState } from "../liveness/schema";
+import { siteTakedown, type SiteProtection } from "../liveness/protection";
 import { publicBrandReports, type PublicBrandReport } from "../brand_report/overview";
 
 export type { GuidancePurpose } from "./guidance";
@@ -54,28 +59,8 @@ export type PublicSiteReport = {
 	ticket?: string;
 };
 
-/**
- * How far the takedown of a site got: a liveness check confirmed the site is
- * down (`TAKEN_DOWN_STATES`), or a host, registrar, CDN or platform acted on
- * it (`taken_down`); only a blocklist did, so browsers warn but the site is
- * up (`blocklisted`); a report reached a provider (`reported`); every report
- * failed to go out (`problem`); none was made (`none`).
- */
-export type SiteTakedown = "taken_down" | "blocklisted" | "reported" | "problem" | "none";
-
-const REMOVING_ROLES: ReadonlySet<ProviderRole> = new Set(["registrar", "host", "cdn", "platform"]);
-
-export function siteTakedown(
-	reports: readonly Pick<PublicSiteReport, "role" | "bucket">[],
-	latestCheck?: { state: SiteCheckState; checkedAt: Date | string } | null,
-): SiteTakedown {
-	if (latestCheck && TAKEN_DOWN_STATES.includes(latestCheck.state)) return "taken_down";
-	const acted = reports.filter((report) => report.bucket === "action_taken");
-	if (acted.some((report) => REMOVING_ROLES.has(report.role))) return "taken_down";
-	if (acted.length) return "blocklisted";
-	if (reports.some((report) => report.bucket !== "not_sent")) return "reported";
-	return reports.length ? "problem" : "none";
-}
+export { siteTakedown };
+export type SiteTakedown = SiteProtection;
 
 export type PublicCampaignSite = {
 	/** Unique on the page: a case can be a member for two sites, and two cases for one site. */
@@ -98,8 +83,9 @@ export type PublicCampaignSite = {
 	sent: Array<{ url: string; method: string; fields: string[]; sameSite: boolean }>;
 	/** The site report's provider routes, strongest standing first. */
 	reports: PublicSiteReport[];
-	evidence: Array<{ name: string; size: number; sha256: string; url: string }>;
+	evidence: Array<{ name: string; size: number; sha256: string; url: string; observationKey: string; archivedAt?: string }>;
 	takedown: SiteTakedown;
+	firstDownAt?: string;
 	/** The site's latest liveness check, when at least one check has run. */
 	latestCheck?: { state: SiteCheckState; checkedAt: string };
 	/**
@@ -114,8 +100,7 @@ export type PublicCampaignSite = {
 export type PublicSiteMove = Pick<HostMove, "at" | "kind" | "content"> & { to: Pick<HostMove["to"], "name" | "asn" | "cdn">; allegation: string };
 
 /** The site's move as the case page's takedown status reads it (`takedownSummary`), with only what the page shows. */
-function publicSiteMove(reports: readonly SubmissionReport[]): PublicSiteMove | undefined {
-	const moved = takedownSummary(reports).moved;
+function publicSiteMove(moved: TakedownSummary["moved"]): PublicSiteMove | undefined {
 	if (!moved) return undefined;
 	const { move, report } = moved;
 	return {
@@ -161,6 +146,13 @@ export type PublicCampaign = {
 	/** The owners of the brands the sites imitate that were told about the campaign. */
 	brandReports: PublicBrandReport[];
 	technical: {
+		explanation: { de: string; en: string };
+		indicators: Array<{
+			kind: CampaignIndicatorKind;
+			value: string;
+			scope: ReturnType<typeof indicatorScope>;
+			sources: Array<{ key: string; submissionId: string; site: string; caseCreatedAt: string }>;
+		}>;
 		destinations: Array<{ endpoint: string; method: string; fields: string[]; sameSite: boolean; siteCount: number }>;
 		backends: Array<{ kind: string; label: string; details: Array<[string, string]>; siteCount: number }>;
 		payments: Array<{ kind: string; value: string; siteCount: number }>;
@@ -205,7 +197,7 @@ export type PublicCampaignDependencies = DossierDependencies & {
 /** The newest stored file of each name: a retried capture replaces the earlier one. */
 function latestEvidence(site: DossierSite) {
 	const byName = new Map<string, DossierSite["evidence"][number]>();
-	for (const file of site.evidence) {
+	for (const file of representativeEvidence(site)) {
 		const existing = byName.get(file.name);
 		if (!existing || BigInt(file.artifactId) > BigInt(existing.artifactId)) byName.set(file.name, file);
 	}
@@ -284,8 +276,11 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 	));
 	const siteFacts = new Map((await CampaignRepository.listSiteFacts(members)).map((facts) => [memberKey(facts), facts]));
 
-	const loadSiteReports = dependencies.loadSiteReports ?? ((reportId: bigint) => getReportsByIds([reportId]));
-	const siteReports = new Map(await Promise.all(dossier.sites.map(async (site) => [site.key, await loadSiteReports(BigInt(site.reportId))] as const)));
+	const load = dependencies.loadSiteReports;
+	const reportIds = [...new Set(dossier.sites.map((site) => BigInt(site.reportId)))];
+	const siteReports = load
+		? new Map(await Promise.all(reportIds.map(async (id) => [id, await load(id)] as const)))
+		: Map.groupBy((await withRotations(await getReportsByIds(reportIds))).reports, (report) => report.id);
 
 	const sites: PublicCampaignSite[] = dossier.sites.map((site) => {
 		const memberFacts = site.memberKeys.map((key) => siteFacts.get(key)).filter((fact): fact is NonNullable<typeof fact> => Boolean(fact));
@@ -296,6 +291,7 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 			?? memberFacts[0];
 		const language = facts?.language ?? memberFacts.find((fact) => fact.language)?.language;
 		const evidence = latestEvidence(site);
+		const sourceOf = artifactSources(site);
 		const pages = evidence.flatMap((file) => {
 			const page = screenshotPage(file.name);
 			if (!page || !site.pages.some((shown) => comparePages(shown, page) === 0)) return [];
@@ -306,10 +302,11 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 		const screenshot = judged && (judged.stamped ?? judged.screenshot);
 		// Numbered by the order the site's pages were shown in, across the routes the case walked.
 		const steps = pages.map((page, index) => ({ step: index + 1, screenshotUrl: artifactUrl(page.screenshot.artifactId), ...(page.stamped ? { stampedUrl: artifactUrl(page.stamped.artifactId) } : {}) }));
-		const loaded = siteReports.get(site.key) ?? [];
+		const loaded = siteReports.get(BigInt(site.reportId)) ?? [];
 		const reports = publicSiteReports(loaded);
-		const moved = publicSiteMove(loaded);
-		const siteCheck = loaded.find((report) => report.primary)?.latestCheck ?? loaded[0]?.latestCheck ?? null;
+		const summary = takedownSummary(loaded);
+		const moved = publicSiteMove(summary.moved);
+		const siteCheck = summary.latestCheck;
 		return {
 			key: site.key,
 			submissionId: site.submissionId,
@@ -331,8 +328,13 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 			} } : {}),
 			sent: site.dataDestinations.map((destination) => ({ ...destination, url: publicUrl(destination.url), fields: destination.fields.map((field) => CANARY_FIELD_LABEL[field as CanaryField] ?? field) })),
 			reports,
-			evidence: evidence.map((file) => ({ name: file.name, size: file.size, sha256: file.sha256, url: artifactUrl(file.artifactId) })),
-			takedown: siteTakedown(reports, moved ? null : siteCheck),
+			evidence: site.evidence.map((file) => ({
+				name: file.name, size: file.size, sha256: file.sha256, url: artifactUrl(file.artifactId),
+				observationKey: sourceOf.get(file.artifactId)!.key,
+				...(file.archivedAt ? { archivedAt: file.archivedAt } : {}),
+			})),
+			takedown: summary.protection,
+			...(summary.firstDownAt ? { firstDownAt: summary.firstDownAt.toISOString() } : {}),
 			...(siteCheck ? { latestCheck: { state: siteCheck.state, checkedAt: new Date(siteCheck.checkedAt).toISOString() } } : {}),
 			...(moved ? { moved } : {}),
 		};
@@ -342,6 +344,7 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 	const platform = domains.size === 1 && sites.every((site) => site.host !== [...domains][0]) ? [...domains][0] : undefined;
 
 	const shared = dossier.indicators.filter((indicator) => indicator.links);
+	const sources = indicatorSources(dossier.sites);
 	const destinations = new Map<string, PublicCampaign["technical"]["destinations"][number]>();
 	for (const site of dossier.sites) {
 		// The campaign's own endpoints, which defenders block: the brand's own API a kit relays to is not one.
@@ -365,11 +368,11 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 	for (const [record, key] of [["CNAME", "cname"], ["A", "a"], ["AAAA", "aaaa"], ["NS", "ns"]] as const) {
 		for (const [value, siteCount] of count(dossier.sites, (site) => site.dns[key])) dnsRecords.push({ record, value, siteCount });
 	}
-	const description = campaign.title && campaign.summary
+	const description = campaign.title && campaign.summary && publishableCampaignText(campaign.title) && publishableCampaignText(campaign.summary)
 		? { title: campaign.title, summary: campaign.summary }
 		: fallbackDescription(factsFromDossier(dossier, [...siteFacts.values()].map((facts) => facts.language)));
 
-	const view = withoutBackendSecrets({
+	const view = withoutBackendSecrets<PublicCampaign>({
 		campaignId: dossier.campaignId,
 		...description,
 		firstSeenAt: dossier.firstSeenAt,
@@ -381,6 +384,15 @@ export async function loadPublicCampaign(campaignId: bigint, dependencies: Publi
 		visitor: visitorOf(dossier, campaign.visitorGuidance),
 		brandReports: await publicBrandReports(dossier),
 		technical: {
+			explanation: { en: connectionText(dossier, "en"), de: connectionText(dossier, "de") },
+			indicators: dossier.indicators.filter((item) => item.links || item.kind === "origin_ip").map((indicator) => ({
+				kind: indicator.kind,
+				value: indicator.value,
+				scope: indicatorScope(indicator),
+				sources: (sources.get(indicatorKey(indicator)) ?? []).map(({ key, submissionId, url, caseCreatedAt }) => ({
+					key, submissionId, site: siteOf(url) ?? "", caseCreatedAt,
+				})),
+			})),
 			destinations: [...destinations.values()],
 			backends: shared.filter((indicator) => indicator.kind === "operator_server").map((indicator) => ({
 				...backendDetails(indicator.evidence, indicator.value),

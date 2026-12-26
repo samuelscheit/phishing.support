@@ -5,6 +5,7 @@ import { buildProviderReportNarrative, reportAccess, type ReportAccess } from "@
 import { websiteAccessSteps } from "@/lib/abuse/access_steps";
 import { abuseEmailCaseUrl } from "@/lib/abuse/mail/draft";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
+import { reportSite } from "@/lib/campaign/members";
 import type { Submission } from "@/lib/db/schema";
 import type { JobType, AbuseMailClassification, AbuseProviderRoute, AbuseReport } from "@/lib/abuse/schema";
 import { describeDecisionFollowUp, type DecisionFollowUpSummary } from "@/lib/abuse/followup/describe";
@@ -12,9 +13,9 @@ import { asRecord } from "../util/values";
 import { parseFunnelPartyTarget, type FunnelPartyTarget } from "@/lib/abuse/funnel/target";
 import type { CleanMailText } from "@/lib/abuse/mail/clean_text";
 import { readProviderMessage, type ReadMessage } from "@/lib/abuse/providers/message_decision";
-import { listSiteChecksForReport } from "@/lib/liveness/repository";
+import { listSiteChecksForReport, livenessJobKey } from "@/lib/liveness/repository";
+import { siteHistory, siteObservations, type SiteObservation } from "@/lib/liveness/observations";
 import { hostMovesOf, type HostMove } from "@/lib/liveness/moves";
-import type { SiteCheckState } from "@/lib/liveness/schema";
 import type { ProviderDecision } from "@/lib/abuse/providers/submission_contracts";
 import { organisationOf, type Organisation } from "@/lib/provider_stats/organisation";
 import { FaviconStore } from "@/lib/favicon/store";
@@ -22,9 +23,27 @@ import { roleOf, type ProviderRole } from "@/lib/provider_stats/role";
 import { routeEventFacts, routeOutcomeOf, type RouteOutcome } from "@/lib/provider_stats/route_outcome";
 import { plannedEscalation, type PlannedEscalationStep } from "./planned_escalation";
 import { reportSubjectOf, type ReportSubject } from "@/lib/abuse/case_report_subject";
+import { REPORT_RETRACTED_EVENT } from "@/lib/abuse/retraction/events";
+import type { RotationCoverage } from "./rotations";
 
 function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+const INTERNAL_REPLY_ADDRESS = /^abuse-[0-9a-f]{16,}@/i;
+const INTERNAL_OUTBOUND_MIME_NAME = /^outbound-abuse-[0-9a-f]{16,}@/i;
+
+export function publicArtifactName(artifact: { kind: string; name: string | null }): string {
+	const name = artifact.name || "artifact";
+	if (artifact.kind === "outbound_mail_mime" && INTERNAL_OUTBOUND_MIME_NAME.test(name)) {
+		return "outbound-email.eml";
+	}
+	return name;
+}
+
+function publicArtifact(artifact: SubmissionReportArtifact): SubmissionReportArtifact {
+	const name = publicArtifactName(artifact);
+	return name === artifact.name ? artifact : { ...artifact, name };
 }
 
 /** One sent report or received reply on a route. Raw MIME and attachments are report artifacts. */
@@ -43,8 +62,6 @@ export type SubmissionReportMessage = {
 	providerState: ReadMessage["providerState"];
 	/** What the provider decided, as this message or state says it, read by the provider's own rules. */
 	decision: ProviderDecision | null;
-	messageId: string | null;
-	replyAddress: string | null;
 	rawArtifactId: bigint | null;
 	attachmentArtifactIds: string[];
 	/** An outbound answer to a provider's review decision, not the report itself. */
@@ -174,6 +191,10 @@ export type SubmissionReport = {
 	subject: ReportSubject;
 	/** What the report is about: its first target. */
 	target: string | null;
+	/** On shared origins a tenant is identified by its path as well as the hostname. */
+	tenant?: string;
+	/** Cancellations also include duplicate merges and dismissed holds. */
+	withdrawnAt?: Date;
 	/** Other cases that confirmed the same site, or led to the same affiliate, while this report was open, and joined it instead of a report of their own. */
 	joinedCases: bigint[];
 	/** For a deceptive funnel's report: the business it goes to and the affiliate it is about. */
@@ -188,7 +209,14 @@ export type SubmissionReport = {
 	/** Where the reported site moved after the report, oldest first (liveness/host_move.ts). */
 	hostMoves: HostMove[];
 	/** The latest liveness check of the reported site, when there was one. */
-	latestCheck: { state: SiteCheckState; checkedAt: Date } | null;
+	latestCheck: SiteObservation | null;
+	/** First verified removal, retained even if the site responds again. */
+	firstDownAt?: Date;
+	confirmedRemovalAt?: Date;
+	confirmedRecurrenceAt?: Date;
+	rotations?: RotationCoverage;
+	/** The actual queued check. The nominal schedule cannot account for retries or holds. */
+	nextCheckAt?: Date;
 	/** The escalation steps still to come for the whole site (oversight bodies, the operator's decision), soonest first. */
 	siteEscalation: PlannedEscalationStep[];
 	/** When this view was read: what "due" and "in 2 days" are counted from. */
@@ -270,7 +298,7 @@ async function hydrateReports(reports: readonly AbuseReport[], now: Date): Promi
 		AbuseRepository.listMailForReport(ids),
 		AbuseRepository.listArtifactMetadata(ids),
 		AbuseRepository.listNonJobEvents(ids),
-		Promise.all(ids.map((id) => AbuseRepository.listJoinedCases(id))),
+		AbuseRepository.listJoinedCaseLinks(ids),
 		AbuseRepository.listActiveJobsForReport(ids),
 		listSiteChecksForReport(ids),
 	]);
@@ -281,19 +309,19 @@ async function hydrateReports(reports: readonly AbuseReport[], now: Date): Promi
 		? new Map((await AbuseRepository.listRoutes(escalatingReportIds)).map((route) => [route.id, route.resolutionSnapshot]))
 		: new Map<bigint, Record<string, unknown>>();
 	const routesWithOptionalSnapshot = routes.map((route) => ({ ...route, resolutionSnapshot: fullRoutesById.get(route.id) ?? {} }));
-	const rows = { targets: byReport(targets), routes: byReport(routesWithOptionalSnapshot), runs: byReport(runs), messages: byReport(messages), artifacts: byReport(artifacts), events: byReport(events), queuedJobs: byReport(queuedJobs), checks: byReport(checks) };
+	const rows = { targets: byReport(targets), routes: byReport(routesWithOptionalSnapshot), runs: byReport(runs), messages: byReport(messages), artifacts: byReport(artifacts), events: byReport(events), queuedJobs: byReport(queuedJobs), checks: byReport(checks), joinedCases: byReport(joinedCases) };
 	// A provider's draft preview tells the reviewer how the case's walk reached the content.
 	const previewed = new Set(routes.filter((route) => route.routeType === "provider_submission").map((route) => route.reportId));
 	const submissions = new Map((await SubmissionsEntity.getMany([...new Set(reports.flatMap((report) => (report.submissionId !== null && previewed.has(report.id) ? [report.submissionId] : [])))])).map((submission) => [submission.id, submission]));
 	const icons = await FaviconStore.iconsFor(routes.flatMap((route) => organisationOf(route).site ?? []));
-	return reports.map((report, index) => hydrateSubmissionReport(report, now, {
+	return reports.map((report) => hydrateSubmissionReport(report, now, {
 		targets: rows.targets.get(report.id) ?? [],
 		routes: rows.routes.get(report.id) ?? [],
 		runs: rows.runs.get(report.id) ?? [],
 		messages: rows.messages.get(report.id) ?? [],
 		artifacts: (rows.artifacts.get(report.id) ?? []).map(({ reportId: _, ...artifact }) => artifact),
 		events: rows.events.get(report.id) ?? [],
-		joinedCases: joinedCases[index]!,
+		joinedCases: (rows.joinedCases.get(report.id) ?? []).map(({ submissionId }) => submissionId),
 		queuedJobs: rows.queuedJobs.get(report.id) ?? [],
 		checks: rows.checks.get(report.id) ?? [],
 		submission: report.submissionId === null ? undefined : submissions.get(report.submissionId),
@@ -335,7 +363,16 @@ function hydrateSubmissionReport(report: AbuseReport, now: Date, { targets, rout
 		return [route.id, { organisation, name: organisationName(route, organisation) }];
 	}));
 
-	/** A stored message as the case page shows it: its text cleaned, a review state told apart, and the decision it states. */
+	const sentOutboundMimeIds = new Set(
+		messages
+			.filter((message) => message.direction === "outbound" && message.status === "sent" && message.rawArtifactId !== null)
+			.map((message) => message.rawArtifactId!),
+	);
+	const publicArtifacts = artifacts
+		.filter((artifact) => artifact.kind !== "outbound_mail_mime" || sentOutboundMimeIds.has(artifact.id))
+		.map(publicArtifact);
+
+	/** A stored message as the case page shows it: its text cleaned, a review state told apart, and internal mail correlation tokens omitted. */
 	const messageView = (route: Pick<AbuseProviderRoute, "providerRegistryKey">, message: (typeof messages)[number]): SubmissionReportMessage => {
 		const { providerState, text, decision } = readProviderMessage(route, message);
 		return {
@@ -345,14 +382,12 @@ function hydrateSubmissionReport(report: AbuseReport, now: Date, { targets, rout
 			status: message.status,
 			classification: message.classification,
 			fromAddress: message.fromAddress,
-			toAddresses: message.toAddresses,
+			toAddresses: message.toAddresses.filter((address) => !INTERNAL_REPLY_ADDRESS.test(address.trim())),
 			subject: message.subject,
 			text,
 			providerState,
 			decision: decision ?? null,
-			messageId: message.messageId,
-			replyAddress: message.replyAddress,
-			rawArtifactId: message.rawArtifactId,
+			rawArtifactId: message.direction === "outbound" && message.status !== "sent" ? null : message.rawArtifactId,
 			attachmentArtifactIds: message.attachmentArtifactIds,
 			decisionReply: message.direction === "outbound" && Boolean(message.correlationKey?.startsWith("decision-follow-up:")),
 			moveNotice: message.direction === "outbound" && Boolean(message.correlationKey?.startsWith("host-move:")),
@@ -363,7 +398,13 @@ function hydrateSubmissionReport(report: AbuseReport, now: Date, { targets, rout
 
 	const funnelParty = report.idempotencyKey?.startsWith("funnel:") && targets[0] ? parseFunnelPartyTarget(targets[0].normalizedTarget) : undefined;
 	const siteTarget = targets[0]?.id;
-	const latestCheck = checks.findLast((check) => check.targetId === siteTarget);
+	const site = targets[0] && reportSite(targets[0]);
+	const withdrawnAt = events.find((event) => event.eventType === REPORT_RETRACTED_EVENT)?.createdAt;
+	const siteChecks = checks.filter((check) => check.targetId === siteTarget);
+	const history = siteHistory(siteTarget === undefined ? [] : siteObservations(siteTarget, siteChecks, events));
+	const nextCheckAt = siteTarget === undefined ? undefined : queuedJobs.find((job) =>
+		job.jobType === "check_site_liveness" && job.status === "queued" && job.dedupeKey === livenessJobKey(siteTarget),
+	)?.nextAttemptAt;
 	const views = routes
 		.filter((route) => route.routeType !== "manual_unroutable" || routes.length === 1)
 		.map((route) => {
@@ -419,7 +460,7 @@ function hydrateSubmissionReport(report: AbuseReport, now: Date, { targets, rout
 				confirmationText: run?.confirmationText ?? null,
 				finalUrl: run?.finalUrl ?? null,
 				error: safePublicError(route.status, statusReason(eventsByRoute.get(route.id) ?? [], route.status) ?? run?.failureReason ?? target?.disposition, { key: route.providerRegistryKey, name }) ?? null,
-				submittedArtifactIds: submittedArtifactIdsForRoute(route.id, run?.providerPayload, artifacts),
+				submittedArtifactIds: submittedArtifactIdsForRoute(route.id, run?.providerPayload, publicArtifacts),
 				messages: routeMessages,
 				decisionFollowUps: followUpsByRoute.get(route.id) ?? [],
 				createdAt: run?.createdAt ?? route.createdAt,
@@ -433,6 +474,8 @@ function hydrateSubmissionReport(report: AbuseReport, now: Date, { targets, rout
 		primary: !report.idempotencyKey,
 		subject: reportSubjectOf(report.idempotencyKey, targets[0]?.normalizedTarget),
 		target: targets[0]?.normalizedTarget ?? null,
+		...(site && site !== targets[0]?.normalizedTarget ? { tenant: site } : {}),
+		...(withdrawnAt ? { withdrawnAt } : {}),
 		joinedCases,
 		...(funnelParty ? { funnelParty } : {}),
 		description: report.description,
@@ -441,9 +484,10 @@ function hydrateSubmissionReport(report: AbuseReport, now: Date, { targets, rout
 		createdAt: report.createdAt,
 		updatedAt: report.updatedAt,
 		routes: views.map((view) => ({ ...view, escalation: planned.filter((step) => step.routeId === view.id) })),
-		artifacts,
+		artifacts: publicArtifacts,
 		hostMoves: hostMovesOf(events).filter((move) => move.targetId === String(siteTarget)),
-		latestCheck: latestCheck ? { state: latestCheck.state, checkedAt: latestCheck.checkedAt } : null,
+		...history,
+		...(nextCheckAt ? { nextCheckAt } : {}),
 		siteEscalation: planned.filter((step) => step.routeId === undefined),
 		viewedAt: now,
 	};
@@ -462,10 +506,23 @@ export async function getReportsByIds(reportIds: readonly bigint[], now = new Da
  * already report (`submissionId` names the owning case).
  */
 export async function getReportsForSubmission(submissionId: bigint, now = new Date()): Promise<SubmissionReport[]> {
+	return (await getReportsForSubmissions([submissionId], now)).get(submissionId) ?? [];
+}
+
+/** Multiple linked cases may share a primary report. Hydrate its history once. */
+export async function getReportsForSubmissions(ids: readonly bigint[], now = new Date()): Promise<Map<bigint, SubmissionReport[]>> {
+	if (!ids.length) return new Map();
 	const [owned, joined] = await Promise.all([
-		AbuseRepository.listReportsForSubmission(submissionId),
-		AbuseRepository.listJoinedReportsForSubmission(submissionId),
+		AbuseRepository.listReportsForSubmission(ids),
+		AbuseRepository.listJoinedReportLinksForSubmission(ids),
 	]);
-	const ordered = [...owned.filter((report) => !report.idempotencyKey), ...owned.filter((report) => report.idempotencyKey), ...joined];
-	return hydrateReports(ordered, now);
+	const distinct = new Map([...owned, ...joined.map(({ report }) => report)].map((report) => [report.id, report]));
+	const hydrated = new Map((await hydrateReports([...distinct.values()], now)).map((report) => [report.id, report]));
+	const owners = Map.groupBy(owned, (report) => report.submissionId);
+	const links = Map.groupBy(joined, (link) => link.submissionId);
+	return new Map(ids.map((id) => {
+		const own = (owners.get(id) ?? []).map((report) => hydrated.get(report.id)!);
+		const shared = (links.get(id) ?? []).map(({ report, role }) => ({ ...hydrated.get(report.id)!, primary: role === "primary" }));
+		return [id, [...own.filter((report) => report.primary), ...own.filter((report) => !report.primary), ...shared]];
+	}));
 }

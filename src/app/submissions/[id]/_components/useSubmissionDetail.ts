@@ -7,6 +7,7 @@ import type { ReporterInstructionsDraft } from "@/components/ReporterInstruction
 
 const ACTIVE_SUBMISSION_POLL_MS = 3_000;
 const ACTIVE_REPORTING_POLL_MS = 5_000;
+const REVIEW_POLL_MS = 60_000;
 const ERROR_BACKOFF_MS = 10_000;
 /** Minimum age before a settled case refreshes on tab focus, so alt-tabbing does not spam the API. */
 const SETTLED_VISIBILITY_REFRESH_MS = 60_000;
@@ -23,6 +24,7 @@ const ACTIVE_ROUTE_STATUSES = new Set(["resolving", "verified", "queued", "runni
 export function submissionPollIntervalMs(submission: SubmissionDetail | null): number | null {
 	if (!submission) return null;
 	if (ACTIVE_SUBMISSION_STATUSES.has(submission.status.toLowerCase())) return ACTIVE_SUBMISSION_POLL_MS;
+	if (submission.data.kind === "email" && submission.data.email?.retryingLinks) return ACTIVE_SUBMISSION_POLL_MS;
 	if (submission.analysisRuns.some((run) => run.status === "running")) return ACTIVE_SUBMISSION_POLL_MS;
 	if (submission.data.kind === "website" && submission.data.website.investigation && ACTIVE_INVESTIGATION_STATUSES.has(submission.data.website.investigation.status)) {
 		return ACTIVE_SUBMISSION_POLL_MS;
@@ -33,6 +35,7 @@ export function submissionPollIntervalMs(submission: SubmissionDetail | null): n
 			report.routes.some((route) => ACTIVE_ROUTE_STATUSES.has(route.status) || route.nextWork.some((work) => work.running)),
 	);
 	if (reportingInFlight) return ACTIVE_REPORTING_POLL_MS;
+	if (submission.status === "review") return REVIEW_POLL_MS;
 	return null;
 }
 

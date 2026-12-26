@@ -13,6 +13,10 @@ export type CasePageTab = {
 	hidden?: boolean;
 };
 
+type CaseTabs =
+	| { tabs: CasePageTab[]; activeTab: string; onTabChange: (value: string) => void }
+	| { tabs?: never; activeTab?: never; onTabChange?: never };
+
 /**
  * Shared page frame for both `/submissions/[id]` and `/campaigns/[id]`:
  * breadcrumb + optional right actions, icon + title + meta + badges,
@@ -28,7 +32,7 @@ export function CasePage({
 	badges,
 	banner,
 	main,
-	tabs,
+	tabs = [],
 	tabsId,
 	activeTab,
 	onTabChange,
@@ -44,15 +48,13 @@ export function CasePage({
 	badges?: ReactNode;
 	banner?: ReactNode;
 	main?: ReactNode;
-	tabs: CasePageTab[];
 	tabsId?: string;
-	activeTab: string;
-	onTabChange: (value: string) => void;
 	side: ReactNode;
 	className?: string;
 	stickySide?: boolean;
-}) {
+} & CaseTabs) {
 	const visibleTabs = tabs.filter((t) => !t.hidden);
+	const hasMain = !!main || visibleTabs.length > 0;
 	return (
 		<div className={cn("space-y-6", className)}>
 			<header className="space-y-3">
@@ -80,26 +82,28 @@ export function CasePage({
 
 			{banner}
 
-			<div className="grid items-start gap-6 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">
-				<div className="min-w-0 space-y-6">
-					{main}
-					{visibleTabs.length > 0 ? (
-						<Tabs id={tabsId} value={activeTab} onValueChange={onTabChange} className="w-full min-w-0 scroll-mt-6">
-							<TabsList className="h-auto max-w-full flex-wrap justify-start">
+			<div className={cn("grid items-start gap-6", hasMain && "lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]")}>
+				{hasMain && (
+					<div className="min-w-0 space-y-6">
+						{main}
+						{visibleTabs.length > 0 ? (
+							<Tabs id={tabsId} value={activeTab} onValueChange={onTabChange} className="w-full min-w-0 scroll-mt-6">
+								<TabsList className="h-auto max-w-full flex-wrap justify-start">
+									{visibleTabs.map((item) => (
+										<TabsTrigger key={item.value} value={item.value}>
+											{item.label}
+										</TabsTrigger>
+									))}
+								</TabsList>
 								{visibleTabs.map((item) => (
-									<TabsTrigger key={item.value} value={item.value}>
-										{item.label}
-									</TabsTrigger>
+									<TabsContent key={item.value} value={item.value} className={cn("mt-4 space-y-4", item.contentClassName)}>
+										{item.content}
+									</TabsContent>
 								))}
-							</TabsList>
-							{visibleTabs.map((item) => (
-								<TabsContent key={item.value} value={item.value} className={cn("mt-4 space-y-4", item.contentClassName)}>
-									{item.content}
-								</TabsContent>
-							))}
-						</Tabs>
-					) : null}
-				</div>
+							</Tabs>
+						) : null}
+					</div>
+				)}
 
 				<aside className={cn("order-first flex min-w-0 flex-col gap-4 lg:order-none", stickySide && "lg:sticky lg:top-6")}>
 					{side}

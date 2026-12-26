@@ -1,10 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as config from "./config";
 
-import type { AnalysisClient } from "../analysis/run";
+import { mailModel } from "./test_helpers";
 import { SubmissionsEntity } from "../db/entities/submissions";
 import { useTemporaryDatabase } from "../db/test_helpers";
-import type { createWebsiteSubmission } from "../submissions/website";
-import { analyzeMail, requestedSites } from "./ai";
+import { AbuseWorker } from "../abuse/worker";
+import { createEmailSubmissionFromEml } from "../submissions/email";
+import type { WebsiteSubmissionOptions } from "../submissions/website";
+import { requestedSites } from "./ai";
 
 useTemporaryDatabase();
 
@@ -35,41 +38,47 @@ const REQUEST_EML = [
 	"",
 ].join("\r\n");
 
-/** Answers the free-form analysis with text and the classification with `verdict`. */
-function model(verdict: Record<string, unknown>, prompts: string[] = []): AnalysisClient {
-	let call = 0;
-	return {
-		responses: {
-			create: async (options: { input: unknown; text?: unknown }) => {
-				prompts.push(JSON.stringify(options.input));
-				const text = options.text ? JSON.stringify(verdict) : "A person asks Phishing Support to report the scam domains they list.";
-				call++;
-				return (async function* () {
-					yield { type: "response.completed", response: { id: `response-${call}`, status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage: { total_tokens: 10 } } };
-				})();
-			},
-		},
-	} as unknown as AnalysisClient;
-}
-
 let nextId = 393_600_000_000_000_000n;
 
 async function analyze(verdict: Record<string, unknown>) {
-	const id = nextId++;
-	await SubmissionsEntity.create({ id, kind: "email", data: { kind: "email" }, dedupeKey: `email:test-${id}`, source: "imap:phishing.report:1:1", reporterCountry: "DE", reporterHeaders: { "user-agent": "Mail" } });
-	const opened: Array<Parameters<typeof createWebsiteSubmission>[0]> = [];
-	let caseId = 393_700_000_000_000_000n + id % 1000n * 100n;
-	const createWebsite = (async (options: Parameters<typeof createWebsiteSubmission>[0]) => {
-		opened.push(options);
-		return { id: caseId++ };
-	}) as unknown as typeof createWebsiteSubmission;
+	const uid = nextId++;
+	const id = await createEmailSubmissionFromEml(`X-Fixture: ${uid}\r\n${REQUEST_EML}`, {
+		source: `imap:phishing.report:1:${uid}`, reporterCountry: "DE", reporterHeaders: { "user-agent": "Mail" },
+	});
+	const opened: WebsiteSubmissionOptions[] = [];
 	const prompts: string[] = [];
-	await analyzeMail(REQUEST_EML, id, {}, { analysisClient: model(verdict, prompts), renderMail: async () => { throw new Error("no browser in tests"); }, createWebsite });
+	const worker = new AbuseWorker({ mail: {
+		analysisClient: mailModel(verdict, prompts),
+		renderMail: async () => { throw new Error("no browser in tests"); },
+		createWebsite: async (options) => {
+			opened.push(options);
+			return { id: uid + BigInt(opened.length) };
+		},
+	} });
+	expect(await worker.processOne({ jobTypes: ["analyze_email"] })).toBeTrue();
 	const submission = await SubmissionsEntity.get(id);
 	return { id, submission, opened, prompts, email: submission?.data.kind === "email" ? submission.data.email : undefined };
 }
 
 describe("a person's mail asking to take down the sites it lists (production cases 393546553584784546, 393563911871272876)", () => {
+	test("addresses in unverified MIME headers never receive unsolicited notifications", async () => {
+		const sent: string[][] = [];
+		const sender = spyOn(config, "smtpSender").mockReturnValue("report@example.org");
+		const envelope = spyOn(config, "smtpReturnPath").mockReturnValue("report@example.org");
+		const transport = spyOn(config, "smtpTransport").mockReturnValue({
+			sendMail: async (message) => { sent.push(message.envelope.to); return {}; },
+		});
+		try {
+			await analyze({ verdict: "benign", takedownSites: [] });
+			await analyze({ verdict: "takedown_request", takedownSites: ["https://bkfrick.li/accounts"] });
+			expect(sent).toEqual([]);
+		} finally {
+			sender.mockRestore();
+			envelope.mockRestore();
+			transport.mockRestore();
+		}
+	});
+
 	test("opens a website case for each site it names and collects the mail into them, without reporting the mail itself", async () => {
 		const { id, submission, opened, prompts, email } = await analyze({
 			verdict: "takedown_request",
@@ -102,7 +111,7 @@ describe("a person's mail asking to take down the sites it lists (production cas
 			expect(options.reporterHeaders).toBeUndefined();
 		}
 		expect(submission?.status).toBe("collected");
-		expect(submission?.info).toBe("A request to take down the 5 sites it names, not a phishing mail itself: each site is visited and judged in its own case, which reports what its page confirms.");
+		expect(submission?.info).toBe("This email requests a takedown. Each of its 5 links has a case where you can follow the checks.");
 		expect(email?.linkedWebsites?.map(({ url }) => url)).toEqual(opened.map(({ url }) => url));
 		// The classifier is asked to tell a takedown request from a lure and to list only the sites, not the cited sources.
 		const classification = prompts.find((prompt) => prompt.includes("takedown_request"))!;

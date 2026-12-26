@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { homedir } from "node:os";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import puppeteer, { type Browser } from "rebrowser-puppeteer-core";
+import type { Browser } from "rebrowser-puppeteer-core";
 
+import { chromiumAvailable, launchTestChromium } from "../browser/task/test_helpers";
 import { ExfiltrationNetworkRecorder } from "./recorder";
 import type { CapturedNetworkRequest } from "./types";
 
@@ -11,11 +11,7 @@ import type { CapturedNetworkRequest } from "./types";
  * Real-Chrome checks of the recorder's CDP attachment. Two origins are cross-site
  * (127.0.0.1 and localhost), so a frame on one is out-of-process from the page on
  * the other, which is the loader-kit case (a page framing stop.relizedog.com).
- * Skipped when no Chromium binary is available; set PHISHING_TEST_CHROMIUM to run.
  */
-const chromiumExecutable = process.env.PHISHING_TEST_CHROMIUM
-	?? `${homedir()}/Library/Caches/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-mac-arm64/chrome-headless-shell`;
-const chromiumAvailable = await Bun.file(chromiumExecutable).exists();
 
 let collector: Server;
 let pageServer: Server;
@@ -75,7 +71,7 @@ beforeAll(async () => {
 	});
 	await new Promise<void>((resolve) => pageServer.listen(0, "127.0.0.1", resolve));
 	pageOrigin = `http://127.0.0.1:${(pageServer.address() as AddressInfo).port}`;
-	browser = await puppeteer.launch({ executablePath: chromiumExecutable, headless: true, args: ["--no-first-run", "--site-per-process"] });
+	browser = await launchTestChromium({}, ["--site-per-process"]);
 });
 
 afterAll(async () => {

@@ -1,4 +1,6 @@
 import { SubmissionsEntity } from "../../db/entities/submissions";
+import { dispatchProviderAnswer } from "../approval/answer";
+import { checkBrandOwnership } from "../approval/ownership";
 import { AbuseRepository } from "../repository";
 import type { resolveAbuseTarget } from "../resolver";
 import type { Job, JobType, AbuseReport } from "../schema";
@@ -30,6 +32,8 @@ import { checkSoonAfter, runLivenessCheck } from "../../liveness/schedule";
 import { reportHostMove } from "../host_move/report";
 import { runEscalation } from "../escalation/run";
 import { runWebsiteVisit } from "../../website/visit_queue/run";
+import { runEmailJob } from "../../mail/run";
+import type { MailAnalysisDependencies } from "../../mail/ai";
 import { probeCollectedHost } from "../../website/visit_queue/collect";
 import { checkMalwareProof } from "../approval/malware_proof";
 
@@ -57,11 +61,12 @@ import { checkMalwareProof } from "../approval/malware_proof";
  *   each site it turns up, minutes each; a search queues up to a hundred.
  * - `liveness`: site checks run on their schedule after each report, hundreds
  *   a day, each on time instead of behind provider and browser work.
+ * - `mail`: intake analyses and link handoffs, independent of outbound delivery.
  * - `visit`: every website analysis, `WEBSITE_VISIT_CONCURRENCY` at once,
  *   shared fairly between reporters (`laneFilter`). A visit that finds no
  *   browser pauses the whole lane (`OutageBackoff`); no other lane waits.
  */
-export const JOB_LANES = ["control", "external", "followup", "sweep", "link", "discovery", "liveness", "visit"] as const;
+export const JOB_LANES = ["control", "external", "followup", "sweep", "link", "discovery", "liveness", "visit", "mail"] as const;
 export type JobLane = (typeof JOB_LANES)[number];
 
 export type JobPolicy = {
@@ -82,6 +87,9 @@ export type JobPolicy = {
 const MINUTE = 60_000;
 
 export const JOB_POLICY: Readonly<Record<JobType, JobPolicy>> = {
+	analyze_email: { lane: "mail", supplementary: true },
+	retry_email_links: { lane: "mail", supplementary: true },
+	check_brand_ownership: { lane: "control", supplementary: true },
 	resolve_report: { lane: "control", supplementary: false },
 	monitor_provider_reply: { lane: "control", supplementary: false, passive: true },
 	// Classifying an inbound reply happens after delivery; retry exhaustion (e.g.
@@ -98,6 +106,7 @@ export const JOB_POLICY: Readonly<Record<JobType, JobPolicy>> = {
 	investigate_report: { lane: "external", supplementary: true, minTimeoutMs: 15 * MINUTE },
 	// The redirector and data drops of a case whose site joined another case's report.
 	investigate_joined_case: { lane: "external", supplementary: true },
+	answer_provider_question: { lane: "followup", supplementary: true },
 	// The agent may recheck and walk the site several times; one walk alone may take 20 minutes.
 	follow_up_provider_decision: { lane: "followup", supplementary: false, minTimeoutMs: 60 * MINUTE },
 	watch_redirector: { lane: "followup", supplementary: true },
@@ -135,12 +144,12 @@ export const JOB_POLICY: Readonly<Record<JobType, JobPolicy>> = {
 
 /**
  * The claim filter of a lane: exactly the job types the policy puts in it.
- * The `visit` lane is shared between reporters: one never holds more than
+ * Intake lanes are shared between reporters: one never holds more than
  * all slots but one, so another reporter's visit always finds a slot free.
  */
 export function laneFilter(lane: JobLane, slots = 1): JobClaimFilter {
 	const jobTypes = (Object.keys(JOB_POLICY) as JobType[]).filter((type) => JOB_POLICY[type].lane === lane);
-	return lane === "visit" ? { jobTypes, fairShare: { perKeyLimit: Math.max(1, slots - 1) } } : { jobTypes };
+	return lane === "visit" || lane === "mail" ? { jobTypes, fairShare: { perKeyLimit: Math.max(1, slots - 1) } } : { jobTypes };
 }
 
 /** Jobs that may cross an external provider side-effect boundary. */
@@ -159,6 +168,7 @@ export function jobTimeoutMs(jobType: JobType, lanes: LaneTimeouts): number {
 }
 
 type JobContext = {
+	mail?: MailAnalysisDependencies;
 	signal?: AbortSignal;
 	services: WorkerServices;
 	resolveTarget: typeof resolveAbuseTarget;
@@ -241,6 +251,9 @@ async function submitProvider(job: Job, { signal }: JobContext): Promise<void> {
 }
 
 export const JOB_HANDLERS: Readonly<Record<JobType, JobHandler>> = {
+	analyze_email: (job, { signal, mail }) => runEmailJob(job, { ...mail, signal }),
+	retry_email_links: (job, { signal, mail }) => runEmailJob(job, { ...mail, signal }),
+	check_brand_ownership: (job, { signal }) => checkBrandOwnership(job, { signal }),
 	resolve_report: (job, { resolveTarget }) => resolveReport(idFrom(job.reportId, "reportId"), resolveTarget, job.retryCount),
 	send_email: (job, { services }) => sendEmail(idFrom(job.routeId, "routeId"), services, readSendEmailPayload(job.payload)),
 	run_portal: runPortal,
@@ -251,6 +264,7 @@ export const JOB_HANDLERS: Readonly<Record<JobType, JobHandler>> = {
 	monitor_provider_reply: (job) => monitorProviderReply(idFrom(job.routeId, "routeId")),
 	investigate_report: runInvestigationJob,
 	investigate_joined_case: runJoinedCaseJob,
+	answer_provider_question: (job, { signal }) => dispatchProviderAnswer(job, { signal }),
 	follow_up_provider_decision: (job, { signal }) => followUpProviderDecision({ routeId: idFrom(job.routeId, "routeId"), ...readDecisionFollowUpPayload(job.payload) }, signal ? { signal } : {}),
 	report_origin_host: (job, { signal }) => reportOriginHostJob(job, idFrom(job.reportId, "reportId"), signal),
 	discover_origin_host: (job, { signal }) => discoverOriginHostJob(job, signal),

@@ -1,3 +1,7 @@
+import { getDb, type Transaction } from "../../db";
+import { saveRouteArtifactOnceInTransaction } from "../persistence/artifacts";
+import { recomputeReportStatusInTransaction } from "../persistence/report_status";
+import { upsertResolvedRouteInTransaction } from "../persistence/routes";
 import { serviceIdentity } from "../../network/service_identity";
 import { asRecord, text } from "../../util/values";
 import { reportAccessSteps } from "../access_steps";
@@ -8,7 +12,7 @@ import { reportHref } from "../report_href";
 import { AbuseRepository } from "../repository";
 import { routeContact } from "../resolver/contact_chain";
 import type { AbuseProviderRoute } from "../schema";
-import { checkCaseAvailability } from "./case_availability";
+import { OperatorActionError } from "./operator_error";
 
 /**
  * Mails nothing sends on its own: criminal referrals, preservation notices,
@@ -19,13 +23,7 @@ import { checkCaseAvailability } from "./case_availability";
  * sent exactly as approved by the route's normal mail delivery.
  */
 
-/** An operator action the mail's state refuses; the operator page shows its message as it is. */
-export class OperatorActionError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "OperatorActionError";
-	}
-}
+export { OperatorActionError } from "./operator_error";
 
 const URL_IN_TEXT = /https?:\/\/[^\s<>'"`]+/gi;
 
@@ -45,20 +43,33 @@ export async function draftMailRoute(params: {
 	provenance: Record<string, unknown>;
 	/** What else the route's snapshot keeps: what kind of mail it is and what it covers. */
 	snapshot: Record<string, unknown>;
+	/** Check the recipient's latest filing history under the same lock as creating the draft. */
+	beforeStore?: (tx: Transaction) => void;
+	attachments?: readonly { name: string; mimeType: string; content: Buffer }[];
 }): Promise<AbuseProviderRoute> {
 	const approvalDraft: ApprovalDraft = { ...params.draft, recipientLabel: params.recipientLabel, allowedUrls: urlsIn(params.draft.body) };
-	const route = await AbuseRepository.upsertResolvedRoute(params.targetId, {
-		routeKey: params.routeKey,
-		providerRegistryKey: params.registryKey,
-		providerDisplayName: params.recipientLabel,
-		routeType: "email",
-		verifiedEmail: params.recipient,
-		resolverProvenance: params.provenance,
-		resolutionSnapshot: { ...params.snapshot, approvalDraft },
-		status: "awaiting_approval",
-	});
-	await AbuseRepository.recomputeReportStatus(route.reportId);
-	return route;
+	const db = await getDb();
+	return db.transaction((tx) => {
+		params.beforeStore?.(tx);
+		const route = upsertResolvedRouteInTransaction(tx, params.targetId, {
+			routeKey: params.routeKey,
+			providerRegistryKey: params.registryKey,
+			providerDisplayName: params.recipientLabel,
+			routeType: "email",
+			verifiedEmail: params.recipient,
+			resolverProvenance: params.provenance,
+			resolutionSnapshot: { ...params.snapshot, approvalDraft },
+			status: "awaiting_approval",
+		});
+		for (const attachment of params.attachments ?? []) {
+			saveRouteArtifactOnceInTransaction(tx, {
+				reportId: route.reportId, routeId: route.id, targetId: route.targetId,
+				name: attachment.name, kind: "referral_attachment", mimeType: attachment.mimeType, buffer: attachment.content,
+			});
+		}
+		recomputeReportStatusInTransaction(tx, route.reportId);
+		return route;
+	}, { behavior: "immediate" });
 }
 
 function bgpApprovalReason(provenance: Record<string, unknown>, recipientLabel: string): string {
@@ -144,6 +155,7 @@ export async function draftBgpContactRoute(params: {
 /** A drafted mail waiting for approval, as the approvals page shows it. */
 export type DraftedMailView = {
 	routeId: string;
+	draftRevision: number;
 	/** What the mail is: an escalation's (`upstream`, `cert`, `dsa_notice`), a referral's (`complaint`, `supplement`, `preservation_notice`) or another campaign mail's (`sharing_report`, `sharing_supplement`). */
 	kind: string;
 	recipient: string;
@@ -161,27 +173,24 @@ export type DraftedMailView = {
 /** Every drafted mail waiting for the operator, oldest first. */
 export async function listDraftedMails(): Promise<DraftedMailView[]> {
 	const views: DraftedMailView[] = [];
-	for (const route of await AbuseRepository.listRoutesAwaitingApproval()) {
+	for (const { route, target, report } of await AbuseRepository.listRoutesAwaitingApproval()) {
 		const draft = approvalDraftOf(route);
 		if (!draft || !route.verifiedEmail) continue;
-		const [report, target] = await Promise.all([AbuseRepository.getReport(route.reportId), AbuseRepository.getTarget(route.targetId)]);
-		if (!report) continue;
 		const snapshot = route.resolutionSnapshot ?? {};
 		const isEscalation = typeof snapshot.escalationKind === "string";
-		const availability = await checkCaseAvailability(report, { targetId: route.targetId, requireSiteAvailable: isEscalation });
-		if (!availability.available) continue;
 		const kind = isEscalation ? snapshot.escalationKind as string : [snapshot.referralMailKind, snapshot.brandMailKind, snapshot.sharingMailKind].find((value): value is string => typeof value === "string") ?? "mail";
 		const context = report.campaignId
 			? { href: `/operator/campaigns/${report.campaignId.toString()}`, label: "campaign" as const }
 			: { href: reportHref(report), label: "case" as const };
 		views.push({
 			routeId: route.id.toString(),
+			draftRevision: route.draftRevision,
 			kind,
 			recipient: route.verifiedEmail,
 			recipientLabel: draft.recipientLabel,
 			subject: draft.subject,
 			body: draft.body,
-			target: target?.normalizedTarget ?? "",
+			target,
 			createdAt: route.createdAt.toISOString(),
 			...(typeof snapshot.escalationReason === "string" ? { reason: snapshot.escalationReason } : {}),
 			context,
@@ -190,11 +199,29 @@ export async function listDraftedMails(): Promise<DraftedMailView[]> {
 	return views;
 }
 
-async function requireDraftedMail(routeId: bigint): Promise<AbuseProviderRoute> {
+type DraftText = Pick<ApprovalDraft, "subject" | "body">;
+export type ReviewedDraft = DraftText & { revision: number };
+
+function draftConflict(route: AbuseProviderRoute): OperatorActionError {
+	const { subject, body } = approvalDraftOf(route)!;
+	return new OperatorActionError("This draft changed in another tab. Compare both versions before continuing.", {
+		current: { subject, body, revision: route.draftRevision },
+	});
+}
+
+async function requireDraftedMail(routeId: bigint, revision: number): Promise<AbuseProviderRoute> {
 	const route = await AbuseRepository.getRoute(routeId);
 	if (!route || !approvalDraftOf(route)) throw new OperatorActionError("This is not a drafted mail.");
 	if (route.status !== "awaiting_approval") throw new OperatorActionError(`This mail is ${route.status}, not waiting for approval.`);
+	if (route.draftRevision !== revision) throw draftConflict(route);
 	return route;
+}
+
+async function commitReview(route: AbuseProviderRoute, decision: Parameters<typeof AbuseRepository.reviewDraftedRoute>[2]) {
+	if (await AbuseRepository.reviewDraftedRoute(route.id, route.draftRevision, decision)) return;
+	// Return the latest revision even when two requests passed validation together.
+	await requireDraftedMail(route.id, route.draftRevision);
+	throw new OperatorActionError("This draft is no longer deliverable.");
 }
 
 /**
@@ -225,31 +252,19 @@ async function sendableDraft(route: AbuseProviderRoute, edited?: { subject: stri
 	return draft;
 }
 
-export async function saveDraftedMail(routeId: bigint, edited: { subject: string; body: string }): Promise<void> {
-	const route = await requireDraftedMail(routeId);
-	if (!await AbuseRepository.saveApprovalDraft(route.id, await sendableDraft(route, edited))) throw new OperatorActionError("The mail changed meanwhile; reload it.");
+export async function saveDraftedMail(routeId: bigint, edited: ReviewedDraft): Promise<ReviewedDraft> {
+	const route = await requireDraftedMail(routeId, edited.revision);
+	const draft = await sendableDraft(route, edited);
+	await commitReview(route, { action: "save", draft });
+	return { subject: draft.subject, body: draft.body, revision: route.draftRevision + 1 };
 }
 
-/** Approve a drafted mail, optionally as edited; it is sent exactly as approved. */
-export async function approveDraftedMail(routeId: bigint, edited?: { subject: string; body: string }): Promise<void> {
-	const route = await requireDraftedMail(routeId);
-	const report = await AbuseRepository.getReport(route.reportId);
-	if (!report) throw new OperatorActionError("The mail's report no longer exists.");
-	const isEscalation = typeof (route.resolutionSnapshot ?? {}).escalationKind === "string";
-	const availability = await checkCaseAvailability(report, { targetId: route.targetId, requireSiteAvailable: isEscalation });
-	if (!availability.available) {
-		throw new OperatorActionError(
-			availability.reason === "site_unavailable"
-				? "The reported site is no longer available (taken down or removed); this escalation mail cannot be sent."
-				: "The underlying case is no longer available; this mail cannot be sent.",
-		);
-	}
-	if (!await AbuseRepository.approveDraftedRoute(route.id, await sendableDraft(route, edited))) throw new OperatorActionError("The mail changed meanwhile; reload it.");
+/** Approve the revision the operator read, optionally with their final edits. */
+export async function approveDraftedMail(routeId: bigint, reviewed: ReviewedDraft | { revision: number }): Promise<void> {
+	const route = await requireDraftedMail(routeId, reviewed.revision);
+	await commitReview(route, { action: "approve", draft: await sendableDraft(route, "subject" in reviewed ? reviewed : undefined) });
 }
 
-export async function discardDraftedMail(routeId: bigint): Promise<void> {
-	const route = await requireDraftedMail(routeId);
-	if (!await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_approval", to: "discarded", data: { reason: "operator_discarded" } })) {
-		throw new OperatorActionError("The mail changed meanwhile; reload it.");
-	}
+export async function discardDraftedMail(routeId: bigint, revision: number): Promise<void> {
+	await commitReview(await requireDraftedMail(routeId, revision), { action: "discard" });
 }

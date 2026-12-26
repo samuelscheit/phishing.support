@@ -692,7 +692,7 @@ export function drawJurisdictionAndReportCharts(
 	}));
 
 	const reportBars: BarDatum[] = [
-		{ label: "Bestätigt / Gesperrt", value: stats.confirmed, color: COLORS.emeraldBar },
+		{ label: "Vom Anbieter bestätigt", value: stats.confirmed, color: COLORS.emeraldBar },
 		{ label: "Übermittelt", value: stats.submitted, color: COLORS.blueBar },
 		{ label: "Antwort offen", value: stats.pending, color: COLORS.amberBar },
 		{ label: "Abgelehnt / Fehler", value: stats.failed, color: COLORS.redBar },

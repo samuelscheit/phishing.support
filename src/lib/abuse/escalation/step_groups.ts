@@ -49,11 +49,9 @@ export function groupUpcomingSteps<T extends UpcomingEscalationStep>(steps: read
 	return groupBy(steps, (step) => [step.step, upcomingRecipient(step) ?? "", dueBucket(step)].join("\u0000"));
 }
 
-/**
- * The steps only the operator can take, as the queue lists them: every site
- * still online after its whole ladder as one decision; each ICANN complaint
- * and each retraction alone, as each has its own form or text.
- */
+/** Only a known campaign shares a referral decision. Each unattached site,
+ * complaint and retraction keeps its own scope. */
 export function groupOpenSteps<T extends OpenEscalationStep>(steps: readonly T[]): StepGroup<T>[] {
-	return groupBy(steps, (step) => (step.kind === "decision" ? "decision" : `${step.kind}:${step.eventId}`));
+	return groupBy(steps, (step) => (step.kind === "decision" && step.campaignId
+		? `campaign:${step.campaignId}` : `${step.kind}:${step.eventId}`));
 }

@@ -4,6 +4,7 @@ import { GET } from "@/app/api/submissions/[id]/route";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
 import { useTemporaryDatabase } from "@/lib/db/test_helpers";
 import { publicReporterHeaders } from "@/lib/http/reporter_headers";
+import { createEmailSubmissionFromEml } from "./email";
 
 useTemporaryDatabase();
 
@@ -16,6 +17,18 @@ async function getDetail(id: string) {
 }
 
 describe("public submission detail", () => {
+	test("early mail failures can advertise a retry without publishing the private input", async () => {
+		const id = await createEmailSubmissionFromEml("Subject: Private mail\r\n\r\nprivate-before-parsing");
+		await SubmissionsEntity.update(id, { status: "failed" });
+		const result = await getDetail(String(id));
+		expect(JSON.parse(result.text)).toMatchObject({ hasEmailSource: true, artifacts: [] });
+		expect(result.text).not.toContain("private-before-parsing");
+		const missing = await SubmissionsEntity.create({
+			kind: "email", data: { kind: "email" }, status: "failed", dedupeKey: "email-without-a-source",
+		});
+		expect(JSON.parse((await getDetail(String(missing))).text).hasEmailSource).toBe(false);
+	});
+
 	test("never contains the reporter's IP, in the field or in any forwarded header", async () => {
 		await SubmissionsEntity.create({ id: 1n, kind: "website", data: { kind: "website", website: { url: "https://kit.example.com" } }, dedupeKey: "d-1", status: "reported", source: "test" });
 		await SubmissionsEntity.update(1n, {

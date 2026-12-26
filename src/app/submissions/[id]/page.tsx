@@ -1,24 +1,30 @@
-import type { Metadata, ResolvingMetadata } from "next";
-import { SubmissionsEntity } from "@/lib/db/entities/submissions";
+import type { Metadata } from "next";
+import { getPublicCase } from "@/lib/submissions/site_corrections";
+import { getWebsiteReceipt } from "@/lib/submissions/website";
+import { withoutBackendSecrets } from "@/lib/exfiltration/secrets";
 import { getSubmissionDetails } from "@/lib/submissions/details";
 import { notFound } from "next/navigation";
 import { SubmissionPageClient } from "./SubmissionPageClient";
-import { Submission } from "@/lib/db/schema";
 import { submissionSeo } from "@/lib/seo/submission";
 import { requestLocale } from "@/lib/i18n/server";
 
 export const dynamic = "force-dynamic";
 
-export async function generateMetadata({ params }: { params: Promise<{ id: string }> }, _parent: ResolvingMetadata): Promise<Metadata> {
-	const { id } = await params;
+type SubmissionPageProps = { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> };
 
-	let submission: Submission | undefined;
-	try {
-		submission = await SubmissionsEntity.get(BigInt(id));
-	} catch {
-		submission = undefined;
+export async function generateMetadata({ params, searchParams }: SubmissionPageProps): Promise<Metadata> {
+	// A receipt can concern an unvisited path on a site with a different case verdict.
+	if ((await searchParams).receipt !== undefined) {
+		const title = "Website submission receipt";
+		const description = "See which address was checked and what happens next.";
+		return {
+			title, description, robots: { index: false, follow: false },
+			openGraph: { title, description, images: ["/opengraph-image"] },
+			twitter: { title, description, images: ["/twitter-image"] },
+		};
 	}
 
+	const submission = await getPublicCase((await params).id);
 	if (!submission) {
 		return {
 			title: "Submission not found",
@@ -38,10 +44,14 @@ export async function generateMetadata({ params }: { params: Promise<{ id: strin
 	};
 }
 
-export default async function SubmissionPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+export default async function SubmissionPage({ params, searchParams }: SubmissionPageProps) {
 	const { id } = await params;
-	const initialSubmission = await getSubmissionDetails(id);
+	const { receipt: requested, lang } = await searchParams;
+	const receipt = typeof requested === "string" && requested ? await getWebsiteReceipt(id, requested) : undefined;
+	if (requested !== undefined && !receipt) notFound();
+	const visitId = receipt?.visitSubmissionId?.toString() ?? id;
+	const initialSubmission = await getSubmissionDetails(visitId);
 	if (!initialSubmission) notFound();
 
-	return <SubmissionPageClient id={id} initialSubmission={initialSubmission} locale={await requestLocale((await searchParams).lang)} />;
+	return <SubmissionPageClient key={visitId} id={visitId} receipt={withoutBackendSecrets(receipt)} initialSubmission={initialSubmission} locale={await requestLocale(lang)} />;
 }

@@ -1,6 +1,7 @@
 import { Stream } from "openai/streaming";
 import { ResponseStreamEvent } from "openai/resources/responses/responses.mjs";
 import { AnalysisRunsEntity } from "../db/entities/analysis_runs";
+import type { WriteGuard } from "../db/guard";
 import { publishEvent } from "../event/event_transport";
 import { extractResponseOutputText, parseResponseJson } from "../openai/response";
 import { errorText } from "../util/error_text";
@@ -19,7 +20,7 @@ export class AnalysisStreamAttemptError extends Error {
  * Consumes an OpenAI stream, logs it to stdout, publishes it on the in-process event bus,
  * and persists the final result to the analysis_runs table.
  */
-export async function logAndPersistStream(response: Stream<ResponseStreamEvent>, runId: bigint, topics?: (bigint | undefined)[]) {
+export async function logAndPersistStream(response: Stream<ResponseStreamEvent>, runId: bigint, topics?: (bigint | undefined)[], assertCurrent?: WriteGuard) {
 	const emitEvent = (opts: any) =>
 		Promise.all(
 			(topics || [runId]).map(async (runId) => {
@@ -90,7 +91,7 @@ export async function logAndPersistStream(response: Stream<ResponseStreamEvent>,
 				};
 
 				// Persist final result to DB
-				await AnalysisRunsEntity.complete(runId, result.output, result.usage?.total_tokens);
+				await AnalysisRunsEntity.complete(runId, result.output, result.usage?.total_tokens, assertCurrent);
 
 				await emitEvent({ type: "run.completed", result });
 

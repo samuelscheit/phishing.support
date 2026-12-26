@@ -114,7 +114,7 @@ export type Takedown = {
  * when it lasts (`persistentlyUnreachable`) or ends in another down state;
  * its layer is then the one that state names.
  */
-export function takedownOf(checks: readonly SiteCheck[], reportedAt: Date): Takedown {
+export function takedownOf(checks: readonly Pick<SiteCheck, "state" | "checkedAt">[], reportedAt: Date): Takedown {
 	const relevant = checks.filter((check) => check.checkedAt.getTime() >= reportedAt.getTime());
 	const latest = relevant.at(-1);
 	const downIndex = relevant.findIndex((check, index) => {
@@ -144,7 +144,7 @@ export function takedownOf(checks: readonly SiteCheck[], reportedAt: Date): Take
 }
 
 /** The layer of a down streak: the first state in it that names one more precisely than not answering. */
-function takedownLayer(streak: readonly SiteCheck[]): SiteCheckLayer | undefined {
+function takedownLayer(streak: readonly Pick<SiteCheck, "state">[]): SiteCheckLayer | undefined {
 	for (const check of streak) {
 		if (isUp(check.state)) break;
 		if (!isUnreachable(check.state)) return siteCheckLayer(check.state);

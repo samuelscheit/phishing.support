@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 
-import type { AnalysisClient } from "../analysis/run";
-import { ArtifactsEntity } from "../db/entities/artifacts";
+import { AbuseWorker } from "../abuse/worker";
+import { AbuseRepository } from "../abuse/repository";
+import { createEmailSubmissionFromEml } from "../submissions/email";
+import { emailJobKey } from "./queue";
+import { mailModel } from "./test_helpers";
 import { SubmissionsEntity } from "../db/entities/submissions";
 import { useTemporaryDatabase } from "../db/test_helpers";
-import { LlmRateLimitedError, WAITING_FOR_AI_RATE_LIMIT_INFO } from "../openai/rate_limit";
-import { analyzeMail, buildMailEvidence, MAX_MAIL_PROMPT_CHARS, parseMail } from "./ai";
+import { buildMailEvidence, MAX_MAIL_PROMPT_CHARS, parseMail } from "./ai";
 import { cleanPrivateInformation } from "./redaction";
 import type { WhoISInfo } from "../website/info/info";
 
@@ -172,195 +174,28 @@ describe("email LLM prompt bounding and rate-limit deferral", () => {
 		expect(evidence).not.toContain("B".repeat(30_000));
 	});
 
-	test("waits out transient LLM 429 cooldowns instead of failing the submission, without duplicating evidence artifacts", async () => {
-		const id = 392_345_927_421_005_913n;
-		const eml = [
-			"From: Alerts <alerts@example.test>",
-			"To: user@example.test",
-			"Subject: Regular newsletter",
-			"Content-Type: text/plain; charset=utf-8",
-			"",
-			"Hello, this is a benign newsletter.",
-		].join("\r\n");
-		await SubmissionsEntity.create({ id, kind: "email", data: { kind: "email" }, dedupeKey: `email:429-test-${id}`, status: "running" });
-
-		let call = 0;
-		const sleeps: number[] = [];
-		const statusesWhileSleeping: Array<{ status?: string; info?: string | null }> = [];
-		let fakeNow = Date.parse("2026-12-22T12:00:00Z");
-		const analysisClient = {
-			responses: {
-				create: async (options: { text?: unknown }) => {
-					call++;
-					// Fail the first analysis attempt with a gateway 429 cooldown, then succeed on both stages.
-					if (call <= 3) {
-						throw Object.assign(
-							new Error('HTTP 429: {"detail":"all adapters are in cooldown; retry in 60s; next reset at 2026-12-22T12:15:00Z"}'),
-							{ status: 429 },
-						);
-					}
-					const text = options.text ? JSON.stringify({ verdict: "benign", takedownSites: [] }) : "Benign newsletter.";
-					return (async function* () {
-						yield {
-							type: "response.completed",
-							response: { id: `resp-${call}`, status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage: { total_tokens: 10 } },
-						};
-					})();
-				},
-			},
-		} as unknown as AnalysisClient;
-
-		await analyzeMail(eml, id, { reporterToldNotPhishing: true }, {
-			analysisClient,
-			renderMail: async () => Buffer.from("fake-png"),
-			now: () => fakeNow,
-			sleep: async (ms) => {
-				sleeps.push(ms);
-				const current = await SubmissionsEntity.get(id);
-				statusesWhileSleeping.push({ status: current?.status, info: current?.info });
-				fakeNow += ms;
-			},
-		});
-
-		expect(sleeps).toEqual([5 * 60_000, 5 * 60_000, 5 * 60_000]);
-		expect(statusesWhileSleeping).toEqual([
-			{ status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO },
-			{ status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO },
-			{ status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO },
-		]);
-		expect((await SubmissionsEntity.get(id))?.status).toBe("invalid");
-		// Evidence artifacts were saved once before the LLM calls and never duplicated across the retry.
-		const artifacts = await ArtifactsEntity.listForSubmission(id);
-		expect(artifacts.map((a) => a.name).sort()).toEqual(["mail.eml", "mail.png"]);
-	});
-
-	test("when rateLimitWaitLimitMs is 0, leaves the submission queued and propagates LlmRateLimitedError instead of marking failed", async () => {
-		const id = 392_345_927_421_005_914n;
-		const eml = ["From: a@example.test", "To: b@example.test", "Subject: Test", "", "Body"].join("\r\n");
-		await SubmissionsEntity.create({ id, kind: "email", data: { kind: "email" }, dedupeKey: `email:429-propagate-${id}`, status: "running" });
-
-		const analysisClient = {
-			responses: {
-				create: async () => {
-					throw new LlmRateLimitedError("all adapters are in cooldown", 120_000);
-				},
-			},
-		} as unknown as AnalysisClient;
-
-		await expect(analyzeMail(eml, id, {}, {
-			analysisClient,
+	test("permanent HTTP 400 errors mentioning usage limits fail immediately without a cooldown or job retry", async () => {
+		const id = await createEmailSubmissionFromEml("From: a@example.test\r\nTo: b@example.test\r\nSubject: Test\r\n\r\nBody");
+		const prompts: string[] = [];
+		const worker = new AbuseWorker({ mail: {
+			analysisClient: mailModel({}, prompts, () => { throw Object.assign(new Error("The usage limit has been reached"), { status: 400 }); }),
 			renderMail: async () => { throw new Error("no browser"); },
-			rateLimitWaitLimitMs: 0,
-		})).rejects.toBeInstanceOf(LlmRateLimitedError);
-
-		const submission = await SubmissionsEntity.get(id);
-		expect(submission?.status).toBe("queued");
-		expect(submission?.info).toBe(WAITING_FOR_AI_RATE_LIMIT_INFO);
-
-		// Startup recovery leaves freshly queued emails untouched (live sleepers heartbeat every ≤5m),
-		// and recovers stale queued emails once they pass the 10-minute default threshold.
-		expect((await SubmissionsEntity.failRunningEmails()).map((row) => row.id)).not.toContain(id);
-		expect((await SubmissionsEntity.get(id))?.status).toBe("queued");
-
-		// Simulate a SIGKILL'd sleeper whose heartbeat went stale 11 minutes ago, alongside a live running email and a fresh queued email.
-		const liveRunningId = id + 100n;
-		const freshQueuedId = id + 101n;
-		await SubmissionsEntity.create({ id: liveRunningId, kind: "email", data: { kind: "email" }, dedupeKey: `email:live-running-${liveRunningId}`, status: "running" });
-		await SubmissionsEntity.create({ id: freshQueuedId, kind: "email", data: { kind: "email" }, dedupeKey: `email:fresh-queued-${freshQueuedId}`, status: "queued", info: WAITING_FOR_AI_RATE_LIMIT_INFO });
-		const { getDb } = await import("../db");
-		const { submissions } = await import("../db/schema");
-		const { eq } = await import("drizzle-orm");
-		await (await getDb()).update(submissions).set({ updatedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(submissions.id, id));
-		// Periodic worker sweep fails only the stale queued row and leaves active running + fresh queued rows untouched.
-		const periodicCleaned = await SubmissionsEntity.failStaleQueuedEmails();
-		expect(periodicCleaned.map((row) => row.id)).toEqual([id]);
+		} });
+		await worker.processOne({ jobTypes: ["analyze_email"] });
+		expect(prompts).toHaveLength(1);
 		expect((await SubmissionsEntity.get(id))?.status).toBe("failed");
-		expect((await SubmissionsEntity.get(liveRunningId))?.status).toBe("running");
-		expect((await SubmissionsEntity.get(freshQueuedId))?.status).toBe("queued");
-
-		// Startup recovery still sweeps running rows and stale queued rows.
-		await (await getDb()).update(submissions).set({ updatedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(submissions.id, freshQueuedId));
-		const startupCleaned = await SubmissionsEntity.failRunningEmails();
-		expect(startupCleaned.map((row) => row.id)).toContain(liveRunningId);
-		expect(startupCleaned.map((row) => row.id)).toContain(freshQueuedId);
-		expect((await SubmissionsEntity.get(liveRunningId))?.status).toBe("failed");
-		expect((await SubmissionsEntity.get(freshQueuedId))?.status).toBe("failed");
+		expect(await AbuseRepository.latestJobByDedupeKey(emailJobKey(id))).toMatchObject({ status: "failed", retryCount: 0 });
 	});
 
-	test("permanent HTTP 400 errors mentioning usage limits fail immediately without sleeping", async () => {
-		const id = 392_345_927_421_005_915n;
-		const eml = ["From: a@example.test", "To: b@example.test", "Subject: Test", "", "Body"].join("\r\n");
-		await SubmissionsEntity.create({ id, kind: "email", data: { kind: "email" }, dedupeKey: `email:400-test-${id}`, status: "running" });
-
-		const sleeps: number[] = [];
-		const analysisClient = {
-			responses: {
-				create: async () => {
-					throw Object.assign(new Error("The usage limit has been reached"), { status: 400 });
-				},
-			},
-		} as unknown as AnalysisClient;
-
-		await analyzeMail(eml, id, {}, {
-			analysisClient,
-			renderMail: async () => { throw new Error("no browser"); },
-			sleep: async (ms) => { sleeps.push(ms); },
-		});
-
-		expect(sleeps).toEqual([]);
-		expect((await SubmissionsEntity.get(id))?.status).toBe("failed");
-	});
-
-	test("aborts cooldown wait cleanly on signal and CAS-transitions queued to failed so restarts never strand it", async () => {
-		const abortId = 392_345_927_421_005_916n;
-		const eml = ["From: a@example.test", "To: b@example.test", "Subject: Test", "", "Body"].join("\r\n");
-		await SubmissionsEntity.create({ id: abortId, kind: "email", data: { kind: "email" }, dedupeKey: `email:abort-test-${abortId}`, status: "running" });
-		const controller = new AbortController();
-		let abortCalls = 0;
-		const rateLimitedClient = {
-			responses: {
-				create: async () => {
-					abortCalls++;
-					throw new LlmRateLimitedError("all adapters are in cooldown", 60_000);
-				},
-			},
-		} as unknown as AnalysisClient;
-		await analyzeMail(eml, abortId, {}, {
-			analysisClient: rateLimitedClient,
-			renderMail: async () => { throw new Error("no browser"); },
-			signal: controller.signal,
-			sleep: async () => { controller.abort(); },
-		});
-		expect(abortCalls).toBe(3); // 1 streamed run (3 retries), no post-abort retry.
-		const aborted = await SubmissionsEntity.get(abortId);
-		expect(aborted?.status).toBe("failed");
-		expect(aborted?.info).toContain("interrupted while waiting for AI capacity");
-	});
-
-	test("refuses to clobber a queued email row superseded by a manual retry while sleeping", async () => {
-		const raceId = 392_345_927_421_005_917n;
-		const eml = ["From: a@example.test", "To: b@example.test", "Subject: Test", "", "Body"].join("\r\n");
-		await SubmissionsEntity.create({ id: raceId, kind: "email", data: { kind: "email" }, dedupeKey: `email:race-test-${raceId}`, status: "running" });
-		let raceCalls = 0;
-		const raceClient = {
-			responses: {
-				create: async () => {
-					raceCalls++;
-					throw new LlmRateLimitedError("all adapters are in cooldown", 60_000);
-				},
-			},
-		} as unknown as AnalysisClient;
-		await analyzeMail(eml, raceId, {}, {
-			analysisClient: raceClient,
-			renderMail: async () => { throw new Error("no browser"); },
-			sleep: async () => {
-				// Simulate a manual retry claiming and reporting the row while this waiter slept.
-				await SubmissionsEntity.update(raceId, { status: "reported", info: "Reported by manual retry." });
-			},
-		});
-		expect(raceCalls).toBe(3);
-		const afterRace = await SubmissionsEntity.get(raceId);
-		expect(afterRace?.status).toBe("reported");
-		expect(afterRace?.info).toBe("Reported by manual retry.");
+	test("a completed but malformed classification cannot be retried from that same output", async () => {
+		const id = await createEmailSubmissionFromEml("From: a@example.test\r\nSubject: Test\r\n\r\nBody");
+		const worker = new AbuseWorker({ mail: {
+			analysisClient: mailModel('{"verdict":'),
+			renderMail: async () => Buffer.from("screenshot"),
+		} });
+		await worker.processOne({ jobTypes: ["analyze_email"] });
+		expect(await SubmissionsEntity.get(id)).toMatchObject({ status: "failed", info: expect.stringContaining("Failed to classify email") });
+		expect(await AbuseRepository.latestJobByDedupeKey(emailJobKey(id))).toMatchObject({ status: "failed", retryCount: 0 });
+		expect(await AbuseRepository.listReportsForSubmission(id)).toEqual([]);
 	});
 });

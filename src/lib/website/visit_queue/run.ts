@@ -1,3 +1,4 @@
+import { REPORTER_MHTML_NAME } from "@/lib/submissions/receipt_link";
 import type { checkRedirector } from "@/lib/abuse/origin/redirector_watch";
 import { activeJobByDedupeKey } from "@/lib/abuse/persistence/jobs";
 import type { Job } from "@/lib/abuse/schema";
@@ -13,7 +14,7 @@ import { failWebsiteAnalysis } from "../analysis/failure";
 import { analyzedPage, latestArtifactNamed, navigationToPage, websiteCaptureFileNames } from "../visit/capture_files";
 import { isNetworkDocument } from "../visit/tab_recording";
 import { applySiblingDecision, collectRedirectorIntoReport, decideRedirectorCollection, decideSiblingVisit, isWebsiteCase, type WebsiteCase } from "./collect";
-import { enqueueWebsiteVisit, REPORTER_MHTML_NAME, visitJobKey, type VisitTrigger, type WebsiteVisitPayload } from "./queue";
+import { enqueueWebsiteVisit, requiresOwnVisit, visitJobKey, type VisitTrigger, type WebsiteVisitPayload } from "./queue";
 
 function readPayload(payload: Job["payload"]): { submissionId: bigint; trigger: VisitTrigger; fromStatus?: SubmissionStatus; revisit: boolean; freshVisit: boolean } {
 	const { submissionId, trigger, fromStatus, revisit, freshVisit } = (payload ?? {}) as Partial<WebsiteVisitPayload>;
@@ -242,7 +243,7 @@ export async function runWebsiteVisit(job: Pick<Job, "payload">, dependencies: W
 	// retry by hand claimed the case meanwhile (that retry's own job runs it): the case's newest claim tells which.
 	const deferredRetry = trigger === "automatic" && submission.status === "queued"
 		&& (await SubmissionRetriesEntity.listForSubmission(submission.id))[0]?.trigger === "automatic";
-	if (trigger !== "manual" && !revisit && !deferredRetry && (submission.status === "queued" || submission.status === "failed")) {
+	if (!requiresOwnVisit(job.payload) && !deferredRetry && (submission.status === "queued" || submission.status === "failed")) {
 		if (trigger === "automatic" && submission.status !== "failed") return;
 		if (await applySiblingDecision(submission, await decideSiblingVisit(submission))) return;
 		if (trigger === "initial" && !submission.data.website.routes?.length && !isAiRateLimitDeferred(submission)) {

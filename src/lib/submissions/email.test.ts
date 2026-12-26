@@ -6,8 +6,7 @@ import { SubmissionsEntity } from "../db/entities/submissions";
 import { AnalysisRunsEntity } from "../db/entities/analysis_runs";
 import { useTemporaryDatabase } from "../db/test_helpers";
 import { getDb } from "../db";
-import { submissionRetries } from "../db/schema";
-import { eq } from "drizzle-orm";
+import { AbuseRepository } from "../abuse/repository";
 import { SubmissionRetryError, emailSubmissionDedupeKey, retryEmailAnalysis } from "./email";
 
 useTemporaryDatabase();
@@ -45,47 +44,34 @@ describe("retryEmailAnalysis", () => {
 
 	test("a missing source is refused before the claim: the case stays retryable and no retry is recorded", async () => {
 		const id = await emailCase(1n, "failed", false);
-		const analyzed: string[] = [];
-		await expect(retryEmailAnalysis(id, async (eml) => { analyzed.push(eml); })).rejects.toBeInstanceOf(SubmissionRetryError);
+		await expect(retryEmailAnalysis(id)).rejects.toBeInstanceOf(SubmissionRetryError);
 		expect((await SubmissionsEntity.get(id))?.status).toBe("failed");
 		expect(await SubmissionRetriesEntity.listForSubmission(id)).toEqual([]);
-		expect(analyzed).toEqual([]);
 	});
 
-	test("a mail judged not phishing is analyzed again from its original source after its completed runs; its reporter hears again only of a changed verdict", async () => {
-		const id = await emailCase(2n, "invalid");
-		for (const kind of ["analysis", "classification"] as const) await AnalysisRunsEntity.complete(await AnalysisRunsEntity.create(id, kind));
-		const analyzed: Array<{ eml: string; options: unknown }> = [];
-		await retryEmailAnalysis(id, async (eml, _id, options) => { analyzed.push({ eml, options }); });
-
-		expect(analyzed).toEqual([{ eml: EML, options: { reuseEvidenceArtifacts: true, reporterToldNotPhishing: true } }]);
-		expect((await SubmissionsEntity.get(id))?.status).toBe("running");
-		expect(await SubmissionRetriesEntity.listForSubmission(id)).toEqual([expect.objectContaining({ submissionId: id, fromStatus: "invalid", previousInfo: null, previousFinding: null, trigger: "manual" })]);
-	});
-
-	test("a failed mail's retry tells the reporter whatever it finds: they heard nothing yet", async () => {
-		const id = await emailCase(3n, "failed");
-		await SubmissionsEntity.update(id, { info: "OpenAI request timed out" });
-		const options: unknown[] = [];
-		await retryEmailAnalysis(id, async (_eml, _id, given) => { options.push(given); });
-		expect(options).toEqual([{ reuseEvidenceArtifacts: true, reporterToldNotPhishing: false }]);
-		expect(await SubmissionRetriesEntity.listForSubmission(id)).toEqual([expect.objectContaining({ fromStatus: "failed", previousInfo: "OpenAI request timed out", trigger: "manual" })]);
-	});
-
-	test("a mail judged not phishing whose retry failed is not reported as not phishing a second time", async () => {
-		const id = await emailCase(4n, "invalid");
-		const options: unknown[] = [];
-		const analyze = async (_eml: string, _id: bigint, given: unknown) => { options.push(given); };
-		await retryEmailAnalysis(id, analyze);
-		// The retry failed; once the cooldown passed, it is retried again from failed.
-		await SubmissionsEntity.update(id, { status: "failed", info: "OpenAI request timed out" });
+	test("a rejected queue insert also rolls back the retry and its history", async () => {
+		const id = await emailCase(5n, "failed");
 		const db = await getDb();
-		await db.update(submissionRetries).set({ createdAt: new Date(Date.now() - 60 * 60_000) }).where(eq(submissionRetries.submissionId, id));
-		await retryEmailAnalysis(id, analyze);
-
-		expect(options).toEqual([
-			{ reuseEvidenceArtifacts: true, reporterToldNotPhishing: true },
-			{ reuseEvidenceArtifacts: true, reporterToldNotPhishing: true },
-		]);
+		db.$client.exec("CREATE TRIGGER reject_retry BEFORE INSERT ON jobs WHEN new.job_type = 'analyze_email' BEGIN SELECT raise(ABORT, 'queue unavailable'); END");
+		await expect(retryEmailAnalysis(id)).rejects.toThrow();
+		expect((await SubmissionsEntity.get(id))?.status).toBe("failed");
+		expect(await SubmissionRetriesEntity.listForSubmission(id)).toEqual([]);
 	});
+
+	for (const status of ["invalid", "failed"] as const) {
+		test(`a ${status} email keeps its history and concurrent retry requests queue one durable analysis`, async () => {
+			const id = await emailCase(2n, status);
+			await SubmissionsEntity.update(id, { info: "previous attempt" });
+			for (const kind of ["analysis", "classification"] as const) await AnalysisRunsEntity.complete(await AnalysisRunsEntity.create(id, kind));
+			const results = await Promise.allSettled([retryEmailAnalysis(id), retryEmailAnalysis(id)]);
+			expect(results.filter((result) => result.status === "fulfilled")).toEqual([{ status: "fulfilled", value: { status: "queued" } }]);
+			expect((await SubmissionsEntity.get(id))?.status).toBe("queued");
+			expect(await SubmissionRetriesEntity.listForSubmission(id)).toEqual([
+				expect.objectContaining({ submissionId: id, fromStatus: status, previousInfo: "previous attempt", previousFinding: null, trigger: "manual" }),
+			]);
+			expect(await AnalysisRunsEntity.listForSubmission(id)).toHaveLength(2);
+			expect(await AbuseRepository.claimNextJob("first", 30_000)).toMatchObject({ jobType: "analyze_email", payload: { submissionId: id.toString() } });
+			expect(await AbuseRepository.claimNextJob("second", 30_000)).toBeUndefined();
+		});
+	}
 });

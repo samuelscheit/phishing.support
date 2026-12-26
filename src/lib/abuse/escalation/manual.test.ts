@@ -17,16 +17,11 @@ import { day, DOMAIN, relay, reported, SENT, site, unconfirmed, URL_, work } fro
 useTemporaryDatabase();
 
 const PASSWORD = "operator-password-for-escalation-tests";
-const originals = { secret: process.env.ABUSE_TRACKING_TOKEN_SECRET, password: process.env.OPERATOR_PASSWORD };
-beforeAll(() => {
-	process.env.ABUSE_TRACKING_TOKEN_SECRET = "escalation-test-secret-32-bytes-long!!";
-	process.env.OPERATOR_PASSWORD = PASSWORD;
-});
+const previousPassword = process.env.OPERATOR_PASSWORD;
+beforeAll(() => { process.env.OPERATOR_PASSWORD = PASSWORD; });
 afterAll(() => {
-	for (const [name, value] of [["ABUSE_TRACKING_TOKEN_SECRET", originals.secret], ["OPERATOR_PASSWORD", originals.password]] as const) {
-		if (value === undefined) delete process.env[name];
-		else process.env[name] = value;
-	}
+	if (previousPassword === undefined) delete process.env.OPERATOR_PASSWORD;
+	else process.env.OPERATOR_PASSWORD = previousPassword;
 });
 
 const view = async (reportId: bigint, now: Date) => (await getReportsByIds([reportId], now))[0]!;
@@ -214,14 +209,14 @@ describe("the operator's upcoming escalation steps", () => {
 		const { sent, send } = relay();
 		const checked = site("kit");
 		let refusal: string | undefined;
-		const fetch = async (...args: Parameters<NonNullable<typeof checked>["fetch"]>) => {
+		const fetch = async () => {
 			// The job read its plan before this check, which can take minutes.
 			refusal ??= await skipEscalationStep(targetId, `route:${host}:1`, day(2)).then(() => "accepted", (error: Error) => error.message);
 			// A skip that slipped in right as the job started.
 			if (!(await AbuseRepository.listEvents(reportId)).some((event) => event.eventType === ESCALATION_EVENT)) {
 				await AbuseRepository.appendEvent({ reportId, targetId, routeId: host, eventType: ESCALATION_EVENT, data: { level: 1, step: "follow_up", action: "skipped", skipped: true } });
 			}
-			return checked!.fetch(...args);
+			return checked.fetch();
 		};
 		await work(targetId, { ...kit(day(2), send), verify: { site: { ...checked, fetch, now: () => day(2) }, isShared: async () => false } });
 		expect(refusal).toBe("This site's escalation is running right now; try again in a few minutes.");
@@ -417,7 +412,7 @@ describe("POST /api/operator/escalation-plan", () => {
 });
 
 describe("POST /api/operator/escalation-steps", () => {
-	test("dismisses a group of decisions, each on its own, naming the one settled already", async () => {
+	test("decisions without a campaign must be handled individually and only once", async () => {
 		const sites = [await onLadder(), await caselessOnLadder()];
 		const eventIds: string[] = [];
 		for (const { reportId, targetId } of sites) {
@@ -427,9 +422,10 @@ describe("POST /api/operator/escalation-steps", () => {
 		expect((await openEscalationSteps()).map((step) => step.eventId)).toEqual(eventIds);
 		expect((await operatorPost("escalation-steps", { resolution: "dismissed", eventIds: [eventIds[0]] })).status).toBe(200);
 
-		const response = await operatorPost("escalation-steps", { resolution: "dismissed", eventIds });
-		expect(response.status).toBe(200);
-		expect(await response.json()).toEqual({ done: 1, failures: [{ id: eventIds[0], error: "This step was settled already; reload the page." }] });
+		expect((await operatorPost("escalation-steps", { resolution: "dismissed", eventIds })).status).toBe(400);
+		expect((await operatorPost("escalation-steps", { resolution: "dismissed", eventIds: [eventIds[0]] })).status).toBe(409);
+		expect((await openEscalationSteps()).map((step) => step.eventId)).toEqual([eventIds[1]!]);
+		expect((await operatorPost("escalation-steps", { resolution: "dismissed", eventIds: [eventIds[1]] })).status).toBe(200);
 		expect(await openEscalationSteps()).toEqual([]);
 		for (const body of [{ resolution: "dismissed", eventIds: [] }, { resolution: "ignored", eventIds }, { resolution: "dismissed", eventIds: ["x"] }]) {
 			expect((await operatorPost("escalation-steps", body)).status).toBe(400);

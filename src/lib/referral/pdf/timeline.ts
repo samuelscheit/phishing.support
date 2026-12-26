@@ -23,7 +23,7 @@ export type ProviderTimelineEntry = {
 	siteHost: string;
 	subject: string;
 	excerpt?: string;
-	highlight?: "origin_disclosure" | "takedown_confirmed" | "preservation_ack" | "rejected";
+	highlight?: "origin_disclosure" | "provider_action" | "preservation_ack" | "rejected";
 };
 
 export type CampaignMilestone = {
@@ -44,7 +44,7 @@ export type ReportingStats = {
 	inboundReplies: number;
 	outboundMails: number;
 	originDisclosures: number;
-	takedownConfirmations: number;
+	providerActions: number;
 };
 
 export type ProviderSummaryRow = {
@@ -115,14 +115,12 @@ function isFalsePositiveTarget(target: string | undefined): boolean {
 
 function routeStatusRank(status: string): number {
 	switch (status) {
-		case "takedown_confirmed":
-		case "resolved":
+		case "action_taken":
 			return 6;
 		case "acknowledged":
 			return 5;
 		case "submitted":
 		case "sent":
-		case "unknown_external_state":
 			return 4;
 		case "awaiting_provider_reply":
 			return 3;
@@ -224,13 +222,13 @@ export function filterRelevantIndicators(indicators: readonly DossierIndicator[]
 	});
 }
 
-function detectMailHighlight(subject: string | undefined, body: string | undefined): ProviderTimelineEntry["highlight"] {
-	const haystack = `${subject ?? ""}\n${body ?? ""}`.toLowerCase();
+function detectMailHighlight(mail: DossierMail, body: string | undefined): ProviderTimelineEntry["highlight"] {
+	// An acknowledgement or a quoted suspension request says nothing about removal.
+	if (mail.classification === "action_taken") return "provider_action";
+	if (mail.classification === "rejected") return "rejected";
+	const haystack = `${mail.subject ?? ""}\n${body ?? ""}`.toLowerCase();
 	if (/origin|disclos|hosting provider|backend server|referred your report|weitergeleitet|upstream|hosting-anbieter/.test(haystack)) {
 		return "origin_disclosure";
-	}
-	if (/suspend|taken down|removed|disabled|terminated|gesperrt|abgeschaltet|deaktiviert|gelöscht|offline|blocked|report status:\s*accepted/.test(haystack)) {
-		return "takedown_confirmed";
 	}
 	if (/preserv|retained|aufbewahr|gesichert|hold/.test(haystack)) {
 		return "preservation_ack";
@@ -343,31 +341,32 @@ export async function buildProviderTimeline(
 		const matchedOutboundMailIndexes = new Set<number>();
 
 		for (const report of reports) {
+			// A pending attempt has a status in the summary, but no delivery milestone.
+			if (!report.reportedAt) continue;
 			const { key: canonicalKey, displayName } = canonicalProviderInfo(report.provider, report.contact);
 			const reportMs = parseMs(report.reportedAt);
 			let matchedMail: DossierMail | undefined;
 			let matchedMailIdx = -1;
-			if (report.reportedAt) {
-				for (const [idx, mail] of correspondence.entries()) {
-					if (matchedOutboundMailIndexes.has(idx)) continue;
-					if (mail.direction !== "outbound") continue;
-					const mailCanon = canonicalProviderInfo(mail.provider, mail.to[0]);
-					const sameProvider =
-						mailCanon.key === canonicalKey ||
-						(report.contact && mail.to.some((addr) => addr.toLowerCase() === report.contact!.toLowerCase()));
-					if (!sameProvider) continue;
-					const diffMs = Math.abs(parseMs(mail.occurredAt) - reportMs);
-					if (diffMs <= 15 * 60_000) {
-						matchedMail = mail;
-						matchedMailIdx = idx;
-						break;
-					}
+			for (const [idx, mail] of correspondence.entries()) {
+				if (matchedOutboundMailIndexes.has(idx)) continue;
+				if (mail.direction !== "outbound" || (mail.status && mail.status !== "sent")) continue;
+				if (report.routeId && mail.routeId !== report.routeId) continue;
+				const mailCanon = canonicalProviderInfo(mail.provider, mail.to[0]);
+				const sameProvider =
+					mailCanon.key === canonicalKey ||
+					(report.contact && mail.to.some((addr) => addr.toLowerCase() === report.contact!.toLowerCase()));
+				if (!sameProvider) continue;
+				const diffMs = Math.abs(parseMs(mail.occurredAt) - reportMs);
+				if (diffMs <= 15 * 60_000) {
+					matchedMail = mail;
+					matchedMailIdx = idx;
+					break;
 				}
 			}
 			if (matchedMailIdx >= 0) matchedOutboundMailIndexes.add(matchedMailIdx);
 
 			const excerpt = matchedMail ? await resolveMailExcerpt(matchedMail, loadMail) : undefined;
-			const occurredAt = report.reportedAt ?? matchedMail?.occurredAt ?? site.firstSeenAt;
+			const occurredAt = report.reportedAt;
 			const bucket = reportStatusBucket(report.status);
 			entries.push({
 				occurredAt,
@@ -390,12 +389,14 @@ export async function buildProviderTimeline(
 
 		for (const [idx, mail] of correspondence.entries()) {
 			if (matchedOutboundMailIndexes.has(idx)) continue;
+			if (mail.direction === "outbound" && mail.status !== "sent") continue;
+			if (mail.classification === "relay_refused" || mail.classification === "bounce") continue;
 			const { key: canonicalKey, displayName } = canonicalProviderInfo(
 				mail.provider,
 				mail.direction === "inbound" ? mail.from : mail.to[0],
 			);
 			const excerpt = await resolveMailExcerpt(mail, loadMail);
-			const highlight = mail.direction === "inbound" ? detectMailHighlight(mail.subject, excerpt) : undefined;
+			const highlight = mail.direction === "inbound" ? detectMailHighlight(mail, excerpt) : undefined;
 			const ticketMatch =
 				mail.subject?.match(/(?:ticket|case|ref|vorgang|id)[#:\s-]*([A-Z0-9-]{4,24})/i) ??
 				mail.subject?.match(/\[([A-Z]{2,5}-\d{4}-\d{3,10}|[A-Z]{2,5}-\d{4,10}|[a-f0-9]{12,20})\]/i);
@@ -423,11 +424,6 @@ export async function buildProviderTimeline(
 
 export function computeReportingStats(dossier: Dossier, timeline: readonly ProviderTimelineEntry[]): ReportingStats {
 	const providers = new Set<string>();
-	const confirmedSiteProviders = new Set(
-		timeline
-			.filter((e) => e.direction === "inbound" && e.highlight === "takedown_confirmed")
-			.map((e) => `${e.siteHost.toLowerCase()}|${e.canonicalKey}`),
-	);
 	let confirmed = 0;
 	let submitted = 0;
 	let pending = 0;
@@ -441,9 +437,7 @@ export function computeReportingStats(dossier: Dossier, timeline: readonly Provi
 			totalReports += 1;
 			const canon = canonicalProviderInfo(report.provider, report.contact).key;
 			providers.add(canon);
-			const bucket = confirmedSiteProviders.has(`${site.host.toLowerCase()}|${canon}`)
-				? "confirmed"
-				: reportStatusBucket(report.status);
+			const bucket = reportStatusBucket(report.status);
 			if (bucket === "confirmed") confirmed += 1;
 			else if (bucket === "submitted") submitted += 1;
 			else if (bucket === "pending") pending += 1;
@@ -452,7 +446,7 @@ export function computeReportingStats(dossier: Dossier, timeline: readonly Provi
 		const mails = filterSiteCorrespondence(site);
 		for (const mail of mails) {
 			providers.add(canonicalProviderInfo(mail.provider, mail.direction === "inbound" ? mail.from : mail.to[0]).key);
-			if (mail.direction === "outbound") outboundMails += 1;
+			if (mail.direction === "outbound" && mail.status === "sent") outboundMails += 1;
 		}
 	}
 
@@ -461,7 +455,7 @@ export function computeReportingStats(dossier: Dossier, timeline: readonly Provi
 		timeline.filter((e) => e.highlight === "origin_disclosure").length,
 		extractOriginDisclosures(dossier, timeline).length,
 	);
-	const takedownConfirmations = timeline.filter((e) => e.highlight === "takedown_confirmed").length;
+	const providerActions = timeline.filter((e) => e.highlight === "provider_action").length;
 
 	return {
 		totalReports,
@@ -473,7 +467,7 @@ export function computeReportingStats(dossier: Dossier, timeline: readonly Provi
 		inboundReplies,
 		outboundMails,
 		originDisclosures,
-		takedownConfirmations,
+		providerActions,
 	};
 }
 
@@ -544,9 +538,9 @@ export function summarizeByProvider(dossier: Dossier, timeline: readonly Provide
 		existing.sites.add(entry.siteHost);
 		if (entry.ticketId) existing.tickets.add(entry.ticketId);
 		if (entry.highlight === "origin_disclosure") existing.hasOriginDisclosure = true;
-		if (entry.highlight === "takedown_confirmed") {
+		if (entry.highlight === "provider_action") {
 			existing.latestBucket = "confirmed";
-			existing.latestStatus = "Gesperrt (bestätigt)";
+			existing.latestStatus = "Maßnahme gemeldet";
 		}
 		map.set(key, existing);
 	}
@@ -706,7 +700,7 @@ export function buildCampaignMilestones(dossier: Dossier, timeline: readonly Pro
 
 	const inboundReplies = timeline.filter((e) => e.direction === "inbound" && e.sortMs < Number.MAX_SAFE_INTEGER);
 	const originReply = inboundReplies.find((e) => e.highlight === "origin_disclosure");
-	const takedownReply = inboundReplies.find((e) => e.highlight === "takedown_confirmed" && e !== originReply);
+	const actionReply = inboundReplies.find((e) => e.highlight === "provider_action" && e !== originReply);
 	const firstReply = inboundReplies[0];
 
 	if (originReply) {
@@ -727,13 +721,13 @@ export function buildCampaignMilestones(dossier: Dossier, timeline: readonly Pro
 		});
 	}
 
-	if (takedownReply) {
+	if (actionReply) {
 		milestones.push({
-			at: takedownReply.occurredAt,
-			sortMs: takedownReply.sortMs,
+			at: actionReply.occurredAt,
+			sortMs: actionReply.sortMs,
 			kind: "reply",
-			label: "Sperrbestätigung",
-			detail: `${truncateText(takedownReply.provider, 18)}`,
+			label: "Maßnahme gemeldet",
+			detail: `${truncateText(actionReply.provider, 18)}`,
 		});
 	}
 

@@ -542,6 +542,8 @@ export type WebsiteSiteClassification = {
 	hiddenFrame?: { ref: string; url: string };
 	/** For phishing: the brand the page imitates and that brand's own official site. */
 	impersonatedBrand?: { name: string; officialUrl: string };
+	/** The ownership check could not finish. An ordinary sign-in needs review before filing. */
+	ownershipCheck?: "unavailable";
 	/**
 	 * Set for malware proven by the file the page offers: the quote comes from
 	 * the code of that file, instead of the page text.

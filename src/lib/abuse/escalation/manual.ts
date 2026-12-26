@@ -1,12 +1,19 @@
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/sqlite-core";
+
+import { campaignMembers } from "../../campaign/schema";
+import { getDb, type DbExecutor } from "../../db";
+import { submissions } from "../../db/schema";
 import { getReportsByIds } from "../../submissions/abuse_details";
 import type { PlannedEscalationStep } from "../../submissions/planned_escalation";
 import { nextPerTarget } from "../../submissions/report_view";
 import { asRecord } from "../../util/values";
-import { checkCaseAvailability } from "../approval/case_availability";
-import { OperatorActionError } from "../approval/drafted_mail";
+import { caseAvailability, latestSiteState } from "../approval/case_availability";
+import { OperatorActionError } from "../approval/operator_error";
+import { recordEvent } from "../persistence/shared";
 import { reportHref } from "../report_href";
 import { AbuseRepository } from "../repository";
-import type { AbuseEvent } from "../schema";
+import { abuseEvents, abuseReports, abuseTargets, type AbuseEvent } from "../schema";
 import { RETRACTION_MANUAL_EVENT } from "../retraction/events";
 import { ESCALATION_ADVANCED_EVENT, ESCALATION_EVENT, ESCALATION_STEP_RESOLVED_EVENT, escalates, escalationJobKey, isSkipped } from "./ladder";
 import { pendingEscalationSteps } from "./policy";
@@ -23,6 +30,7 @@ import { escalationState, scheduleEscalation } from "./run";
  */
 export type OpenEscalationStep = {
 	eventId: string;
+	campaignId?: string;
 	kind: "icann_complaint" | "decision" | "retraction";
 	reportId: string;
 	target: string;
@@ -59,35 +67,42 @@ function stepOf(event: AbuseEvent): Omit<OpenEscalationStep, "eventId" | "report
 	};
 }
 
-/**
- * Every step only a person can take that no one settled yet, oldest first.
- * An escalation step of a case no longer available (canceled, retracted,
- * taken down) is gone; a retraction step is for exactly such a case.
- */
+/** Join current membership by both case and report so a redirect chain cannot
+ * group its different sites under the wrong campaign. Read these same facts
+ * under the write lock when someone acts on the displayed group. */
+function manualSteps(db: DbExecutor, only?: bigint) {
+	const resolution = alias(abuseEvents, "resolution");
+	const settled = sql<boolean>`exists(select 1 from ${abuseEvents} as ${resolution}
+		where ${resolution.reportId} = ${abuseEvents.reportId} and ${resolution.eventType} = ${ESCALATION_STEP_RESOLVED_EVENT}
+		and json_extract(${resolution.data}, '$.eventId') = cast(${abuseEvents.id} as text))`.mapWith(Boolean);
+	return db.select({
+		event: abuseEvents, target: abuseTargets.normalizedTarget,
+		report: { id: abuseReports.id, status: abuseReports.status, submissionId: abuseReports.submissionId },
+		campaignId: campaignMembers.campaignId, submissionStatus: submissions.status, state: latestSiteState(abuseEvents.targetId), settled,
+	}).from(abuseEvents)
+		.innerJoin(abuseReports, eq(abuseReports.id, abuseEvents.reportId))
+		.leftJoin(abuseTargets, eq(abuseTargets.id, abuseEvents.targetId))
+		.leftJoin(submissions, eq(submissions.id, abuseReports.submissionId))
+		.leftJoin(campaignMembers, and(eq(campaignMembers.submissionId, abuseReports.submissionId), eq(campaignMembers.reportId, abuseEvents.reportId)))
+		.where(and(inArray(abuseEvents.eventType, [ESCALATION_EVENT, RETRACTION_MANUAL_EVENT]), only !== undefined ? eq(abuseEvents.id, only) : undefined))
+		.orderBy(asc(abuseEvents.createdAt), asc(abuseEvents.id)).all();
+}
+
+function manualStep(row: ReturnType<typeof manualSteps>[number]): OpenEscalationStep | undefined {
+	const { event, report, campaignId } = row;
+	const step = stepOf(event);
+	if (!step || row.settled) return;
+	if (step.kind !== "retraction" && !caseAvailability(report, row.submissionStatus, row.state).available) return;
+	return {
+		eventId: String(event.id), reportId: String(report.id), target: row.target ?? "",
+		at: event.createdAt.toISOString(), caseHref: reportHref(report),
+		...(step.kind === "decision" && campaignId != null ? { campaignId: String(campaignId) } : {}),
+		...step,
+	};
+}
+
 export async function openEscalationSteps(): Promise<OpenEscalationStep[]> {
-	const [escalations, retractions, resolved] = await Promise.all([
-		AbuseRepository.listEventsOfType(ESCALATION_EVENT),
-		AbuseRepository.listEventsOfType(RETRACTION_MANUAL_EVENT),
-		AbuseRepository.listEventsOfType(ESCALATION_STEP_RESOLVED_EVENT),
-	]);
-	const settled = new Set(resolved.map((event) => String(asRecord(event.data)?.eventId)));
-	const open: OpenEscalationStep[] = [];
-	for (const event of [...escalations, ...retractions].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())) {
-		const step = stepOf(event);
-		if (!step || settled.has(event.id.toString())) continue;
-		const [report, target] = await Promise.all([AbuseRepository.getReport(event.reportId), event.targetId === null ? undefined : AbuseRepository.getTarget(event.targetId)]);
-		if (!report) continue;
-		if (step.kind !== "retraction" && !(await checkCaseAvailability(report, { targetId: event.targetId, requireSiteAvailable: true })).available) continue;
-		open.push({
-			eventId: event.id.toString(),
-			reportId: report.id.toString(),
-			target: target?.normalizedTarget ?? "",
-			at: event.createdAt.toISOString(),
-			caseHref: reportHref(report),
-			...step,
-		});
-	}
-	return open;
+	return manualSteps(await getDb()).flatMap((row) => manualStep(row) ?? []);
 }
 
 /** A step of the ladder still to come, as the operator's queue lists it; dates as ISO text for the page. */
@@ -175,16 +190,22 @@ export async function skipEscalationStep(targetId: bigint, key: string, now = ne
 }
 
 /** Settle a step only a person can take, once. */
-export async function resolveEscalationStep(eventId: bigint, resolution: "filed" | "dismissed"): Promise<void> {
-	const event = await AbuseRepository.getEvent(eventId);
-	if (!event || !stepOf(event)) throw new OperatorActionError("This is not a step waiting for you.");
-	if ((await AbuseRepository.listEvents(event.reportId)).some((candidate) => candidate.eventType === ESCALATION_STEP_RESOLVED_EVENT && asRecord(candidate.data)?.eventId === eventId.toString())) {
-		throw new OperatorActionError("This step was settled already; reload the page.");
-	}
-	await AbuseRepository.appendEvent({
-		reportId: event.reportId,
-		...(event.targetId === null ? {} : { targetId: event.targetId }),
-		eventType: ESCALATION_STEP_RESOLVED_EVENT,
-		data: { eventId: eventId.toString(), resolution },
-	});
+export async function resolveEscalationStep(eventId: bigint, resolution: "filed" | "dismissed", campaignId?: string): Promise<void> {
+	const db = await getDb();
+	db.transaction((tx) => {
+		const [row] = manualSteps(tx, eventId);
+		if (row?.settled) throw new OperatorActionError("This step was settled already; reload the page.");
+		const step = row && manualStep(row);
+		if (!row || !step) throw new OperatorActionError("This is not a step waiting for you.");
+		if (step.campaignId !== campaignId) throw new OperatorActionError("The campaign changed. Review its current sites before dismissing this step.");
+		if (step.kind === "decision" && resolution === "filed") throw new OperatorActionError("Record a filing on the campaign itself.");
+		const { event } = row;
+		recordEvent(tx, {
+			reportId: event.reportId,
+			...(event.targetId === null ? {} : { targetId: event.targetId }),
+			...(event.routeId === null ? {} : { routeId: event.routeId }),
+			eventType: ESCALATION_STEP_RESOLVED_EVENT,
+			data: { eventId: eventId.toString(), resolution, openedAt: step.at, ...(campaignId ? { campaignId } : {}) },
+		});
+	}, { behavior: "immediate" });
 }

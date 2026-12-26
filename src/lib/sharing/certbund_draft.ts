@@ -1,3 +1,4 @@
+import { publishableCampaignText } from "../campaign/summary";
 import { SIGNATURE } from "../abuse/host_move/notice";
 import { publicCampaignUrl, publicEvidenceUrl } from "../campaign/urls";
 import { serviceIdentity } from "../network/service_identity";
@@ -58,7 +59,7 @@ export function certBundDraft(context: CertBundDraftContext): { subject: string;
 			...earlierLines(context),
 		]),
 		...section("TLP:GREEN", "Campaign", [
-			...(context.summary ? [context.summary] : []),
+			...(context.summary && publishableCampaignText(context.summary) ? [context.summary] : []),
 			summaryLine(context),
 			`Public campaign page, updated as sites go down: ${publicCampaignUrl(dossier.campaignId)}`,
 			`Evidence archive (per site: MHTML capture, screenshots, visit record, RFC 3161-timestamped manifest, our provider correspondence): ${publicEvidenceUrl(dossier.campaignId)}`,

@@ -1,5 +1,6 @@
 import { eq } from "drizzle-orm";
-import { getDb } from "../index";
+import { getDb, type DbExecutor } from "../index";
+import { guardedWrite, type WriteGuard } from "../guard";
 import { analysisRuns, type AnalysisRunKind } from "../schema";
 import type { ResponseInputItem, ResponseOutputItem } from "openai/resources/responses/responses.mjs";
 import { generateId } from "../ids";
@@ -29,26 +30,26 @@ export function stripInputImages<T>(input: T): T {
 }
 
 export class AnalysisRunsEntity {
-    static async create(submissionId: bigint, analysisKind: AnalysisRunKind, input?: Array<ResponseInputItem>) {
-        const db = await getDb();
+    static async create(submissionId: bigint, analysisKind: AnalysisRunKind, input?: Array<ResponseInputItem>, options?: {
+        assertCurrent?: WriteGuard;
+        onCreated?: (tx: DbExecutor, runId: bigint) => void;
+    }) {
         const id = generateId();
-        await db.insert(analysisRuns).values([
-            {
-                id,
-                submissionId,
-                status: "running" as const,
-                analysisKind,
-                input: stripInputImages(input),
-                createdAt: new Date(),
-            },
-        ]);
-
+        const stored = stripInputImages(input);
+        const db = await getDb();
+        db.transaction((tx) => {
+            options?.assertCurrent?.(tx);
+            tx.insert(analysisRuns).values({
+                id, submissionId, status: "running", analysisKind, input: stored, createdAt: new Date(),
+            }).run();
+            options?.onCreated?.(tx, id);
+        }, { behavior: "immediate" });
         return id;
     }
 
-    static async update(id: bigint, values: Partial<typeof analysisRuns.$inferInsert>) {
-        const db = await getDb();
-        await db.update(analysisRuns).set(values.input ? { ...values, input: stripInputImages(values.input) } : values).where(eq(analysisRuns.id, id));
+    static async update(id: bigint, values: Partial<typeof analysisRuns.$inferInsert>, assertCurrent?: WriteGuard) {
+        const stored = values.input ? { ...values, input: stripInputImages(values.input) } : values;
+        await guardedWrite(assertCurrent, (tx) => tx.update(analysisRuns).set(stored).where(eq(analysisRuns.id, id)).run());
     }
 
     static async listForSubmission(submissionId: bigint) {
@@ -63,23 +64,11 @@ export class AnalysisRunsEntity {
         return result.map((run) => ({ ...run, input: stripInputImages(run.input) }));
     }
 
-    static async complete(runId: bigint, output?: Array<ResponseOutputItem>, tokensUsed?: number) {
-        const db = await getDb();
-        const result = await db
-            .update(analysisRuns)
-            .set({
-                status: "completed",
-                output: output,
-                tokensUsed: tokensUsed,
-            })
-            .where(eq(analysisRuns.id, runId))
-            .returning();
-
-        console.log("Analysis run completed:", result);
+    static async complete(runId: bigint, output?: Array<ResponseOutputItem>, tokensUsed?: number, assertCurrent?: WriteGuard) {
+        await this.update(runId, { status: "completed", output, tokensUsed }, assertCurrent);
     }
 
-    static async fail(runId: bigint, data?: unknown) {
-        const db = await getDb();
-        await db.update(analysisRuns).set({ status: "failed", ...(data === undefined ? {} : { data }) }).where(eq(analysisRuns.id, runId));
+    static async fail(runId: bigint, data?: unknown, assertCurrent?: WriteGuard) {
+        await this.update(runId, { status: "failed", ...(data === undefined ? {} : { data }) }, assertCurrent);
     }
 }

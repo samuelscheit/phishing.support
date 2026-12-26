@@ -4,7 +4,7 @@ import { useTemporaryDatabase } from "../../../db/test_helpers";
 import { contactRoute } from "../../resolver/routes";
 import type { AbuseArtifact } from "../../schema";
 import { BrowserFormError, type BrowserFormField, type BrowserFormResponse } from "../kit/browser_form";
-import { DESCRIPTION as description, formAnswer as answer, pngArtifact as png, PNG, readyDraft, TARGET, verifiedPrepare } from "../kit/testing";
+import { DESCRIPTION as description, formAnswer as answer, formTextAnswer, pngArtifact as png, PNG, readyDraft, TARGET, verifiedPrepare } from "../kit/testing";
 import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, ProviderSubmissionRetryLaterError } from "../submission_contracts";
 import { DYNADOT_PROVIDER as PROVIDER } from "./definition";
 import { dynadotProvider } from "./index";
@@ -31,9 +31,9 @@ function fakeSession(options: { post?: () => BrowserFormResponse | Error; fields
 		readFormFields: async (pattern, formSelector) => { calls.push({ kind: "fields", pattern, formSelector }); return options.fields ?? INPUTS; },
 		postForm: async (url, fields, timeoutMs, headers) => {
 			calls.push({ kind: "post", url, fields: [...fields], timeoutMs, headers: headers ? { ...headers } : undefined });
-			const answer = options.post?.() ?? { status: 200, text: "{}", json: {} };
-			if (answer instanceof Error) throw answer;
-			return answer;
+			const result = options.post?.() ?? answer({});
+			if (result instanceof Error) throw result;
+			return result;
 		},
 		close: async () => { closed++; },
 	};
@@ -251,10 +251,10 @@ describe("submitDynadotSubmission", () => {
 
 	test("everything else is ambiguous, never a rejection", async () => {
 		const cases: Array<[string, BrowserFormResponse | Error]> = [
-			["cloudflare challenge", { status: 403, text: "<html>Just a moment...</html>", json: undefined }],
-			["server error", { status: 500, text: "boom", json: undefined }],
+			["cloudflare challenge", formTextAnswer("<html>Just a moment...</html>", 403)],
+			["server error", formTextAnswer("boom", 500)],
 			["server error with data", answer({ data: {} }, 502)],
-			["non-JSON 200", { status: 200, text: "<html>ok</html>", json: undefined }],
+			["non-JSON 200", formTextAnswer("<html>ok</html>")],
 			["json null", answer(null)],
 			["no data", answer({ message: "ok" })],
 			["data not an object", answer({ data: "ok" })],
@@ -268,7 +268,7 @@ describe("submitDynadotSubmission", () => {
 			expect(error, name).not.toBeInstanceOf(ProviderSubmissionRejectedError);
 			expect(error, name).not.toBeInstanceOf(ProviderSubmissionNeedsHumanError);
 		}
-		const { context, preflight } = await prepared(undefined, () => ({ status: 500, text: "boom", json: undefined }));
+		const { context, preflight } = await prepared(undefined, () => formTextAnswer("boom", 500));
 		await expect(submitDynadotSubmission(context, preflight)).rejects.toThrow("HTTP 500 and no recognizable result: boom");
 	});
 

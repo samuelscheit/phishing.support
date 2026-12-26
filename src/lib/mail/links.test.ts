@@ -3,7 +3,8 @@ import { expect, test } from "bun:test";
 import { SubmissionsEntity } from "../db/entities/submissions";
 import { useTemporaryDatabase } from "../db/test_helpers";
 import { getMailWebsiteUrls } from "./parse";
-import { handOffMailLinks, parseMail } from "./ai";
+import { parseMail } from "./ai";
+import { handOffMailLinks } from "./links";
 import { createWebsiteSubmission } from "../submissions/website";
 import { runQueuedVisits } from "../website/visit_queue/test_helpers";
 
@@ -77,9 +78,11 @@ test("a share.google link opens its own case even after another share.google cod
 
 	expect(linked).toHaveLength(1);
 	expect(linked[0]!.url).toBe("https://share.google/xnf72t40tx4fzvKM2");
-	expect(linked[0]!.submissionId).not.toBe(prankId.toString());
+	const first = linked[0]!;
+	if (!("submissionId" in first)) throw new Error("Expected the linked page to have a case.");
+	expect(first.submissionId).not.toBe(prankId.toString());
 	expect(started).toEqual(["https://share.google/xnf72t40tx4fzvKM2"]);
-	const created = await SubmissionsEntity.get(BigInt(linked[0]!.submissionId));
+	const created = await SubmissionsEntity.get(BigInt(first.submissionId));
 	expect(created?.source).toBe("email:375160822747370869");
 	expect(created?.dedupeKey).toBe("website-share.google/xnf72t40tx4fzvKM2");
 });
@@ -98,7 +101,10 @@ test("a link that already has a case links that case; one failing link does not 
 		},
 	});
 
-	expect(linked).toEqual([{ url: "https://kit.example.com/other", submissionId: existingId.toString() }]);
+	expect(linked).toEqual([
+		{ url: "https://broken.example.com/", error: "Could not open a case for this link. Try again." },
+		{ url: "https://kit.example.com/other", submissionId: existingId.toString() },
+	]);
 });
 
 test("links pointing at Phishing Support itself are never handed off as website submissions", async () => {

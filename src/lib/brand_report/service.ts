@@ -168,7 +168,7 @@ async function composeAndSend(params: Parameters<typeof sendToBrand>[0]): Promis
 		snapshot: { brandMailKind: kind },
 		attachments: brandAttachments(params.dossier, first ? newSites : brand.sites),
 	});
-	if (!await AbuseRepository.approveDraftedRoute(route.id, approvalDraftOf(route)!, "sent_automatically")) throw new Error(`The brand mail ${route.id.toString()} changed while it was queued.`);
+	if (!await AbuseRepository.reviewDraftedRoute(route.id, route.draftRevision, { action: "approve", draft: approvalDraftOf(route)!, automatic: true })) throw new Error(`The brand mail ${route.id.toString()} changed while it was queued.`);
 	return { brandId, kind: "sent", route: (await AbuseRepository.getRoute(route.id))! };
 }
 

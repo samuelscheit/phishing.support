@@ -2,15 +2,21 @@ import { describe, expect, test } from "bun:test";
 
 import { GET } from "@/app/api/submissions/[id]/route";
 import { findingLabel, routeHasFinding } from "@/app/submissions/[id]/_components/helpers";
+import { AbuseRepository } from "@/lib/abuse/repository";
+import { REPORT_RETRACTED_EVENT } from "@/lib/abuse/retraction/events";
+import { getDb } from "@/lib/db";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
+import { generateId } from "@/lib/db/ids";
 import type { Submission, WebsiteSubmissionData } from "@/lib/db/schema";
+import { abuseReports } from "@/lib/abuse/schema";
 import { useTemporaryDatabase } from "@/lib/db/test_helpers";
 import { getSubmissionDetails } from "./details";
 import { presentedCase } from "./retraction";
+import { correctedSitesIn } from "./site_corrections";
 
 useTemporaryDatabase();
 
-const verdictOverride = { verdict: "benign" as const, reason: "dialogpay.net is the real DialogPay's.", at: "2026-12-01T09:00:00.000Z" };
+const verdictOverride = { verdict: "benign" as const, ownership: "verified" as const, reason: "dialogpay.net is the real DialogPay's.", at: "2026-12-01T09:00:00.000Z" };
 const website: WebsiteSubmissionData = {
 	url: "https://dialogpay.net/register",
 	routes: [
@@ -29,6 +35,21 @@ const website: WebsiteSubmissionData = {
 const stored = (status: Submission["status"]) => ({ status, verdictOverride: status === "retracted" ? verdictOverride : null, info: "Phishing confirmed at https://dialogpay.net/register; reported to its providers.", data: { kind: "website" as const, website } });
 
 describe("a retracted case as it is shown", () => {
+	test("withdrawal removes every live allegation, including a separate license finding, without certifying an unverified owner", () => {
+		const route = { ...website.routes![0]!, licenseVerification: {
+			impersonationConfirmed: true, checkedAt: "2026-12-01T08:30:00Z", findings: [], secondaryReportDomains: [], summary: "Previous license finding.",
+		} };
+		const submission = {
+			...stored("retracted"), data: { kind: "website" as const, website: { ...website, routes: [route] } },
+			verdictOverride: { ...verdictOverride, verdict: "insufficient_evidence" as const, ownership: "unverified" as const },
+		};
+		const shown = presentedCase(submission);
+		const corrected = shown.data.website.routes[0]!;
+		expect(routeHasFinding(corrected)).toBeFalse();
+		expect(findingLabel(corrected.siteAssessments![0])).toBe("Report withdrawn");
+		expect(route.licenseVerification.impersonationConfirmed).toBeTrue();
+	});
+
 	test("carries the operator's verdict on every site and funnel, keeps the analysis' beside it, and says why in place of the finding", () => {
 		const shown = presentedCase(stored("retracted"));
 		expect(shown.info).toStartWith(`On 2026-12-01T09:00:00.000Z we found that this case was reported in error. ${verdictOverride.reason}`);
@@ -60,5 +81,46 @@ describe("a retracted case as it is shown", () => {
 		const body = JSON.parse(await response.text(), (_key, value) => value) as { info: string; data: { website: WebsiteSubmissionData } };
 		expect(body.info).toBe(details.info!);
 		expect(body.data.website.routes![0]!.siteAssessments![0]).toMatchObject({ finding: "benign", retractedFinding: "phishing" });
+	});
+
+	test("correctedSitesIn never upgrades an earlier insufficient_evidence site to benign from a later overlapping event", async () => {
+		const id = 99n;
+		const multiSite: WebsiteSubmissionData = {
+			url: "https://trylevo.app/",
+			routes: [{
+				hops: [
+					{ index: 0, url: "https://trylevo.app/", hostname: "trylevo.app", status: 200, contentCaptured: true },
+					{ index: 1, url: "https://hostsync.pro/payload", hostname: "hostsync.pro", status: 200, contentCaptured: true },
+				],
+				analyzedHopIndex: 0,
+				siteAssessments: [
+					{ hopIndex: 0, judgedHopIndex: 0, finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Levo" },
+					{ hopIndex: 1, judgedHopIndex: 1, finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "HostSync" },
+				],
+			}],
+		};
+		await SubmissionsEntity.create({ id, kind: "website", data: { kind: "website", website: multiSite }, dedupeKey: "website-trylevo-overlap", status: "reported" });
+		const db = await getDb();
+		const reportA = generateId();
+		const reportB = generateId();
+		db.insert(abuseReports).values([
+			{ id: reportA, submissionId: id, requestPayloadHash: "hash-a", allegationCategory: "phishing", description: "trylevo", status: "canceled" },
+			{ id: reportB, submissionId: id, requestPayloadHash: "hash-b", allegationCategory: "phishing", description: "hostsync", status: "canceled" },
+		]).run();
+		await AbuseRepository.appendEvent({
+			reportId: reportA,
+			eventType: REPORT_RETRACTED_EVENT,
+			data: { reason: "Not verified.", correction: { site: "trylevo.app", sites: ["trylevo.app"], blocked: [], ownership: "unverified", at: "2026-12-01T09:00:00.000Z" } },
+		});
+		await AbuseRepository.appendEvent({
+			reportId: reportB,
+			eventType: REPORT_RETRACTED_EVENT,
+			data: { reason: "Later overlapping correction.", correction: { site: "trylevo.app", sites: ["trylevo.app", "hostsync.pro"], blocked: ["hostsync.pro"], ownership: "verified", at: "2026-12-01T10:00:00.000Z" } },
+		});
+		const sub = (await SubmissionsEntity.get(id))!;
+		const corrected = correctedSitesIn(db, sub);
+		const assessments = corrected.data.kind === "website" ? corrected.data.website.routes![0]!.siteAssessments! : [];
+		expect(assessments[0]!.finding).toBe("insufficient_evidence");
+		expect(assessments[1]!.finding).toBe("benign");
 	});
 });

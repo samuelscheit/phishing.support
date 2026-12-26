@@ -2,15 +2,18 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { CheckCircle2, Layers, RotateCcw, Store } from "lucide-react";
+import { Activity, Eye, Inbox, Layers, MessagesSquare, RotateCcw, Store } from "lucide-react";
 
 import { cn } from "@/lib/util/cn";
 import { LogoutButton } from "./LogoutButton";
 
 const NAV_ITEMS = [
-	{ href: "/operator/approvals", label: "Approvals", icon: CheckCircle2 },
+	{ href: "/operator/approvals", label: "Inbox", icon: Inbox },
 	{ href: "/operator/campaigns", label: "Campaigns", icon: Layers },
 	{ href: "/operator/brands", label: "Brands", icon: Store },
+	{ href: "/operator/watches", label: "Watches", icon: Eye },
+	{ href: "/operator/provider-feedback", label: "Provider feedback", icon: MessagesSquare },
+	{ href: "/operator/health", label: "Health", icon: Activity },
 	{ href: "/operator/retries", label: "Retried cases", icon: RotateCcw },
 ] as const;
 
@@ -19,8 +22,8 @@ export function OperatorNav() {
 
 	return (
 		<header className="sticky top-0 z-30 border-b border-border/80 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/85">
-			<div className="mx-auto flex w-full max-w-6xl flex-col sm:h-14 sm:flex-row sm:items-center sm:gap-5 sm:px-4">
-				<div className="flex h-12 items-center justify-between px-4 sm:h-auto sm:px-0">
+			<div className="mx-auto flex w-full max-w-6xl flex-col xl:h-14 xl:flex-row xl:items-center xl:gap-3 xl:px-4">
+				<div className="flex h-12 items-center justify-between px-4 xl:h-auto xl:px-0">
 					<Link
 						href="/"
 						className="flex shrink-0 items-center gap-2 text-sm font-semibold tracking-tight text-foreground transition-opacity hover:opacity-80"
@@ -30,12 +33,12 @@ export function OperatorNav() {
 							Operator
 						</span>
 					</Link>
-					<div className="sm:hidden">
+					<div className="xl:hidden">
 						<LogoutButton />
 					</div>
 				</div>
 
-				<span aria-hidden className="hidden h-4 w-px shrink-0 bg-border sm:block" />
+				<span aria-hidden className="hidden h-4 w-px shrink-0 bg-border xl:block" />
 
 				<nav
 					aria-label="Operator navigation"
@@ -62,7 +65,7 @@ export function OperatorNav() {
 					})}
 				</nav>
 
-				<div className="hidden shrink-0 sm:block">
+				<div className="hidden shrink-0 xl:block">
 					<LogoutButton />
 				</div>
 			</div>

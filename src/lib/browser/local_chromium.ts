@@ -1,5 +1,4 @@
-import { homedir } from "node:os";
+import { chromium } from "patchright";
 
-/** A headless Chromium on this machine, for tests and development fixtures (`PHISHING_TEST_CHROMIUM` overrides). */
-export const localChromium = process.env.PHISHING_TEST_CHROMIUM
-	?? `${homedir()}/Library/Caches/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-mac-arm64/chrome-headless-shell`;
+/** The browser for local fixtures. Patchright resolves its pinned build for this OS and CPU. */
+export const localChromium = process.env.PHISHING_TEST_CHROMIUM?.trim() || chromium.executablePath();

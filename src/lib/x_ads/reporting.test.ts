@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { AbuseRepository } from "../abuse/repository";
 import { SubmissionsEntity } from "../db/entities/submissions";
@@ -9,13 +9,6 @@ import { parseSyndicatedPost, X_POST_EVIDENCE_NAME, type XPost } from "./post";
 import { buildXPostReportRequest, caseXPixelIds, reportCaseXPosts, reportReportedCaseXPosts, X_NOTICE_MAX_LENGTH, xPostFindingOf, xPostNotice, xPostOutcomeText } from "./reporting";
 
 useTemporaryDatabase();
-
-const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-beforeAll(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "x-post-reporting-test-secret-of-32-bytes"; });
-afterAll(() => {
-	if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-});
 
 const CONFIRMED = new Date("2026-12-11T21:40:00Z");
 /** The promoted post that sent readers to the notchy.* ClickFix kit (case 389815957935100182). */
@@ -128,7 +121,7 @@ describe("reporting a case's X posts", () => {
 			createReport: async ({ request }) => {
 				const original = request.originalRequest as { sourceReportId: string; pageUrl: string; finding: string };
 				created.push({ sourceReportId: original.sourceReportId, pageUrl: original.pageUrl, finding: original.finding });
-				return { reportId: 1n, trackingToken: "t", created: true };
+				return { reportId: 1n, created: true };
 			},
 		});
 		expect(created).toEqual([{ sourceReportId: site.reportId.toString(), pageUrl: "https://notchy.fit/", finding: "malware" }]);

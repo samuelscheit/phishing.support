@@ -70,6 +70,41 @@ describe("what makes mail a delivery report", () => {
 		const report = await mail(["From: MAILER-DAEMON@mx.isp.example", "Subject: failure notice"], "Message-ID: <ABUSE-0AF1@Phishing.Support>\r\nIn-Reply-To: <other@isp.example>");
 		expect(deliveryFailure(report)).toEqual({ messageIds: ["<abuse-0af1@phishing.support>"] });
 	});
+
+	test("RFC 3464 DSN with returned headers extracts only the bounced Message-ID and ignores earlier References from the same thread", async () => {
+		const boundary = "dsn-followup-boundary";
+		const dsn = await simpleParser(Buffer.from([
+			"From: Mail Delivery System <mailer-daemon@mx.isp.example>",
+			"To: support@phishing.support",
+			"Subject: Undelivered Mail Returned to Sender",
+			"MIME-Version: 1.0",
+			`Content-Type: multipart/report; report-type=delivery-status; boundary="${boundary}"`,
+			"",
+			`--${boundary}`,
+			"Content-Type: text/plain; charset=utf-8",
+			"",
+			"Delivery failed for your follow-up message.",
+			`--${boundary}`,
+			"Content-Type: message/delivery-status",
+			"",
+			"Action: failed",
+			"Status: 5.1.1",
+			"Diagnostic-Code: smtp; 550 5.1.1 User unknown",
+			`--${boundary}`,
+			"Content-Type: text/rfc822-headers",
+			"",
+			"From: support@phishing.support",
+			"To: abuse@hosting.example",
+			"Subject: Re: Case 101",
+			"Message-ID:",
+			" <abuse-answer-9999@phishing.support>",
+			"In-Reply-To: <thread-1@hosting.example>",
+			"References: <abuse-initial-1111@phishing.support> <thread-1@hosting.example>",
+			"",
+			`--${boundary}--`,
+		].join("\r\n")));
+		expect(deliveryFailure(dsn)).toEqual({ messageIds: ["<abuse-answer-9999@phishing.support>"] });
+	});
 });
 
 describe("what a delivery report says", () => {

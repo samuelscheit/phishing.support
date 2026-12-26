@@ -66,7 +66,8 @@ export async function classifyCapturedPage(submissionId: bigint, hop: WebsiteNav
 		analysisKind: "classification",
 		options: {
 			model: defaultResponseModel,
-			input: buildWebsiteClassificationInput(hop, archive, await (dependencies.domainRegistration ?? lookupDomainRegistration)(new URL(hop.url).hostname), analysisInstructions),
+			// Registration is supplementary context here. The ownership check records any outage of its own.
+			input: buildWebsiteClassificationInput(hop, archive, await (dependencies.domainRegistration ?? lookupDomainRegistration)(new URL(hop.url).hostname).catch(() => undefined), analysisInstructions),
 			// The classifier checks a brand's official domains when the page's domain is not the one it knows.
 			tools: [{ type: "web_search" }],
 			text: { format: WEBSITE_CLASSIFICATION_FORMAT, verbosity: "low" },

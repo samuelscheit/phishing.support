@@ -18,7 +18,9 @@ export type SubmissionSeo = {
 	indexable: boolean;
 };
 
-const RETRACTED = { verdict: "Report retracted: legitimate", tone: "safe", phrase: "was wrongly reported as a phishing site; we withdrew every report about it" } as const;
+const RETRACTED = { verdict: "Report withdrawn · ownership verified", tone: "safe", phrase: "was reported in error. We verified ownership" } as const;
+const WITHDRAWN = { verdict: "Report withdrawn", tone: "neutral", phrase: "was reported in error. Ownership has not been verified" } as const;
+const PARTIAL = { verdict: "Some findings withdrawn", tone: "neutral", phrase: "has a case with corrections to individual sites" } as const;
 
 const VERDICT_STATUSES = new Set<Submission["status"]>(["reported", "invalid"]);
 
@@ -28,6 +30,8 @@ const DESCRIPTION_LENGTH = 160;
 function websiteVerdict(submission: Submission): Pick<SubmissionSeo, "verdict" | "tone"> & { phrase: string } {
 	const website = submission.data.kind === "website" ? submission.data.website : undefined;
 	switch (submission.status) {
+		case "review":
+			return { verdict: "Ownership under review", tone: "pending", phrase: "has a sign-in page whose ownership is being reviewed" };
 		case "reported": {
 			const malware = website && routeSiteAssessments(website).some((assessment) => assessment.finding === "malware");
 			return malware
@@ -68,7 +72,11 @@ export function submissionSeo(submission: Submission): SubmissionSeo {
 		? websiteSiteName(submission.data.kind === "website" ? submission.data.website?.url : undefined) ?? "Website"
 		: (submission.data.kind === "email" && submission.data.email?.subject?.trim()) || "Email without a subject";
 	const retraction = caseRetraction(submission);
-	const { verdict, tone, phrase } = retraction ? RETRACTED : isWebsite ? websiteVerdict(submission) : emailVerdict(submission);
+	const withdrawn = submission.data.kind === "website" ? routeSiteAssessments(submission.data.website).filter((assessment) => assessment.retractedFinding) : [];
+	const partial = !retraction && withdrawn.length > 0;
+	const verified = retraction?.ownership === "verified" && withdrawn.every((assessment) => assessment.finding === "benign");
+	const { verdict, tone, phrase } = retraction ? (verified ? RETRACTED : WITHDRAWN)
+		: partial ? PARTIAL : isWebsite ? websiteVerdict(submission) : emailVerdict(submission);
 	const named = isWebsite ? subject : `The email “${truncateAtWord(subject, 70, { ellipsis: true })}”`;
 	const checked = `Checked on ${utcDate(submission.createdAt)} by Phishing Support.`;
 	// Only a finished verdict's text says what was found; a failure's is a technical error. A retraction's is the operator's reason.
@@ -77,9 +85,9 @@ export function submissionSeo(submission: Submission): SubmissionSeo {
 		subject,
 		verdict,
 		tone,
-		title: retraction ? `${isWebsite ? subject : `“${truncateAtWord(subject, 60, { ellipsis: true })}”`} – ${verdict}`
+		title: retraction || partial || submission.status === "review" ? `${isWebsite ? subject : `“${truncateAtWord(subject, 60, { ellipsis: true })}”`} – ${verdict}`
 			: isWebsite ? `Is ${subject} a scam? ${verdict}` : `“${truncateAtWord(subject, 60, { ellipsis: true })}” – ${verdict}`,
 		description: truncateAtWord(`${named} ${phrase}. ${retraction ? "" : `${checked} `}${finding}`, DESCRIPTION_LENGTH, { ellipsis: true }),
-		indexable: !retraction,
+		indexable: !retraction && !partial && submission.status !== "review",
 	};
 }

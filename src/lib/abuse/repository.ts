@@ -25,7 +25,7 @@ import {
 	settleEmailDelivery,
 } from "./persistence/email_delivery";
 import { appendEvent, getEvent, listEvents, listEventsOfType, listNonJobEvents } from "./persistence/events";
-import { approveDraftedRoute, getCampaignReport, listCampaignRoutesByRegistryKey, listRoutesAwaitingApproval, listRoutesWithPendingSend, saveApprovalDraft, setCaseReference } from "./persistence/approvals";
+import { getCampaignReport, listCampaignRoutesByRegistryKey, listRoutesAwaitingApproval, listRoutesWithPendingSend, reviewDraftedRoute, setCaseReference } from "./persistence/approvals";
 import {
 	advanceQueuedJobsForReport,
 	claimNextJob,
@@ -88,21 +88,16 @@ import {
 	startBrowserTask,
 	replaceStartingDraft,
 } from "./persistence/provider_runs";
+import { createReport } from "./persistence/report_creation";
+import { dismissMalwareProofReport, listReportsAwaitingMalwareProof, recordMalwareProofCheckAndReschedule } from "./persistence/proof_holds";
+import { holdInvestigatedReportForMalwareProof, releaseInvestigatedReport, releaseMalwareProofReport } from "./persistence/report_decisions";
 import {
-	createReport,
-	dismissMalwareProofReport,
-	holdInvestigatedReportForMalwareProof,
-	listReportsAwaitingMalwareProof,
-	recordMalwareProofCheckAndReschedule,
-	releaseInvestigatedReport,
-	releaseMalwareProofReport,
 	getReport,
 	listReportsByIds,
 	getReportForSubmission,
 	listReportsForSubmission,
 	listJoinedReportsForSubmission,
 	listJoinedReportLinksForSubmission,
-	listJoinedCases,
 	listJoinedCaseLinks,
 	getReportInput,
 	getRoute,
@@ -115,7 +110,7 @@ import {
 	listUnresolvedProviderRuns,
 	upsertDerivedTarget,
 	transitionReportStatus,
-} from "./persistence/reports";
+} from "./persistence/report_records";
 import { recomputeReportStatus } from "./persistence/report_status";
 import {
 	findVerifiedRegistrarMailboxes,
@@ -125,7 +120,7 @@ import {
 	upsertResolvedRoute,
 } from "./persistence/routes";
 
-export type { CreatedAbuseReport } from "./persistence/reports";
+export type { CreatedAbuseReport } from "./persistence/report_creation";
 export { aggregateReportStatus } from "./persistence/state";
 
 export const AbuseRepository = {
@@ -142,7 +137,6 @@ export const AbuseRepository = {
 	listReportsForSubmission,
 	listJoinedReportsForSubmission,
 	listJoinedReportLinksForSubmission,
-	listJoinedCases,
 	listJoinedCaseLinks,
 	listTargets,
 	listTargetSummaries,
@@ -239,8 +233,7 @@ export const AbuseRepository = {
 	getEvent,
 	appendEvent,
 	recomputeReportStatus,
-	saveApprovalDraft,
-	approveDraftedRoute,
+	reviewDraftedRoute,
 	listRoutesAwaitingApproval,
 	setCaseReference,
 	getCampaignReport,

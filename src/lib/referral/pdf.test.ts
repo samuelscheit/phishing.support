@@ -16,6 +16,7 @@ import type { Dossier } from "./dossier";
 import {
 	ERVV_FILENAME_REGEX,
 	ERVV_MAX_FILENAME_LENGTH,
+	generateCampaignMjpPdf,
 	generateCampaignMjpPdfs,
 	mjpPdfFilename,
 	toWinAnsiSafe,
@@ -34,6 +35,8 @@ function sampleDossier(): Dossier {
 		sites: [
 			{
 				key: "11:101",
+				memberKeys: ["11:101"],
+				observations: [],
 				submissionId: "11",
 				reportId: "101",
 				url: "https://dhl-paket-prüfung.example/login?token=äöü",
@@ -217,6 +220,62 @@ describe("nationwide German authorities & DE-server suggestions", () => {
 });
 
 describe("ERVV-compliant PDF generator", () => {
+	test("an uncertain send and an automated receipt never become a delivery date or a verified suspension in a filing", async () => {
+		const dossier = sampleDossier();
+		const site = dossier.sites[0]!;
+		site.reports = [{ provider: "Example Host", target: site.host, channel: "email", status: "unknown_external_state" }];
+		site.correspondence = [{
+			reportId: site.reportId, direction: "inbound", provider: "Other Host", to: [], classification: "acknowledged",
+			subject: "Report status: accepted", text: "Ticket received. This does not mean the site was suspended.", occurredAt: site.firstSeenAt,
+		}];
+		const pdfs = await generateCampaignMjpPdfs({
+			dossier, authority: authorityById("by-zcb")!, caseTag: "PS-1234abcd", mode: "complaint",
+			complainant: { name: "Test", addressLines: ["Musterstraße 1", "80331 München"] },
+		});
+		const record = pdfs.map((pdf) => extractPdfTextTokens(pdf.bytes)).join(" ");
+		expect(record).toContain("Zustellung unklar");
+		expect(record).not.toContain("Erste Meldung");
+		expect(record).not.toContain("Sperrung bestätigt");
+		expect(record).not.toContain("Gesperrt (bestätigt)");
+		expect(record).not.toContain("Sperrbestätigung");
+		expect(record).not.toContain("Maßnahme gemeldet");
+	});
+
+	test("a filing identifies the observations behind a chain, separates IP context and avoids claiming a common operator", async () => {
+		const dossier = sampleDossier();
+		const urls = ["https://a.example.org/", "https://b.example.net/", "https://c.example.com/"];
+		dossier.indicators = [
+			{ kind: "ad_pixel", value: "x-pixel:abc", evidence: {}, sites: urls.slice(0, 2), links: true },
+			{ kind: "ad_account", value: "x-account:123", evidence: {}, sites: urls.slice(1), links: true },
+			{ kind: "registered_domain", value: "example.com", evidence: {}, sites: urls.slice(2), links: true },
+			{ kind: "origin_ip", value: "192.0.2.1", evidence: {}, sites: urls, links: false },
+		];
+		dossier.sites = urls.map((url, index) => {
+			const base = dossier.sites[0]!;
+			const submissionId = String(11 + index);
+			const reportId = String(101 + index);
+			const key = `${submissionId}:${reportId}`;
+			const indicators = dossier.indicators.filter((item) => item.sites.includes(url)).map((item) => ({ ...item, recordedAt: base.firstSeenAt }));
+			return {
+				...base, url, host: new URL(url).hostname, key, memberKeys: [key], submissionId, reportId, indicators,
+				observations: [{ key, submissionId, reportId, url, caseCreatedAt: base.firstSeenAt, indicators, artifactIds: base.evidence.map((file) => file.artifactId) }],
+			};
+		});
+		const [complaint, evidence] = await generateCampaignMjpPdfs({
+			dossier, authority: authorityById("by-zcb")!, caseTag: "PS-1234abcd", mode: "complaint",
+			complainant: { name: "Test", addressLines: ["Musterstraße 1", "80331 München"] },
+		});
+		for (const pdf of [complaint!, evidence!]) {
+			const text = extractPdfTextTokens(pdf.bytes).replace(/\s+/g, " ");
+			expect(text).toContain("a.example.org und c.example.com sind über b.example.net mittelbar verbunden");
+			expect(text).not.toContain("derselben Tätergruppierung");
+			expect(text).not.toContain("denselben Tätern");
+			for (const label of ["Tracking-Pixel", "Werbekonto", "Registrierte Domain", "Server-IP", "Nur Kontext", "Einzelfund"]) expect(text).toContain(label);
+		}
+		const index = extractPdfTextTokens(evidence!.bytes);
+		for (const reference of ["11:101", "12:102", "13:103", "observations.csv"]) expect(index).toContain(reference);
+	});
+
 	test("enforces strict ERVV filename rules (<= 90 chars, ASCII-only, no spaces or umlauts)", () => {
 		const names = [
 			mjpPdfFilename("complaint", "9876543210", false),
@@ -313,6 +372,22 @@ describe("ERVV-compliant PDF generator", () => {
 		expect(text03).toContain("abuse@hetzner.com");
 	});
 
+	test("an empty or omitted selection never turns into a full-campaign supplement, including individual previews", async () => {
+		const params = {
+			dossier: sampleDossier(),
+			complainant: { name: "Test", addressLines: ["Musterstraße 1", "80331 München"] },
+			authority: authorityById("by-zcb")!,
+			caseTag: "PS-1234abcd",
+			mode: "supplement" as const,
+		};
+		for (const request of [params, { ...params, newSites: [] }]) {
+			await expect(generateCampaignMjpPdfs(request)).rejects.toThrow(/no new sites/i);
+			for (const kind of ["complaint", "sites_indicators", "providers_preservation"] as const) {
+				await expect(generateCampaignMjpPdf(kind, request)).rejects.toThrow(/no new sites/i);
+			}
+		}
+	});
+
 	test("generates Nachtrag PDF with Aktenzeichen in supplement mode", async () => {
 		const dossier = sampleDossier();
 		const pdfs = await generateCampaignMjpPdfs({
@@ -321,6 +396,7 @@ describe("ERVV-compliant PDF generator", () => {
 			authority: authorityById("by-zcb")!,
 			caseTag: "PS-1234abcd",
 			mode: "supplement",
+			newSites: dossier.sites,
 			caseReference: "401 UJs 12345/26",
 		});
 		expect(pdfs[0]!.fileName).toBe("01_Nachtrag_9876543210.pdf");
@@ -395,6 +471,7 @@ describe("ERVV-compliant PDF generator", () => {
 				from: "abuse@hetzner.com",
 				to: ["abuse-reports@phishing.support"],
 				subject: "[HTZ-2026-999] Account suspended",
+				classification: "action_taken",
 				text: "Der Server 116.202.10.20 wurde gesperrt und ist offline.",
 			},
 		];
@@ -425,7 +502,8 @@ describe("ERVV-compliant PDF generator", () => {
 		// PDF 03 contains unified chronology, extracted .eml excerpt, origin disclosure & takedown tags
 		const text03 = extractPdfTextTokens(pdfs[2]!.bytes);
 		expect(text03).toContain("Origin-Offenlegung");
-		expect(text03).toContain("Sperrung bestätigt");
+		expect(text03).toContain("Maßnahme gemeldet");
+		expect(text03).not.toContain("Sperrung bestätigt");
 		expect(text03).toContain("CF-2026-4411");
 		expect(text03).toContain("HTZ-2026-999");
 		expect(text03).toContain("116.202.10.20 wurde gesperrt");
@@ -480,6 +558,8 @@ describe("ERVV-compliant PDF generator", () => {
 			sites: [
 				{
 					key: "382773377481314520:382774214765056283",
+					memberKeys: ["382773377481314520:382774214765056283"],
+					observations: [],
 					submissionId: "382773377481314520",
 					reportId: "382774214765056283",
 					url: "https://www.charm-modern-interior-kitchen.autos/1k80tmlku/l?btd=dHJrLnBvcnQ&cid=caHEIc4LQ8&exptoken=MTc5NTMyNzU0MDI2Nw",
@@ -547,6 +627,8 @@ describe("ERVV-compliant PDF generator", () => {
 				},
 				{
 					key: "386328709314908179:386329434606541890",
+					memberKeys: ["386328709314908179:386329434606541890"],
+					observations: [],
 					submissionId: "386328709314908179",
 					reportId: "386329434606541890",
 					url: "https://www.lightdeerstairs.autos/1k8q67o7k/l",

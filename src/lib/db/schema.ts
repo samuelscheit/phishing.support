@@ -14,18 +14,24 @@ export const submissionKind = ["email", "website"] as const;
 export type SubmissionKind = (typeof submissionKind)[number];
 
 /**
- * `queued`: a website case waiting in the visit queue for its turn;
+ * `queued`: an email or website case waiting for its worker;
+ * `review`: a website waiting for confirmation of brand ownership;
  * `collected`: a host of a site group already reported, named by that report
  * without a visit of its own (website/visit_queue);
  * `retracted`: an operator found the case a false positive after it was
  * reported (`verdictOverride` says why); its reports were withdrawn and
  * nothing reports it again (abuse/retraction).
  */
-export const submissionStatus = ["queued", "running", "failed", "reported", "invalid", "collected", "retracted"] as const;
+export const submissionStatus = ["queued", "running", "failed", "reported", "invalid", "collected", "retracted", "review"] as const;
 export type SubmissionStatus = (typeof submissionStatus)[number];
 
-/** An operator's verdict that replaces the analysis' own: the case is benign, for `reason`, since `at`. Set with status `retracted`. */
-export type SubmissionVerdictOverride = { verdict: "benign"; reason: string; at: string };
+/** The operator's reason for withdrawing a case, including whether they verified its ownership. */
+export type SubmissionVerdictOverride = {
+	verdict: "benign" | "insufficient_evidence";
+	reason: string;
+	at: string;
+	ownership?: "verified" | "unverified";
+};
 
 export const analysisRunStatus = ["running", "completed", "failed"] as const;
 export type AnalysisRunStatus = (typeof analysisRunStatus)[number];
@@ -35,9 +41,13 @@ export const analysisRunKind = ["analysis", "classification"] as const;
 export type AnalysisRunKind = (typeof analysisRunKind)[number];
 
 
+/** One outcome per link, even when several URLs share a website case. */
+export type EmailLink = { url: string; submissionId: string; receiptId?: string } | { url: string; error: string };
+
 export type EmailSubmissionData = MailData & {
-	/** The website case each linked page was handed to; several links may share one case. */
-	linkedWebsites?: Array<{ url: string; submissionId: string }>;
+	linkedWebsites?: EmailLink[];
+	/** Link handoffs can be retried while keeping the original email verdict. */
+	retryingLinks?: true;
 };
 
 /**
@@ -169,6 +179,32 @@ export const submissions = sqliteTable(
 
 export type Submission = InferSelectModel<typeof submissions>;
 
+/** Each requested URL stays distinct even when intake finds an existing case for its site. */
+export const websiteReceipts = sqliteTable(
+	"website_receipts",
+	{
+		id: text("id").primaryKey(),
+		submissionId: sqliteBigint("submission_id").notNull().references(() => submissions.id, { onDelete: "cascade" }),
+		requestedUrl: text("requested_url").notNull(),
+		/** Preserve the destination resolved at intake for links that can point elsewhere later. */
+		resolvedUrl: text("resolved_url"),
+		instructions: text("instructions", { mode: "json" }).$type<ReporterInstructions>(),
+		visitSubmissionId: sqliteBigint("visit_submission_id").references(() => submissions.id, { onDelete: "set null" }),
+		createdAt: sqliteTimestamp("created_at").notNull().default(sql`(unixepoch() * 1000)`),
+	},
+	(table) => [
+		index("website_receipts_submission_created_idx").on(table.submissionId, table.createdAt),
+		index("website_receipts_visit_submission_idx").on(table.visitSubmissionId),
+	],
+);
+
+/** Raw mail awaiting analysis, separate from the public artifacts of its case. */
+export const emailInputs = sqliteTable("email_inputs", {
+	submissionId: sqliteBigint("submission_id").primaryKey().references(() => submissions.id, { onDelete: "cascade" }),
+	sha256: text("sha256").notNull(),
+	size: sqliteInteger("size").notNull(),
+});
+
 /** Who started a retry: someone pressing "Analyze again", or the server re-queuing a case on its own. */
 export const submissionRetryTrigger = ["manual", "automatic"] as const;
 export type SubmissionRetryTrigger = (typeof submissionRetryTrigger)[number];
@@ -294,11 +330,29 @@ export const mailIngest = sqliteTable(
 
 export type MailIngest = InferSelectModel<typeof mailIngest>;
 
+/** Which attachment reached which case, independent of content deduplication and of the message's final disposition. */
+export const mailIngestItems = sqliteTable(
+	"mail_ingest_items",
+	{
+		mailbox: text("mailbox").notNull(),
+		uidValidity: sqliteInteger("uid_validity").notNull(),
+		uid: sqliteInteger("uid").notNull(),
+		itemIndex: sqliteInteger("item_index").notNull(),
+		submissionId: sqliteBigint("submission_id").notNull().references(() => submissions.id, { onDelete: "cascade" }),
+	},
+	(table) => [
+		uniqueIndex("mail_ingest_items_mailbox_uid_item_unique").on(table.mailbox, table.uidValidity, table.uid, table.itemIndex),
+		index("mail_ingest_items_submission_idx").on(table.submissionId),
+	],
+);
+
 // The reporting aggregate lives in the abuse schema. Re-exporting it keeps
 // one migration history for both schemas.
 export * from "../abuse/schema";
+export * from "../abuse/approval/ownership_schema";
 export * from "../campaign/schema";
 export * from "../liveness/schema";
 export * from "../favicon/schema";
 export * from "../brand_report/schema";
 export * from "../referral/mjp/schema";
+export * from "../notifications/schema";

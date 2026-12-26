@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { SubmissionsEntity } from "../../db/entities/submissions";
 import { useTemporaryDatabase } from "../../db/test_helpers";
@@ -21,15 +21,6 @@ const HERSTEL_FIELDS = [
 
 describe("captured kit facts", () => {
 	useTemporaryDatabase();
-	const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	beforeEach(() => {
-		process.env.ABUSE_TRACKING_TOKEN_SECRET = "test-secret-that-is-at-least-thirty-two-bytes-long";
-	});
-	afterAll(() => {
-		if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-		else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-	});
-
 	test("categorizes cited fields and lists exfiltration backends found by the probe", async () => {
 		const submissionId = 430000000000000001n;
 		await SubmissionsEntity.create({

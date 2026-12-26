@@ -12,20 +12,12 @@ import { campaignDisplayTitle, formatCampaignDateRange, INDICATOR_DETAIL_LABEL }
 import type { CampaignOverview, ReferralMailView } from "@/lib/referral/overview";
 import { cn } from "@/lib/util/cn";
 import { formatUtcDateTime } from "@/lib/util/date_time";
-import { DraftEditor, ErrorLine, useOperatorAction } from "../../DraftedMail";
+import { DraftEditor, ErrorLine, MAIL_KIND_LABEL, useOperatorAction } from "../../DraftedMail";
 import { OperatorPageHeader } from "../../OperatorUI";
 import { BrandOwners } from "./BrandOwners";
 import { MjpReferralSection } from "./MjpReferralSection";
-
-const KIND_LABEL: Record<string, string> = {
-	complaint: "Criminal complaint",
-	supplement: "Supplement",
-	preservation_notice: "Preservation notice",
-	brand_report: "Brand report",
-	brand_supplement: "Brand supplement",
-	sharing_report: "Campaign shared",
-	sharing_supplement: "Campaign update",
-};
+import { plural } from "@/lib/util/values";
+import { authorityFilingAction } from "../filing_action";
 
 const STATUS_LABEL: Record<string, string> = {
 	awaiting_approval: "awaiting approval",
@@ -48,14 +40,14 @@ function statusClass(status: string): string {
 
 function AuthorityCard({ authority, campaignId }: { authority: CampaignOverview["authorities"][number]; campaignId: string }) {
 	const { busy, error, run } = useOperatorAction();
-	const action = authority.hasComplaint ? "supplement" : "complaint";
-	const disabled = busy || authority.hasDraftAwaitingApproval || (authority.hasComplaint && authority.unreportedSiteCount === 0);
+	const { action, label } = authorityFilingAction(authority);
 	return (
-		<div className="flex min-w-0 flex-col gap-3 rounded-xl border bg-background p-4 shadow-2xs">
+		<div id={`mail-authority-${authority.id}`} className="flex min-w-0 scroll-mt-28 flex-col gap-3 rounded-xl border bg-background p-4 shadow-2xs target:ring-2 target:ring-primary">
 			<div className="min-w-0 space-y-1">
 				<p className="text-sm font-medium leading-snug">{authority.name}</p>
 				<p className="truncate font-mono text-xs text-muted-foreground" title={authority.email}>{authority.email}</p>
 				<p className="text-xs leading-relaxed text-muted-foreground">{authority.scope}</p>
+				<p className="text-xs tabular-nums">{plural(authority.reportedSiteCount, "site", "sites")} filed · {authority.unreportedSiteCount} new</p>
 			</div>
 			{authority.caseReference && (
 				<p className="text-xs text-muted-foreground">
@@ -66,15 +58,11 @@ function AuthorityCard({ authority, campaignId }: { authority: CampaignOverview[
 				<Button
 					size="sm"
 					variant={authority.hasComplaint ? "outline" : "default"}
-					disabled={disabled}
+					disabled={busy || !action}
 					onClick={() => run(`/api/operator/campaigns/${campaignId}/referrals`, { action, authorityId: authority.id })}
 				>
 					<Gavel className="size-3.5" />
-					{authority.hasDraftAwaitingApproval
-						? "Draft awaiting approval"
-						: authority.hasComplaint
-							? authority.unreportedSiteCount > 0 ? `Draft supplement (${authority.unreportedSiteCount} new)` : "All sites reported"
-							: "Draft complaint"}
+					{label}
 				</Button>
 				<a href={authority.source} target="_blank" rel="noreferrer" className="text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">
 					Source
@@ -190,11 +178,11 @@ function CaseReferenceEditor({ mail }: { mail: ReferralMailView }) {
 function MailCard({ mail, reportId }: { mail: ReferralMailView; reportId?: string }) {
 	const awaiting = mail.status === "awaiting_approval";
 	return (
-		<Card className={cn("min-w-0 overflow-hidden shadow-2xs", awaiting && "border-amber-300")}>
+		<Card id={`mail-${mail.routeId}`} className={cn("min-w-0 scroll-mt-28 overflow-hidden shadow-2xs target:ring-2 target:ring-primary", awaiting && "border-amber-300")}>
 			<CardHeader className="gap-1 p-4 pb-3">
 				<CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold">
 					{mail.kind === "preservation_notice" ? <ShieldCheck className="size-4 shrink-0 text-muted-foreground" /> : <Mail className="size-4 shrink-0 text-muted-foreground" />}
-					<span>{KIND_LABEL[mail.kind] ?? mail.kind}</span>
+					<span>{MAIL_KIND_LABEL[mail.kind] ?? mail.kind}</span>
 					<Badge variant="outline" className={statusClass(mail.status)}>{STATUS_LABEL[mail.status] ?? mail.status.replaceAll("_", " ")}</Badge>
 					{mail.caseReference && <Badge variant="secondary" className="font-mono">{mail.caseReference}</Badge>}
 				</CardTitle>
@@ -314,7 +302,7 @@ export function CampaignPageClient({ overview }: { overview: CampaignOverview })
 
 			<BrandOwners view={overview.brandOwners} campaignId={overview.campaignId} />
 
-			<section className="min-w-0 space-y-4">
+			<section id="referral" className="min-w-0 scroll-mt-28 space-y-4">
 				<h2 className="text-base font-semibold tracking-tight">Criminal referral</h2>
 				<MjpReferralSection overview={overview} />
 				{overview.canPreparePreservation && (
@@ -333,7 +321,7 @@ export function CampaignPageClient({ overview }: { overview: CampaignOverview })
 				)}
 				{emailAuthorities.length > 0 && (
 					<div className="space-y-2.5 pt-1">
-						<h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Legacy e-mail referral (Bavaria)</h3>
+						<h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Email referral</h3>
 						<div className="grid gap-3 md:grid-cols-3">
 							{emailAuthorities.map((authority) => (
 								<AuthorityCard key={authority.id} authority={authority} campaignId={overview.campaignId} />

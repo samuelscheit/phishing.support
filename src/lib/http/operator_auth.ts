@@ -8,7 +8,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
  */
 export const OPERATOR_SESSION_COOKIE = "phishing_operator_session";
 export const OPERATOR_SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
-const DEFAULT_OPERATOR_REDIRECT = "/operator/campaigns";
+const DEFAULT_OPERATOR_REDIRECT = "/operator/approvals";
 
 function configuredPassword(env: Record<string, string | undefined>): string | undefined {
 	const password = env.OPERATOR_PASSWORD;

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import sharp from "sharp";
 
 import { useTemporaryDatabase } from "../../db/test_helpers";
@@ -17,13 +17,6 @@ import { SubmissionsEntity } from "../../db/entities/submissions";
 import { sha256Hex } from "../../util/hash";
 
 useTemporaryDatabase();
-
-const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-beforeAll(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "decision-follow-up-test-secret-32-bytes!"; });
-afterAll(() => {
-	if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-});
 
 // Production case 375628583143477248: paneo.work hides its command in an install dialog;
 // keychainagent.pro serves the payload only to curl. Cloudflare denied the page as no_abuse_found.
@@ -495,6 +488,22 @@ describe("generic email route decision follow-up", () => {
 		await AbuseRepository.setMailClassification(reply.id, options.state ?? "needs_more_information", "Asked for screenshot.");
 		return { reportId: report.reportId, route, replyId: reply.id };
 	}
+
+	test("a delayed automatic decision cannot double-answer a question the operator already approved", async () => {
+		const { listProviderTasks } = await import("../approval/provider_tasks");
+		const { approveProviderAnswer, previewProviderAnswer } = await import("../approval/answer");
+		const { route, replyId } = await genericEmailRoute();
+		const [task] = await listProviderTasks();
+		const ref = { routeId: route.id, key: task!.key };
+		const text = "Reviewed at 12:00 UTC.";
+		const preview = await previewProviderAnswer(ref, text);
+		await approveProviderAnswer(ref, text, preview.revision);
+		const { sent, send } = recordingSend();
+		const { model, inputs } = scripted([call("answer", { text: "A duplicate.", attachments: [], summary: "Duplicate" })]);
+		expect(await followUpProviderDecision({ routeId: route.id, state: "needs_more_information", messageId: replyId }, { model, tools, send })).toBe("skipped");
+		expect(inputs).toHaveLength(0);
+		expect(sent).toHaveLength(0);
+	});
 
 	test("replies in-thread on a generic email route with attachments, threading headers, and same-domain recipient, and guards against loops", async () => {
 		const { reportId, route, replyId } = await genericEmailRoute();

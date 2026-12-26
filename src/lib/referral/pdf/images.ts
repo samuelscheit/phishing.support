@@ -1,3 +1,4 @@
+import { representativeEvidence } from "../observations";
 import sharp from "sharp";
 import type { PDFDocument, PDFImage } from "pdf-lib";
 
@@ -78,7 +79,7 @@ export function stepLabelFromFilename(name: string): string {
  */
 export function listDistinctSiteStepScreenshots(site: DossierSite): SiteStepArtifactMeta[] {
 	const byStep = new Map<string, { meta: SiteStepArtifactMeta; priority: number }>();
-	for (const file of site.evidence) {
+	for (const file of representativeEvidence(site)) {
 		if (!isScreenshotFile(file)) continue;
 		const { routeNumber, stepNumber, stem } = parseStepCoordinates(file.name);
 		const key = `${routeNumber}:${stepNumber}:${stem}`;
@@ -166,7 +167,7 @@ async function loadScreenshotsForSite(
 ): Promise<PreparedScreenshot[]> {
 	// Group all candidate variants per logical step so if stamped fails to decode we fall back to raw website_png.
 	const variantsByStep = new Map<string, { routeNumber: number; stepNumber: number; files: DossierSite["evidence"] }>();
-	for (const file of site.evidence) {
+	for (const file of representativeEvidence(site)) {
 		if (!isScreenshotFile(file)) continue;
 		const { routeNumber, stepNumber, stem } = parseStepCoordinates(file.name);
 		const key = `${routeNumber}:${stepNumber}:${stem}`;

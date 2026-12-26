@@ -6,7 +6,7 @@ import { getDb, type DbExecutor, type Transaction } from "../db";
 import { DAY_MS } from "../util/date_time";
 import { generateId } from "../db/ids";
 import { abuseProviderRoutes, abuseReportCases, abuseReports, abuseTargets, submissions, type Submission } from "../db/schema";
-import { mjpSubmissions } from "../referral/mjp/schema";
+import { filingsByCampaign } from "../referral/mjp/history";
 import { routeInfrastructure } from "../referral/infrastructure";
 import { providerLead } from "../referral/provider_leads";
 import { assignCampaigns } from "./cluster";
@@ -527,23 +527,7 @@ export const CampaignRepository = {
 				list.push(route);
 			}
 		}
-		const mjpByCampaign = new Map<bigint, Array<typeof mjpSubmissions.$inferSelect>>();
-		if (campaignIds.length) {
-			const allMjp = db
-				.select()
-				.from(mjpSubmissions)
-				.where(inArray(mjpSubmissions.campaignId, campaignIds))
-				.orderBy(desc(mjpSubmissions.createdAt), desc(mjpSubmissions.id))
-				.all();
-			for (const sub of allMjp) {
-				let list = mjpByCampaign.get(sub.campaignId);
-				if (!list) {
-					list = [];
-					mjpByCampaign.set(sub.campaignId, list);
-				}
-				list.push(sub);
-			}
-		}
+		const mjpByCampaign = await filingsByCampaign(campaignIds);
 
 		const summaries: CampaignSummary[] = [];
 		for (const row of rows) {
@@ -574,7 +558,7 @@ export const CampaignRepository = {
 			const grouped = groupMembersBySite(members);
 			const mjpList = mjpByCampaign.get(row.campaign.id) ?? [];
 			const latestMjp = mjpList[0];
-			const mjpCaseRef = mjpList.find((s) => s.caseReference)?.caseReference ?? undefined;
+			const mjpCaseRef = mjpList.find((s) => s.status === "sent" && s.caseReference)?.caseReference ?? undefined;
 			summaries.push({
 				campaign: row.campaign,
 				memberCount: grouped.length,
@@ -644,7 +628,11 @@ export const CampaignRepository = {
 
 	/** Drop a member whose case no longer stands in the report (a collected host visited on its own after all). */
 	async removeMember(member: CampaignMember): Promise<void> {
-		(await getDb()).delete(campaignMembers).where(isMember(member)).run();
+		this.removeMemberIn(await getDb(), member);
+	},
+
+	removeMemberIn(tx: DbExecutor, member: CampaignMember): void {
+		tx.delete(campaignMembers).where(isMember(member)).run();
 	},
 
 	/**

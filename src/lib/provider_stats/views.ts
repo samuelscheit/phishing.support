@@ -1,4 +1,6 @@
 import { FaviconStore } from "../favicon/store";
+import { observedProtection } from "../liveness/protection";
+import type { SiteObservation } from "../liveness/observations";
 import { getReportsByIds } from "../submissions/abuse_details";
 import type { SubmissionReport, SubmissionReportRoute } from "../submissions/abuse_details";
 import { providerStatsOf, statsOf, type ProviderRouteRecord, type ProviderStats } from "./aggregate";
@@ -29,15 +31,18 @@ export function overviewOf(dataset: ProviderDataset): ProviderOverview {
 		const records = dataset.records.filter((record) => record.role === role);
 		return [{ role, total: statsOf(records, { slug: role, name: role }, role), providers }];
 	});
-	// One site per reported target; its state is the latest check, the same for every route of the target.
-	const sites = new Map<string, ProviderRouteRecord["takedown"]>();
-	for (const record of dataset.records) if (record.takedown) sites.set(record.target, record.takedown);
+	// A site can be reported more than once, on different delivery routes or on none.
+	const sites = new Map<string, SiteObservation>();
+	for (const report of dataset.reports) for (const { site, latest } of report.sites) {
+		const prior = sites.get(site);
+		if (latest && (!prior || latest.checkedAt > prior.checkedAt)) sites.set(site, latest);
+	}
 	return {
 		roles,
 		reports: dataset.reports.length,
-		providers: new Set(stats.map((entry) => entry.organisation.slug)).size,
+		providers: new Set(stats.filter((entry) => entry.delivered > 0).map((entry) => entry.organisation.slug)).size,
 		sitesChecked: sites.size,
-		sitesDown: [...sites.values()].filter((takedown) => takedown?.downAt && !takedown.stillOnline).length,
+		sitesDown: [...sites.values()].filter((check) => observedProtection(check.state) === "taken_down").length,
 	};
 }
 
@@ -60,7 +65,11 @@ export function isProviderSlug(value: string): boolean {
 	return /^[a-z0-9-]{1,120}$/.test(value);
 }
 
-export type ReportFilter = { role?: ProviderRole; verdict?: RouteVerdict; provider?: string; site?: "down" | "online" | "unchecked" };
+export const SITE_FILTER = {
+	down: "Removed or suspended", warning: "CDN warning", disabled: "Data collection disabled", outage: "Sustained outage",
+	partial: "Partially protected", online: "Responded", inconclusive: "Inconclusive", unchecked: "Not checked",
+};
+export type ReportFilter = { role?: ProviderRole; verdict?: RouteVerdict; provider?: string; site?: keyof typeof SITE_FILTER };
 
 /** Read a filter from search parameters, ignoring values that are not one of the known ones. */
 export function reportFilterOf(params: Record<string, string | string[] | undefined>): ReportFilter {
@@ -70,17 +79,20 @@ export function reportFilterOf(params: Record<string, string | string[] | undefi
 		...(role && (providerRoles as readonly string[]).includes(role) ? { role: role as ProviderRole } : {}),
 		...(verdict && (routeVerdicts as readonly string[]).includes(verdict) ? { verdict: verdict as RouteVerdict } : {}),
 		...(provider && isProviderSlug(provider) ? { provider } : {}),
-		...(site === "down" || site === "online" || site === "unchecked" ? { site } : {}),
+		...(site && Object.hasOwn(SITE_FILTER, site) ? { site: site as keyof typeof SITE_FILTER } : {}),
 	};
 }
 
 export type ReportFeedEntry = ReportSummary & { routes: ProviderRouteRecord[] };
 
-/** The reported site's state now: down when every checked target is down, online when one is up, or never checked. */
-export function siteStateOf(routes: readonly ProviderRouteRecord[]): "down" | "online" | "unchecked" {
-	const takedowns = routes.flatMap((route) => (route.takedown ? [route.takedown] : []));
-	if (!takedowns.length) return "unchecked";
-	return takedowns.every((takedown) => takedown.downAt && !takedown.stillOnline) ? "down" : "online";
+/** The report's latest observations are independent of provider eligibility and past removals. */
+export function siteStateOf(sites: ReportSummary["sites"]): keyof typeof SITE_FILTER {
+	const checks = sites.flatMap(({ latest }) => latest ?? []);
+	if (!checks.length) return "unchecked";
+	const protection = checks.flatMap((check) => observedProtection(check.state) ?? []);
+	if (protection.length === sites.length) return protection.find((state) => state !== "taken_down") ?? "down";
+	if (protection.length) return "partial";
+	return checks.some((check) => check.state === "online" || check.state === "redirected") ? "online" : "inconclusive";
 }
 
 /** Every report, newest first, each with its provider routes; a filter keeps reports with a route that matches it. */
@@ -93,7 +105,7 @@ export function reportFeedOf(dataset: ProviderDataset, filter: ReportFilter, pag
 			(!filter.role || route.role === filter.role)
 			&& (!filter.verdict || route.outcome.verdict === filter.verdict)
 			&& (!filter.provider || route.organisation.slug === filter.provider)))
-		.filter((entry) => !filter.site || siteStateOf(entry.routes) === filter.site);
+		.filter((entry) => !filter.site || siteStateOf(entry.sites) === filter.site);
 	const pageCount = Math.max(1, Math.ceil(entries.length / PAGE_SIZE));
 	const current = Math.min(Math.max(1, page), pageCount);
 	return { entries: entries.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE), total: entries.length, pageCount, page: current };
@@ -114,9 +126,13 @@ async function organisationIcons(organisations: readonly Organisation[]): Promis
 	}));
 }
 
-export async function getProviderOverview(): Promise<ProviderOverview & { icons: Record<string, string> }> {
-	const overview = overviewOf(await providerDataset());
-	return { ...overview, icons: await organisationIcons(overview.roles.flatMap(({ providers }) => providers.map((stats) => stats.organisation))) };
+export async function getProviderOverview() {
+	const dataset = await providerDataset();
+	const overview = overviewOf(dataset);
+	return {
+		...overview, protection: dataset.protection, withdrawals: dataset.withdrawals,
+		icons: await organisationIcons(overview.roles.flatMap(({ providers }) => providers.map((stats) => stats.organisation))),
+	};
 }
 
 export type ProviderRouteDetail = { record: ProviderRouteRecord; report: SubmissionReport; route: SubmissionReportRoute };

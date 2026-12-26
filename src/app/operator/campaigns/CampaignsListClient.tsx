@@ -40,7 +40,11 @@ export type CampaignListItem = {
 type CampaignFilter = "all" | "de" | "mjp";
 
 function mjpBadge(summary: NonNullable<CampaignListItem["mjpSummary"]>): { label: string; className: string } {
-	if (summary.caseReference) {
+	if (summary.latestStatus === "discarded") return { label: "MJP · canceled", className: "bg-muted text-muted-foreground" };
+	if (summary.latestStatus === "paused") {
+		return { label: "MJP · review required", className: "border-amber-200 bg-amber-50 text-amber-800" };
+	}
+	if (summary.caseReference && summary.latestStatus === "sent" && summary.remoteStatus !== "SENDING") {
 		return {
 			label: `MJP · Az. ${summary.caseReference}`,
 			className: "border-blue-200 bg-blue-50 text-blue-700",

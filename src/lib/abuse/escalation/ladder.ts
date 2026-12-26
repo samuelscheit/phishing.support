@@ -1,4 +1,5 @@
 import { hostMovesOf } from "../../liveness/moves";
+import { wasDelivered } from "../../provider_stats/route_outcome";
 import type { SubmissionReportRoute } from "../../submissions/abuse_details";
 import { decisionOf } from "../../submissions/report_view";
 import { DAY_MS } from "../../util/date_time";
@@ -26,8 +27,6 @@ export const ESCALATION_ADVANCED_EVENT = "escalation.advanced";
 const UNVERIFIED_RETRY_MS = DAY_MS;
 /** A site whose page changed into something the classifier finds harmless is looked at again this much later. */
 const NOT_MALICIOUS_RETRY_MS = 7 * DAY_MS;
-/** Answers that say the report never reached anyone: such a route has nothing to escalate from. */
-const UNDELIVERED = new Set(["bounced", "not_delivered", "pending"]);
 
 type LadderEvent = Pick<AbuseEvent, "eventType" | "targetId" | "routeId" | "data" | "createdAt">;
 type LadderRouteRecord = Pick<AbuseProviderRoute, "id" | "targetId" | "resolverProvenance">;
@@ -101,7 +100,7 @@ export function targetLadder<R extends LadderRouteRecord, V extends LadderView>(
 			ladder: {
 				routeId: route.id,
 				role: view.role,
-				...(view.outcome.sentAt && !UNDELIVERED.has(view.outcome.verdict) ? { sentAt: new Date(view.outcome.sentAt) } : {}),
+				...(view.outcome.sentAt && wasDelivered(view.outcome.verdict) ? { sentAt: new Date(view.outcome.sentAt) } : {}),
 				...(decision ? { decision } : {}),
 				...(decisionHandled ? { decisionHandled: true } : {}),
 				escalated: asRecord(routeContact(route.resolverProvenance).escalation) !== undefined,

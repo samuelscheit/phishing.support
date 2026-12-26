@@ -1,5 +1,5 @@
 import { checkSoonAfter } from "../../liveness/schedule";
-import { readProviderMessage } from "../providers/message_decision";
+import { providerVerdict } from "../providers/message_decision";
 import type { AbuseMailMessage, AbuseProviderRoute } from "../schema";
 
 /**
@@ -9,8 +9,9 @@ import type { AbuseMailMessage, AbuseProviderRoute } from "../schema";
  */
 export async function recheckAfterProviderAction(
 	route: Pick<AbuseProviderRoute, "providerRegistryKey" | "targetId">,
-	messages: ReadonlyArray<Pick<AbuseMailMessage, "direction" | "correlationKey" | "subject" | "textBody" | "occurredAt">>,
+	messages: ReadonlyArray<Pick<AbuseMailMessage, "direction" | "correlationKey" | "subject" | "textBody" | "occurredAt"> & Partial<Pick<AbuseMailMessage, "classification">>>,
 ): Promise<void> {
-	const acted = messages.filter((message) => readProviderMessage(route, message).decision?.outcome === "action_taken").at(-1);
+	const acted = messages.findLast((message) => message.direction === "inbound"
+		&& (message.classification ?? providerVerdict(route, message)) === "action_taken");
 	if (acted) await checkSoonAfter(route.targetId, acted.occurredAt);
 }

@@ -7,6 +7,7 @@ import { AbuseRepository } from "../abuse/repository";
 import { ArtifactsEntity } from "../db/entities/artifacts";
 import { SubmissionsEntity } from "../db/entities/submissions";
 import { getReportsByIds } from "../submissions/abuse_details";
+import { withRotations } from "../submissions/rotations";
 import { loadPublicCampaign, type PublicCampaignDependencies, type PublicCampaignSource } from "./public_view";
 import { CampaignRepository } from "./repository";
 import { onPublicWithdrawal } from "./withdrawals";
@@ -100,7 +101,7 @@ async function batchedDependencies(campaignIds: readonly bigint[]): Promise<Publ
 		const groups = Map.groupBy(rows, key);
 		return async (id: K) => groups.get(id) ?? [];
 	};
-	const siteReport = by(siteReports, (report) => report.id);
+	const siteReport = by((await withRotations(siteReports)).reports, (report) => report.id);
 	return {
 		listMembers: async (campaignId) => membersOf.get(campaignId) ?? [],
 		loadSubmission: async (submissionId) => submissionsById.get(submissionId),
@@ -111,6 +112,7 @@ async function batchedDependencies(campaignIds: readonly bigint[]): Promise<Publ
 		listRuns: by(runs, (run) => run.reportId),
 		// The dossier's correspondence (mail and its raw files) is the authorities'; the public view never shows it.
 		listMail: async () => [],
+		listEvents: async () => [],
 		listReportArtifacts: async () => [],
 		loadSiteReports: siteReport,
 	};

@@ -12,7 +12,7 @@ import { deliveryRetryDelayMs } from "./retry";
 import { queueRouteDelivery } from "./schedule";
 import { recheckAfterProviderAction } from "./provider_action";
 import { asRecord, type JsonRecord } from "../../util/values";
-import { abuseCaseTag } from "../mail/correlation";
+import { abuseCaseTag, decisionFollowUpKey } from "../mail/correlation";
 import { deliveryReport } from "../mail/delivery_report";
 import { caseReferenceCandidates } from "../../referral/case_reference";
 import { queueRelayResend, queueSizeResendIfEligible, sizeResendDedupeKey } from "./email";
@@ -20,6 +20,7 @@ import { isAuthorityRoute } from "../../referral/routes";
 import { disableBrandAfterBounces } from "../../brand_report/bounces";
 import { draftBgpContactRoute } from "../approval/drafted_mail";
 import { approvalDraftOf } from "../persistence/approvals";
+import { reconcileUncertainEmailFromReply, settleCorrelatedFollowUpBounce } from "../persistence/email_delivery";
 import type { AbuseMailClassification, AbuseMailMessage, AbuseProviderRoute } from "../schema";
 import { providerVerdict } from "../providers/message_decision";
 import { acceptsReport } from "../mail/types";
@@ -35,7 +36,7 @@ async function enqueueDecisionFollowUp(route: AbuseProviderRoute, message: Abuse
 			...(detail ? { detail } : {}),
 			messageId: message.id.toString(),
 		},
-		dedupeKey: `decision-follow-up:${route.id.toString()}:${state}`,
+		dedupeKey: decisionFollowUpKey(route.id, state),
 	});
 }
 
@@ -66,12 +67,17 @@ export async function ensureDecisionFollowUps(now = new Date()): Promise<void> {
 	}
 }
 
+/** A provider's own rules and the fallback classifier both produce the same recorded decision. */
+async function recordProviderReply(route: AbuseProviderRoute, message: AbuseMailMessage, classification: AbuseMailClassification, rationale: string) {
+	await AbuseRepository.setMailClassification(message.id, classification, rationale);
+	await recheckAfterProviderAction(route, [{ ...message, classification }]);
+}
+
 export async function classifyReply(messageId: bigint): Promise<void> {
 	const message = await AbuseRepository.getMailMessage(messageId);
 	if (!message) return;
 	const route = await AbuseRepository.getRoute(message.routeId);
 	if (!route) return;
-	await recheckAfterProviderAction(route, [message]);
 	if (message.kind === "notification") {
 		// A provider status update about a report it received is part of the
 		// case record; it never changes the route by itself. Its classification
@@ -83,12 +89,12 @@ export async function classifyReply(messageId: bigint): Promise<void> {
 		let detail: string | undefined;
 		if (verdict) {
 			classification = verdict;
-			await AbuseRepository.setMailClassification(message.id, verdict, "provider_notification");
+			await recordProviderReply(route, message, verdict, "provider_notification");
 		} else {
 			const result = await classifyProviderReply({ text: message.textBody ?? "", from: message.fromAddress ?? undefined });
 			classification = result.classification;
 			detail = result.rationale || undefined;
-			await AbuseRepository.setMailClassification(message.id, result.classification, result.rationale);
+			await recordProviderReply(route, message, result.classification, result.rationale);
 		}
 		if (providerContestsClassification(route, classification)) {
 			await enqueueDecisionFollowUp(route, message, classification, detail);
@@ -114,9 +120,20 @@ export async function classifyReply(messageId: bigint): Promise<void> {
 			text: message.textBody ?? "",
 		})
 		: [];
-	await AbuseRepository.setMailClassification(message.id, result.classification, result.rationale);
+	await recordProviderReply(route, message, result.classification, result.rationale);
+	const advanceEmailRoute = async (to: "acknowledged" | "provider_rejected", data?: Record<string, unknown>): Promise<boolean> => {
+		if (route.status === "unknown_external_state") {
+			const reconciled = await reconcileUncertainEmailFromReply({
+				inboundMessageId: message.id,
+				nextRouteStatus: to,
+				reason: "exact_reply_reconciled",
+			});
+			return reconciled.reconciled;
+		}
+		return AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to, ...(data ? { data } : {}) });
+	};
 	if (acceptsReport(result.classification)) {
-		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "acknowledged" });
+		await advanceEmailRoute("acknowledged");
 	} else if (result.classification === "not_monitored" && links.length > 0) {
 		// A link only reaches this point after exact provider-origin and every
 		// redirect hop was revalidated. The generic task still gets only a
@@ -138,20 +155,15 @@ export async function classifyReply(messageId: bigint): Promise<void> {
 	} else if (result.classification === "not_monitored" && providerOwnsMailbox) {
 		// The reply is the provider's standard answer to mail; the report stays with it.
 	} else if (result.classification === "not_monitored") {
-		await AbuseRepository.transitionRouteStatus({
-			routeId: route.id,
-			from: "awaiting_provider_reply",
-			to: "provider_rejected",
-			data: { reason: "provider_mailbox_not_monitored_without_verified_form" },
-		});
+		await advanceEmailRoute("provider_rejected", { reason: "provider_mailbox_not_monitored_without_verified_form" });
 	} else if (result.classification === "needs_more_information") {
-		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "acknowledged" });
-		if ((route.routeType === "email" && route.verifiedEmail) || providerContestsClassification(route, result.classification)) {
+		const progressed = await advanceEmailRoute("acknowledged");
+		if ((progressed || route.status !== "unknown_external_state") && ((route.routeType === "email" && route.verifiedEmail) || providerContestsClassification(route, result.classification))) {
 			await enqueueDecisionFollowUp(route, message, result.classification, result.rationale);
 		}
 	} else if (result.classification === "rejected") {
-		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "provider_rejected" });
-		if ((route.routeType === "email" && route.verifiedEmail) || providerContestsClassification(route, result.classification)) {
+		const progressed = await advanceEmailRoute("provider_rejected");
+		if ((progressed || route.status !== "unknown_external_state") && ((route.routeType === "email" && route.verifiedEmail) || providerContestsClassification(route, result.classification))) {
 			await enqueueDecisionFollowUp(route, message, result.classification, result.rationale);
 		}
 	}
@@ -181,7 +193,24 @@ async function settleDeliveryFailure(message: AbuseMailMessage, route: AbuseProv
 	const { outcome, diagnostic } = deliveryReport(text);
 	const failureReason = diagnostic ?? "The recipient's mail server rejected the report.";
 	const approved = Boolean(approvalDraftOf(route));
-	if (isRelayRefusal(text)) {
+	const relayRefused = isRelayRefusal(text);
+	// A bounce matching a follow-up or operator-answer outbound message settles
+	// only that follow-up independently: it must never demote the original
+	// report, queue a second original complaint, or trigger fallback routing.
+	const followUpBounce = await settleCorrelatedFollowUpBounce({
+		inboundMessageId: message.id,
+		failureReason,
+		reason: relayRefused ? "relay_refused" : "provider_bounce",
+	});
+	if (followUpBounce.matched) {
+		await AbuseRepository.setMailClassification(
+			message.id,
+			relayRefused ? "relay_refused" : "bounce",
+			relayRefused ? "relay_refusal" : "delivery_status_notification",
+		);
+		return;
+	}
+	if (relayRefused) {
 		// Our relay, not the provider, refused the report: its mailbox is not dead, so no
 		// other contact is tried. The relay gets one more attempt (queueRelayResend).
 		await AbuseRepository.setMailClassification(message.id, "relay_refused", "relay_refusal");
@@ -249,8 +278,14 @@ async function settleDeliveryFailure(message: AbuseMailMessage, route: AbuseProv
 	await AbuseRepository.setMailClassification(message.id, "bounce", "delivery_status_notification");
 	// A temporary failure is resent with backoff until its bound; past it, it
 	// counts as permanent.
+	const routeRunKeys = new Set(
+		(await AbuseRepository.listProviderRunsForReport(route.reportId))
+			.filter((run) => run.routeId === route.id)
+			.map((run) => run.correlationKey),
+	);
+	routeRunKeys.add(`email-run:${route.id.toString()}`);
 	const sends = (await AbuseRepository.listMailForReport(route.reportId))
-		.filter((other) => other.routeId === route.id && other.direction === "outbound")
+		.filter((other) => other.routeId === route.id && other.direction === "outbound" && (!other.correlationKey || routeRunKeys.has(other.correlationKey)))
 		.map((send) => send.createdAt);
 	const retryAfterMs = outcome === "temporary" ? deliveryRetryDelayMs(sends, new Date()) : undefined;
 	const settlement = retryAfterMs !== undefined
@@ -287,13 +322,39 @@ async function classifyApprovedMailReply(message: AbuseMailMessage, route: Abuse
 			eventType: "referral.reply_received",
 			data: { messageId: message.id.toString(), classification: result.classification, caseReferenceCandidates: candidates.map((candidate) => candidate.value) },
 		});
+		if (route.status === "unknown_external_state") {
+			const nextRouteStatus = result.classification === "rejected" || result.classification === "not_monitored"
+				? "provider_rejected"
+				: acceptsReport(result.classification) || candidates.length > 0
+					? "acknowledged"
+					: undefined;
+			if (!nextRouteStatus) return;
+			const { reconciled } = await reconcileUncertainEmailFromReply({
+				inboundMessageId: message.id,
+				nextRouteStatus,
+				reason: "exact_authority_reply_reconciled",
+			});
+			if (reconciled && nextRouteStatus === "acknowledged" && candidates.length === 1 && !route.caseReference) {
+				await AbuseRepository.setCaseReference(route.id, candidates[0]!.value, `reply:${message.id.toString()}`);
+			}
+			return;
+		}
 		if (candidates.length === 1 && !route.caseReference) await AbuseRepository.setCaseReference(route.id, candidates[0]!.value, `reply:${message.id.toString()}`);
 		// Any answer from the authority, a transfer to another office included, is a receipt.
 		await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to: "acknowledged" });
 		return;
 	}
 	const to = result.classification === "rejected" || result.classification === "not_monitored" ? "provider_rejected" : acceptsReport(result.classification) ? "acknowledged" : undefined;
-	if (to) await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to });
+	if (!to) return;
+	if (route.status === "unknown_external_state") {
+		await reconcileUncertainEmailFromReply({
+			inboundMessageId: message.id,
+			nextRouteStatus: to,
+			reason: "exact_approved_reply_reconciled",
+		});
+		return;
+	}
+	await AbuseRepository.transitionRouteStatus({ routeId: route.id, from: "awaiting_provider_reply", to });
 }
 
 /**

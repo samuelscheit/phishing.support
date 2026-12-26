@@ -5,8 +5,8 @@ import { ROLE_LABEL, ROLE_TITLE, SITE_STATE_LABEL, VERDICT_BADGE, VERDICT_LABEL 
 import { PageShell, Pagination } from "@/components/provider_stats/PageShell";
 import { providerRoles } from "@/lib/provider_stats/role";
 import { reportHref } from "@/lib/abuse/report_href";
-import { routeVerdicts } from "@/lib/provider_stats/route_outcome";
-import { getReportFeed, pageOf, reportFilterOf, siteStateOf, type ReportFeedEntry, type ReportFilter } from "@/lib/provider_stats/views";
+import { routeVerdicts, wasDelivered } from "@/lib/provider_stats/route_outcome";
+import { getReportFeed, pageOf, reportFilterOf, SITE_FILTER, siteStateOf, type ReportFeedEntry, type ReportFilter } from "@/lib/provider_stats/views";
 import { cn } from "@/lib/util/cn";
 import { utcDate } from "@/lib/util/date_time";
 
@@ -17,8 +17,6 @@ export const metadata: Metadata = {
 	description: "Every phishing report Phishing Support sent: the reported site, every provider it went to, how each answered, and whether the site is down.",
 	alternates: { canonical: "/reports" },
 };
-
-const SITE_FILTER = { down: "Site down", online: "Site online", unchecked: "Not checked" } as const;
 
 function query(filter: ReportFilter, page = 1): string {
 	const params = new URLSearchParams(Object.entries(filter).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
@@ -37,14 +35,16 @@ function Select({ name, value, options, all, label }: { name: string; value: str
 }
 
 function SiteState({ entry }: { entry: ReportFeedEntry }) {
-	const state = siteStateOf(entry.routes);
-	const latest = entry.routes.find((route) => route.takedown)?.takedown?.state;
-	return <span className={cn("text-xs", state === "down" ? "text-emerald-700" : state === "online" ? "text-red-700" : "text-muted-foreground")}>{latest ? SITE_STATE_LABEL[latest] : "Not checked"}</span>;
+	const state = siteStateOf(entry.sites);
+	const latest = entry.sites.length === 1 ? entry.sites[0]?.latest : undefined;
+	return <span className={cn("text-xs", state === "down" ? "text-emerald-700" : "text-muted-foreground")}>
+		{latest ? <>{SITE_STATE_LABEL[latest.state]} · {utcDate(latest.checkedAt)}</> : SITE_FILTER[state]}
+	</span>;
 }
 
 function Entry({ entry }: { entry: ReportFeedEntry }) {
 	const href = reportHref(entry);
-	const delivered = entry.routes.filter((route) => route.outcome.verdict !== "not_delivered" && route.outcome.verdict !== "pending");
+	const delivered = entry.routes.filter((route) => wasDelivered(route.outcome.verdict));
 	return (
 		<li className="grid gap-2 px-4 py-3 sm:grid-cols-[6.5rem_minmax(0,1fr)_9rem] sm:items-start hover:bg-muted/20">
 			<span className="text-sm tabular-nums text-muted-foreground">{utcDate(entry.createdAt)}</span>

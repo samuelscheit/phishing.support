@@ -35,8 +35,11 @@ const directory: Pick<Directory, "lookup" | "isDisabled"> = {
 let counter = 0;
 function site(host: string, impersonates?: { name: string; officialUrl: string }, dataDestinations: DossierSite["dataDestinations"] = []): DossierSite {
 	counter += 1;
+	const key = `${counter}:${counter}`;
 	return {
-		key: `${counter}:${counter}`,
+		key,
+		memberKeys: [key],
+		observations: [],
 		submissionId: String(counter),
 		reportId: String(counter),
 		url: `https://${host}/login`,

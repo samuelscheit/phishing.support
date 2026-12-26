@@ -1,11 +1,9 @@
-import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import { isIP } from "node:net";
 import { domainToASCII } from "node:url";
 
 import ipaddr from "ipaddr.js";
 import { getDomain, parse } from "tldts";
-import { sha256Hex } from "../../util/hash";
 import { snippet } from "../../util/text";
 
 /** A user-visible input failure that routes can safely return as a 4xx response. */
@@ -17,28 +15,6 @@ export class AbuseInputError extends Error {
 		super(message);
 		this.name = "AbuseInputError";
 	}
-}
-
-export function createTrackingToken(): string {
-	return crypto.randomBytes(32).toString("base64url");
-}
-
-/**
- * A public API retry with the same idempotency key must receive the same
- * tracking token, which is only stored as a hash. A deployment-owned HMAC key
- * reproduces it from the key and the immutable payload. Submission reports
- * never use this: their submission is the idempotency guard.
- */
-export function createIdempotentTrackingToken(idempotencyKey: string, payloadHash: string): string {
-	const secret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	if (!secret || Buffer.byteLength(secret) < 32) {
-		throw new Error("ABUSE_TRACKING_TOKEN_SECRET must be configured with at least 32 bytes to accept idempotency keys.");
-	}
-	return crypto.createHmac("sha256", secret).update("abuse-tracking-token\0").update(idempotencyKey).update("\0").update(payloadHash).digest("base64url");
-}
-
-export function hashTrackingToken(token: string): string {
-	return sha256Hex(token);
 }
 
 export function normalizeDomain(value: string): string | undefined {

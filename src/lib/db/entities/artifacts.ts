@@ -1,5 +1,5 @@
 import { eq, inArray } from "drizzle-orm";
-import { getDb } from "../index";
+import { getDb, type DbExecutor } from "../index";
 import { readBlob, writeBlob } from "../blobs";
 import { artifacts, type Artifact } from "../schema";
 import { generateId, idList } from "../ids";
@@ -9,37 +9,19 @@ import { pagePreview } from "../../website/visit/page_preview";
 import { errorSummary } from "../../util/error_text";
 import type { HopBody } from "../../website/visit/tab_recording";
 
-export class ArtifactsEntity {
-    static async saveBuffer(params: {
-        submissionId?: bigint;
-        name?: string;
-        kind: string;
-        mimeType?: string;
-        archivedAt?: Date;
-        buffer: Buffer;
-    }) {
-        const db = await getDb();
-        const id = generateId();
-        // The bytes are stored before the row that names them.
-        const { sha256, size } = writeBlob(params.buffer);
-		const [row] = await db
-			.insert(artifacts)
-            .values([
-                {
-                    id,
-                    submissionId: params.submissionId,
-                    name: params.name,
-                    kind: params.kind,
-                    archivedAt: params.archivedAt,
-                    mimeType: params.mimeType,
-                    sha256,
-                    size,
-                    createdAt: new Date(),
-                },
-            ])
-			.returning({ id: artifacts.id });
+type ArtifactInput = Pick<typeof artifacts.$inferInsert, "submissionId" | "name" | "kind" | "mimeType" | "archivedAt">;
 
-        return row!.id;
+export class ArtifactsEntity {
+    static async saveBuffer({ buffer, ...params }: ArtifactInput & { buffer: Buffer }) {
+        const db = await getDb();
+        return this.registerBlob(db, { ...params, ...writeBlob(buffer) });
+    }
+
+    /** The caller stores the bytes first, then registers them with the case and work that uses them. */
+    static registerBlob(db: DbExecutor, params: ArtifactInput & ReturnType<typeof writeBlob>): bigint {
+        const id = generateId();
+        db.insert(artifacts).values({ ...params, id, createdAt: new Date() }).run();
+        return id;
     }
 
     static async listForSubmission(submissionId: bigint | readonly bigint[]) {

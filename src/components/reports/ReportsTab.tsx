@@ -6,7 +6,7 @@ import { ChevronRight, Download } from "lucide-react";
 import { ROLE_LABEL, SITE_STATE_LABEL } from "@/components/provider_stats/labels";
 import { Card } from "@/components/ui/card";
 import type { WebsiteSubmissionData } from "@/lib/db/schema";
-import { TAKEN_DOWN_STATES } from "@/lib/liveness/schema";
+import { observedProtection, protectionLabel } from "@/lib/liveness/protection";
 import type { SubmissionReport } from "@/lib/submissions/abuse_details";
 import type { WatchFollowUp } from "@/lib/submissions/details";
 import { nextPerTarget, nextStep, plannedStepText, rankedRoutes, routeBuckets, shortUtc, subjectLabel, takedownSummary, type RouteEntry, type TakedownSummary } from "@/lib/submissions/report_view";
@@ -16,6 +16,7 @@ import { PlannedChip, PlannedStep } from "./planned";
 import { RouteTimeline } from "./RouteTimeline";
 import { ProviderAvatar } from "./ProviderAvatar";
 import { BUCKET_STYLE, StandingPill, Steps } from "./standing";
+import { DestinationLinks, ProtectionHistory, ProtectionStatus } from "./ProtectionStatus";
 
 type Investigation = NonNullable<WebsiteSubmissionData["investigation"]>;
 
@@ -60,50 +61,23 @@ function Headline({ summary, reports }: { summary: TakedownSummary; reports: rea
 			</>
 		);
 	}
-	if (summary.takenDown) {
-		const { state, checkedAt, report: downReport } = summary.takenDown;
+	if (summary.takenDown || summary.partiallyTakenDown || summary.latestCheck || summary.protection === "pending" || summary.protection === "blocklisted") {
 		return (
 			<>
 				<h3 className="text-lg font-semibold tracking-tight [overflow-wrap:anywhere]">
-					<span className="text-emerald-700">Taken down</span> · {SITE_STATE_LABEL[state]} <span className="font-normal text-muted-foreground">· {targetName(downReport)}</span>
+					<ProtectionStatus summary={summary} reports={reports} />
 				</h3>
-				<p className="text-sm text-muted-foreground">
-					Confirmed at {shortUtc(checkedAt, downReport.createdAt)} UTC ({elapsed(downReport.createdAt, checkedAt)} after the report).
-					{best?.standing.bucket === "action_taken" ? ` ${best.standing.label} by ${best.route.organisation}.` : null}
-					{open ? ` ${plural(open, "report")} ${open === 1 ? "is" : "are"} still open.` : null}
-				</p>
-			</>
-		);
-	}
-	if (summary.partiallyTakenDown) {
-		const { primary, reason } = summary.partiallyTakenDown;
-		return (
-			<>
-				<h3 className="text-lg font-semibold tracking-tight [overflow-wrap:anywhere]">
-					<span className="text-amber-700">Partially taken down</span> · {SITE_STATE_LABEL[primary.state]} <span className="font-normal text-muted-foreground">· {targetName(primary.report)}</span>
-				</h3>
-				<p className="text-sm text-muted-foreground">
-					{reason}. Confirmed at {shortUtc(primary.checkedAt, primary.report.createdAt)} UTC.
-					{open ? ` ${plural(open, "report")} ${open === 1 ? "is" : "are"} still open.` : null}
-				</p>
+				{best?.standing.bucket === "action_taken" ? (
+					<p className="text-sm text-muted-foreground">
+						{best.route.organisation} reported “{best.standing.label}”
+						{best.standing.at ? ` at ${shortUtc(best.standing.at)} UTC` : ""}.
+					</p>
+				) : null}
 			</>
 		);
 	}
 	if (!best) return null;
-	const { standing, route, report } = best;
-	if (standing.bucket === "action_taken") {
-		return (
-			<>
-				<h3 className="text-lg font-semibold tracking-tight [overflow-wrap:anywhere]">
-					<span className="text-emerald-700">{standing.label}</span> by {route.organisation} <span className="font-normal text-muted-foreground">· {targetName(report)}</span>
-				</h3>
-				<p className="text-sm text-muted-foreground">
-					{standing.at ? `At ${shortUtc(standing.at)} UTC, ${elapsed(report.createdAt, standing.at)} after the report.` : null}
-					{open ? ` ${plural(open, "other report")} ${open === 1 ? "is" : "are"} still open.` : null}
-				</p>
-			</>
-		);
-	}
+	const { standing } = best;
 	const text = standing.bucket === "bypassed" ? "A provider acted, and the site moved on"
 		: standing.bucket === "received" ? `Received by ${plural(summary.counts.received, "provider")}, no decision yet`
 		: standing.bucket === "declined" ? "No provider has acted yet"
@@ -223,29 +197,15 @@ function Summary({
 				</div>
 				<div className="flex shrink-0 flex-col items-start gap-1.5 text-xs text-muted-foreground sm:items-end sm:text-right">
 					{summary.takenDown ? (
-						<StandingPill bucket="action_taken">Taken down</StandingPill>
+						<StandingPill bucket="action_taken">{protectionLabel[summary.protection]}</StandingPill>
 					) : summary.partiallyTakenDown ? (
-						<span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">Partially taken down</span>
+						<span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">{protectionLabel[summary.protection]}</span>
 					) : summary.best ? (
 						<StandingPill bucket={summary.best.standing.bucket}>{summary.best.standing.label}</StandingPill>
 					) : null}
 					<span>{plural(summary.total, "report")} · {plural(summary.targets, "target")} · {plural(summary.providers, "provider")}</span>
-					{!summary.takenDown && summary.latestCheck ? (
-						<span>Checked {shortUtc(summary.latestCheck.checkedAt)} UTC · {SITE_STATE_LABEL[summary.latestCheck.state]}</span>
-					) : null}
-					{watchFollowUps?.length ? (
-						<span>
-							Rotated to{" "}
-							{watchFollowUps.map((item, index) => (
-								<span key={item.id}>
-									{index > 0 ? ", " : null}
-									<Link href={`/submissions/${item.id}`} className="text-primary hover:underline">
-										{item.destinationHost ?? `case ${item.id}`}
-									</Link>
-								</span>
-							))}
-						</span>
-					) : null}
+					<ProtectionHistory summary={summary} />
+					<DestinationLinks reports={reports} items={watchFollowUps} />
 					{summary.alsoCovers.length ? <span>Also covers <CaseLinks ids={summary.alsoCovers} /></span> : null}
 					{summary.coveredBy.length ? <span>Reported for <CaseLinks ids={summary.coveredBy} /></span> : null}
 				</div>
@@ -309,34 +269,35 @@ function withNextHops(entries: RouteEntry[]): RouteEntry[] {
 /** One reported target: its role for the case and every provider its reports went to. */
 function TargetGroup({ reports, caseId }: { reports: SubmissionReport[]; caseId?: string }) {
 	const [first] = reports;
-	const retracted = reports.every((report) => report.status === "canceled");
+	const canceled = reports.every((report) => report.status === "canceled");
+	const withdrawn = reports.every((report) => report.withdrawnAt);
 	const entries = withNextHops(rankedRoutes(reports));
 	const owners = [...new Set(reports.filter((report) => caseId !== undefined && report.submissionId !== null && String(report.submissionId) !== caseId).map((report) => String(report.submissionId)))];
 	const url = first!.subject === "payload_host" ? first!.routes[0]?.observedUrls[0] : undefined;
 	// The next step of each site the group's reports escalate.
-	const siteSteps = retracted ? [] : nextPerTarget(reports.flatMap((report) => report.siteEscalation.map((step) => ({ ...step, report }))));
-	const latestCheck = retracted
+	const siteSteps = canceled ? [] : nextPerTarget(reports.flatMap((report) => report.siteEscalation.map((step) => ({ ...step, report }))));
+	const latestCheck = canceled
 		? undefined
 		: reports
 			.flatMap((report) => (report.latestCheck ? [{ state: report.latestCheck.state, checkedAt: new Date(report.latestCheck.checkedAt) }] : []))
 			.sort((a, b) => b.checkedAt.getTime() - a.checkedAt.getTime())[0];
-	const targetTakenDown = latestCheck !== undefined && TAKEN_DOWN_STATES.includes(latestCheck.state);
+	const targetProtection = latestCheck && observedProtection(latestCheck.state);
 	return (
-		<section className={cn("space-y-2", retracted && "opacity-75")}>
+		<section className={cn("space-y-2", canceled && "opacity-75")}>
 			<div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-0.5">
 				<h3 className="flex min-w-0 flex-wrap items-center gap-2 text-base font-semibold">
-					<span className={cn("break-all", retracted && "line-through text-muted-foreground")}>{targetName(first!)}</span>
-					<span className="rounded-md border bg-background px-1.5 py-px text-[11px] font-medium text-muted-foreground">{subjectLabel(first!)}</span>
-					{retracted ? (
+					<span className={cn("break-all", canceled && "line-through text-muted-foreground")}>{targetName(first!)}</span>
+					{!canceled && <span className="rounded-md border bg-background px-1.5 py-px text-[11px] font-medium text-muted-foreground">{subjectLabel(first!)}</span>}
+					{canceled ? (
 						<span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-px text-[11px] font-medium text-amber-800">
-							Retracted · false positive
+							{withdrawn ? "Withdrawn as a false positive" : "Report canceled"}
 						</span>
 					) : null}
 					{latestCheck ? (
-						targetTakenDown ? (
+						targetProtection ? (
 							<span title={`Checked ${shortUtc(latestCheck.checkedAt)} UTC`} className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-px text-[11px] font-medium text-emerald-800">
 								<span className="size-1.5 rounded-full bg-current" aria-hidden />
-								Taken down · {SITE_STATE_LABEL[latestCheck.state]}
+								{protectionLabel[targetProtection]} · {shortUtc(latestCheck.checkedAt)} UTC
 							</span>
 						) : (
 							<span title={`Checked ${shortUtc(latestCheck.checkedAt)} UTC`} className={cn("rounded-md border bg-background px-1.5 py-px text-[11px] font-medium", latestCheck.state === "online" ? "border-red-200 text-red-700" : "text-muted-foreground")}>
@@ -383,13 +344,12 @@ export function SubmissionReports({
 }) {
 	if (reports.length === 0) return <div className="py-10 text-center text-muted-foreground">No reports yet.</div>;
 	const activeReports = reports.filter((report) => report.status !== "canceled");
-	const summaryReports = activeReports.length > 0 ? activeReports : reports;
 	const groups = new Map<string, SubmissionReport[]>();
 	for (const report of reports) groups.set(targetName(report), [...(groups.get(targetName(report)) ?? []), report]);
 	const orderedGroups = [...groups].sort(([, a], [, b]) => Number(a.every((r) => r.status === "canceled")) - Number(b.every((r) => r.status === "canceled")));
 	return (
 		<div className="space-y-6">
-			<Summary reports={summaryReports} caseId={caseId} investigation={investigation} submittedHost={submittedHost} watchFollowUps={watchFollowUps} />
+			{activeReports.length > 0 && <Summary reports={activeReports} caseId={caseId} investigation={investigation} submittedHost={submittedHost} watchFollowUps={watchFollowUps} />}
 			{orderedGroups.map(([name, group]) => <TargetGroup key={name} reports={group} caseId={caseId} />)}
 		</div>
 	);

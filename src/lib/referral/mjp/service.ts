@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { OperatorActionError } from "../../abuse/approval/drafted_mail";
+import { OperatorActionError } from "../../abuse/approval/operator_error";
 import { abuseCaseTag } from "../../abuse/mail/correlation";
 import { AbuseRepository } from "../../abuse/repository";
 import { ensureCampaignReport } from "../../campaign/mail";
@@ -11,8 +11,10 @@ import { boundedErrorText } from "../../util/error_text";
 import { authorityById, type Authority } from "../authorities";
 import { configuredComplainant, type Complainant } from "../complainant";
 import { buildReferralDossier, type DossierDependencies } from "../dossier";
-import { isSiteReported } from "../routes";
-import { generateCampaignMjpPdfs, mjpPdfFilename, type GeneratedMjpPdf } from "../pdf";
+import { planFiling, ReferralError, type CaseReferenceSource } from "../filing";
+import { getDb } from "../../db";
+import { assertCurrentFiling, readDocument, FilingReviewRequired, type PreparedDocuments } from "./documents";
+import { generateCampaignMjpPdfs } from "../pdf";
 import { MjpApiClient, MjpApiError, type MjpSafeAccount, type MjpSafeSearchAttributes } from "./client";
 import { parseMjpCredentials, type MjpCredentials } from "./cookies";
 import {
@@ -204,45 +206,70 @@ export async function syncMjpMessages(deps: MjpServiceDependencies = {}): Promis
 	let incomingUnread = row.incomingUnreadCount;
 
 	try {
-		const [outgoing, incoming, localSyncable] = await Promise.all([
-			client.listOutgoingMessages(0, 50),
-			client.listIncomingMessages(0, 20),
-			MjpRepository.listSyncableSubmissions(),
-		]);
-
-		const remoteByUuid = new Map((outgoing.eboMessages ?? []).map((msg) => [msg.messageUuid, msg]));
+		const localSyncable = await MjpRepository.listSyncableSubmissions();
+		const needsSummary = localSyncable.some((sub) => !(sub.status === "sent" && sub.remoteStatus === "SENT"));
+		const outgoing = needsSummary ? await client.listOutgoingMessages(0, 50).catch((error: unknown) => {
+			if (error instanceof MjpApiError && error.isAuthError) throw error;
+			return undefined;
+		}) : undefined;
+		const remoteByUuid = new Map((outgoing?.eboMessages ?? []).map((msg) => [msg.messageUuid, msg]));
 		for (const sub of localSyncable) {
 			if (!sub.messageUuid) continue;
-			const remote = remoteByUuid.get(sub.messageUuid);
-			if (!remote) continue;
-			let detail: Record<string, unknown> = remote;
-			try {
-				detail = await client.getOutgoingMessageDetail(sub.messageUuid);
-			} catch {
-				// List summary is still useful if detail fetch fails transiently.
+			// A send can cross the network before its response is lost. A missing row on
+			// the first summary page says nothing about that UUID, so query it directly.
+			const detailOnly = sub.status === "sent" && sub.remoteStatus === "SENT";
+			const remote = detailOnly ? undefined : remoteByUuid.get(sub.messageUuid);
+			let detailFetched = false;
+			const detail = await client.getOutgoingMessageDetail(sub.messageUuid).then((res) => {
+				detailFetched = true;
+				return res;
+			}).catch((error: unknown) => {
+				if (error instanceof MjpApiError && error.isAuthError) throw error;
+				return detailOnly ? undefined : remote;
+			});
+			if (!detail || detail.messageUuid !== sub.messageUuid) continue;
+			const { receiptDetailPending: _pending, receiptDetailSynced: _synced, ...existingMeta } = sub.receiptMeta ?? {};
+			if (detailOnly) {
+				if (detail.sentStatus && detail.sentStatus !== "SENT") continue;
+				const receiptMeta: Record<string, unknown> = {
+					...existingMeta,
+					...(typeof detail.vhnSignatureCheck === "string" ? { vhnSignatureCheck: detail.vhnSignatureCheck } : {}),
+					...(detail.ozgppCreationTime !== undefined ? { ozgppCreationTime: detail.ozgppCreationTime } : {}),
+					...(detail.deliveryTimestamp !== undefined ? { deliveryTimestamp: detail.deliveryTimestamp } : {}),
+					...(detail.sentTimestamp !== undefined ? { sentTimestamp: detail.sentTimestamp } : {}),
+					receiptDetailSynced: true,
+				};
+				const sentAt = parseEpochDate(detail.sentTimestamp) ?? sub.sentAt ?? parseEpochDate(detail.deliveryTimestamp);
+				const recorded = await MjpRepository.updateReceiptMetadata(sub.id, sub.messageUuid, { receiptMeta, ...(sentAt ? { sentAt } : {}) }, now);
+				if (recorded) updatedSubmissions++;
+				continue;
 			}
-			const remoteStatus = typeof detail.sentStatus === "string" ? detail.sentStatus : remote.sentStatus;
-			const nextStatus = remoteStatus === "FAILED" ? "failed" : remoteStatus === "SENT" ? "sent" : sub.status;
+			const remoteStatus = detail.sentStatus ?? remote?.sentStatus;
+			if (remoteStatus !== "FAILED" && remoteStatus !== "SENT" && remoteStatus !== "SENDING") continue;
+			const nextStatus = remoteStatus === "FAILED" ? "failed" : remoteStatus === "SENT" || sub.status === "sent" ? "sent" : "sending";
 			const receiptMeta: Record<string, unknown> = {
-				...(sub.receiptMeta ?? {}),
+				...existingMeta,
 				...(typeof detail.vhnSignatureCheck === "string" ? { vhnSignatureCheck: detail.vhnSignatureCheck } : {}),
 				...(detail.ozgppCreationTime !== undefined ? { ozgppCreationTime: detail.ozgppCreationTime } : {}),
 				...(detail.deliveryTimestamp !== undefined ? { deliveryTimestamp: detail.deliveryTimestamp } : {}),
 				...(detail.sentTimestamp !== undefined ? { sentTimestamp: detail.sentTimestamp } : {}),
+				...(remoteStatus === "SENT" ? (detailFetched ? { receiptDetailSynced: true } : { receiptDetailPending: true }) : {}),
 			};
-			await MjpRepository.updateSubmission(
-				sub.id,
-				{
-					status: nextStatus,
-					...(remoteStatus ? { remoteStatus } : {}),
-					receiptMeta,
-					lastSyncedAt: now,
-				},
-				now,
-			);
-			updatedSubmissions += 1;
+			const sentAt = remoteStatus === "SENT"
+				? parseEpochDate(detail.sentTimestamp) ?? sub.sentAt ?? parseEpochDate(detail.deliveryTimestamp)
+				: undefined;
+			let recorded = await MjpRepository.recordReceipt(sub.id, sub.messageUuid, {
+				status: nextStatus, remoteStatus, receiptMeta,
+				lastError: remoteStatus === "FAILED" ? "The MJP outbox confirmed that delivery failed." : null,
+				...(remoteStatus === "SENT" && sentAt ? { sentAt } : {}),
+			}, now);
+			if (!recorded && detailFetched && remoteStatus === "SENT") {
+				recorded = await MjpRepository.updateReceiptMetadata(sub.id, sub.messageUuid, { receiptMeta, ...(sentAt ? { sentAt } : {}) }, now);
+			}
+			if (recorded) updatedSubmissions++;
 		}
 
+		const incoming = await client.listIncomingMessages(0, 20);
 		const incomingMessages = incoming.eboMessages ?? [];
 		incomingTotal = typeof incoming.total === "number" ? incoming.total : incomingMessages.length;
 		incomingUnread = incomingMessages.filter((msg) => msg.read === false).length;
@@ -301,6 +328,14 @@ export async function searchMjpRecipients(
 	}
 }
 
+async function verifiedRecipient(client: MjpApiClient, safeId: string) {
+	const recipient = await client.lookupSafeAccount(safeId);
+	if (recipient.safeAccount?.safeId !== safeId) {
+		throw new FilingReviewRequired("The directory returned a different recipient SAFE-ID. Review the recipient before continuing.");
+	}
+	return recipient;
+}
+
 export async function lookupMjpRecipient(
 	safeId: string,
 	deps: MjpServiceDependencies = {},
@@ -309,7 +344,7 @@ export async function lookupMjpRecipient(
 	if (!trimmed) throw new MjpActionError("Bitte eine SAFE-ID angeben.");
 	const { client } = await requireActiveClient(deps);
 	try {
-		const res = await client.lookupSafeAccount(trimmed);
+		const res = await verifiedRecipient(client, trimmed);
 		let hasValidCertificate = false;
 		if (res.readerCertificate) {
 			await importRsaOaepPublicKeyFromCertPem(res.readerCertificate);
@@ -340,21 +375,19 @@ async function buildPdfsForSubmission(params: {
 	kind: MjpSubmissionKind;
 	caseReference?: string;
 	deps: MjpServiceDependencies;
-}): Promise<{ pdfs: GeneratedMjpPdf[]; subject: string; memberKeys: string[]; siteCount: number; caseTag: string }> {
+}): Promise<PreparedDocuments> {
 	const complainant = (params.deps.complainant ?? configuredComplainant)();
 	const dossier = await buildReferralDossier(params.campaignId, params.deps.dossier);
 	if (!dossier.sites.length) throw new MjpActionError("Die Kampagne enthält keine Websites.");
 	const { reportId } = await ensureCampaignReport(params.campaignId);
 	const caseTag = abuseCaseTag(reportId);
 
-	const previous = await MjpRepository.listSubmissionsForCampaign(params.campaignId);
-	const reportedKeys = new Set(
-		previous
-			.filter((sub) => sub.authorityId === params.authority.id && sub.status === "sent")
-			.flatMap((sub) => sub.memberKeys ?? []),
-	);
-	const newSites = params.kind === "supplement" ? dossier.sites.filter((s) => !isSiteReported(s, reportedKeys)) : dossier.sites;
-	const firstSent = previous.find((sub) => sub.authorityId === params.authority.id && sub.kind === "complaint" && sub.sentAt);
+	const { newSites, selection, parentFiling, complaintSentAt, caseReference: previousReference } = planFiling(await getDb(), params.campaignId, params.authority, params.kind, dossier.sites);
+	const requestedReference = params.caseReference?.trim() || null;
+	const caseReference = requestedReference ?? previousReference ?? null;
+	const caseReferenceSource: CaseReferenceSource | undefined = params.kind === "supplement"
+		? (requestedReference && requestedReference !== (previousReference ?? null) ? "override" : "inherited")
+		: undefined;
 
 	const loadArtifact =
 		params.deps.loadArtifact ??
@@ -377,89 +410,79 @@ async function buildPdfsForSubmission(params: {
 		mode: params.kind,
 		loadArtifact,
 		loadMail,
-		...(params.caseReference ? { caseReference: params.caseReference } : {}),
-		...(params.kind === "supplement" ? { newSites: newSites.length ? newSites : dossier.sites } : {}),
-		...(firstSent?.sentAt ? { complaintSentAt: firstSent.sentAt.toISOString() } : {}),
+		...(caseReference ? { caseReference } : {}),
+		...(params.kind === "supplement" ? { newSites } : {}),
+		...(complaintSentAt ? { complaintSentAt } : {}),
 	});
 
 	const subject =
 		params.kind === "supplement"
-			? `Nachtrag${params.caseReference ? ` zu Az. ${params.caseReference}` : ""} – Kampagne ${params.campaignId.toString()} (${dossier.sites.length} Websites) [${caseTag}]`
+			? `Nachtrag${caseReference ? ` zu Az. ${caseReference}` : ""} – Kampagne ${params.campaignId.toString()} (${dossier.sites.length} Websites) [${caseTag}]`
 			: `Strafanzeige gegen Unbekannt – Kampagne ${params.campaignId.toString()} (${dossier.sites.length} Websites) [${caseTag}]`;
 
 	return {
-		pdfs,
-		subject,
-		memberKeys: dossier.sites.map((site) => site.key),
-		siteCount: dossier.sites.length,
-		caseTag,
+		pdfs, reportId, subject, caseReference,
+		...(caseReferenceSource ? { caseReferenceSource } : {}),
+		sites: selection, parentFiling,
 	};
 }
 
-/**
- * Operator-triggered MJP filing: creates an approved `mjp_submissions` record
- * and immediately encrypts & sends it if an MJP session is active. If the
- * session is temporarily expired/disconnected and `queueIfOffline` is true,
- * leaves it in `queued` so the worker dispatches it automatically once the
- * operator refreshes their session cookies.
- */
+type MjpFilingInput = {
+	campaignId: bigint;
+	authorityId: string;
+	readerSafeId?: string;
+	kind: MjpSubmissionKind;
+	caseReference?: string;
+};
+
+/** Prepare an inert review copy. An HTTP approval must refer to the exact manifest the operator saw. */
+export async function prepareMjpFiling(params: MjpFilingInput, deps: MjpServiceDependencies = {}): Promise<MjpSubmissionView> {
+	const authority = requireAuthority(params.authorityId);
+	const readerSafeId = params.readerSafeId?.trim() || null;
+	const campaignId = await resolveCurrentCampaign(params.campaignId);
+	if (campaignId !== params.campaignId) throw new MjpActionError("This campaign has merged. Review the current campaign first.");
+	const caseReference = checkedReference(params.caseReference);
+	const documents = await buildPdfsForSubmission({ campaignId, authority, kind: params.kind, caseReference: caseReference ?? undefined, deps });
+	return toSubmissionView(await MjpRepository.savePreview({
+		campaignId, authorityId: authority.id, authorityName: authority.name,
+		readerSafeId, kind: params.kind, documents, now: (deps.now ?? (() => new Date()))(),
+	}));
+}
+
+async function dispatchIfOnline(row: MjpSubmission, deps: MjpServiceDependencies): Promise<MjpSubmissionView> {
+	if (row.status !== "queued") return toSubmissionView(row);
+	await dispatchMjpSubmission(row.id, deps);
+	return toSubmissionView((await MjpRepository.getSubmission(row.id)) ?? row);
+}
+
+export async function approveMjpFiling(params: {
+	campaignId: bigint; id: bigint; approvalHash: string; manual: boolean;
+}, deps: MjpServiceDependencies = {}): Promise<MjpSubmissionView> {
+	const review = await MjpRepository.getSubmission(params.id);
+	if (!review || review.campaignId !== params.campaignId || review.status !== "prepared" || review.approvedFiling?.sha256 !== params.approvalHash) {
+		throw new FilingReviewRequired("This filing changed or is no longer awaiting approval. Review the current documents.");
+	}
+	const filing = assertCurrentFiling(await getDb(), review);
+	for (const { kind } of filing.documents) await readDocument(review, kind);
+	const committed = await MjpRepository.approvePrepared({ ...params, now: (deps.now ?? (() => new Date()))() });
+	return dispatchIfOnline(committed, deps);
+}
+
+/** Programmatic approval of a campaign at the instant of submission. Operator HTTP requests always name a prepared review. */
 export async function submitCampaignViaMjp(
-	params: {
-		campaignId: bigint;
-		authorityId: string;
-		readerSafeId: string;
-		kind: MjpSubmissionKind;
-		caseReference?: string;
-		queueIfOffline?: boolean;
-	},
+	params: MjpFilingInput & { readerSafeId: string; queueIfOffline?: boolean },
 	deps: MjpServiceDependencies = {},
 ): Promise<MjpSubmissionView> {
-	const authority = requireAuthority(params.authorityId);
-	const readerSafeId = params.readerSafeId.trim();
-	if (!readerSafeId) throw new MjpActionError("Bitte zuerst die SAFE-ID des Empfängers auswählen oder prüfen.");
-	const current = await resolveCurrentCampaign(params.campaignId);
-	const now = (deps.now ?? (() => new Date()))();
-	const session = await MjpRepository.getSessionRow();
-	const online = isSessionUsable(session, now.getTime());
-
-	if (!online && !params.queueIfOffline) {
+	if (!params.readerSafeId.trim()) throw new MjpActionError("Bitte zuerst die SAFE-ID des Empfängers auswählen oder prüfen.");
+	if (!params.queueIfOffline && !isSessionUsable(await MjpRepository.getSessionRow(), (deps.now ?? (() => new Date()))().getTime())) {
 		throw new MjpActionError("Keine aktive MJP-Sitzung verbunden. Verbinde deine MJP-Cookies oder wähle 'Einreihen'.");
 	}
-
-	// Verify complainant & campaign data right away before creating the submission.
-	const built = await buildPdfsForSubmission({
-		campaignId: current,
-		authority,
-		kind: params.kind,
-		...(params.caseReference?.trim() ? { caseReference: params.caseReference.trim() } : {}),
-		deps,
-	});
-
-	const created = await MjpRepository.createSubmission({
-		campaignId: current,
-		authorityId: authority.id,
-		authorityName: authority.name,
-		readerSafeId,
-		kind: params.kind,
-		subject: built.subject,
-		status: "queued",
-		caseReference: params.caseReference?.trim() || null,
-		attachmentNames: built.pdfs.map((pdf) => pdf.fileName),
-		memberKeys: built.memberKeys,
-		siteCount: built.siteCount,
-		now,
-	});
-
-	if (online) {
-		await dispatchMjpSubmission(created.id, deps, built.pdfs);
-	}
-
-	return toSubmissionView((await MjpRepository.getSubmission(created.id)) ?? created);
+	return submitPrepared(params, false, deps);
 }
 
 /**
  * Dispatches one `queued` MJP submission end-to-end:
- * generates/uses the 3 ERVV PDFs, resolves sender & recipient certificates,
+ * reads and verifies the 3 approved ERVV PDFs, resolves sender & recipient certificates,
  * encrypts & uploads each attachment + `xjustiz_nachricht.xml`, constructs
  * `senderEncryption`, `readerEncryption`, and `readerEncMetadata` JWE, and
  * posts the outgoing eBO message.
@@ -467,7 +490,6 @@ export async function submitCampaignViaMjp(
 export async function dispatchMjpSubmission(
 	submissionId: bigint,
 	deps: MjpServiceDependencies = {},
-	pregeneratedPdfs?: readonly GeneratedMjpPdf[],
 ): Promise<boolean> {
 	const now = (deps.now ?? (() => new Date()))();
 	const session = await MjpRepository.getSessionRow();
@@ -477,7 +499,7 @@ export async function dispatchMjpSubmission(
 	if (!claimed) return false;
 
 	if (!claimed.readerSafeId) {
-		await MjpRepository.updateSubmission(claimed.id, { status: "failed", lastError: "Fehlende Empfänger-SAFE-ID." }, now);
+		await MjpRepository.settleDispatch(claimed, { status: "paused", lastError: "Fehlende Empfänger-SAFE-ID." }, now);
 		return false;
 	}
 
@@ -487,26 +509,8 @@ export async function dispatchMjpSubmission(
 
 	try {
 		const authority = requireAuthority(claimed.authorityId);
-		const complainant = (deps.complainant ?? configuredComplainant)();
-
-		let pdfs: readonly GeneratedMjpPdf[];
-		let memberKeys = claimed.memberKeys;
-		let siteCount = claimed.siteCount;
-		if (pregeneratedPdfs?.length) {
-			pdfs = pregeneratedPdfs;
-		} else {
-			const built = await buildPdfsForSubmission({
-				campaignId: claimed.campaignId,
-				authority,
-				kind: claimed.kind,
-				...(claimed.caseReference ? { caseReference: claimed.caseReference } : {}),
-				deps,
-			});
-			pdfs = built.pdfs;
-			memberKeys = built.memberKeys;
-			siteCount = built.siteCount;
-		}
-
+		const filing = assertCurrentFiling(await getDb(), claimed);
+		const pdfs = await Promise.all(filing.documents.map((document) => readDocument(claimed, document.kind)));
 		let senderSafeId = session.userSafeId?.trim();
 		if (!senderSafeId) {
 			const extended = await client.getExtendedUserInfo();
@@ -515,7 +519,7 @@ export async function dispatchMjpSubmission(
 		if (!senderSafeId) throw new MjpActionError("Absender-SAFE-ID konnte nicht über /user/extendedInfo ermittelt werden.");
 
 		let senderCertPem: string;
-		let senderSurname = session.userDisplayName?.split(/\s+/).at(-1) || complainant.name.split(/\s+/).at(-1) || "unbekannt";
+		let senderSurname = session.userDisplayName?.split(/\s+/).at(-1) || "unbekannt";
 		try {
 			const senderLookup = await client.lookupSafeAccount(senderSafeId);
 			senderCertPem = senderLookup.readerCertificate;
@@ -530,7 +534,7 @@ export async function dispatchMjpSubmission(
 			}
 		}
 
-		const recipientLookup = await client.lookupSafeAccount(claimed.readerSafeId);
+		const recipientLookup = await verifiedRecipient(client, claimed.readerSafeId);
 		const [senderPublicKey, recipientPublicKey] = await Promise.all([
 			importRsaOaepPublicKeyFromCertPem(senderCertPem),
 			importRsaOaepPublicKeyFromCertPem(recipientLookup.readerCertificate),
@@ -598,7 +602,7 @@ export async function dispatchMjpSubmission(
 		]);
 
 		// Persist messageUuid before the final send boundary so retries never double-send blindly.
-		await MjpRepository.updateSubmission(claimed.id, { messageUuid }, now);
+		if (!await MjpRepository.reserveSend(claimed, messageUuid, (deps.now ?? (() => new Date()))())) return false;
 
 		sendAttempted = true;
 		await client.sendOutgoingMessage({
@@ -611,14 +615,11 @@ export async function dispatchMjpSubmission(
 		});
 
 		const finishedAt = (deps.now ?? (() => new Date()))();
-		await MjpRepository.updateSubmission(
-			claimed.id,
+		await MjpRepository.settleDispatch(
+			claimed,
 			{
 				status: "sent",
 				remoteStatus: "SENDING",
-				attachmentNames: uploadedPdfs.map((a) => a.fileName),
-				memberKeys,
-				siteCount,
 				sentAt: finishedAt,
 				lastError: null,
 			},
@@ -631,22 +632,22 @@ export async function dispatchMjpSubmission(
 		if (error instanceof MjpApiError && error.isAuthError) {
 			await MjpRepository.markSessionExpired("MJP-Sitzung während des Versands abgelaufen (HTTP 401/403).", failedAt);
 			if (!sendAttempted) {
-				await MjpRepository.updateSubmission(
-					claimed.id,
+				await MjpRepository.settleDispatch(
+					claimed,
 					{ status: "queued", lastError: "Wartet auf erneuerte MJP-Sitzung (HTTP 401/403 vor Versand)." },
 					failedAt,
 				);
 				return false;
 			}
 		}
-		await MjpRepository.updateSubmission(claimed.id, { status: "failed", lastError: message }, failedAt);
+		await MjpRepository.settleDispatch(claimed, { status: error instanceof FilingReviewRequired || error instanceof ReferralError ? "paused" : "failed", lastError: message }, failedAt);
 		return false;
 	}
 }
 
 /** Dispatches every operator-queued MJP submission sequentially while the session stays active. */
 export async function dispatchQueuedMjpSubmissions(deps: MjpServiceDependencies = {}): Promise<{ sent: number; failed: number }> {
-	const queued = await MjpRepository.listQueuedSubmissions();
+	const queued = await MjpRepository.listQueuedSubmissions((deps.now ?? (() => new Date()))());
 	let sent = 0;
 	let failed = 0;
 	for (const sub of queued) {
@@ -659,90 +660,34 @@ export async function dispatchQueuedMjpSubmissions(deps: MjpServiceDependencies 
 	return { sent, failed };
 }
 
-/**
- * Option A manual fallback: records that the operator uploaded the 3 ERVV PDFs
- * manually through the MJP web UI so the campaign tracks the filing, its sites,
- * and its Aktenzeichen.
- */
-export async function recordManualMjpSubmission(
-	params: {
-		campaignId: bigint;
-		authorityId: string;
-		readerSafeId?: string;
-		kind: MjpSubmissionKind;
-		caseReference?: string;
-	},
-	deps: MjpServiceDependencies = {},
-): Promise<MjpSubmissionView> {
-	const authority = requireAuthority(params.authorityId);
-	const current = await resolveCurrentCampaign(params.campaignId);
-	const now = (deps.now ?? (() => new Date()))();
-	const dossier = await buildReferralDossier(current, deps.dossier);
-	if (!dossier.sites.length) throw new MjpActionError("Die Kampagne enthält keine Websites.");
-	const { reportId } = await ensureCampaignReport(current);
-	const caseTag = abuseCaseTag(reportId);
-	const isSupplement = params.kind === "supplement";
-	const attachmentNames = [
-		mjpPdfFilename("complaint", current.toString(), isSupplement),
-		mjpPdfFilename("sites_indicators", current.toString()),
-		mjpPdfFilename("providers_preservation", current.toString()),
-	];
-	const caseReference = params.caseReference?.trim() || null;
-	if (caseReference && !/^[\p{L}\p{N} ./()-]{3,60}$/u.test(caseReference)) {
+function checkedReference(value?: string | null) {
+	const reference = value?.trim() || null;
+	if (reference && !/^[\p{L}\p{N} ./()-]{3,60}$/u.test(reference)) {
 		throw new MjpActionError("Ein Aktenzeichen besteht aus 3 bis 60 Buchstaben, Ziffern, Leerzeichen und . / ( ) -.");
 	}
-	const subject = isSupplement
-		? `Nachtrag${caseReference ? ` zu Az. ${caseReference}` : ""} – Kampagne ${current.toString()} (manuell über MJP) [${caseTag}]`
-		: `Strafanzeige gegen Unbekannt – Kampagne ${current.toString()} (manuell über MJP) [${caseTag}]`;
+	return reference;
+}
 
-	const row = await MjpRepository.createSubmission({
-		campaignId: current,
-		authorityId: authority.id,
-		authorityName: authority.name,
-		readerSafeId: params.readerSafeId?.trim() || null,
-		kind: params.kind,
-		subject,
-		status: "sent",
-		remoteStatus: "MANUAL",
-		caseReference,
-		attachmentNames,
-		memberKeys: dossier.sites.map((site) => site.key),
-		siteCount: dossier.sites.length,
-		sentAt: now,
-		now,
-	});
-	return toSubmissionView(row);
+async function submitPrepared(params: MjpFilingInput, manual: boolean, deps: MjpServiceDependencies) {
+	const preview = await prepareMjpFiling(params, deps);
+	return approveMjpFiling({
+		campaignId: params.campaignId,
+		id: BigInt(preview.id),
+		approvalHash: preview.approvalHash!,
+		manual,
+	}, deps);
+}
+
+/** Record manual submission of this generated bundle. The operator UI always approves its existing review. */
+export async function recordManualMjpSubmission(params: MjpFilingInput, deps: MjpServiceDependencies = {}): Promise<MjpSubmissionView> {
+	return submitPrepared(params, true, deps);
 }
 
 export async function setMjpCaseReference(submissionId: bigint, caseReference: string | null): Promise<MjpSubmissionView> {
-	const existing = await MjpRepository.getSubmission(submissionId);
-	if (!existing) throw new MjpActionError("MJP-Übermittlung nicht gefunden.");
-	const trimmed = caseReference?.trim() || null;
-	if (trimmed !== null && !/^[\p{L}\p{N} ./()-]{3,60}$/u.test(trimmed)) {
-		throw new MjpActionError("Ein Aktenzeichen besteht aus 3 bis 60 Buchstaben, Ziffern, Leerzeichen und . / ( ) -.");
-	}
-	const updated = await MjpRepository.updateSubmission(existing.id, { caseReference: trimmed });
-	return toSubmissionView(updated ?? existing);
+	return toSubmissionView(await MjpRepository.setCaseReference(submissionId, checkedReference(caseReference)));
 }
 
 export async function retryFailedMjpSubmission(submissionId: bigint, deps: MjpServiceDependencies = {}): Promise<MjpSubmissionView> {
-	const existing = await MjpRepository.getSubmission(submissionId);
-	if (!existing) throw new MjpActionError("MJP-Übermittlung nicht gefunden.");
-	if (existing.status !== "failed") throw new MjpActionError("Nur fehlgeschlagene Übermittlungen können erneut eingereiht werden.");
-	if (existing.messageUuid) {
-		throw new MjpActionError(
-			`Diese Übermittlung hat bereits eine Nachrichten-ID (${existing.messageUuid}). Bitte erst im MJP-Postausgang prüfen, ob sie versendet wurde, bevor eine neue Sendung erstellt wird.`,
-		);
-	}
-	const now = (deps.now ?? (() => new Date()))();
-	await MjpRepository.updateSubmission(existing.id, { status: "queued", lastError: null }, now);
-	const session = await MjpRepository.getSessionRow();
-	if (isSessionUsable(session, now.getTime())) {
-		await dispatchMjpSubmission(existing.id, deps);
-	}
-	return toSubmissionView((await MjpRepository.getSubmission(existing.id)) ?? existing);
-}
-
-export function listMjpSubmissionViews(rows: readonly MjpSubmission[]): MjpSubmissionView[] {
-	return rows.map(toSubmissionView);
+	const row = await MjpRepository.requeueFailed(submissionId, (deps.now ?? (() => new Date()))());
+	return dispatchIfOnline(row, deps);
 }

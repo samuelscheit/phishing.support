@@ -1,20 +1,31 @@
 # dependencies
-node_modules
+**/node_modules
+tools
+*.tsbuildinfo
 
 # next
 .next
+next-env.d.ts
 out
 
 # git
 .git
+.github
 
 # env files (do not bake secrets into images)
-.env
-.env.*
+**/.env
+**/.env.*
 
 # local data/artifacts
 data
 phishing_pot
+output
+investigation
+.agents
+.claude
+.pi
+.firecrawl
+.playwright*
 
 # misc
 .DS_Store

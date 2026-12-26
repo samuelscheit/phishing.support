@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCopy } from "@/components/useCopy";
@@ -9,7 +9,8 @@ import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Label } from "@/components/ui/label";
-import { AlertCircle, CheckCircle2, ChevronDown, ExternalLink, Link as LinkIcon, Loader2, Mail, Upload, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, ChevronDown, Copy, ExternalLink, Link as LinkIcon, Loader2, Mail, Upload, X } from "lucide-react";
+import { MAX_SNAPSHOT_BYTES, receiptLink } from "@/lib/submissions/receipt_link";
 import { postJson } from "@/lib/http/client";
 import { cn } from "@/lib/util/cn";
 import { instructionsDraft, ReporterInstructionsFields } from "@/components/ReporterInstructionsFields";
@@ -28,14 +29,35 @@ function isEmlFile(file: File): boolean {
 	return file.name.toLowerCase().endsWith(".eml") || file.type.toLowerCase() === "message/rfc822";
 }
 
-function fileKey(file: File): string {
-	return `${file.name}:${file.size}:${file.lastModified}`;
-}
-
 function formatFileSize(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
 	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function Options({ label, selection, children }: { label: string; selection?: string; children: ReactNode }) {
+	return (
+		<details className="group min-w-0 rounded-md border">
+			<summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-md px-3 py-2 text-sm font-medium focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden">
+				<span className="shrink-0">{label}</span>
+				<span aria-live="polite" className="min-w-0 flex-1 truncate text-right text-xs text-primary">{selection}</span>
+				<ChevronDown aria-hidden className="size-4 shrink-0 text-muted-foreground group-open:rotate-180" />
+			</summary>
+			<div className="space-y-4 border-t p-3">{children}</div>
+		</details>
+	);
+}
+
+function SubmissionNotice({ kind }: { kind: "website" | "email" }) {
+	return (
+		<p id={`${kind}-notice`} className="text-sm leading-relaxed text-muted-foreground">
+			<strong className="font-medium text-foreground">Public case.</strong>{" "}
+			{kind === "website"
+				? "Anyone can see your link, instructions and evidence. Leave out personal sign-in or reset links."
+				: "The email, its links and attachments may be visible to anyone. Only send mail you can share publicly."}
+			{" "}We automatically report confirmed threats to the relevant providers.
+		</p>
+	);
 }
 
 /** The report form; `defaultTab` opens it on the email or the website tab. */
@@ -46,39 +68,12 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 	const [isDraggingEml, setIsDraggingEml] = useState(false);
 	const [emailNotice, setEmailNotice] = useState<string | null>(null);
 	const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(null);
-	const [showWebsiteSnapshotInput, setShowWebsiteSnapshotInput] = useState(false);
+	const [recheck, setRecheck] = useState(false);
 	const [websiteSnapshotFile, setWebsiteSnapshotFile] = useState<File | null>(null);
-	const [showInstructions, setShowInstructions] = useState(false);
 	const [instructions, setInstructions] = useState(instructionsDraft);
 	const [urlError, setUrlError] = useState<string | null>(null);
 	const [isSubmitting, setIsSubmitting] = useState(false);
 	const email = "report@phishing.support";
-	const websiteSnapshotInputRef = useRef<HTMLInputElement | null>(null);
-
-	useEffect(() => {
-		const onKeyDown = (e: KeyboardEvent) => {
-			if (e.key !== "Shift" || e.repeat) return;
-
-			const el = document.activeElement as HTMLElement | null;
-			const tag = el?.tagName?.toLowerCase();
-			const isTypingTarget = tag === "input" || tag === "textarea" || el?.isContentEditable;
-			if (isTypingTarget) return;
-
-			setShowWebsiteSnapshotInput((v) => !v);
-		};
-
-		window.addEventListener("keydown", onKeyDown);
-		return () => window.removeEventListener("keydown", onKeyDown);
-	}, []);
-
-	useEffect(() => {
-		if (!showWebsiteSnapshotInput) {
-			setWebsiteSnapshotFile(null);
-			return;
-		}
-		websiteSnapshotInputRef.current?.focus();
-	}, [showWebsiteSnapshotInput]);
-
 	const fileToDataUrl = (f: File) =>
 		new Promise<string>((resolve, reject) => {
 			const reader = new FileReader();
@@ -87,7 +82,7 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 			reader.readAsDataURL(f);
 		});
 
-	const { copy } = useCopy();
+	const { copy, copied } = useCopy();
 	const copyEmail = () => copy(email);
 
 	const addEmailFiles = (incoming: FileList | File[]) => {
@@ -104,17 +99,9 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 		setEmailNotice(skipped.length > 0 ? `Skipped non-.eml ${skipped.length === 1 ? "file" : "files"}: ${skipped.join(", ")}` : null);
 
 		if (valid.length === 0) return;
-		setEmailItems((current) => {
-			const seen = new Set(current.map((item) => item.key));
-			const added: EmailUploadItem[] = [];
-			for (const file of valid) {
-				const key = fileKey(file);
-				if (seen.has(key)) continue;
-				seen.add(key);
-				added.push({ key, file, status: "queued" });
-			}
-			return added.length > 0 ? [...current, ...added] : current;
-		});
+		// Browser file metadata is not an identity. The intake worker deduplicates the actual bytes.
+		const added = valid.map((file): EmailUploadItem => ({ key: crypto.randomUUID(), file, status: "queued" }));
+		setEmailItems((current) => [...current, ...added]);
 	};
 
 	const removeEmailItem = (key: string) => {
@@ -134,19 +121,18 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 		setUrlError(null);
 		try {
 			let mhtml_base64: string | undefined;
-			if (showWebsiteSnapshotInput && websiteSnapshotFile) {
-				const MAX_MHTML_BYTES = 25 * 1024 * 1024;
-				if (websiteSnapshotFile.size > MAX_MHTML_BYTES) {
+			if (websiteSnapshotFile) {
+				if (!websiteSnapshotFile.size) throw new Error("The saved page is empty.");
+				if (websiteSnapshotFile.size > MAX_SNAPSHOT_BYTES) {
 					throw new Error("MHTML snapshot too large");
 				}
 				mhtml_base64 = await fileToDataUrl(websiteSnapshotFile);
 			}
 
-			// The snapshot field is the reporter's expert mode: there a site that
-			// already has a case is analyzed and reported again in a new one.
-			const result = await postJson<{ stream_id?: string }>("/api/submissions/website", { url, mhtml_base64, rereport: showWebsiteSnapshotInput, instructions });
+			const result = await postJson<{ stream_id?: string; receipt_id?: string }>("/api/submissions/website", { url, mhtml_base64, instructions, recheck });
 			if (!result.ok) throw new Error(result.error);
-			if (result.data.stream_id) router.push(`/submissions/${result.data.stream_id}`);
+			if (!result.data.stream_id || !result.data.receipt_id) throw new Error("The server did not return a case receipt.");
+			router.push(receiptLink(result.data.stream_id, result.data.receipt_id));
 		} catch (err) {
 			console.error(err);
 			setUrlError(err instanceof Error ? err.message : "The website could not be submitted.");
@@ -230,8 +216,8 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 	return (
 		<Card className="w-full max-w-2xl mx-auto">
 			<CardHeader>
-				<CardTitle>Submit Phishing Threat</CardTitle>
-				<CardDescription>Submit a suspicious website URL or email for analysis and to report it.</CardDescription>
+				<CardTitle>Report a suspicious link or email</CardTitle>
+				<CardDescription>We’ll show you what we checked and what happens next.</CardDescription>
 			</CardHeader>
 			<CardContent>
 				<Tabs defaultValue={defaultTab} className="w-full">
@@ -251,6 +237,11 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 								<Label htmlFor="url">Website URL</Label>
 								<Input
 									id="url"
+									inputMode="url"
+									autoCapitalize="none"
+									autoCorrect="off"
+									spellCheck={false}
+									disabled={isSubmitting}
 									placeholder="https://suspicious-site.com/login"
 									value={url}
 									onChange={(e) => setUrl(e.target.value)}
@@ -258,61 +249,55 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 								/>
 							</div>
 
-							{showWebsiteSnapshotInput ? (
-								<div className="space-y-2">
-									<div className="flex items-center justify-between gap-2">
-										<Label htmlFor="websiteSnapshot">Website snapshot (optional)</Label>
-										<span className="text-xs text-muted-foreground">
-											Press Shift to {showWebsiteSnapshotInput ? "hide" : "show"}
-										</span>
-									</div>
+							<Options label="Visit options" selection={websiteSnapshotFile?.name ?? (recheck ? "Exact link check" : undefined)}>
+								<label className="flex items-start gap-2 text-sm">
+									<input
+										className="mt-0.5 size-4 shrink-0 accent-primary"
+										type="checkbox"
+										disabled={isSubmitting || !!websiteSnapshotFile}
+										checked={recheck}
+										onChange={(event) => setRecheck(event.target.checked)}
+									/>
+									Check this exact link even if the site already has a case
+								</label>
+								<div className="space-y-1.5">
+									<Label htmlFor="websiteSnapshot">Saved page</Label>
 									<Input
-										ref={websiteSnapshotInputRef}
 										id="websiteSnapshot"
 										type="file"
 										accept=".mhtml,.mht"
-										onChange={(e) => setWebsiteSnapshotFile(e.target.files?.[0] || null)}
+										aria-describedby="snapshot-help"
+										disabled={isSubmitting || recheck}
+										onChange={(event) => setWebsiteSnapshotFile(event.target.files?.[0] ?? null)}
 									/>
-									{websiteSnapshotFile ? (
-										<p className="text-xs text-muted-foreground">Selected: {websiteSnapshotFile.name}</p>
-									) : (
-										<p className="text-xs text-muted-foreground">
-											Upload an MHTML snapshot to analyze without loading the live site.
-										</p>
+									<p id="snapshot-help" className="text-xs text-muted-foreground">
+										Attach an MHTML file up to 25 MB for analysis in place of a live check.
+									</p>
+									{websiteSnapshotFile && (
+										<button type="button" className="min-h-10 text-sm text-primary underline" disabled={isSubmitting} onClick={(event) => {
+											const input = event.currentTarget.form?.elements.namedItem("websiteSnapshot");
+											if (input instanceof HTMLInputElement) input.value = "";
+											setWebsiteSnapshotFile(null);
+										}}>Remove saved page</button>
 									)}
 								</div>
-							) : undefined}
-							<div className="rounded-md border">
-								<button
-									type="button"
-									className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm font-medium"
-									aria-expanded={showInstructions}
-									aria-controls="website-instructions"
-									onClick={() => setShowInstructions((v) => !v)}
-								>
-									<span>
-										Instructions <span className="font-normal text-muted-foreground">(optional)</span>
-									</span>
-									<ChevronDown className={cn("h-4 w-4 text-muted-foreground transition-transform", showInstructions && "rotate-180")} />
-								</button>
-								{showInstructions ? (
-									<div id="website-instructions" className="border-t px-3 pb-3 pt-3">
-										<ReporterInstructionsFields value={instructions} onChange={setInstructions} disabled={isSubmitting} />
-									</div>
-								) : null}
-							</div>
-							<Button type="submit" className="w-full" disabled={isSubmitting}>
+							</Options>
+							<Options label="Instructions" selection={instructions.browser.trim() || instructions.analysis.trim() ? "Added" : undefined}>
+								<ReporterInstructionsFields value={instructions} onChange={setInstructions} disabled={isSubmitting} />
+							</Options>
+							<SubmissionNotice kind="website" />
+							<Button type="submit" aria-describedby="website-notice" className="h-11 w-full" disabled={isSubmitting}>
 								{isSubmitting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}
-								{showWebsiteSnapshotInput ? "Report Website (again)" : "Report Website"}
+								Report Website
 							</Button>
-							{urlError ? <p className="text-sm text-destructive">{urlError}</p> : null}
+							{urlError ? <p role="alert" className="text-sm text-destructive">{urlError}</p> : null}
 						</form>
 					</TabsContent>
 					<TabsContent value="email">
 						<form onSubmit={handleFileSubmit} className="space-y-4 pt-4">
 							<div className="space-y-2">
 								<div className="flex items-center justify-between gap-2">
-									<Label htmlFor="file">Email Files (.eml)</Label>
+									<Label id="email-files-label" htmlFor="file">Email files (.eml)</Label>
 									{emailItems.length > 0 ? (
 										<button
 											type="button"
@@ -353,7 +338,7 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 											}
 										}}
 										className={cn(
-											"flex flex-col items-center justify-center w-full h-32 border-2 border-dashed rounded-lg cursor-pointer transition-colors bg-muted/50 hover:bg-muted",
+											"flex flex-col items-center justify-center w-full h-32 border-2 border-dashed rounded-lg cursor-pointer transition-colors bg-muted/50 hover:bg-muted focus-within:outline-2 focus-within:outline-ring focus-within:outline-offset-2",
 											isDraggingEml && "border-primary bg-muted",
 											isSubmitting && "pointer-events-none opacity-60",
 										)}
@@ -361,15 +346,16 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 										<div className="flex flex-col items-center justify-center pt-5 pb-6">
 											<Upload className="w-8 h-8 mb-2 text-muted-foreground" />
 											<p className="mb-2 text-sm text-muted-foreground">
-												<span className="font-semibold">Click to upload</span> or drag and drop
+												<span className="font-semibold">Choose files</span> or drag and drop
 											</p>
 											<p className="text-xs text-muted-foreground">One or more .eml files</p>
 										</div>
-										<Input
+										<input
 											id="file"
+											aria-labelledby="email-files-label"
 											type="file"
 											multiple
-											className="hidden"
+											className="sr-only"
 											accept=".eml,message/rfc822"
 											disabled={isSubmitting}
 											onChange={(e) => {
@@ -379,7 +365,12 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 										/>
 									</label>
 								</div>
-								{emailNotice ? <p className="text-xs text-destructive">{emailNotice}</p> : null}
+								<div role="status" aria-atomic="true" className="space-y-1 text-sm text-muted-foreground empty:hidden">
+									{emailNotice ? <p className="wrap-anywhere text-destructive">{emailNotice}</p> : null}
+									{uploadProgress ? <p>Uploading {uploadProgress.done} of {uploadProgress.total}…</p> : emailItems.length > 0 ? (
+										<p>{[queuedCount && `${queuedCount} ready`, submittedCount && `${submittedCount} submitted`, errorCount && `${errorCount} failed`].filter(Boolean).join(" · ")}</p>
+									) : null}
+								</div>
 								{emailItems.length > 0 ? (
 									<ul className="divide-y rounded-md border text-sm">
 										{emailItems.map((item) => (
@@ -414,7 +405,7 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 															onClick={() => removeEmailItem(item.key)}
 															disabled={isSubmitting}
 															aria-label={`Remove ${item.file.name}`}
-															className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+															className="flex size-10 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
 														>
 															<X className="h-3.5 w-3.5" />
 														</button>
@@ -424,41 +415,21 @@ export function SubmissionForm({ defaultTab = "url" }: { defaultTab?: "email" | 
 										))}
 									</ul>
 								) : null}
-								{submittedCount > 0 && !isSubmitting && pendingCount === 0 ? (
-									<p className="text-xs text-muted-foreground">
-										Submitted {submittedCount} {submittedCount === 1 ? "email" : "emails"}. Open any case above or add more `.eml` files.
-									</p>
-								) : null}
 							</div>
-							<Button type="submit" className="w-full" disabled={isSubmitting || pendingCount === 0}>
+							<SubmissionNotice kind="email" />
+							<Button type="submit" aria-describedby="email-notice" className="h-11 w-full" disabled={isSubmitting || pendingCount === 0}>
 								{isSubmitting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}
 								{emailSubmitLabel}
 							</Button>
 						</form>
 
-						{/* Notice: forwarding instructions for users who prefer email forwarding */}
-						<div className="mt-6 flex justify-center">
-							{/* Prominent clickable email block - copies address on click */}
-							<div
-								role="button"
-								tabIndex={0}
-								onKeyDown={(e: React.KeyboardEvent) => {
-									if (e.key === "Enter" || e.key === " ") {
-										e.preventDefault();
-										copyEmail();
-									}
-								}}
-								className={`cursor-pointer w-full px-6 py-4 rounded-lg shadow-sm border transition-colors bg-blue-50 text-center text-blue-800 border-blue-200 hover:bg-blue-100`}
-								onClick={() => copyEmail()}
-							>
-								<p className={`text-sm text-blue-900 font-medium select-none"}`}>
-									You can also forward phishing emails directly to:
-								</p>
-								<p className={`select-all mt-1 text-lg sm:text-xl font-semibold text-blue-900`}>report@phishing.support</p>
-								<p className={`text-sm mt-1 text-blue-800 select-none"}`}>
-									Right click on the original mail and choose "Forward as Attachment" (.eml) for best results.
-								</p>
-							</div>
+						<div className="mt-5 space-y-1 rounded-lg bg-muted/50 px-3 py-4 text-center text-sm">
+							<p>Or forward the original message as an attachment to</p>
+							<button type="button" className="inline-flex min-h-11 max-w-full items-center gap-2 rounded-md px-2 font-semibold text-primary hover:underline focus-visible:outline-2" onClick={copyEmail} aria-label={`Copy ${email}`}>
+								<span className="wrap-anywhere">{email}</span>
+								{copied ? <CheckCircle2 className="size-4 shrink-0" aria-hidden /> : <Copy className="size-4 shrink-0" aria-hidden />}
+							</button>
+							<p aria-live="polite" className="text-xs text-muted-foreground">{copied ? "Address copied" : "Choose “Forward as attachment” in your email app."}</p>
 						</div>
 					</TabsContent>
 				</Tabs>

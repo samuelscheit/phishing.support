@@ -1,3 +1,4 @@
+import { REPORTER_MHTML_NAME } from "@/lib/submissions/receipt_link";
 import { describe, expect, test } from "bun:test";
 
 import { AnalysisRunsEntity } from "../db/entities/analysis_runs";
@@ -7,7 +8,6 @@ import { useTemporaryDatabase } from "../db/test_helpers";
 import { reportConfirmedWebsiteAbuse } from "../abuse/submission_reports";
 import { getRetryableSubmission } from "./retry";
 import type { AnalyzeWebsiteOptions } from "../website/analysis/ai";
-import { REPORTER_MHTML_NAME } from "../website/visit_queue/queue";
 import { makeQueuedVisitsDue, queuedVisits, runQueuedVisits } from "../website/visit_queue/test_helpers";
 import { claimNextJob } from "../abuse/persistence/jobs";
 import { jobs } from "../abuse/schema";
@@ -317,26 +317,14 @@ describe("createWebsiteSubmission", () => {
 		expect(submission?.data).toEqual({ kind: "website", website: { url: "https://multitools.to/roshade" } });
 	});
 
-	test("a site that already has a case keeps it, unless the reporter re-reports it, which opens and analyzes a fresh case each time", async () => {
-		const started: bigint[] = [];
-		const analyze = async ({ submissionId }: { submissionId: bigint }) => { started.push(submissionId); };
-		const { id: original } = await createWebsiteSubmission({ url: "https://kit.example/login" });
-		await runQueuedVisits(analyze);
-		await SubmissionsEntity.update(original, { status: "reported" });
-
-		expect(await createWebsiteSubmission({ url: "https://kit.example/other" })).toEqual({ id: original, status: "reported" });
-		expect((await createWebsiteSubmission({ url: "https://kit.example/login", rereport: false })).id).toBe(original);
-
-		const first = (await createWebsiteSubmission({ url: "https://kit.example/login", rereport: true })).id;
-		const second = (await createWebsiteSubmission({ url: "https://kit.example/login", rereport: true })).id;
-		await runQueuedVisits(analyze);
-		expect(new Set([original, first, second]).size).toBe(3);
-		expect(started).toEqual([original, first, second]);
-		expect((await SubmissionsEntity.get(first))?.dedupeKey).toBe(`website-kit.example#rereport-${first.toString()}`);
-		expect((await SubmissionsEntity.get(original))?.status).toBe("reported");
-		// A later ordinary report still lands on the site's original case.
-		expect((await createWebsiteSubmission({ url: "https://kit.example/" })).id).toBe(original);
-		expect(await queuedVisits()).toEqual([]);
+	test("a named observation leaves ordinary requests on the original case", async () => {
+		const url = "https://kit.example/login";
+		const original = await createWebsiteSubmission({ url });
+		const observation = await createWebsiteSubmission({ url, visit: "daily" });
+		expect(observation.id).not.toBe(original.id);
+		expect(await createWebsiteSubmission({ url, visit: "daily" })).toEqual(observation);
+		expect(await createWebsiteSubmission({ url: "https://kit.example/other" })).toEqual(original);
+		expect(await runQueuedVisits(async () => {})).toEqual([original.id, observation.id]);
 	});
 
 	test("ordinary page addresses are kept as submitted", () => {

@@ -120,6 +120,13 @@ export const jobTypes = [
 	"escalate_target",
 	/** Visit a submitted website and analyze it (website/visit_queue): every website analysis runs as one. */
 	"visit_website",
+	/** Analyze retained mail, or repeat only the handoff of links that failed. */
+	"analyze_email",
+	"retry_email_links",
+	/** Recheck ownership before a model-only allegation can reach a provider. */
+	"check_brand_ownership",
+	/** Deliver one reviewed answer to a provider's question. */
+	"answer_provider_question",
 	/** One plain fetch of a host collected into its site group's report: does it serve what the report's host served? */
 	"probe_collected_host",
 	/** Periodically re-check held malware payload hashes/analyses against third-party scanners until malicious. */
@@ -163,7 +170,6 @@ export const abuseReports = sqliteTable(
 		submissionId: sqliteBigint("submission_id").references(() => submissions.id, { onDelete: "cascade" }),
 		/** The campaign a criminal referral reports; such a report has no submission. */
 		campaignId: sqliteBigint("campaign_id").references(() => campaigns.id, { onDelete: "cascade" }),
-		trackingTokenHash: text("tracking_token_hash").notNull(),
 		idempotencyKey: text("idempotency_key"),
 		requestPayloadHash: text("request_payload_hash").notNull(),
 		allegationCategory: text("allegation_category").notNull(),
@@ -185,7 +191,6 @@ export const abuseReports = sqliteTable(
 		updatedAt: sqliteTimestamp("updated_at").notNull().default(sql`(unixepoch() * 1000)`),
 	},
 	(table) => [
-		uniqueIndex("abuse_reports_tracking_token_hash_unique").on(table.trackingTokenHash),
 		uniqueIndex("abuse_reports_idempotency_key_unique").on(table.idempotencyKey),
 		index("abuse_reports_submission_idx").on(table.submissionId),
 		// One referral report per campaign; its routes are the mails to every recipient.
@@ -270,6 +275,8 @@ export const abuseProviderRoutes = sqliteTable(
 		providerDefinitionHash: text("provider_definition_hash"),
 		resolverProvenance: text("resolver_provenance", { mode: "json" }).$type<Record<string, unknown>>().notNull(),
 		resolutionSnapshot: text("resolution_snapshot", { mode: "json" }).$type<Record<string, unknown>>().notNull(),
+		/** A save, approval or discard must refer to the revision the operator reviewed. */
+		draftRevision: sqliteInteger("draft_revision").notNull().default(0),
 		/** The authority's file number for the case this route reported (Aktenzeichen, Tagebuchnummer). */
 		caseReference: text("case_reference"),
 		status: text("status", { enum: abuseRouteStatuses }).notNull().default("resolving"),

@@ -37,6 +37,8 @@ describe("a campaign's public heading", () => {
 			{ title: "Fake Meta notice", summary: "The pages send everything to bot 8123456789:AAHabcdefghijklmnopqrstuvwxyz0123456789 on Telegram today." },
 			{ title: "Fake Meta notice", summary: "Victims are asked to pay into DE89 3704 0044 0532 0130 00 before their page is unlocked again." },
 			{ title: "<script>alert(1)</script>", summary: "Nine look-alike pages tell Facebook page owners their page is restricted and ask for passwords." },
+			{ title: "Fake Meta notice", summary: "The copies share a page template, so the same operator runs them all." },
+			{ title: "One group runs all nine sites", summary: "Nine look-alike pages claim that the visitor's account has been blocked." },
 		];
 		for (const answer of unsafe) {
 			const result = await describeCampaign(facts, { generate: async () => answer });
@@ -49,7 +51,7 @@ describe("a campaign's public heading", () => {
 	test("the fixed wording states only the facts", () => {
 		expect(fallbackDescription(facts)).toEqual({
 			title: "Phishing campaign with 9 sites",
-			summary: "9 phishing pages went online within 48 minutes, and they run identical code, so we treat them as the work of one operator. They ask visitors for their email address and password. The pages speak the visitor's language; we saw German, Danish and English.",
+			summary: "We first observed 9 phishing pages within 48 minutes. Some pages run identical code. They ask visitors for their email address and password. We saw German, Danish and English.",
 		});
 		expect(fallbackDescription({ ...facts, siteCount: 1, impersonates: ["www.dhl.de"], links: [], languages: ["de"], dataRequested: [] })).toEqual({
 			title: "Phishing campaign impersonating www.dhl.de",

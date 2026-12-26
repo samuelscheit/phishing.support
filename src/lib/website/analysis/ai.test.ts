@@ -642,7 +642,7 @@ test("a phishing finding names the brand it imitates and that brand's own site, 
 
 	expect(buildWebsiteReportEvidence({ finding: "phishing", phishingBasis: "credential_theft", evidenceQuote: "Enter password", impersonatedBrand: { name: "Microsoft", officialUrl: "https://www.microsoft.com/" } }).split("\n").slice(0, 2)).toEqual([
 		"The page impersonates Microsoft and asks visitors for a password, sign-in details, a verification code, or identity details, or leads them to a step that does.",
-		"Microsoft's official website is https://www.microsoft.com/; the reported site is not part of it.",
+		"The reference website for Microsoft is https://www.microsoft.com/",
 	]);
 	expect(WEBSITE_CLASSIFICATION_FORMAT.schema).toMatchObject({ required: expect.arrayContaining(["impersonatedBrand", "brandOfficialUrl", "brandEvidenceSource", "brandEvidenceQuote"]) });
 });

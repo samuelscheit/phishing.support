@@ -104,16 +104,12 @@ describe("the blob store", () => {
 
 describe("a database from before 0038", () => {
 	const MIGRATION = "0038_external_blobs_and_list_indexes";
-	const journal = JSON.parse(readFileSync(join(process.cwd(), "drizzle", "meta", "_journal.json"), "utf-8")) as { entries: Array<{ tag: string; when: number }> };
 
 	test("has its inline blobs moved to the store by getDb(), byte for byte, before the migration drops the columns", async () => {
 		const screenshot = Buffer.from(Array.from({ length: 300_000 }, (_, index) => index % 251));
 		const page = Buffer.from("<html>kit</html>");
 		const mail = Buffer.from("From: abuse@example\r\n\r\nTicket #1");
 		const old = databaseBefore(MIGRATION);
-		// As Drizzle's migrator records the migrations a database has.
-		old.exec("CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric)");
-		old.prepare("INSERT INTO __drizzle_migrations (hash, created_at) VALUES ('0037', ?)").run(journal.entries.find((entry) => entry.tag === "0037_submission_site_groups")!.when);
 		old.exec(`
 			INSERT INTO submissions (id, kind, data, dedupe_key, status) VALUES (1, 'website', '{"kind":"website","website":{"url":"https://kit-test.com/","routes":[{"hops":[],"siteAssessments":[{"hopIndex":0,"finding":"phishing"}]}]}}', 'one', 'reported');
 			INSERT INTO abuse_reports (id, submission_id, tracking_token_hash, request_payload_hash, allegation_category, description) VALUES (1, 1, 't', 'p', 'phishing', 'd');

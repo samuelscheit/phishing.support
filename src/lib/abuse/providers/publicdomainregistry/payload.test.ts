@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import type { WebsiteAccessStep } from "../../../website/types";
 import { selectProviderEvidenceImageArtifact } from "../kit/evidence";
 import { DESCRIPTION as description, PNG, pngArtifact as artifact } from "../kit/testing";
 import { reportReferencesIn } from "../kit/report_reference";
@@ -14,6 +15,13 @@ import {
 
 const REFERENCE = "PS-8fc84cc01019-R7";
 const select = (artifacts: Parameters<typeof selectProviderEvidenceImageArtifact>[0]) => selectProviderEvidenceImageArtifact(artifacts, PUBLIC_DOMAIN_REGISTRY_EVIDENCE_CONTRACT);
+
+function doorwaySteps(pageUrl: string, value: string): WebsiteAccessStep[] {
+	return [
+		{ actor: "agent", pageUrl, action: "type", field: "Email or phone", value, at: "2026-12-14T07:44:55.000Z" },
+		{ actor: "agent", pageUrl, action: "click", field: "Next", at: "2026-12-14T07:44:58.000Z" },
+	];
+}
 
 function input(overrides: Partial<PublicDomainRegistryReportInput> = {}): PublicDomainRegistryReportInput {
 	return {
@@ -93,10 +101,7 @@ describe("complaint", () => {
 				entryStep: true,
 				bareVisit: { url: "https://gold.bigelephant009.com/e", reachedUrl: "https://gold.bigelephant009.com/e", status: 404, checkedAt: "2026-12-14T07:45:00.000Z" },
 			},
-			accessSteps: [
-				{ pageUrl: "https://jluxecspa.com/invite.html", action: "type", target: "Email or phone", value: "probe.63e8bef0@probe-canary.invalid" },
-				{ pageUrl: "https://jluxecspa.com/invite.html", action: "click", target: "Next" },
-			],
+			accessSteps: doorwaySteps("https://jluxecspa.com/invite.html", "probe.63e8bef0@probe-canary.invalid"),
 		}))!;
 		const complaint = payload.report.complaint;
 		expect(complaint.length).toBeLessThanOrEqual(2_000);
@@ -104,16 +109,13 @@ describe("complaint", () => {
 			"Reported URLs:\n- https://gold.bigelephant009.com/e\n\nNote: Opening https://gold.bigelephant009.com/e directly returns HTTP 404 instead of showing the reported page; follow https://jluxecspa.com/invite.html first.\nHow to reach the content",
 		);
 		expect(complaint.indexOf("Note: Opening https://gold.bigelephant009.com/e")).toBeLessThan(complaint.indexOf("A suspected phishing domain report"));
-		expect(complaint).toContain("\n1. Open https://jluxecspa.com/invite.html\n2. Enter \"probe.63e8bef0@probe-canary.invalid\"\n3. Click in the page");
+		expect(complaint).toContain("\n1. Open https://jluxecspa.com/invite.html\n2. In \"Email or phone\" enter \"probe.63e8bef0@probe-canary.invalid\"\n3. Click \"Next\"");
 
 		// Even without a stored accessGate, cross-site accessSteps infer the doorway warning.
 		const inferred = buildPublicDomainRegistrySubmissionPayload(input({
 			target: "just.water-wares.com",
 			observedUrls: ["https://just.water-wares.com/e"],
-			accessSteps: [
-				{ pageUrl: "https://saribasambiental.com.br/active/", action: "type", target: "Email or phone", value: "probe.839fb515@probe-canary.invalid" },
-				{ pageUrl: "https://saribasambiental.com.br/active/", action: "click", target: "Next" },
-			],
+			accessSteps: doorwaySteps("https://saribasambiental.com.br/active/", "probe.839fb515@probe-canary.invalid"),
 		}))!;
 		expect(inferred.report.complaint).toContain(
 			"Note: https://just.water-wares.com/e is reached via https://saribasambiental.com.br/active/ on another site and may not render when opened directly.",

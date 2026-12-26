@@ -1,8 +1,9 @@
 import type { AbuseRouteType, AbuseTargetType } from "../abuse/schema";
 import type { Takedown } from "../liveness/layer";
+import type { SiteObservation } from "../liveness/observations";
 import type { Organisation } from "./organisation";
 import type { ProviderRole } from "./role";
-import { PROVIDER_VERDICTS, routeVerdicts, type RouteOutcome, type RouteVerdict } from "./route_outcome";
+import { PROVIDER_VERDICTS, routeVerdicts, wasDelivered, type RouteOutcome, type RouteVerdict } from "./route_outcome";
 import { minutesBetween } from "../util/date_time";
 
 /** One provider route with everything the statistics need. */
@@ -17,12 +18,14 @@ export type ProviderRouteRecord = {
 	channel: AbuseRouteType;
 	reportedAt: Date;
 	outcome: RouteOutcome;
-	/** Undefined when the site was never checked (mail targets, or no check ran yet). */
+	/** Most recent observation, even if the contact never received this report. */
+	latestCheck?: SiteObservation;
+	/** Historical outcome measured from an eligible delivery. */
 	takedown?: Takedown;
 };
 
-/** The layer whose action a role is credited with; the other roles are credited with any takedown. */
-const LAYER_OF_ROLE: Partial<Record<ProviderRole, Takedown["layer"]>> = { registrar: "registrar", host: "host", cdn: "cdn" };
+/** Only these roles have a corresponding observation. A matching layer does not prove causation. */
+export const LAYER_OF_ROLE: Partial<Record<ProviderRole, Takedown["layer"]>> = { registrar: "registrar", host: "host", cdn: "cdn" };
 
 /** What a route's report achieved at the site, from the provider's point of view. */
 export type RouteTakedown = {
@@ -36,10 +39,10 @@ export type RouteTakedown = {
 
 export function routeTakedownOf(record: Pick<ProviderRouteRecord, "role" | "outcome" | "takedown">): RouteTakedown | undefined {
 	const { takedown, outcome } = record;
-	if (!takedown || !outcome.sentAt) return undefined;
-	const siteDown = Boolean(takedown.downAt && takedown.downAt.getTime() >= outcome.sentAt.getTime());
+	if (!takedown || !outcome.sentAt || !wasDelivered(outcome.verdict)) return undefined;
+	const siteDown = Boolean(takedown.downAt && takedown.downAt.getTime() > outcome.sentAt.getTime());
 	const layer = LAYER_OF_ROLE[record.role];
-	const byThisLayer = siteDown && (layer === undefined || takedown.layer === layer);
+	const byThisLayer = siteDown && layer !== undefined && takedown.layer === layer;
 	const minutes = siteDown && takedown.exactTime ? minutesBetween(outcome.sentAt, takedown.downAt!) : undefined;
 	return { siteDown, byThisLayer, ...(minutes === undefined ? {} : { minutes }) };
 }
@@ -97,7 +100,7 @@ export function statsOf(records: readonly ProviderRouteRecord[], organisation: O
 	for (const record of records) {
 		const { outcome } = record;
 		verdicts[outcome.verdict]++;
-		if (!PROVIDER_VERDICTS.includes(outcome.verdict)) continue;
+		if (!wasDelivered(outcome.verdict)) continue;
 		if (outcome.sentAt && outcome.firstReplyAt) reply.push(minutesBetween(outcome.sentAt, outcome.firstReplyAt));
 		if (outcome.sentAt && outcome.decisionAt) decision.push(minutesBetween(outcome.sentAt, outcome.decisionAt));
 		followUps += outcome.followUps;
@@ -116,7 +119,7 @@ export function statsOf(records: readonly ProviderRouteRecord[], organisation: O
 		role,
 		routes: records.length,
 		delivered: PROVIDER_VERDICTS.reduce((sum, verdict) => sum + verdicts[verdict], 0),
-		notDelivered: verdicts.not_delivered,
+		notDelivered: verdicts.not_delivered + verdicts.bounced,
 		pending: verdicts.pending,
 		verdicts,
 		replyMinutes: distributionOf(reply),

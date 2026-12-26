@@ -1,5 +1,7 @@
-import { latestJobByDedupeKey, replaceQueuedJob } from "@/lib/abuse/persistence/jobs";
-import type { Job } from "@/lib/abuse/schema";
+import { eq } from "drizzle-orm";
+import { activeJobByDedupeKey, latestJobByDedupeKey, replaceQueuedJob } from "@/lib/abuse/persistence/jobs";
+import { jobs, type Job } from "@/lib/abuse/schema";
+import type { DbExecutor } from "@/lib/db";
 import { SubmissionsEntity } from "@/lib/db/entities/submissions";
 import type { Submission, SubmissionStatus } from "@/lib/db/schema";
 
@@ -9,9 +11,6 @@ import type { Submission, SubmissionStatus } from "@/lib/db/schema";
  * reporters and resumed after a restart (see docs/design/visit-queue-domain-grouping.md).
  */
 export const WEBSITE_VISIT_JOB = "visit_website" as const;
-
-/** The name of the MHTML a reporter submitted with the URL, kept for the case's first visit. */
-export const REPORTER_MHTML_NAME = "reporter-submitted.mhtml";
 
 /**
  * Why a visit runs: the case's first visit, a retry someone asked for, or the
@@ -29,7 +28,7 @@ export type WebsiteVisitPayload = {
 	fromStatus?: SubmissionStatus;
 	/**
 	 * Visit even when the case's site group says otherwise (website/visit_queue/collect.ts):
-	 * a collected host whose plain fetch showed other content than its report's.
+	 * a reported host whose plain fetch differed, an explicit link check or an uploaded snapshot.
 	 */
 	revisit?: true;
 	/**
@@ -38,6 +37,18 @@ export type WebsiteVisitPayload = {
 	 */
 	freshVisit?: true;
 };
+
+/** Neither grouping pass may silently replace a requested visit with a sibling's result. */
+export function requiresOwnVisit(payload: Job["payload"]): boolean {
+	return payload?.trigger === "manual" || payload?.revisit === true;
+}
+
+/** Reuse the pending visit and its position, but ensure it reaches the requested link. */
+export function reserveQueuedVisit(tx: DbExecutor, submissionId: bigint) {
+	const job = activeJobByDedupeKey(tx, visitJobKey(submissionId));
+	if (job?.status !== "queued" || requiresOwnVisit(job.payload)) return;
+	tx.update(jobs).set({ payload: { ...job.payload, revisit: true } }).where(eq(jobs.id, job.id)).run();
+}
 
 /** The dedupe key of a case's visit: one waiting visit per case. */
 export function visitJobKey(submissionId: bigint): string {
@@ -96,11 +107,7 @@ export async function fairKeyOfCaseId(submissionId: bigint | null | undefined): 
 	return submission ? fairKeyOfCase(submission) : undefined;
 }
 
-/**
- * Queue a visit of a case, replacing the one still waiting for it: a manual
- * retry takes the place of a scheduled automatic one, at once.
- */
-export async function enqueueWebsiteVisit(params: {
+type WebsiteVisit = {
 	submission: Pick<Submission, "id" | "reporterIp" | "source" | "siteGroup">;
 	trigger: VisitTrigger;
 	fromStatus?: SubmissionStatus;
@@ -110,7 +117,10 @@ export async function enqueueWebsiteVisit(params: {
 	notBefore?: Date;
 	/** The share it counts against; by default the case's own (`fairKeyOfCase`). */
 	fairKey?: string;
-}): Promise<Job> {
+};
+
+/** The same serial, fair-share and deduplication rules apply at intake and on every retry. */
+export function websiteVisitJob(params: WebsiteVisit) {
 	const { submission } = params;
 	const payload: WebsiteVisitPayload = {
 		submissionId: submission.id.toString(),
@@ -119,12 +129,17 @@ export async function enqueueWebsiteVisit(params: {
 		...(params.revisit ? { revisit: true as const } : {}),
 		...(params.freshVisit ? { freshVisit: true as const } : {}),
 	};
-	return replaceQueuedJob({
+	return {
 		jobType: WEBSITE_VISIT_JOB,
 		dedupeKey: visitJobKey(submission.id),
 		payload,
-		fairKey: params.fairKey ?? await fairKeyOfCase(submission),
+		fairKey: params.fairKey ?? fairKeyOf(submission),
 		serialKey: visitSerialKey(submission),
 		nextAttemptAt: params.notBefore,
-	});
+	};
+}
+
+/** A manual retry takes the place of any scheduled automatic retry. */
+export async function enqueueWebsiteVisit(params: WebsiteVisit): Promise<Job> {
+	return replaceQueuedJob(websiteVisitJob({ ...params, fairKey: params.fairKey ?? await fairKeyOfCase(params.submission) }));
 }

@@ -15,7 +15,7 @@ export default function CheckSuspiciousLinkPage() {
 		<GuidePage
 			slug="check-suspicious-link"
 			heading="Is this link safe? How to check a suspicious link"
-			lead="Don't open a link you are unsure about. Paste it below instead: it is opened in an isolated browser and you get a verdict, with a screenshot of what the page really shows. Below are the signs to look for yourself."
+			lead="Leave the link closed and paste it below. Your public receipt shows which page we checked. If we already have a case for the site, you can ask us to check your exact link."
 			tool={<SubmissionForm defaultTab="url" />}
 			sections={[
 				{
@@ -39,7 +39,7 @@ export default function CheckSuspiciousLinkPage() {
 					body: (
 						<ol>
 							<li>On a computer, hover over the link and read the real address in the bottom corner; on a phone, press and hold it.</li>
-							<li>Paste the address into the form above. The page is opened in an isolated browser and classified, and the case page shows what it showed and where it redirected.</li>
+							<li>Paste the address into the form above. For new visits, we open the link in an isolated browser and show any redirects and evidence we captured.</li>
 							<li>If you need the site, type the company's address yourself or use its app instead of the link.</li>
 						</ol>
 					),
@@ -55,7 +55,7 @@ export default function CheckSuspiciousLinkPage() {
 				},
 			]}
 			questions={[
-				{ question: "Is it safe to check a link here?", answer: "Yes. The link is opened on our servers in an isolated browser, not on your device, and nothing is sent to the site from you." },
+				{ question: "Is it safe to check a link here?", answer: "We check links in an isolated browser on our servers. The site can still receive personal details included in the URL. Never submit a private sign-in or reset link." },
 				{ question: "What if I already opened the link?", answer: "Opening a phishing page alone rarely harms you. If you entered a password, change it everywhere you used it and turn on two-factor sign-in; if you entered card details, call your bank; if you downloaded or ran something, disconnect the device and scan it for malware." },
 				{ question: "Is a site with a padlock (https) safe?", answer: "No. The padlock only means the connection is encrypted. Almost every phishing site has one, because certificates are free and issued automatically." },
 				{ question: "Are the results public?", answer: "Yes. Every checked link gets a public case page with the verdict, so others searching for the same site can find it." },

@@ -3,6 +3,9 @@ import { randomUUID } from "node:crypto";
 import { serviceIdentity } from "../../network/service_identity";
 import { errorText as describeError } from "../../util/error_text";
 import { asRecord } from "../../util/values";
+import { hashStableJson } from "../../util/hash";
+import { OperatorActionError } from "../approval/operator_error";
+import { decisionFollowUpKey, questionReplyKey } from "../mail/correlation";
 import { isFilteredFile } from "../mail/attachment_policy";
 import { routeRequiresUnlinkedHosts, unlinkedTexts } from "../mail/content_refusal";
 import { sendAbuseEmailRoute } from "../mail/send";
@@ -61,7 +64,13 @@ export async function messageByMail(
 	message: RouteMessage & { recipient: string; replyAddress?: string; inReplyTo?: string; references?: string[] },
 	send: typeof sendAbuseEmailRoute = sendAbuseEmailRoute,
 ): Promise<string | null> {
-	const mail = await asRouteMail(message);
+	return deliverMail({ ...message, ...await asRouteMail(message) }, send);
+}
+
+async function deliverMail(
+	message: RouteMessage & { recipient: string; replyAddress?: string; inReplyTo?: string; references?: string[] },
+	send: typeof sendAbuseEmailRoute = sendAbuseEmailRoute,
+): Promise<string | null> {
 	const result = await send({
 		...(message.replyAddress ? { replyAddress: message.replyAddress } : {}),
 		...(message.inReplyTo ? { inReplyTo: message.inReplyTo } : {}),
@@ -70,9 +79,9 @@ export async function messageByMail(
 		runId: message.runId,
 		reportId: message.route.reportId,
 		recipient: message.recipient,
-		subject: mail.subject,
-		body: mail.body,
-		attachments: mail.attachments,
+		subject: message.subject,
+		body: message.body,
+		attachments: message.attachments,
 		correlationKey: message.correlationKey,
 	});
 	if (result.status === "unknown_external_state") throw new UnknownExternalStateError(`The message to ${message.recipient} may have been sent: ${result.error ?? "SMTP outcome unknown"}`);
@@ -299,7 +308,7 @@ function inboundMessagesOf(routeId: bigint, mail: readonly AbuseMailMessage[]): 
  */
 async function noticeChannelOf(
 	route: AbuseProviderRoute,
-	notice: { subject?: (receipt: string) => string; attachments: readonly AttachableFile[] },
+	notice: { subject?: (receipt: string) => string; attachments: readonly AttachableFile[]; questionId?: bigint },
 	mail: readonly AbuseMailMessage[],
 	providerFor: typeof getProviderSubmissionProvider = getProviderSubmissionProvider,
 ): Promise<NoticeChannel | undefined> {
@@ -309,7 +318,7 @@ async function noticeChannelOf(
 		const messages = mail.filter((message) => message.routeId === route.id);
 		const report = messages.find((message) => message.direction === "outbound" && message.status === "sent" && message.correlationKey === `email-run:${route.id.toString()}`);
 		if (!report?.subject) return undefined;
-		const thread = emailReplyThread(route, messages);
+		const thread = emailReplyThread(route, messages, { triggerMessageId: notice.questionId });
 		if (!thread) return undefined;
 		// Replies come back on the route's own reply address, like the provider's answer to the report did.
 		return {
@@ -329,7 +338,7 @@ async function noticeChannelOf(
 	const receipt = run.confirmationId!;
 	if (channel.kind === "email") {
 		const thread = channel.threadInbound
-			? providerInboundEmailThread(route.id, mail, { fallbackSubject: notice.subject?.(receipt) ?? channel.subject(receipt) })
+			? providerInboundEmailThread(route.id, mail, { triggerMessageId: notice.questionId, fallbackSubject: notice.subject?.(receipt) ?? channel.subject(receipt) })
 			: undefined;
 		const threadToken = channel.threadToken?.(inboundMessages);
 		return {
@@ -347,6 +356,9 @@ async function noticeChannelOf(
 }
 
 export type RouteNotice = {
+	/** Pin an explicitly reviewed answer to a particular inbound question. */
+	questionId?: bigint;
+	approvedRevision?: string;
 	body: string;
 	attachments: AttachableFile[];
 	correlationKey: string;
@@ -360,22 +372,44 @@ export type RouteNotice = {
 export type NoticeOutcome = { status: "sent"; to: string; messageId: string | null } | { status: "already_sent" } | { status: "in_flight" } | { status: "no_channel" };
 
 /** What sending a notice would do, without sending it: where it goes and under which subject. */
-export type NoticePlan = { status: "would_send"; to: string; subject: string; channel: "email" | "form" } | { status: "already_sent" } | { status: "no_channel" };
+export type NoticePlan = { status: "would_send"; to: string; subject: string; channel: "email" | "form"; review?: { body: string; revision: string } } | { status: "already_sent" } | { status: "no_channel" };
 
-type NoticeDependencies = { send?: typeof sendAbuseEmailRoute; providerFor?: typeof getProviderSubmissionProvider };
+type NoticeDependencies = { send?: typeof sendAbuseEmailRoute; providerFor?: typeof getProviderSubmissionProvider; signal?: AbortSignal };
 
 /** The notice's channel, unless a message under its correlation key was sent or may be in flight (one that definitely failed may go again). */
 async function pendingNotice(route: AbuseProviderRoute, notice: RouteNotice, providerFor?: typeof getProviderSubmissionProvider): Promise<NoticeChannel | "already_sent" | "no_channel"> {
 	const mail = await AbuseRepository.listMailForReport(route.reportId);
 	if (mail.some((message) => message.direction === "outbound" && message.correlationKey === notice.correlationKey && message.status !== "failed")) return "already_sent";
+	if (notice.questionId !== undefined && !mail.some((message) => message.id === notice.questionId && message.routeId === route.id && message.direction === "inbound")) return "no_channel";
 	return (await noticeChannelOf(route, notice, mail, providerFor)) ?? "no_channel";
+}
+
+/** Resolve the text once, including provider thread markers and address formatting.
+ * The reviewing operator and the sender see exactly the same message. */
+async function prepareNotice(route: AbuseProviderRoute, notice: RouteNotice, channel: NoticeChannel) {
+	const target = await AbuseRepository.getTarget(route.targetId);
+	const message: RouteMessage = {
+		route, runId: channel.runId, confirmationId: channel.confirmationId,
+		reportedUrls: notice.reportedUrls ?? target?.observedUrls ?? [],
+		subject: channel.subject, body: channel.kind === "email" ? withThreadToken(notice.body, channel.threadToken) : notice.body,
+		attachments: notice.attachments, correlationKey: notice.correlationKey,
+	};
+	if (channel.kind === "email") Object.assign(message, await asRouteMail(message));
+	const revision = notice.questionId === undefined ? undefined : hashStableJson({
+		routeId: route.id, questionId: notice.questionId, runId: channel.runId, confirmation: channel.confirmationId,
+		to: channel.recipient, channel: channel.kind, subject: message.subject, body: message.body, urls: message.reportedUrls,
+		...(channel.kind === "email" ? { inReplyTo: channel.inReplyTo, replyAddress: channel.replyAddress, references: channel.references } : {}),
+	});
+	return { message, revision };
 }
 
 /** Where a notice would go, read like `sendRouteNotice` reads it; nothing is sent or recorded. */
 export async function planRouteNotice(route: AbuseProviderRoute, notice: RouteNotice, dependencies: Pick<NoticeDependencies, "providerFor"> = {}): Promise<NoticePlan> {
 	const channel = await pendingNotice(route, notice, dependencies.providerFor);
 	if (typeof channel === "string") return { status: channel };
-	return { status: "would_send", to: channel.recipient, subject: channel.subject, channel: channel.kind };
+	const { message, revision } = await prepareNotice(route, notice, channel);
+	return { status: "would_send", to: channel.recipient, subject: message.subject, channel: channel.kind,
+		...(revision ? { review: { body: message.body, revision } } : {}) };
 }
 
 /**
@@ -394,12 +428,12 @@ export async function sendRouteNotice(route: AbuseProviderRoute, notice: RouteNo
 	try {
 		const channel = await pendingNotice(route, notice, dependencies.providerFor);
 		if (typeof channel === "string") return { status: channel };
-		const target = await AbuseRepository.getTarget(route.targetId);
-		const message = { route, runId: channel.runId, confirmationId: channel.confirmationId, reportedUrls: notice.reportedUrls ?? target?.observedUrls ?? [], subject: channel.subject, body: notice.body, attachments: notice.attachments, correlationKey: notice.correlationKey };
+		const { message, revision } = await prepareNotice(route, notice, channel);
+		if (revision && revision !== notice.approvedRevision) throw new OperatorActionError("The provider thread changed. Review the reply again.");
+		dependencies.signal?.throwIfAborted();
 		const messageId = channel.kind === "email"
-			? await messageByMail({
+			? await deliverMail({
 				...message,
-				body: withThreadToken(message.body, channel.threadToken),
 				recipient: channel.recipient,
 				...(channel.replyAddress ? { replyAddress: channel.replyAddress } : {}),
 				...(channel.inReplyTo ? { inReplyTo: channel.inReplyTo } : {}),
@@ -422,7 +456,7 @@ export async function sendRouteNotice(route: AbuseProviderRoute, notice: RouteNo
  * nothing and says where the message would go.
  */
 export async function sendOperatorFollowUp(
-	params: { routeId: bigint; summary: string; body: string; attachments?: AttachableFile[]; subject?: string; decisionState?: string; dryRun?: boolean },
+	params: { routeId: bigint; summary: string; body: string; attachments?: AttachableFile[]; subject?: string; decisionState?: string; dryRun?: boolean; questionId?: bigint; approvedRevision?: string },
 	dependencies: NoticeDependencies & { now?: () => Date } = {},
 ): Promise<NoticePlan | NoticeOutcome> {
 	const route = await AbuseRepository.getRoute(params.routeId);
@@ -432,7 +466,9 @@ export async function sendOperatorFollowUp(
 	const notice: RouteNotice = {
 		body: params.body,
 		attachments: params.attachments ?? [],
-		correlationKey: params.decisionState ? `decision-follow-up:${route.id.toString()}:${params.decisionState}` : `follow-up:${route.id.toString()}:${at}`,
+		correlationKey: params.questionId !== undefined ? questionReplyKey(route.id, params.questionId)
+			: params.decisionState ? decisionFollowUpKey(route.id, params.decisionState) : `follow-up:${route.id.toString()}:${at}`,
+		...(params.questionId !== undefined ? { questionId: params.questionId, approvedRevision: params.approvedRevision } : {}),
 		...(subject ? { subject: () => subject } : {}),
 	};
 	if (params.dryRun) return planRouteNotice(route, notice, dependencies);
@@ -445,6 +481,7 @@ export async function sendOperatorFollowUp(
 		eventType: params.decisionState ? "provider_decision.followed_up" : "route.follow_up_sent",
 		data: {
 			...(params.decisionState ? { state: params.decisionState, detail: null, confirmationId: run?.confirmationId ?? null } : {}),
+			...(params.questionId !== undefined ? { questionId: String(params.questionId), revision: params.approvedRevision } : {}),
 			to: outcome.to,
 			summary: params.summary,
 			messageId: outcome.messageId,

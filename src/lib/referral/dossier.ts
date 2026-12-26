@@ -1,10 +1,12 @@
 import { AbuseRepository } from "../abuse/repository";
-import type { AbuseReport } from "../abuse/schema";
+import type { AbuseMailClassification, AbuseReport } from "../abuse/schema";
+import { routeEventFacts, routeOutcomeOf, wasDelivered, type RouteVerdict } from "../provider_stats/route_outcome";
 import { comparePages, groupMembersBySite, memberKey, screenshotPage, siteOf, sitePages, type CampaignSite } from "../campaign/members";
 import { reportedSiteRoute, websiteRoutes } from "../website/routes";
 import type { CapturePage } from "../website/visit/capture_files";
 import { CampaignRepository, type CampaignMemberView } from "../campaign/repository";
-import type { CampaignIndicator } from "../campaign/schema";
+import { campaignIndicatorKinds, type CampaignIndicator } from "../campaign/schema";
+import { indicatorKey, siteObservations, type DossierEvidenceFile, type DossierObservation } from "./observations";
 import { ArtifactsEntity } from "../db/entities/artifacts";
 import { SubmissionsEntity } from "../db/entities/submissions";
 import type { Submission } from "../db/schema";
@@ -18,20 +20,23 @@ import { record, text } from "../util/values";
 
 /** One provider a site was reported to, and what became of the report. */
 type DossierProviderReport = {
+	routeId?: string;
 	provider: string;
 	target: string;
 	channel: "email" | "form" | "none";
 	contact?: string;
 	status: string;
+	/** First delivery established by the route's actual history. */
 	reportedAt?: string;
 	confirmationId?: string;
 };
 
-type DossierEvidenceFile = { artifactId: string; name: string; kind: string; sha256: string; size: number; archivedAt?: string };
-
 /** One mail to or from a provider about the site; the archive carries it as the original .eml. */
 export type DossierMail = {
 	reportId: string;
+	routeId?: string;
+	status?: string;
+	classification?: AbuseMailClassification;
 	direction: "inbound" | "outbound";
 	occurredAt: string;
 	provider: string;
@@ -82,6 +87,8 @@ export type DossierSite = {
 	key: string;
 	/** Every member key collapsed into this site (primary first), for matching historical campaign mails. */
 	memberKeys: string[];
+	/** Every case, its own indicator evidence, and references into this site’s files. */
+	observations: DossierObservation[];
 	submissionId: string;
 	/** The site's primary report, the case's own or the one it joined. */
 	reportId: string;
@@ -148,13 +155,12 @@ export type DossierDependencies = {
 	listRuns?: ById<typeof AbuseRepository.listProviderRunsForReport>;
 	listArtifacts?: ById<typeof ArtifactsEntity.listForSubmission>;
 	listMail?: ById<typeof AbuseRepository.listMailForReport>;
+	listEvents?: ById<typeof AbuseRepository.listNonJobEvents>;
 	listReportArtifacts?: ById<typeof AbuseRepository.listArtifactMetadata>;
 	/** Network lookups for buildReferralDossier; RIPEstat and DNS by default. */
 	lookupNetwork?: NetworkLookup;
 	now?: () => Date;
 };
-
-const EVIDENCE_KINDS = new Set(["website_mhtml", "website_png", "website_hop_body", "website_evidence"]);
 
 const FIELD_LABELS: Readonly<Record<string, string>> = {
 	email: "E-Mail-Adresse",
@@ -164,6 +170,22 @@ const FIELD_LABELS: Readonly<Record<string, string>> = {
 	oneTimeCode: "Einmalcode (TAN/OTP)",
 };
 
+
+const DELIVERED_ROUTE_STATUSES: ReadonlySet<string> = new Set(["submitted", "awaiting_provider_reply", "acknowledged"]);
+
+function dossierReportStatus(rawStatus: string, verdict: RouteVerdict, channel: DossierProviderReport["channel"]): string {
+	if (verdict === "bounced") return "delivery_failed";
+	if (verdict === "action_taken" || verdict === "acknowledged") return verdict;
+	if (verdict === "rejected" || verdict === "not_monitored") return "provider_rejected";
+	if (verdict === "needs_more_information") {
+		return DELIVERED_ROUTE_STATUSES.has(rawStatus) ? rawStatus : "acknowledged";
+	}
+	if (verdict === "no_reply" || verdict === "no_decision") {
+		return DELIVERED_ROUTE_STATUSES.has(rawStatus) ? rawStatus : channel === "email" ? "awaiting_provider_reply" : "submitted";
+	}
+	if (!wasDelivered(verdict) && DELIVERED_ROUTE_STATUSES.has(rawStatus)) return "delivery_failed";
+	return rawStatus;
+}
 
 function registrarName(submission: Submission | undefined): string | undefined {
 	if (submission?.data.kind !== "website") return undefined;
@@ -249,21 +271,33 @@ async function derivedFrom(report: AbuseReport): Promise<string | undefined> {
 }
 
 /**
- * The reports about a member's site: its site report, and the reports the
- * case's investigation of that report added (`sourceReportId`). A derived
- * report that names no source goes with the case's first own site report,
- * whose investigation reports the visit's data drops.
+ * A later return of a site can create a second report. Preserve each one's
+ * history and derived reports, counting a shared report once even if many
+ * cases joined it. A derived report without a source belongs to the case's
+ * first primary report.
  */
-async function memberReports(member: CampaignSite, listReports: NonNullable<DossierDependencies["listReports"]>): Promise<AbuseReport[]> {
-	const own = await listReports(member.submissionId);
-	const site = own.find((report) => report.id === member.reportId) ?? await AbuseRepository.getReport(member.reportId);
-	const first = own.find((report) => !report.idempotencyKey)?.id.toString();
-	const derived: AbuseReport[] = [];
-	for (const report of own) {
-		if (!report.idempotencyKey) continue;
-		if (((await derivedFrom(report)) ?? first) === member.reportId.toString()) derived.push(report);
+async function siteReports(members: readonly CampaignSite[], listReports: NonNullable<DossierDependencies["listReports"]>) {
+	const selected = new Map<bigint, AbuseReport>();
+	const primary = new Set(members.map((member) => member.reportId));
+	for (const [submissionId, observed] of Map.groupBy(members, (member) => member.submissionId)) {
+		const own = await listReports(submissionId);
+		const first = own.find((report) => !report.idempotencyKey)?.id.toString();
+		for (const report of own) {
+			if (primary.has(report.id)) {
+				selected.set(report.id, report);
+			} else if (report.idempotencyKey) {
+				const source = (await derivedFrom(report)) ?? first;
+				if (observed.some((member) => member.reportId.toString() === source)) selected.set(report.id, report);
+			}
+		}
 	}
-	return [...(site ? [site] : []), ...derived];
+	// A joined case can be the only campaign member for that report.
+	for (const id of primary) {
+		if (selected.has(id)) continue;
+		const report = await AbuseRepository.getReport(id);
+		if (report) selected.set(id, report);
+	}
+	return selected.values();
 }
 
 /**
@@ -281,6 +315,7 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 	const listRuns = dependencies.listRuns ?? AbuseRepository.listProviderRunsForReport;
 	const listArtifacts = dependencies.listArtifacts ?? ArtifactsEntity.listForSubmission;
 	const listMail = dependencies.listMail ?? AbuseRepository.listMailForReport;
+	const listEvents = dependencies.listEvents ?? AbuseRepository.listNonJobEvents;
 	const listReportArtifacts = dependencies.listReportArtifacts ?? AbuseRepository.listArtifactMetadata;
 	const members = await listMembers(campaignId);
 	const siteGroups = groupMembersBySite(members);
@@ -294,10 +329,14 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 		const correspondence: DossierMail[] = [];
 		const impersonates = new Set<string>();
 		let reportText: string | undefined;
-		for (const report of await memberReports(member, listReports)) {
+		for (const report of await siteReports(group.members, listReports)) {
 			if (report.legalBrandUrl) impersonates.add(hostOf(report.legalBrandUrl));
 			if (report.id === member.reportId && report.description) reportText = report.description;
-			const [routes, targets, runs, mails, artifacts] = await Promise.all([listRoutes(report.id), listTargets(report.id), listRuns(report.id), listMail(report.id), listReportArtifacts(report.id)]);
+			const [routes, targets, runs, mails, artifacts, events] = await Promise.all([
+				listRoutes(report.id), listTargets(report.id), listRuns(report.id), listMail(report.id), listReportArtifacts(report.id), listEvents(report.id),
+			]);
+			const messagesByRoute = Map.groupBy(mails, (message) => message.routeId);
+			const eventsByRoute = Map.groupBy(events, (event) => event.routeId);
 			const targetById = new Map(targets.map((target) => [target.id, target]));
 			const isDerivedExfil = Boolean(report.idempotencyKey?.startsWith("exfil:"));
 			const isFalsePositiveThirdPartyTarget = (targetId: bigint | null | undefined): boolean => {
@@ -321,9 +360,13 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 			for (const mail of mails) {
 				const route = providerRoutes.get(mail.routeId);
 				if (!route) continue;
-				const raw = mail.rawArtifactId === null ? undefined : artifacts.find((artifact) => artifact.id === mail.rawArtifactId);
+				const includeRaw = mail.rawArtifactId !== null && (mail.direction !== "outbound" || mail.status === "sent");
+				const raw = includeRaw ? artifacts.find((artifact) => artifact.id === mail.rawArtifactId) : undefined;
 				correspondence.push({
 					reportId: report.id.toString(),
+					routeId: route.id.toString(),
+					status: mail.status,
+					...(mail.classification ? { classification: mail.classification } : {}),
 					direction: mail.direction,
 					occurredAt: mail.occurredAt.toISOString(),
 					provider: route.providerDisplayName,
@@ -333,45 +376,35 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 					...(raw ? { raw: { artifactId: raw.id.toString(), sha256: raw.sha256, size: raw.size } } : mail.textBody ? { text: mail.textBody } : {}),
 				});
 			}
-			for (const route of routes) {
-				if (!isRelevantRoute(route)) continue;
+			for (const route of providerRoutes.values()) {
 				const claim = routeInfrastructure(route);
 				if (claim) claims.push({ site: member.url, claim });
-				const run = runs.filter((candidate) => candidate.routeId === route.id).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())[0];
+				const outcome = routeOutcomeOf({
+					routeType: route.routeType,
+					status: route.status,
+					createdAt: route.createdAt,
+					...routeEventFacts(eventsByRoute.get(route.id) ?? []),
+					messages: messagesByRoute.get(route.id) ?? [],
+				});
+				const delivered = wasDelivered(outcome.verdict) ? outcome.sentAt : undefined;
+				const receipt = runs.find((candidate) => candidate.routeId === route.id && candidate.confirmationId);
+				const channel: DossierProviderReport["channel"] = route.routeType === "email" ? "email" : route.routeType === "provider_submission" ? "form" : "none";
 				reports.push({
+					routeId: route.id.toString(),
 					provider: route.providerDisplayName,
 					target: targetById.get(route.targetId)?.normalizedTarget ?? "",
-					channel: route.routeType === "email" ? "email" : route.routeType === "provider_submission" ? "form" : "none",
+					channel,
 					...(route.verifiedEmail ? { contact: route.verifiedEmail } : {}),
-					status: route.status,
-					...(run ? { reportedAt: run.createdAt.toISOString() } : {}),
-					...(run?.confirmationId ? { confirmationId: run.confirmationId } : {}),
+					status: dossierReportStatus(route.status, outcome.verdict, channel),
+					...(delivered ? { reportedAt: delivered.toISOString() } : {}),
+					...(receipt?.confirmationId ? { confirmationId: receipt.confirmationId } : {}),
 				});
 			}
 		}
-		const loadEvidence = async (submissionId: bigint): Promise<DossierEvidenceFile[]> =>
-			(await listArtifacts(submissionId))
-				.filter((artifact) => EVIDENCE_KINDS.has(artifact.kind) && artifact.sha256)
-				.sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""))
-				.map((artifact) => ({
-					artifactId: artifact.id.toString(),
-					name: artifact.name ?? `artifact-${artifact.id.toString()}`,
-					kind: artifact.kind,
-					sha256: artifact.sha256!,
-					size: artifact.size ?? 0,
-					...(artifact.archivedAt ? { archivedAt: artifact.archivedAt.toISOString() } : {}),
-				}));
-		let evidence = await loadEvidence(member.submissionId);
-		if (!evidence.length && group.members.length > 1) {
-			for (const other of group.members) {
-				if (other.submissionId === member.submissionId) continue;
-				const candidate = await loadEvidence(other.submissionId);
-				if (candidate.length) {
-					evidence = candidate;
-					break;
-				}
-			}
-		}
+		const observed = await siteObservations(group, {
+			listArtifacts,
+			loadSubmission: async (id) => id === member.submissionId ? submission : loadSubmission(id),
+		});
 		const route = memberRoute(submission, member);
 		const verdict = verdictOf(route, member);
 		const visit = visitOf(route);
@@ -379,27 +412,13 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 		const registrar = registrarName(submission);
 		// A case without a recorded chain showed its one site every page it captured.
 		const shown = (submission?.data.kind === "website" ? sitePages(submission.data.website, member.site) : [])
-			?? evidence.flatMap((file) => screenshotPage(file.name) ?? []);
+			?? observed.evidence.flatMap((file) => screenshotPage(file.name) ?? []);
 		const pages = [...shown, ...(member.page ? [member.page] : [])]
 			.filter((page, index, all) => all.findIndex((other) => comparePages(other, page) === 0) === index)
 			.sort(comparePages);
-		// Merge indicators across every observation of this site (e.g. different X ad accounts or
-		// kit captures that redirected to the same site), deduplicated by kind+value.
-		const mergedIndicators = new Map<string, Pick<CampaignIndicator, "kind" | "value" | "links" | "evidence">>();
-		for (const observed of group.members) {
-			for (const indicator of observed.indicators) {
-				const indKey = `${indicator.kind}:${indicator.value}`;
-				const existing = mergedIndicators.get(indKey);
-				if (!existing || (!existing.links && indicator.links)) {
-					mergedIndicators.set(indKey, { kind: indicator.kind, value: indicator.value, links: indicator.links, evidence: indicator.evidence });
-				}
-			}
-		}
-		const primaryKey = memberKey(member);
-		const memberKeys = [primaryKey, ...group.members.map(memberKey).filter((key) => key !== primaryKey)];
 		sites.push({
-			key: primaryKey,
-			memberKeys,
+			key: memberKey(member),
+			...observed,
 			submissionId: member.submissionId.toString(),
 			reportId: member.reportId.toString(),
 			url: member.url,
@@ -417,8 +436,6 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 			impersonates: [...new Set([...impersonates, ...(verdict?.impersonates ? [verdict.impersonates.name] : [])])].sort(),
 			reports,
 			correspondence: correspondence.sort((a, b) => a.occurredAt.localeCompare(b.occurredAt)),
-			evidence,
-			indicators: [...mergedIndicators.values()],
 		});
 	}
 
@@ -428,13 +445,13 @@ export async function buildDossier(campaignId: bigint, dependencies: DossierDepe
 			if (indicator.kind === "operator_server" && indicator.value.startsWith("host:") && thirdPartyServiceOf(indicator.value.slice("host:".length))) {
 				continue;
 			}
-			const key = `${indicator.kind}:${indicator.value}`;
+			const key = indicatorKey(indicator);
 			const entry = indicatorMap.get(key) ?? { kind: indicator.kind, value: indicator.value, links: indicator.links, evidence: indicator.evidence, sites: [] };
 			if (!entry.sites.includes(site.url)) entry.sites.push(site.url);
 			indicatorMap.set(key, entry);
 		}
 	}
-	const kindOrder = ["operator_server", "payment_receiver", "delivery_command", "kit_fingerprint", "origin_ip"];
+	const kindOrder = campaignIndicatorKinds;
 	const indicators = [...indicatorMap.values()].sort((a, b) =>
 		kindOrder.indexOf(a.kind) - kindOrder.indexOf(b.kind) || b.sites.length - a.sites.length || a.value.localeCompare(b.value));
 

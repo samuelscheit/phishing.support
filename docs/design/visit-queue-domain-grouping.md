@@ -2,7 +2,15 @@
 
 Status: approved (answers to the open questions are folded in, see "Decisions" at the end); implemented in the shipping order below. Incident: reporter IP 5.189.203.86 submitted about 100 subdomains of `slon10.to` in 90 minutes. Every host became its own case, and about 80 visits ran in parallel. A restart then failed all of them, and the auto-retry sweep started them again together.
 
-## 0. What the code does today
+## Current receipt behavior
+
+The website form and each link in an email use `createWebsiteReceipt`. A receipt records the requested URL, the visit address if that differs, any instructions, the site case, and the specific visit that supplies the evidence. A link from an email keeps the same receipt when that email is processed again. The receipt address uses an opaque ID so copying it does not put the submitted URL in the address bar.
+
+The form offers a saved MHTML file or an explicit check. Uploading the same saved page for the same address reuses its analysis. For a live check, concurrent requests for the same link share a pending visit. A later request reuses a recent additional visit during the manual retry cooldown. Separate tenants keep their own cases. The report resolver still decides whether a confirmed observation belongs to an open provider report.
+
+A receipt for an unseen path shows which other page the site case checked. It offers **Check this exact link** and withholds the other page’s verdict. A check requested from the receipt uses the stored address and instructions. It cannot change the site or replace the original evidence. The claim, membership changes and queued work commit together. See `src/lib/submissions/website_receipt.test.ts` and `src/lib/website/visit_queue/collect.test.ts`.
+
+## 0. Starting point before the visit queue
 
 | Concern | Today | Where |
 |---|---|---|
@@ -140,7 +148,7 @@ Schema (migration 0037_site_groups): `submissions.site_group text null` plus ind
 
 The rule is evaluated at claim time inside `runWebsiteVisit`, not at submit, so it always sees current sibling outcomes. It also runs once at submit, so an already-collectable case never enters the queue.
 
-1. **Bypass:** `rereport`, a manual "visit this host" retry, a case whose group has no `domain` (tenant or IP), or a site group equal to the case's own host's only case. → **visit**.
+1. Explicit link checks, submitted snapshots, named observations, manual retries, tenants and IP addresses retain their own visits.
 2. **Anchor:** the oldest sibling case in the group with status `reported` whose site report is joinable (not in `UNJOINABLE_REPORT_STATUSES`, younger than `REPORT_JOIN_WINDOW_MS`) **or** taken down (`TAKEN_DOWN_STATES` site check). → **collect into the anchor**, with no visit. No exception for old or possibly hacked domains (decision 3).
 3. **Running sibling:** handled structurally. The visit job's `serial_key = site:<group>`, so only one sibling visits at a time, and the rest stay queued ("Waiting for …").
 4. **Inconclusive siblings:** count distinct-host siblings whose visit ended `invalid` or `failed`, failed meaning exhausted or with an auto-retry pending. A pending auto-retry counts, because otherwise one flaky host would block the group for 24 h of browser-outage backoff. If **SIBLING_TRIAL_LIMIT = 5** is reached → **collect as inconclusive** (no anchor). Otherwise → **visit**.
@@ -225,7 +233,7 @@ This uses generic code, not a bespoke script: `scripts/collect_site_group.ts <si
 - Serial key: two due jobs on `site:x`; the second is not claimable while the first's lease lives, and is claimable after the lease expires or the job completes. The route guard keeps working as `serial_key=route:<id>` (existing route tests unchanged).
 - Lease expiry during a visit → recovered; visit lane `retry_count` increments; the 3rd interruption fails the case with the "cut off" text.
 - `recordJobEvent` writes no event for a null `reportId` and does not throw, through claim, retry, defer and complete.
-- `createWebsiteSubmission`: insert and enqueue are atomic (a forced enqueue failure leaves no row). A duplicate URL returns the existing id and no second job. `rereport` creates a new case and job.
+- Case insertion and queueing are atomic. An ordinary duplicate reuses its site case. A separate path check keeps the original case ID on the receipt.
 - Retry: manual claim → `queued` plus one job; a double request → one job (dedupe key); cooldown as before. An automatic retry refused because the case was reported meanwhile → job ends, `autoRetry` cleared.
 - `failWebsiteAnalysis` with retry → a job with `next_attempt_at = autoRetry.nextAttemptAt`; browser-outage delays preserved.
 - `ensureWebsiteVisitJobs`: running without a job → queued plus job; failed with `autoRetry` and no job → job; running twice is idempotent; email rows untouched.
@@ -258,7 +266,7 @@ This uses generic code, not a bespoke script: `scripts/collect_site_group.ts <si
 - visit for a tenant on pages.dev even with a reported sibling tenant
 - with `SIBLING_TRIAL_LIMIT`: visit for invalid×2, collect-inconclusive for invalid×3, and count a failed sibling with auto-retry pending as an attempt
 - convert inconclusive and queued siblings to `sibling_reported` when `onSiteGroupReported` runs
-- let `rereport` bypass the rule
+- preserve manual checks and submitted snapshots when another host is reported while they wait
 
 `collectIntoAnchor`:
 

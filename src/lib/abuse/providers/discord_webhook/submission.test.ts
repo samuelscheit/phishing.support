@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { discordUserAgent } from "../../../network/service_identity";
 
 import { SubmissionsEntity } from "../../../db/entities/submissions";
@@ -15,13 +15,6 @@ import { jsonResponse } from "../kit/testing";
 import { defineProvider } from "../kit/provider";
 
 useTemporaryDatabase();
-
-const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-beforeAll(() => { process.env.ABUSE_TRACKING_TOKEN_SECRET = "discord-webhook-provider-test-secret-32b"; });
-afterAll(() => {
-	if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-});
 
 /** The webhook the roblox2365.github.io kit (submission 379996268098752545) posted visitors' passwords to. */
 const WEBHOOK_ID = "1547121100977344622";

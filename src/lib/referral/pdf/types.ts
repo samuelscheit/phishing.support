@@ -1,3 +1,4 @@
+import { INDICATOR_LABELS } from "../../campaign/display";
 import type { Authority } from "../authorities";
 import type { Complainant } from "../complainant";
 import type { Dossier, DossierIndicator, DossierSite } from "../dossier";
@@ -20,7 +21,7 @@ export type MjpPdfParams = {
 	caseTag: string;
 	mode: "complaint" | "supplement";
 	caseReference?: string;
-	/** Sites newly added since the initial complaint (used for supplement mode; defaults to all sites). */
+	/** Required for supplements. Only these sites may be described as new. */
 	newSites?: readonly DossierSite[];
 	complaintSentAt?: string;
 	/** Optional artifact loader for embedding stored website screenshots (defaults to undefined in pure unit tests). */
@@ -28,6 +29,13 @@ export type MjpPdfParams = {
 	/** Optional stored mail loader for extracting excerpts from `.eml` provider correspondence. */
 	loadMail?: (reportId: bigint, artifactId: bigint) => Promise<Uint8Array | undefined>;
 };
+
+/** Every preview and filing uses the same selection, even when an annex includes the campaign history. */
+export function filingSites(params: MjpPdfParams): readonly DossierSite[] {
+	if (params.mode === "complaint") return params.dossier.sites;
+	if (!params.newSites?.length) throw new Error("Cannot generate a supplement with no new sites.");
+	return params.newSites;
+}
 
 /** ERVV maximum filename length (§ 2 Abs. 2 ERVV / MJP `rC.validFileNameLength`). */
 export const ERVV_MAX_FILENAME_LENGTH = 90;
@@ -166,11 +174,10 @@ export function germanFieldLabel(field: string): string {
 
 export const REPORT_STATUS_META: Readonly<Record<string, { label: string; bucket: "confirmed" | "submitted" | "pending" | "failed" }>> = {
 	acknowledged: { label: "Bestätigt", bucket: "confirmed" },
-	resolved: { label: "Gesperrt", bucket: "confirmed" },
-	takedown_confirmed: { label: "Gesperrt", bucket: "confirmed" },
+	action_taken: { label: "Maßnahme gemeldet", bucket: "confirmed" },
 	submitted: { label: "Übermittelt", bucket: "submitted" },
 	sent: { label: "Übermittelt", bucket: "submitted" },
-	unknown_external_state: { label: "Übermittelt", bucket: "submitted" },
+	unknown_external_state: { label: "Zustellung unklar", bucket: "pending" },
 	awaiting_provider_reply: { label: "Antwort offen", bucket: "pending" },
 	pending: { label: "Ausstehend", bucket: "pending" },
 	queued: { label: "In Bearbeitung", bucket: "pending" },
@@ -315,24 +322,7 @@ export function roleBadgeLabel(role: string): string {
 }
 
 export function indicatorCategoryLabel(kind: DossierIndicator["kind"]): string {
-	switch (kind) {
-		case "operator_server":
-			return "Datenempfänger der Täter";
-		case "payment_receiver":
-			return "Zahlungskonto der Täter";
-		case "delivery_command":
-			return "Schadsoftware-Befehl";
-		case "kit_fingerprint":
-			return "Identische Seitenvorlage / Code";
-		case "ad_pixel":
-			return "Gemeinsames Werbe-Tracking-Pixel";
-		case "ad_account":
-			return "Gemeinsames Werbekonto (X)";
-		case "origin_ip":
-			return "Gemeinsamer Server (IP-Adresse)";
-		default:
-			return "Technisches Merkmal";
-	}
+	return INDICATOR_LABELS[kind].de;
 }
 
 export function formatBytes(bytes: number): string {

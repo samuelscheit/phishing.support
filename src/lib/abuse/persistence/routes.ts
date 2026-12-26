@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 
-import { getDb } from "../../db";
+import { getDb, type Transaction } from "../../db";
 import { generateId } from "../../db/ids";
 import { abuseProviderRoutes, abuseProviderRuns, abuseTargets, type AbuseProviderRoute, type AbuseRouteStatus } from "../schema";
 import type { ResolvedRouteInput } from "../route_contracts";
@@ -43,70 +43,40 @@ export async function setTargetResolution(params: {
 
 export async function upsertResolvedRoute(targetId: bigint, input: ResolvedRouteInput): Promise<AbuseProviderRoute> {
 	const db = await getDb();
-	return db.transaction(
-		(tx) => {
-			const target = tx.select().from(abuseTargets).where(eq(abuseTargets.id, targetId)).get();
-			if (!target) throw new Error(`Abuse target ${targetId.toString()} does not exist.`);
-			const existing = tx
-				.select()
-				.from(abuseProviderRoutes)
-				.where(and(eq(abuseProviderRoutes.targetId, targetId), eq(abuseProviderRoutes.routeKey, input.routeKey)))
-				.get();
-			const timestamp = now();
-			if (existing) {
-					// `providerDefinitionVersion` and `providerDefinitionHash` are route
-					// pins. Never refresh them, or any other resolver-owned route field,
-					// after a route has left initial resolution. Otherwise a stale retry
-					// could silently bless a task created under a different definition.
-					if (existing.status !== "resolving") return existing;
-					tx.update(abuseProviderRoutes)
-						.set({
-						providerRegistryKey: input.providerRegistryKey,
-						providerDisplayName: input.providerDisplayName,
-						routeType: input.routeType,
-						verifiedEmail: input.verifiedEmail,
-						providerDefinitionVersion: input.providerDefinitionVersion,
-						providerDefinitionHash: input.providerDefinitionHash,
-						resolverProvenance: input.resolverProvenance,
-						resolutionSnapshot: input.resolutionSnapshot,
-							status: input.status ?? existing.status,
-						updatedAt: timestamp,
-					})
-					.where(eq(abuseProviderRoutes.id, existing.id))
-					.run();
-				return tx.select().from(abuseProviderRoutes).where(eq(abuseProviderRoutes.id, existing.id)).get()!;
-			}
-			const id = generateId();
-			tx.insert(abuseProviderRoutes)
-				.values({
-					id,
-					reportId: target.reportId,
-					targetId,
-					routeKey: input.routeKey,
-					providerRegistryKey: input.providerRegistryKey,
-					providerDisplayName: input.providerDisplayName,
-					routeType: input.routeType,
-					verifiedEmail: input.verifiedEmail,
-					providerDefinitionVersion: input.providerDefinitionVersion,
-					providerDefinitionHash: input.providerDefinitionHash,
-					resolverProvenance: input.resolverProvenance,
-					resolutionSnapshot: input.resolutionSnapshot,
-					status: input.status ?? "resolving",
-					createdAt: timestamp,
-					updatedAt: timestamp,
-				})
-				.run();
-			recordEvent(tx, {
-				reportId: target.reportId,
-				targetId,
-				routeId: id,
-				eventType: "route.resolved",
-				data: { providerRegistryKey: input.providerRegistryKey, routeType: input.routeType, status: input.status ?? "resolving" },
-			});
-			return tx.select().from(abuseProviderRoutes).where(eq(abuseProviderRoutes.id, id)).get()!;
-		},
-		{ behavior: "immediate" }
-	);
+	return db.transaction((tx) => upsertResolvedRouteInTransaction(tx, targetId, input), { behavior: "immediate" });
+}
+
+/** Also used to atomically create an operator draft and its attachments. */
+export function upsertResolvedRouteInTransaction(tx: Transaction, targetId: bigint, input: ResolvedRouteInput): AbuseProviderRoute {
+	const target = tx.select().from(abuseTargets).where(eq(abuseTargets.id, targetId)).get();
+	if (!target) throw new Error(`Abuse target ${targetId.toString()} does not exist.`);
+	const existing = tx.select().from(abuseProviderRoutes)
+		.where(and(eq(abuseProviderRoutes.targetId, targetId), eq(abuseProviderRoutes.routeKey, input.routeKey)))
+		.get();
+	// Resolver fields stay pinned once the route has left resolution.
+	if (existing && existing.status !== "resolving") return existing;
+	const timestamp = now();
+	const values = {
+		providerRegistryKey: input.providerRegistryKey,
+		providerDisplayName: input.providerDisplayName,
+		routeType: input.routeType,
+		verifiedEmail: input.verifiedEmail,
+		providerDefinitionVersion: input.providerDefinitionVersion,
+		providerDefinitionHash: input.providerDefinitionHash,
+		resolverProvenance: input.resolverProvenance,
+		resolutionSnapshot: input.resolutionSnapshot,
+		status: input.status ?? "resolving",
+		updatedAt: timestamp,
+	};
+	if (existing) return tx.update(abuseProviderRoutes).set(values).where(eq(abuseProviderRoutes.id, existing.id)).returning().get();
+	const route = tx.insert(abuseProviderRoutes).values({
+		...values, id: generateId(), reportId: target.reportId, targetId, routeKey: input.routeKey, createdAt: timestamp,
+	}).returning().get();
+	recordEvent(tx, {
+		reportId: target.reportId, targetId, routeId: route.id, eventType: "route.resolved",
+		data: { providerRegistryKey: input.providerRegistryKey, routeType: input.routeType, status: route.status },
+	});
+	return route;
 }
 
 /**
@@ -124,35 +94,28 @@ export async function transitionRouteStatus(params: {
 }): Promise<boolean> {
 	const db = await getDb();
 	const expected = new Set(Array.isArray(params.from) ? params.from : [params.from]);
-	return db.transaction(
-		(tx) => {
-			const route = tx.select().from(abuseProviderRoutes).where(eq(abuseProviderRoutes.id, params.routeId)).get();
-			if (!route || !expected.has(route.status)) return false;
-			if (route.status !== params.to && IMMUTABLE_ROUTE_STATUSES.has(route.status)) return false;
-			if (route.status !== params.to) {
-				const updated = tx
-					.update(abuseProviderRoutes)
-					.set({ status: params.to, updatedAt: now() })
-					.where(and(eq(abuseProviderRoutes.id, route.id), eq(abuseProviderRoutes.status, route.status)))
-					.returning({ id: abuseProviderRoutes.id })
-					.get();
-				if (!updated) return false;
-				recordEvent(tx, {
-					reportId: route.reportId,
-					targetId: route.targetId,
-					routeId: route.id,
-					eventType: "route.status_changed",
-					data: { from: route.status, to: params.to, ...(params.data ?? {}) },
-				});
-				recomputeReportStatusInTransaction(tx, route.reportId, {
-					reason: "route_status_transition",
-					routeId: route.id.toString(),
-				});
-			}
-			return true;
-		},
-		{ behavior: "immediate" },
-	);
+	return db.transaction((tx) => {
+		const route = tx.select().from(abuseProviderRoutes).where(eq(abuseProviderRoutes.id, params.routeId)).get();
+		if (!route || !expected.has(route.status)) return false;
+		return transitionRouteInTransaction(tx, route, params.to, params.data);
+	}, { behavior: "immediate" });
+}
+
+/** Transition a route read under the current write lock, with the same audit and aggregate updates. */
+export function transitionRouteInTransaction(tx: Transaction, route: AbuseProviderRoute, to: AbuseRouteStatus, data?: Record<string, unknown>): boolean {
+	if (route.status === to) return true;
+	if (IMMUTABLE_ROUTE_STATUSES.has(route.status)) return false;
+	const updated = tx.update(abuseProviderRoutes)
+		.set({ status: to, updatedAt: now() })
+		.where(and(eq(abuseProviderRoutes.id, route.id), eq(abuseProviderRoutes.status, route.status)))
+		.returning({ id: abuseProviderRoutes.id }).get();
+	if (!updated) return false;
+	recordEvent(tx, {
+		reportId: route.reportId, targetId: route.targetId, routeId: route.id,
+		eventType: "route.status_changed", data: { from: route.status, to, ...data },
+	});
+	recomputeReportStatusInTransaction(tx, route.reportId, { reason: "route_status_transition", routeId: route.id.toString() });
+	return true;
 }
 
 /**

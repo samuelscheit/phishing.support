@@ -1,13 +1,32 @@
 import sharp from "sharp";
 
+import { ensureMalwareProofChecks } from "./lib/abuse/approval/malware_proof";
+import { ensureOriginHostDisclosureJobs } from "./lib/abuse/origin/disclosure";
+import { ensureOriginDiscoveries } from "./lib/abuse/origin/discovery";
+import { cleanupUnproductiveWatchSubmissions } from "./lib/abuse/origin/redirector_watch";
+import { AbuseWorker } from "./lib/abuse/worker";
+import { ensureCorrespondencePolls } from "./lib/abuse/worker/correspondence";
+import { ensureRelayRefusalResends } from "./lib/abuse/worker/email";
+import { ensureDecisionFollowUps } from "./lib/abuse/worker/mail";
+import { ensureReceiptLookups } from "./lib/abuse/worker/receipt";
+import { enqueueBrandReportSweep } from "./lib/brand_report/job";
+import { isCtTailerEnabled, startCtTailer } from "./lib/campaign/ct_tailer";
+import { isNrdWatcherEnabled, startNrdWatcher } from "./lib/campaign/nrd_watcher";
+import { enqueueRulesSweep } from "./lib/campaign/sweep";
 import { getDb } from "./lib/db";
-import { SubmissionsEntity } from "./lib/db/entities/submissions";
+import { startOrphanBlobPurgeSchedule } from "./lib/db/compact_storage";
 import { setEventHistoryEnabled } from "./lib/event/event_transport";
-import { startAbuseWorker, stopAbuseWorker } from "./lib/abuse/worker";
+import { startSamplePurgeSchedule } from "./lib/exfiltration/downloads/sample_purge_job";
+import { startFaviconRefresh } from "./lib/favicon/refresh";
 import { startMailboxListener, stopMailboxListener } from "./lib/imap/listener";
 import { startRelayBounceIntake, stopRelayBounceIntake } from "./lib/imap/maildir";
+import { ensureLivenessChecks } from "./lib/liveness/schedule";
 import { flushProductionErrors, reportProductionError, stopProductionErrorReporter } from "./lib/monitoring";
 import { startWorkerMemoryMonitor } from "./lib/monitoring/memory";
+import { startWorkerRuntime } from "./lib/monitoring/worker_runtime";
+import { startNotificationWorker, stopNotificationWorker } from "./lib/notifications/worker";
+import { startMjpWorker } from "./lib/referral/mjp/worker";
+import { ensureXAdsSweep } from "./lib/x_ads/sweep";
 
 // The standalone worker serves no SSE streams; do not retain streaming LLM chunks
 // or full completed responses in the in-process event replay buffer.
@@ -31,63 +50,42 @@ process.on("uncaughtException", (error) => {
 		.finally(() => process.exit(1));
 });
 
-const stopMemoryMonitor = startWorkerMemoryMonitor({
-	onHighRss: () => {
-		void getDb().then((db) => db.$client.exec("PRAGMA shrink_memory")).catch(() => undefined);
-	},
+const stopWorker = await startWorkerRuntime(new AbuseWorker(), {
+	"IMAP intake": () => startMailboxListener() && stopMailboxListener,
+	"Relay bounces": () => startRelayBounceIntake() && stopRelayBounceIntake,
+	"Case notifications": () => startNotificationWorker() && stopNotificationWorker,
+	"Provider correspondence": ensureCorrespondencePolls,
+	"Provider follow-ups": ensureDecisionFollowUps,
+	"Receipt reconciliation": ensureReceiptLookups,
+	"Relay retries": ensureRelayRefusalResends,
+	"Malware evidence checks": ensureMalwareProofChecks,
+	"Site checks": ensureLivenessChecks,
+	"Host disclosures": ensureOriginHostDisclosureJobs,
+	"Host discovery": ensureOriginDiscoveries,
+	"Redirector cleanup": cleanupUnproductiveWatchSubmissions,
+	"Campaign rules": enqueueRulesSweep,
+	"Brand reports": enqueueBrandReportSweep,
+	"Ad review": ensureXAdsSweep,
+	"Sample retention": startSamplePurgeSchedule,
+	"Orphan cleanup": startOrphanBlobPurgeSchedule,
+	"Provider icons": startFaviconRefresh,
+	"MJP maintenance": startMjpWorker,
+	"Certificate monitoring": () => isCtTailerEnabled() && startCtTailer(),
+	"Domain monitoring": () => isNrdWatcherEnabled() && startNrdWatcher(),
+	"Memory monitoring": () => startWorkerMemoryMonitor({
+		onHighRss: () => {
+			void getDb().then((db) => db.$client.exec("PRAGMA shrink_memory")).catch(() => undefined);
+		},
+	}),
 });
-
-// An email analysis the last process died in is marked failed. Website visits
-// are jobs of the reporting worker's visit queue: it resumes them on start.
-try {
-	const failed = await SubmissionsEntity.failRunningEmails();
-	if (failed.length > 0) console.warn(`Marked ${failed.length} running email analyses as failed on startup.`);
-} catch (err) {
-	console.error("Failed to mark running email analyses as failed on startup:", err);
-	void reportProductionError({ source: "worker", category: "startup", error: err, context: { step: "failRunningEmails" } });
-}
-
-const STALE_QUEUED_EMAIL_SWEEP_MS = 5 * 60_000;
-const staleQueuedEmailSweep = setInterval(() => {
-	void SubmissionsEntity.failStaleQueuedEmails()
-		.then((failed) => {
-			if (failed.length > 0) console.warn(`Marked ${failed.length} stale queued email analyses as failed.`);
-		})
-		.catch((err) => {
-			console.error("Failed to sweep stale queued email analyses:", err);
-			void reportProductionError({ source: "worker", category: "stale_email_sweep", error: err });
-		});
-}, STALE_QUEUED_EMAIL_SWEEP_MS);
-staleQueuedEmailSweep.unref?.();
-
-// The durable reporting worker files every confirmed report; the mailbox
-// listener turns forwarded phishing mail into submissions and records provider
-// replies. A misconfigured mailbox must not prevent the worker from booting.
-try {
-	await startAbuseWorker();
-	console.log("Reporting worker started.");
-} catch (err) {
-	console.error("Reporting worker failed to start:", err);
-	void reportProductionError({ source: "worker", category: "startup", error: err, context: { step: "startAbuseWorker" } });
-}
-try {
-	if (!startMailboxListener()) console.warn("IMAP is not configured; mail intake and provider replies are disabled.");
-	if (!startRelayBounceIntake()) console.warn("RELAY_BOUNCE_MAILDIR is not set; bounces of reports are not read.");
-} catch (err) {
-	console.error("Mailbox listener failed to start:", err);
-	void reportProductionError({ source: "worker", category: "startup", error: err, context: { step: "startMailboxListener" } });
-}
+console.log("Reporting worker started.");
 
 let shuttingDown = false;
 const shutdown = async (signal: string) => {
 	if (shuttingDown) return;
 	shuttingDown = true;
 	console.log(`Worker received ${signal}, shutting down...`);
-	clearInterval(staleQueuedEmailSweep);
-	stopMemoryMonitor();
-	await stopMailboxListener();
-	await stopRelayBounceIntake();
-	await stopAbuseWorker();
+	await stopWorker();
 	await flushProductionErrors(3_000);
 	stopProductionErrorReporter();
 	process.exit(0);

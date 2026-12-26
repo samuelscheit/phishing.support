@@ -1,3 +1,6 @@
+import { artifactSources } from "../observations";
+import { connectionText } from "../connections";
+import { drawIndicatorTable } from "./indicator_table";
 import { publicCampaignUrl, publicEvidenceUrl } from "../../campaign/urls";
 import { serviceIdentity } from "../../network/service_identity";
 import { thirdPartyServiceOf } from "../../network/third_party_services";
@@ -5,7 +8,7 @@ import { sha256Hex } from "../../util/hash";
 import type { WebsiteAccessStep } from "../../website/types";
 import type { Dossier, DossierSite } from "../dossier";
 import { nodeHolder } from "../infrastructure";
-import { describeIndicator, germanDate, germanDateTime } from "../render";
+import { germanDate, germanDateTime } from "../render";
 import {
 	embedPreparedScreenshot,
 	listDistinctSiteStepScreenshots,
@@ -29,7 +32,6 @@ import {
 	germanDateTimePrecise,
 	germanDateTimeShort,
 	germanFieldLabel,
-	indicatorCategoryLabel,
 	mjpPdfFilename,
 	reportStatusLabel,
 	toWinAnsiSafe,
@@ -787,9 +789,10 @@ export async function generateSitesIndicatorsPdf(params: MjpPdfParams): Promise<
 			totalFiles <= 40 || idx === repIndex
 				? site.evidence
 				: site.evidence.filter((f) => f.name === "website.mhtml" || f.name === "website.png" || f.name === "website-stamped.png").slice(0, 2);
+		const observationOf = artifactSources(site);
 		for (const file of filesToShow) {
 			allEvidenceRows.push([
-				{ text: `#${idx + 1} ${truncateText(site.host, 18)}`, font: "bold", size: 7.1 },
+				{ text: `#${idx + 1} ${truncateText(site.host, 18)}`, font: "bold", size: 7.1, subtext: observationOf.get(file.artifactId)?.key, subFont: "mono", subSize: 6.1 },
 				{ text: file.name, font: "mono", size: 6.6, subtext: evidenceKindLabel(file.kind, file.name), subSize: 6.1 },
 				{ text: formatBytes(file.size), size: 7.1 },
 				// 270pt wide at 6.6pt Courier holds 64 chars (~253pt) cleanly on ONE unbroken line.
@@ -807,7 +810,7 @@ export async function generateSitesIndicatorsPdf(params: MjpPdfParams): Promise<
 			builder.drawSectionHeading(
 				"2",
 				manifestHeading,
-				"Jede gesicherte Datei ist durch eine eindeutige SHA-256-Prüfsumme (digitaler Fingerabdruck) gegen Veränderung geschützt und mit einem unabhängigen Zeitstempel (Standard RFC 3161) versehen.",
+				"Die Prüfsumme dient zum Abgleich mit der gespeicherten Datei. Vorhandene Zeitstempel und Manifeste sind einzeln aufgeführt.",
 			);
 		} else {
 			builder.drawSubheading(manifestHeading);
@@ -818,77 +821,25 @@ export async function generateSitesIndicatorsPdf(params: MjpPdfParams): Promise<
 				{ header: "Website", width: 88 },
 				{ header: "Beweisdatei & Art", width: 106 },
 				{ header: "Größe", width: 43, align: "right" },
-				{ header: "SHA-256-Prüfsumme (vollständig, zeitgestempelt nach RFC 3161)", width: 270 },
+				{ header: "SHA-256-Prüfsumme der gespeicherten Datei", width: 270 },
 			],
 			rows: allEvidenceRows,
 		});
 		if (allEvidenceRows.length < totalFiles) {
 			builder.drawParagraph(
-				`Hinweis: Das vollständige Prüfsummen-Verzeichnis über sämtliche ${totalFiles} Beweisdateien liegt im Beweisarchiv (evidence-manifest.json + RFC-3161-Zeitstempel): ${publicEvidenceUrl(dossier.campaignId)}`,
+				`Hinweis: Das vollständige Prüfsummen-Verzeichnis über sämtliche ${totalFiles} Beweisdateien liegt im Beweisarchiv (observations.csv): ${publicEvidenceUrl(dossier.campaignId)}`,
 				{ size: 7.8, font: "italic", color: COLORS.muted },
 			);
 		}
 	}
 
-	// --- Section 3: Linking & Technical Indicators ---
-	const indicatorSectionNo = remainingSites.length > 0 || allEvidenceRows.length > 0 ? "3" : "2";
 	builder.drawSectionHeading(
-		indicatorSectionNo,
-		`Verbindende Merkmale – Tatzusammenhang (${indicators.length})`,
-		"Technische Übereinstimmungen (z. B. gemeinsame Empfänger-Konten, identische HTML-Vorlagen oder gemeinsame Server-IP-Adressen), die belegen, dass die Websites derselben Tätergruppierung zuzurechnen sind.",
+		remainingSites.length > 0 || allEvidenceRows.length > 0 ? "3" : "2",
+		`Technische Merkmale und Fundstellen (${indicators.length})`,
+		connectionText(dossier, "de"),
 	);
-
-	if (!indicators.length) {
-		builder.drawParagraph("Die Zuordnung erfolgt über gemeinsame Infrastruktur- und Inhaltsmerkmale (Details im Beweisarchiv).", {
-			size: 8.6,
-			color: COLORS.muted,
-		});
-	} else {
-		builder.drawTable({
-			compact: true,
-			columns: [
-				{ header: "Art des Merkmals", width: 102 },
-				{ header: "Ermittlungsrelevante Beschreibung & Kennung", width: 295 },
-				{ header: "Betroffene Seiten", width: 110 },
-			],
-			rows: indicators.map((ind): TableCellInput[] => [
-				{
-					badge: { label: ind.links ? "Verbindend" : "Infrastruktur", tone: ind.links ? "blue" : "slate" },
-					text: indicatorCategoryLabel(ind.kind),
-					font: "bold",
-					size: 7.3,
-				},
-				{
-					text: describeIndicator(ind),
-					size: 7.7,
-					subtext: `Technische Kennung: ${ind.value}`,
-					subFont: "mono",
-					subSize: 6.5,
-					subColor: COLORS.navyMid,
-				},
-				{
-					text: `${ind.sites.length} ${ind.sites.length === 1 ? "Seite" : "Seiten"}`,
-					font: "bold",
-					size: 7.5,
-					subtext:
-						ind.sites
-							.slice(0, 4)
-							.map((u) => {
-								const matchedSite = dossier.sites.find((s) => s.url === u);
-								if (matchedSite) return truncateText(matchedSite.host, 28);
-								try {
-									return new URL(u).host;
-								} catch {
-									return truncateText(u, 26);
-								}
-							})
-							.join("\n") + (ind.sites.length > 4 ? `\n+${ind.sites.length - 4} weitere` : ""),
-					subFont: "mono",
-					subSize: 6.4,
-				},
-			]),
-		});
-	}
+	builder.drawParagraph("Die Fundstellen nennen die Fall- und Meldenummer sowie die Erfassungszeit des Falls. Die Datei observations.csv im Beweisarchiv führt alle Fundstellen mit den jeweiligen URLs, Aufnahmezeiten, Dateipfaden und Prüfsummen auf.", { size: 8.3, color: COLORS.muted });
+	drawIndicatorTable(builder, indicators, dossier);
 
 	// Quick reference footer link for campaign status
 	builder.drawParagraph(`Aktueller Kampagnen- und Sperrstatus online: ${publicCampaignUrl(dossier.campaignId)}`, {

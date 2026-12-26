@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import { websiteReportSubject } from "@/lib/abuse/persistence/reports";
 
 import type { ReporterMetadata } from "../http/reporter_headers";
+import type { WriteGuard } from "../db/guard";
 import { AbuseRepository, type CreatedAbuseReport } from "./repository";
 import { decodeImageEvidence, normalizeAbuseTarget, normalizeObservedUrl, type DecodedEvidence, type NormalizedAbuseTarget, type ValidatedAbuseReportRequest } from "./contracts";
 import { AbuseInputError, isPublicIp } from "./security/security";
@@ -72,6 +73,7 @@ export type ConfirmedWebsiteAbuse = SubmissionReportBase & {
 };
 
 export type ConfirmedEmailPhishing = SubmissionReportBase & {
+	assertCurrent?: WriteGuard;
 	/** Recipient-redacted RFC 822 source. It is evidence for every mail route. */
 	redactedEml: string;
 	/** Public IP of the first external Received hop, when the headers prove one. */
@@ -293,11 +295,13 @@ export async function reportConfirmedWebsiteAbuse(params: ConfirmedWebsiteAbuse)
  * reported all the same.
  */
 export async function reportConfirmedEmailPhishing(params: ConfirmedEmailPhishing): Promise<CreatedAbuseReport> {
-	const report = async (confirmed: ConfirmedEmailPhishing) => AbuseRepository.createReport({ request: await buildEmailPhishingRequest(confirmed), reporter: confirmed.reporter, submissionId: confirmed.submissionId });
+	const report = async (confirmed: ConfirmedEmailPhishing) => AbuseRepository.createReport({
+		request: await buildEmailPhishingRequest(confirmed), reporter: confirmed.reporter, submissionId: confirmed.submissionId, assertCurrent: confirmed.assertCurrent,
+	});
 	try {
 		return await report(params);
 	} catch (error) {
-		if (!(error instanceof RetractedSiteError) || !params.sendingIp) throw error;
+		if (!(error instanceof RetractedSiteError) || !("siteGroup" in error.block) || !params.sendingIp) throw error;
 		const { sendingIp: _blocked, ...withoutSender } = params;
 		return report(withoutSender);
 	}

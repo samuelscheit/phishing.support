@@ -8,6 +8,9 @@ import { validateAbuseReportRequest } from "../abuse/contracts";
 import { abuseCaseTag } from "../abuse/mail/correlation";
 import { AbuseRepository } from "../abuse/repository";
 import { jobs } from "../abuse/schema";
+import { listProviderTasks } from "../abuse/approval/provider_tasks";
+import { sendEmail } from "../abuse/worker/email";
+import { sendAbuseEmailRoute } from "../abuse/mail/send";
 import { classifyReply } from "../abuse/worker/mail";
 import { campaignFixtures, deliver, kit, sendJobs, telegram, TOKEN_SECRET } from "../campaign/mail_testing";
 import { CampaignRepository } from "../campaign/repository";
@@ -222,8 +225,8 @@ describe("criminal referral of a campaign", () => {
 	test("refuses to approve a text the sender would refuse, and keeps the draft", async () => {
 		const campaignId = await campaignWithThreeSites();
 		const route = await prepareComplaint(campaignId, "by-zcb", dependencies);
-		await expect(approveDraftedMail(route.id, { subject: "Strafanzeige", body: "Siehe http://127.0.0.1/admin" })).rejects.toThrow(OperatorActionError);
-		await expect(approveDraftedMail(route.id, { subject: "Strafanzeige", body: "x".repeat(20_001) })).rejects.toThrow(OperatorActionError);
+		await expect(approveDraftedMail(route.id, { revision: route.draftRevision, subject: "Strafanzeige", body: "Siehe http://127.0.0.1/admin" })).rejects.toThrow(OperatorActionError);
+		await expect(approveDraftedMail(route.id, { revision: route.draftRevision, subject: "Strafanzeige", body: "x".repeat(20_001) })).rejects.toThrow(OperatorActionError);
 		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("awaiting_approval");
 		expect(await sendJobs(route.id)).toEqual([]);
 	});
@@ -233,11 +236,11 @@ describe("criminal referral of a campaign", () => {
 		const route = await prepareComplaint(campaignId, "by-zcb", dependencies);
 		const draft = route.resolutionSnapshot.approvalDraft as { subject: string; body: string };
 		const edited = draft.body.replace("Sehr geehrte Damen und Herren,", "Sehr geehrte Damen und Herren,\n\nvorab telefonisch angekündigt.");
-		await saveDraftedMail(route.id, { subject: draft.subject, body: edited });
-		await approveDraftedMail(route.id, { subject: draft.subject, body: edited });
+		const saved = await saveDraftedMail(route.id, { revision: route.draftRevision, subject: draft.subject, body: edited });
+		await approveDraftedMail(route.id, saved);
 		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("verified");
 		expect(await sendJobs(route.id)).toHaveLength(1);
-		await expect(approveDraftedMail(route.id)).rejects.toThrow("not waiting for approval");
+		await expect(approveDraftedMail(route.id, saved)).rejects.toThrow("not waiting for approval");
 
 		const raw = await deliver(route.id);
 		expect(raw).toContain("To: cybercrime@gensta-ba.bayern.de");
@@ -276,7 +279,7 @@ describe("criminal referral of a campaign", () => {
 	test("a supplement carries only the sites the authority has not received, under its file number", async () => {
 		const campaignId = await campaignWithThreeSites();
 		const complaint = await prepareComplaint(campaignId, "by-zcb", dependencies);
-		await approveDraftedMail(complaint.id);
+		await approveDraftedMail(complaint.id, { revision: complaint.draftRevision });
 		await deliver(complaint.id);
 		await setReferralCaseReference(complaint.id, "401 UJs 12345/26");
 		await expect(prepareSupplement(campaignId, "by-zcb", dependencies)).rejects.toThrow("has received every site");
@@ -296,7 +299,7 @@ describe("criminal referral of a campaign", () => {
 		await expect(prepareSupplement(campaignId, "by-zcb", dependencies)).rejects.toThrow("still waits for approval");
 
 		// A discarded supplement leaves the site unreported, so it can be drafted again.
-		await discardDraftedMail(supplement.id);
+		await discardDraftedMail(supplement.id, supplement.draftRevision);
 		expect((await AbuseRepository.getRoute(supplement.id))?.status).toBe("discarded");
 		const again = await prepareSupplement(campaignId, "by-zcb", dependencies);
 		expect(again.id).not.toBe(supplement.id);
@@ -316,7 +319,7 @@ describe("criminal referral of a campaign", () => {
 		expect(first).not.toBe(second);
 		for (const campaignId of [first, second]) {
 			const complaint = await prepareComplaint(campaignId, "by-zcb", dependencies);
-			await approveDraftedMail(complaint.id);
+			await approveDraftedMail(complaint.id, { revision: complaint.draftRevision });
 			await deliver(complaint.id);
 		}
 
@@ -335,7 +338,7 @@ describe("criminal referral of a campaign", () => {
 	test("a campaign split off a reported one has nothing unreported, and a mail that never arrived reported nothing", async () => {
 		const campaignId = await campaignWithThreeSites();
 		const complaint = await prepareComplaint(campaignId, "by-zcb", dependencies);
-		await approveDraftedMail(complaint.id);
+		await approveDraftedMail(complaint.id, { revision: complaint.draftRevision });
 		await deliver(complaint.id);
 
 		// Site 12 no longer shares the kit file: site 13 leaves for a campaign of its own.
@@ -407,5 +410,159 @@ describe("criminal referral of a campaign", () => {
 		await expect(prepareComplaint(999n, "by-zcb", dependencies)).rejects.toThrow("does not exist");
 		await expect(prepareComplaint(campaignId, "by-zcb", { ...dependencies, complainant: undefined })).rejects.toThrow("REFERRAL_COMPLAINANT_NAME");
 		expect(await AbuseRepository.getCampaignReport(campaignId)).toBeUndefined();
+	});
+
+	async function complainWithLostSmtpResponse() {
+		const campaignId = await campaignWithThreeSites();
+		const route = await prepareComplaint(campaignId, "by-zcb", dependencies);
+		await approveDraftedMail(route.id, { revision: route.draftRevision });
+		const [sendJob] = await sendJobs(route.id);
+		const claimed = await AbuseRepository.claimNextJob("referral-test-worker", 60_000, { jobTypes: ["send_email"] });
+		expect(claimed?.id).toBe(sendJob!.id);
+
+		await expect(sendEmail(route.id, {
+			markUnknownExternal: (params) => AbuseRepository.markUnknownExternalState(params),
+			send: (params) => sendAbuseEmailRoute({
+				...params,
+				transport: {
+					sendMail: async () => {
+						throw Object.assign(new Error("socket hang up after DATA"), { code: "ECONNRESET" });
+					},
+				},
+			}),
+		})).rejects.toThrow(/provider boundary|ECONNRESET|socket hang up/i);
+		await AbuseRepository.markJobUnknownExternalState({ jobId: sendJob!.id, owner: "referral-test-worker", error: "socket hang up after DATA" });
+
+		const [outbound] = (await AbuseRepository.listMailForReport(route.reportId))
+			.filter((message) => message.routeId === route.id && message.direction === "outbound");
+		expect(outbound).toMatchObject({ status: "pending" });
+		expect((await AbuseRepository.getRoute(route.id))?.status).toBe("unknown_external_state");
+		expect(await listProviderTasks()).toContainEqual(expect.objectContaining({ kind: "receipt", routeId: String(route.id) }));
+
+		// Add a 4th site so a supplement would be eligible once reconciled.
+		await reportedSite(14n, "dhl-late-receipt-extra.com", "abuse@other-host.example");
+		await CampaignRepository.recordIndicators(memberOf(14n), [telegram("7001")]);
+		await expect(prepareSupplement(campaignId, "by-zcb", dependencies)).rejects.toThrow(ReferralError);
+
+		return { campaignId, route, outbound: outbound!, sendJob: sendJob! };
+	}
+
+	test("a late exact correlated authority reply reconciles an unknown_external_state email complaint, closes the receipt task, records the file number, and allows a supplement", async () => {
+		const { campaignId, route, outbound, sendJob } = await complainWithLostSmtpResponse();
+		const ingested = await ingestFetchedMail({
+			uid: 951,
+			source: Buffer.from([
+				"From: Zentralstelle Cybercrime Bayern <cybercrime@gensta-ba.bayern.de>",
+				`To: ${outbound.replyAddress}`,
+				`Subject: AW: ${outbound.subject}`,
+				`In-Reply-To: ${outbound.messageId}`,
+				"Message-Id: <zcb-late-receipt-1@justiz.bayern.de>",
+				"",
+				"Sehr geehrter Herr Scheit,\r\nIhre Anzeige wird hier unter dem Aktenzeichen 401 UJs 12345/26 bearbeitet.\r\nIhr Zeichen: " + abuseCaseTag(route.reportId),
+			].join("\r\n")),
+		}, { mailbox: "phishing.support", uidValidity: 1700000001, intakeAddress: "report@phishing.support" }, { createIntakeSubmission: async () => { throw new Error("no intake"); } });
+		expect(ingested).toMatchObject({ route: "reply" });
+		const reply = (await AbuseRepository.listMailForReport(route.reportId)).find((message) => message.direction === "inbound")!;
+		await classifyReply(reply.id);
+
+		// Route, outbound mail, provider run, and unresolved send_email job are reconciled cleanly.
+		const reconciledRoute = await AbuseRepository.getRoute(route.id);
+		expect(reconciledRoute).toMatchObject({ status: "acknowledged", caseReference: "401 UJs 12345/26" });
+		expect(await AbuseRepository.getMailMessage(outbound.id)).toMatchObject({ status: "sent" });
+		const run = await AbuseRepository.getProviderRunByCorrelationKey(`email-run:${route.id.toString()}`);
+		expect(run).toMatchObject({ executionStatus: "delivered", failureReason: null });
+		const db = await getDb();
+		const allSendJobs = db.select().from(jobs).where(eq(jobs.routeId, route.id)).all().filter((job) => job.jobType === "send_email");
+		expect(allSendJobs).toHaveLength(1);
+		expect(allSendJobs[0]).toMatchObject({ id: sendJob.id, status: "completed", unknownExternalState: false });
+
+		// Receipt task closes in the operator inbox.
+		expect((await listProviderTasks()).filter((task) => task.routeId === String(route.id))).toEqual([]);
+
+		// New-site supplement is now allowed and inherits the recorded case reference.
+		const supplement = await prepareSupplement(campaignId, "by-zcb", dependencies);
+		const draft = supplement.resolutionSnapshot.approvalDraft as { subject: string };
+		expect(draft.subject).toContain("401 UJs 12345/26");
+	});
+
+	test("a weak or uncorrelated reply does not clear unknown_external_state or unlock supplements", async () => {
+		const { campaignId, route, outbound } = await complainWithLostSmtpResponse();
+		// Persisted inbound reply addressed to the generic mailbox with an unrelated In-Reply-To (no exact correlation to the pending outbound).
+		const weakReply = await AbuseRepository.persistInboundMailWithArtifacts({
+			reportId: route.reportId,
+			routeId: route.id,
+			kind: "reply",
+			fromAddress: "cybercrime@gensta-ba.bayern.de",
+			toAddresses: ["support@phishing.support"],
+			subject: "Allgemeine Eingangsbestätigung",
+			textBody: "Ihr Schreiben wird unter dem Aktenzeichen 401 UJs 99999/26 geführt.",
+			messageId: "<weak-uncorrelated@justiz.bayern.de>",
+			inReplyTo: "<some-unrelated-message@other.example>",
+			references: ["<some-unrelated-message@other.example>"],
+			mailbox: "phishing.support",
+			uidValidity: 1700000001,
+			uid: 952,
+			rawMime: { name: "weak-reply.eml", buffer: Buffer.from("Subject: Allgemeine\r\n\r\n401 UJs 99999/26") },
+			attachments: [],
+		});
+		await classifyReply(weakReply.id);
+
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "unknown_external_state", caseReference: null });
+		expect(await AbuseRepository.getMailMessage(outbound.id)).toMatchObject({ status: "pending" });
+		const run = await AbuseRepository.getProviderRunByCorrelationKey(`email-run:${route.id.toString()}`);
+		expect(run).toMatchObject({ executionStatus: "unknown_external_state" });
+		expect(await listProviderTasks()).toContainEqual(expect.objectContaining({ kind: "receipt", routeId: String(route.id) }));
+		await expect(prepareSupplement(campaignId, "by-zcb", dependencies)).rejects.toThrow(ReferralError);
+	});
+
+	test("forged inbound reply from unrelated sender domain with exact replyAddress and Message-ID does NOT reconcile unknown_external_state", async () => {
+		const { campaignId, route, outbound } = await complainWithLostSmtpResponse();
+		const forged = await ingestFetchedMail({
+			uid: 953,
+			source: Buffer.from([
+				"From: Attacker <attacker@evil.example>",
+				`To: ${outbound.replyAddress}`,
+				`Subject: AW: ${outbound.subject}`,
+				`In-Reply-To: ${outbound.messageId}`,
+				"Message-Id: <forged-spoof@evil.example>",
+				"",
+				"Ihre Anzeige wird unter dem Aktenzeichen 401 UJs 77777/26 bearbeitet.",
+			].join("\r\n")),
+		}, { mailbox: "phishing.support", uidValidity: 1700000001, intakeAddress: "report@phishing.support" }, { createIntakeSubmission: async () => { throw new Error("no intake"); } });
+		expect(forged).toMatchObject({ route: "reply" });
+		const reply = (await AbuseRepository.listMailForReport(route.reportId)).find((message) => message.direction === "inbound")!;
+		await classifyReply(reply.id);
+
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "unknown_external_state", caseReference: null });
+		expect(await AbuseRepository.getMailMessage(outbound.id)).toMatchObject({ status: "pending" });
+		const run = await AbuseRepository.getProviderRunByCorrelationKey(`email-run:${route.id.toString()}`);
+		expect(run).toMatchObject({ executionStatus: "unknown_external_state" });
+		expect(await listProviderTasks()).toContainEqual(expect.objectContaining({ kind: "receipt", routeId: String(route.id) }));
+		await expect(prepareSupplement(campaignId, "by-zcb", dependencies)).rejects.toThrow(ReferralError);
+	});
+
+	test("ambiguous authority reply without a case reference leaves unknown_external_state untouched", async () => {
+		const { campaignId, route, outbound } = await complainWithLostSmtpResponse();
+		const ambiguous = await ingestFetchedMail({
+			uid: 954,
+			source: Buffer.from([
+				"From: Zentralstelle Cybercrime Bayern <cybercrime@gensta-ba.bayern.de>",
+				`To: ${outbound.replyAddress}`,
+				`Subject: AW: ${outbound.subject}`,
+				`In-Reply-To: ${outbound.messageId}`,
+				"Message-Id: <ambiguous-authority@justiz.bayern.de>",
+				"",
+				"Vielen Dank für Ihre Nachricht.",
+			].join("\r\n")),
+		}, { mailbox: "phishing.support", uidValidity: 1700000001, intakeAddress: "report@phishing.support" }, { createIntakeSubmission: async () => { throw new Error("no intake"); } });
+		expect(ambiguous).toMatchObject({ route: "reply" });
+		const reply = (await AbuseRepository.listMailForReport(route.reportId)).find((message) => message.direction === "inbound")!;
+		await classifyReply(reply.id);
+
+		expect(await AbuseRepository.getRoute(route.id)).toMatchObject({ status: "unknown_external_state", caseReference: null });
+		expect(await AbuseRepository.getMailMessage(outbound.id)).toMatchObject({ status: "pending" });
+		const run = await AbuseRepository.getProviderRunByCorrelationKey(`email-run:${route.id.toString()}`);
+		expect(run).toMatchObject({ executionStatus: "unknown_external_state" });
+		await expect(prepareSupplement(campaignId, "by-zcb", dependencies)).rejects.toThrow(ReferralError);
 	});
 });

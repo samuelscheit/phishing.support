@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { and, eq } from "drizzle-orm";
 
@@ -31,15 +31,6 @@ import {
 } from "./reports";
 
 useTemporaryDatabase();
-
-const originalSecret = process.env.ABUSE_TRACKING_TOKEN_SECRET;
-beforeAll(() => {
-	process.env.ABUSE_TRACKING_TOKEN_SECRET = "unified-report-dedupe-test-secret-32b!";
-});
-afterAll(() => {
-	if (originalSecret === undefined) delete process.env.ABUSE_TRACKING_TOKEN_SECRET;
-	else process.env.ABUSE_TRACKING_TOKEN_SECRET = originalSecret;
-});
 
 async function makeSubmission(id: bigint, url: string) {
 	await SubmissionsEntity.create({
@@ -493,7 +484,7 @@ describe("unified cross-kind site-group & target deduplication", () => {
 		const readyPhish = await createPrimaryWebsiteReport(1604n, "https://www.merge-hold.cc/login");
 		expect(readyPhish.created).toBe(true);
 		const released = await AbuseRepository.releaseMalwareProofReport({ reportId: holdA.reportId, mode: "verified" });
-		expect(released).toBe(false);
+		expect(released).toEqual({ outcome: "superseded", reportId: readyPhish.reportId, submissionId: 1604n });
 		expect((await AbuseRepository.getReport(holdA.reportId))?.status).toBe("canceled");
 		expect(db.select().from(jobs).where(and(eq(jobs.reportId, holdA.reportId), eq(jobs.jobType, "resolve_report"))).all()).toEqual([]);
 
@@ -673,7 +664,7 @@ describe("unified cross-kind site-group & target deduplication", () => {
 			investigation: { payload: { pageUrl: "https://inv-target.cc/" } },
 		});
 		expect((await AbuseRepository.getReport(primaryInv.reportId))?.status).toBe("investigating");
-		expect(await AbuseRepository.releaseMalwareProofReport({ reportId: heldInv.reportId, mode: "verified" })).toBe(true);
+		expect(await AbuseRepository.releaseMalwareProofReport({ reportId: heldInv.reportId, mode: "verified" })).toEqual({ outcome: "released", reportId: heldInv.reportId });
 		expect((await AbuseRepository.getReport(heldInv.reportId))?.status).toBe("accepted");
 
 		// 2. Multiple joins (B and C) during a RUNNING check preserve [A, B, C] AND refresh an 8-day-old hold's polling window.
@@ -790,9 +781,9 @@ describe("unified cross-kind site-group & target deduplication", () => {
 		expect(await siteGroupReport("multi-revive.cc")).toBeUndefined();
 
 		// 7. Round-3 edge cases:
-		// (a) Superseded hold rotates both idempotencyKey & trackingTokenHash so:
+		// (a) Superseded hold releases its original idempotency key so:
 		//     - it never looks like an unkeyed primary report (`CampaignRepository.listCaseSites` excludes it, primary report creates cleanly), and
-		//     - if the survivor later fails, repeating the identical verified retry creates a fresh report without UNIQUE(tracking_token_hash).
+		//     - if the survivor later fails, repeating the identical verified retry creates a fresh report without a unique key collision.
 		await makeSubmission(1920n, "https://lure-supersede-1920.cc/");
 		await makeSubmission(1921n, "https://www.supersede-retry.cc/");
 		const heldForFail = await AbuseRepository.createReport({
@@ -826,7 +817,9 @@ describe("unified cross-kind site-group & target deduplication", () => {
 		expect(freshAfterSurvivorFail.reportId).not.toBe(heldForFail.reportId);
 
 		// (b) `releaseInvestigatedReport` supersedes when a verified hold became `accepted` while the investigation was running.
-		expect(await AbuseRepository.releaseInvestigatedReport({ reportId: primaryInv.reportId, findings: ["Investigated."], evidence: [] })).toBe(false);
+		expect(await AbuseRepository.releaseInvestigatedReport({ reportId: primaryInv.reportId, findings: ["Investigated."], evidence: [] })).toEqual({
+			outcome: "superseded", reportId: heldInv.reportId, submissionId: 1901n,
+		});
 		expect((await AbuseRepository.getReport(primaryInv.reportId))?.status).toBe("canceled");
 		expect(db.select().from(jobs).where(and(eq(jobs.reportId, primaryInv.reportId), eq(jobs.jobType, "resolve_report"))).all()).toEqual([]);
 	});

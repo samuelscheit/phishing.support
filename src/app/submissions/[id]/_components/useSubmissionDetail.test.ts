@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { SubmissionDetail, SubmissionReport } from "@/lib/submissions/details";
+import { parseMail } from "@/lib/mail/ai";
 import { submissionPollIntervalMs } from "./useSubmissionDetail";
 
 function makeSubmission(overrides: Partial<SubmissionDetail> = {}): SubmissionDetail {
@@ -47,6 +48,17 @@ function makeReport(overrides: Partial<SubmissionReport> = {}): SubmissionReport
 }
 
 describe("submissionPollIntervalMs", () => {
+	test("review decisions refresh on a slower cadence while the case is visible", () => {
+		expect(submissionPollIntervalMs(makeSubmission({ status: "review" }))).toBe(60_000);
+	});
+
+	test("an email stays live while failed links retry, including when revisiting a reported case", async () => {
+		const mail = await parseMail("Subject: Delivery update\r\n\r\nExample message", { getInfo: async () => ({ ip_rdaps: [] }) });
+		const submission = makeSubmission({ kind: "email", data: { kind: "email", email: { ...mail, retryingLinks: true } } });
+		expect(submissionPollIntervalMs(submission)).toBe(3_000);
+		expect(submissionPollIntervalMs({ ...submission, data: { kind: "email", email: mail } })).toBeNull();
+	});
+
 	test("returns null when there is no submission", () => {
 		expect(submissionPollIntervalMs(null)).toBeNull();
 	});

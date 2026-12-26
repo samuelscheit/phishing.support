@@ -346,7 +346,7 @@ describe("a visit through a multi-page kit", () => {
 		expect(report!.description).toContain(`In our visit with synthetic data, the site sent the entered password to ${bot} (POST).`);
 		// Providers want the real brand named and linked.
 		expect(report!.description).toContain("The page impersonates Microsoft and asks visitors for a password");
-		expect(report!.description).toContain("Microsoft's official website is https://www.microsoft.com/; the reported site is not part of it.");
+		expect(report!.description).toContain("The reference website for Microsoft is https://www.microsoft.com/");
 		expect(report!.legalBrandUrl).toBe("https://www.microsoft.com/");
 		// The data drop is reported at its own host by the investigation, from the visit's own recording.
 		const job = (await getDb()).select().from(jobs).where(eq(jobs.reportId, report!.id)).get()!;

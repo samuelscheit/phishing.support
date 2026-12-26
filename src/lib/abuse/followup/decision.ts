@@ -1,5 +1,7 @@
 import { reporterBrowserIdentity } from "../../browser/reporter_identity";
 import { SubmissionsEntity } from "../../db/entities/submissions";
+import { questionReviewedByOperator } from "../approval/questions";
+import { decisionFollowUpKey } from "../mail/correlation";
 import { routeRequiresUnlinkedHosts } from "../mail/content_refusal";
 import { abuseEmailCaseUrl } from "../mail/draft";
 import type { sendAbuseEmailRoute } from "../mail/send";
@@ -68,10 +70,12 @@ export async function followUpProviderDecision(
 	const target = input?.targets.find((item) => item.id === route.targetId);
 	if (!input || !target) return "skipped";
 
-	const correlationKey = `decision-follow-up:${route.id.toString()}:${params.state}`;
+	const correlationKey = decisionFollowUpKey(route.id, params.state);
 	const mail = await AbuseRepository.listMailForReport(route.reportId);
 	if (mail.some((message) => message.direction === "outbound" && message.correlationKey === correlationKey)) return "skipped";
-	if ((await AbuseRepository.listEvents(route.reportId)).some((event) => event.routeId === route.id && event.eventType === "provider_decision.not_answered" && asRecord(event.data)?.state === params.state)) return "skipped";
+	const events = await AbuseRepository.listEvents(route.reportId);
+	if (params.state === "needs_more_information" && questionReviewedByOperator(route.id, params.messageId, mail, events)) return "skipped";
+	if (events.some((event) => event.routeId === route.id && event.eventType === "provider_decision.not_answered" && asRecord(event.data)?.state === params.state)) return "skipped";
 	const inboundMessages = mail
 		.filter((message) => message.routeId === route.id && message.direction === "inbound")
 		.map((message) => message.textBody ?? "")
