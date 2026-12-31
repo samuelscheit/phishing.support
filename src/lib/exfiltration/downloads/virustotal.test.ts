@@ -66,6 +66,33 @@ describe("VirusTotal hash lookup", () => {
 			.toEqual({ provider: "virustotal", state: "known", verdict: "suspicious" });
 	});
 
+	const analysis = (malicious: Record<string, string>, stats: { malicious?: number; suspicious?: number } = {}) => report({
+		last_analysis_stats: { malicious: Object.keys(malicious).length, suspicious: 0, harmless: 0, undetected: 60, ...stats },
+		last_analysis_results: { Clean: { category: "undetected", result: null }, ...Object.fromEntries(Object.entries(malicious).map(([engine, result]) => [engine, { category: "malicious", result }])) },
+	});
+	const verdictOf = async (response: Response) => {
+		const result = await lookupVirusTotal({ sha256, apiKey: "k", fetch: async () => response });
+		return result.state === "known" ? result.verdict : result.state;
+	};
+
+	test("one engine alone is no proof: TotalAV's own installer had one hit out of 70 (2026-12-20)", async () => {
+		expect(await verdictOf(analysis({ CrowdStrike: "win/grayware_confidence_60% (D)" }))).toBe("suspicious");
+		expect(await verdictOf(analysis({ Rising: "Stealer.Agent/JS!1.14DC2 (CLASSIC)" }))).toBe("suspicious");
+		expect(await verdictOf(report({ last_analysis_stats: { malicious: 1, suspicious: 3 } }))).toBe("suspicious");
+		expect(await verdictOf(analysis({ Rising: "Stealer.Agent/JS", Lionic: "Trojan.Script.Agent.4!c" }))).toBe("malicious");
+	});
+
+	test.each(["win/grayware_confidence_60% (D)", "PUA:Win32/Presenoker", "PUP.Optional.TotalAV", "not-a-virus:HEUR:AdWare.Win32.Agent", "Riskware.Win32.Generic", "Program:Win32/Unwanted", "Potentially Unwanted Application"])("software an engine only finds unwanted is not malware: %s", async (name) => {
+		expect(await verdictOf(analysis({ A: name, B: name, C: name }))).toBe("suspicious");
+		expect(await verdictOf(analysis({ A: name, B: "Trojan.Agent" }))).toBe("suspicious");
+		expect(await verdictOf(analysis({ A: name, B: "Trojan.Agent", C: "JS/Stealer.A" }))).toBe("malicious");
+	});
+
+	test("a detection without a name counts, and a name that only contains such letters is malware", async () => {
+		expect(await verdictOf(analysis({ A: "", B: "Trojan.Pupa.Stealer" }))).toBe("malicious");
+		expect(await verdictOf(analysis({ A: "Trojan.Puaf", B: "Backdoor.Spup" }))).toBe("malicious");
+	});
+
 	test("a clean analysis is a known benign verdict", async () => {
 		expect(await lookupVirusTotal({ sha256, apiKey: "k", fetch: async () => report({ last_analysis_stats: { malicious: 0, suspicious: 0, harmless: 70, undetected: 10 } }) }))
 			.toEqual({ provider: "virustotal", state: "known", verdict: "benign" });

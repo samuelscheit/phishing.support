@@ -8,8 +8,21 @@ import { VIRUSTOTAL_API } from "../../network/virustotal";
 const LOOKUP_TIMEOUT_MS = 15_000;
 const SHA256 = /^[a-f0-9]{64}$/;
 const HTTP_URL = /^https?:\/\//i;
-/** Require multiple AV/URL engines before a VirusTotal URL report alone satisfies malware proof. */
-export const VIRUSTOTAL_URL_MALICIOUS_THRESHOLD = 2;
+/**
+ * How many engines must call a file or an address malicious before VirusTotal
+ * alone proves it. One of some seventy is wrong too often: TotalAV's own
+ * signed installer had a single hit (production 2026-12-20).
+ */
+const MALICIOUS_ENGINES = 2;
+/** Names engines give software that is only unwanted (adware, bundlers, scareware), which is not malware. */
+const UNWANTED = /(?<![a-z])(?:gr[ae]yware|pu[ap]|unwanted|adware|riskware|not-a-virus)(?![a-z])/i;
+
+type EngineCounts = { malicious: number; suspicious: number };
+
+function verdictOf({ malicious, suspicious }: EngineCounts): "malicious" | "suspicious" | "benign" {
+	if (malicious >= MALICIOUS_ENGINES) return "malicious";
+	return malicious > 0 || suspicious > 0 ? "suspicious" : "benign";
+}
 
 export type VirusTotalRescanResult =
 	| { state: "submitted"; analysisId: string }
@@ -64,7 +77,7 @@ export async function lookupVirusTotal(params: {
 	}
 	if (!response.ok) return { provider, state: "unavailable", reason: `HTTP ${response.status}` };
 	const body = await response.json().catch(() => undefined) as {
-		data?: { id?: unknown; attributes?: { sha256?: unknown; last_analysis_stats?: { malicious?: unknown; suspicious?: unknown; harmless?: unknown; undetected?: unknown } } };
+		data?: { id?: unknown; attributes?: { sha256?: unknown; last_analysis_stats?: { malicious?: unknown; suspicious?: unknown }; last_analysis_results?: Record<string, { category?: unknown; result?: unknown } | null> } };
 	} | undefined;
 	const attributes = body?.data?.attributes;
 	const stats = attributes?.last_analysis_stats;
@@ -75,9 +88,8 @@ export async function lookupVirusTotal(params: {
 	if (!stats || typeof stats.malicious !== "number" || typeof stats.suspicious !== "number") {
 		return { provider, state: "unavailable", reason: "report has no analysis statistics" };
 	}
-	if (stats.malicious > 0) return { provider, state: "known", verdict: "malicious" };
-	if (stats.suspicious > 0) return { provider, state: "known", verdict: "suspicious" };
-	return { provider, state: "known", verdict: "benign" };
+	const unwanted = Object.values(attributes.last_analysis_results ?? {}).filter((engine) => engine?.category === "malicious" && typeof engine.result === "string" && UNWANTED.test(engine.result)).length;
+	return { provider, state: "known", verdict: verdictOf({ malicious: stats.malicious - unwanted, suspicious: stats.suspicious + unwanted }) };
 }
 
 const ANALYSIS_POLL_MS = 20_000;
@@ -192,15 +204,10 @@ export async function lookupVirusTotalUrl(params: {
 		return { provider, state: "unavailable", reason: "report has no analysis statistics" };
 	}
 	const reportId = typeof body?.data?.id === "string" && body.data.id ? body.data.id : urlId;
-	const verdict = stats.malicious >= VIRUSTOTAL_URL_MALICIOUS_THRESHOLD
-		? "malicious"
-		: stats.malicious > 0 || stats.suspicious > 0
-			? "suspicious"
-			: "benign";
 	return {
 		provider,
 		state: "known",
-		verdict,
+		verdict: verdictOf({ malicious: stats.malicious, suspicious: stats.suspicious }),
 		analysisId: reportId,
 		maliciousCount: stats.malicious,
 		suspiciousCount: stats.suspicious,
