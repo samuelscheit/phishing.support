@@ -33,7 +33,9 @@ function range(start: number, end: number): number[] {
 export const GNAME_PROVIDER = definePinned({
 	key: "gname",
 	displayName: "GNAME Abuse Complaint",
-	version: "2026-12-07.1",
+	version: "2026-12-31.1",
+	/** When the form files nothing (its code mail may never arrive), complaint@gname.com still gets the report. */
+	emailFallback: { format: "plain" } as const,
 	exactMailboxes: ["complaint@gname.com"],
 	registrarIds: [...GNAME_REGISTRAR_IDS],
 	supplemental: false,

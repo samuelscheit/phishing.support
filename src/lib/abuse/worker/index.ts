@@ -24,6 +24,8 @@ import type { MailAnalysisDependencies } from "../../mail/ai";
 import { failEmailJobIn } from "../../mail/run";
 import { ensureWebsiteVisitJobs } from "../../website/visit_queue/run";
 import { backfillSiteGroups } from "../../website/visit_queue/site_group";
+import { getProviderSubmissionProvider } from "../providers";
+import { fallBackToEmail } from "../providers/email_fallback";
 import { ProviderSubmissionUnknownExternalStateError } from "../providers/submission_execution";
 import { llmRateLimitRetryAfterMs } from "../../openai/rate_limit";
 import { reportProductionError } from "../../monitoring";
@@ -554,7 +556,12 @@ export class AbuseWorker {
 			owner: job.leaseOwner,
 			error,
 			...giveUp,
-		})) return;
+		})) {
+			const route = job.routeId ? await AbuseRepository.getRoute(job.routeId) : undefined;
+			const provider = route && getProviderSubmissionProvider(route.providerRegistryKey);
+			if (provider) await fallBackToEmail(provider, route.id, giveUp.routeStatus);
+			return;
+		}
 		await AbuseRepository.failJob({ jobId: job.id, owner: job.leaseOwner, error });
 		if (job.jobType === "follow_up_provider_decision" && job.reportId && job.routeId) {
 			const payload = asRecord(job.payload) ?? {};

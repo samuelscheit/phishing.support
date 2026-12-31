@@ -4,13 +4,20 @@ import { serviceUserAgent } from "../../network/service_identity";
 import { simpleParser } from "mailparser";
 
 import { useTemporaryDatabase } from "../../db/test_helpers";
+import { eq } from "drizzle-orm";
+import { getDb } from "../../db";
+import { jobs } from "../schema";
 import { sendAbuseEmailRoute } from "../mail/send";
 import { AbuseRepository } from "../repository";
+import { AbuseWorker } from "../worker";
+import { MAX_RETRIES } from "../worker/retry";
 import { sendEmail } from "../worker/email";
 import { digitalOceanProvider } from "./digitalocean";
 import { dynadotProvider } from "./dynadot";
 import { awsProvider } from "./aws";
+import { gnameProvider } from "./gname";
 import { submitAwsSubmission } from "./aws/submission";
+import { providerRegistrarRoute } from "./submission_routes";
 import { PNG, routeFixture, TARGET } from "./kit/testing";
 import { executeProviderSubmission } from "./submission_execution";
 import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, type ProviderSubmissionProvider, type ProviderSubmissionSuccess } from "./submission_contracts";
@@ -113,6 +120,43 @@ describe("email fallback", () => {
 		const provider = { ...awsProvider, submit: (context) => submitAwsSubmission(context, { fetch: denied }) } as ProviderSubmissionProvider;
 		expect((await executeProviderSubmission({ routeId: route.id, provider })).outcome).toBe("provider_rejected");
 		expect(await fallbackOf(created.reportId)).toMatchObject([{ routeType: "email", verifiedEmail: "trustandsafety@support.aws.com", status: "verified" }]);
+	});
+
+	/** The route's submit job on its last attempt, failing before its marker as `error` does. */
+	async function exhaust(fixture: Awaited<ReturnType<typeof routeFixture>>, error: Error) {
+		const { created, route } = fixture;
+		await AbuseRepository.beginProviderExecution({ routeId: route.id, correlationKey: `provider-submission:${route.providerRegistryKey}:${route.id}`, providerPayload: { draft: true }, expectedStatus: "verified" });
+		const job = await AbuseRepository.enqueueJob({ jobType: "submit_provider", reportId: created.reportId, routeId: route.id, payload: {} });
+		const db = await getDb();
+		db.update(jobs).set({ retryCount: MAX_RETRIES, nextAttemptAt: new Date(0) }).where(eq(jobs.id, job.id)).run();
+		const worker = new AbuseWorker({ owner: "fallback-test", reportError: async () => undefined, processJob: async () => { throw error; } });
+		expect(await worker.processOne({ jobTypes: ["submit_provider"] })).toBeTrue();
+	}
+
+	test("a form whose attempts are spent before anything was sent goes to the mailbox", async () => {
+		// GNAME stopped mailing its code (four routes, 2026-12-25 and 2026-12-27): the registrar never heard of the sites.
+		expect(gnameProvider.definition.emailFallback).toEqual({ format: "plain" });
+		const mailbox = process.env.GNAME_REPORTER_EMAIL;
+		process.env.GNAME_REPORTER_EMAIL = "reporter@icloud.com";
+		try {
+			// Every GNAME route is chosen by the registrar's IANA ID and holds no mailbox.
+			const { created, targetId } = await routeFixture({ mailbox: "abuse@host.example.com", providerName: "Host", screenshot: PNG });
+			const route = await AbuseRepository.upsertResolvedRoute(targetId, providerRegistrarRoute({ provider: gnameProvider, registrarId: 1923, source: { resolverProvenance: { source: "domain_rdap" }, resolutionSnapshot: {} } }));
+			expect(route.verifiedEmail).toBeNull();
+			const fixture = { created, route, targetId };
+			await exhaust(fixture, new Error("GNAME's verification code did not arrive in time."));
+			expect((await AbuseRepository.getRoute(fixture.route.id))?.status).toBe("failed");
+			expect(await fallbackOf(fixture.created.reportId)).toMatchObject([{ routeType: "email", verifiedEmail: "complaint@gname.com", status: "verified", resolverProvenance: { emailFallbackReason: "failed" } }]);
+		} finally {
+			if (mailbox === undefined) delete process.env.GNAME_REPORTER_EMAIL; else process.env.GNAME_REPORTER_EMAIL = mailbox;
+		}
+	});
+
+	test("spent attempts of a provider without a fallback mail nothing", async () => {
+		const fixture = await routeFixture({ mailbox: "abuse@dynadot.com", providerName: "Dynadot" });
+		await exhaust(fixture, new Error("no form"));
+		expect((await AbuseRepository.getRoute(fixture.route.id))?.status).toBe("failed");
+		expect(await fallbackOf(fixture.created.reportId)).toHaveLength(0);
 	});
 
 	test("a provider without an email fallback keeps its refusal", async () => {
