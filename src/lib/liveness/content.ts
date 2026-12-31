@@ -11,6 +11,8 @@ import type { WebsiteSubmissionData } from "../db/schema";
 import { readResponseBody } from "../network/bounded_fetch";
 import { classifyBareErrorPage } from "../network/error_page";
 import { fetchThroughPublicRedirects } from "../network/public_redirects";
+import { raceAbort } from "../abuse/worker/cancellation";
+import { MINUTE_MS } from "../util/date_time";
 import { asRecord } from "../util/values";
 import { createExfiltrationCanaries } from "../exfiltration/canaries";
 import { taskAgentVisit, type VisitAgent } from "../site_visit/agent";
@@ -32,6 +34,15 @@ import { TAKEN_DOWN_STATES, type SiteCheckState } from "./schema";
 /** The event that records one verification of what a reported site serves now. */
 export const CONTENT_VERIFIED_EVENT = "site.content_verified";
 
+/**
+ * How long the browser and the model may take over one verification: less
+ * than every job that verifies (`escalate_target` ends after 30 minutes), so
+ * a site too slow to judge is a recorded, unverified answer the caller waits
+ * a day on, not a job killed at its deadline and run again from the start.
+ */
+const VERIFICATION_BUDGET_MS = 25 * MINUTE_MS;
+/** The visiting agent's part of it: the pages its walk reached still have to be judged. */
+const WALK_SHARE = 0.4;
 const PAYLOAD_TIMEOUT_MS = 20_000;
 /** Pages browsers confirmed are kept this many at most, newest first: a kit rotates through few versions. */
 const MAX_LEARNED_PAGES = 10;
@@ -108,6 +119,8 @@ export type ContentVerificationDependencies = {
 	classify?: (params: { submissionId: bigint; archive: WebsiteArchiveResult }) => Promise<Judgment>;
 	isShared?: IsSharedKitFile;
 	loadPopularDomains?: () => Promise<PopularDomains>;
+	/** Test seam for `VERIFICATION_BUDGET_MS`. */
+	budgetMs?: number;
 };
 
 /** The target whose primary reported URL is verified. */
@@ -356,6 +369,9 @@ async function defaultClassify({ submissionId, archive }: { submissionId: bigint
  *    reaches is compared, then judged, until one decides. It only reads:
  *    nothing is reported, and the case's own analysis stays as it is.
  *
+ * The browser and the model get `VERIFICATION_BUDGET_MS` in all; a site not
+ * judged by then is `unverified`.
+ *
  * Each verification is recorded as a `site.content_verified` event of the
  * target. A page a browser confirmed is kept with it, so the next plain
  * request that gets the same page needs no browser.
@@ -394,6 +410,10 @@ export async function verifyReportedContent(
 	const recorded = reference.served.length + reference.rendered.length + reference.kitFiles.length;
 	if (!recorded && maxTier === "browser") return record({ verdict: "unverified", tier: "fetch", reason: "The case recorded no page or kit file to compare with." });
 
+	const budgetMs = dependencies.budgetMs ?? VERIFICATION_BUDGET_MS;
+	const budget = AbortSignal.timeout(budgetMs);
+	const signal = options.signal ? AbortSignal.any([options.signal, budget]) : budget;
+	const outOfTime = () => record({ verdict: "unverified", tier: "analysis", reason: "The site could not be judged in the time a verification has." });
 	const classify = dependencies.classify ?? defaultClassify;
 	/** A page the browser showed that the case recorded (its page, its kit's files): the site serves it still. */
 	const matchPage = async (archive: WebsiteArchiveResult): Promise<Decided | undefined> => {
@@ -405,7 +425,7 @@ export async function verifyReportedContent(
 	};
 	/** The classifier's verdict on a page the browser showed: reportable decides, anything else is its judgment. */
 	const classifyPage = async (archive: WebsiteArchiveResult, submissionId: bigint): Promise<Decided | { judged: Judgment }> => {
-		const judged = await classify({ submissionId, archive });
+		const judged = await raceAbort(classify({ submissionId, archive }), signal);
 		return isReportable(judged) ? { verdict: { verdict: "changed_malicious", tier: "analysis", finding: judged.finding }, observed: capturedDocument(archive) } : { judged };
 	};
 	/** The verdict the first page decided, and the classifier's judgment of it when the walk goes on from it. */
@@ -420,7 +440,7 @@ export async function verifyReportedContent(
 			url: target.url,
 			...(visitor ? { visitor } : {}),
 			...(initialDevice ? { device: initialDevice } : {}),
-			...(options.signal ? { signal: options.signal } : {}),
+			signal,
 			// Deterministic first: a page the case recorded, or no case to judge with, ends the visit without any model.
 			walk: async (initial) => {
 				if (initial.cloaking?.outcome === "unresolved") {
@@ -441,14 +461,14 @@ export async function verifyReportedContent(
 							await runVisit({
 								url: target.url,
 								device: candidate,
-								...(options.signal ? { signal: options.signal } : {}),
+								signal,
 								walk: async (altInitial) => {
 									if (altInitial.cloaking?.outcome !== "unresolved") matched = await matchPage(altInitial);
 									return undefined;
 								},
 							});
 						} catch (fallbackError) {
-							if (options.signal?.aborted) throw options.signal.reason;
+							if (signal.aborted) throw signal.reason;
 							if (fallbackError instanceof WebsiteHostOfflineError) throw fallbackError;
 						}
 						if (matched) {
@@ -474,9 +494,10 @@ export async function verifyReportedContent(
 				firstJudged = first.judged;
 				return { canaries: createExfiltrationCanaries(), agent: dependencies.visitAgent ?? taskAgentVisit() };
 			},
-		});
+		}, { visitBudgetMs: Math.round(budgetMs * WALK_SHARE) });
 	} catch (error) {
 		if (options.signal?.aborted) throw options.signal.reason;
+		if (budget.aborted) return outOfTime();
 		if (error instanceof WebsiteHostOfflineError) return record({ verdict: "gone", tier: "browser" });
 		if (error instanceof WebsiteCaptureFailedError) return record({ verdict: "unverified", tier: "browser", reason: `The browser could not load the page: ${error.message}` });
 		throw error;
@@ -485,9 +506,15 @@ export async function verifyReportedContent(
 	// Only a first page the classifier judged harmless is walked on from; each page the walk reached decides in turn, cheapest first.
 	const judged = firstJudged!;
 	const steps = visit.recording?.steps ?? [];
-	for (const { step } of steps) {
-		const page = await matchPage(step) ?? await classifyPage(step, report!.submissionId!);
-		if ("verdict" in page) return record(page.verdict, page.observed);
+	try {
+		for (const { step } of steps) {
+			const page = await matchPage(step) ?? await classifyPage(step, report!.submissionId!);
+			if ("verdict" in page) return record(page.verdict, page.observed);
+		}
+	} catch (error) {
+		if (options.signal?.aborted) throw options.signal.reason;
+		if (budget.aborted) return outOfTime();
+		throw error;
 	}
 	const agent = visit.recording?.agent;
 	if (agent && (agent.outcome !== "completed" || agent.report?.blockedByChallenge)) {

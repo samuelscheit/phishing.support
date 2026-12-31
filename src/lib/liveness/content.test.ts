@@ -375,6 +375,54 @@ describe("verifying that the reported content is still served", () => {
 		});
 	});
 
+	test("a verification that outlasts its time ends unverified and recorded, instead of running into its job's deadline", async () => {
+		// Production job 392866269277197432 (www.govscamalert.com, issue #93): nine runs of 30 minutes each, all thrown away.
+		const { target } = await reported({ rawPage: kitPage(HOST) });
+		const decoy = site({ [URL_]: { body: DECOY } });
+		const reason = "The site could not be judged in the time a verification has.";
+		const visits: Array<number | undefined> = [];
+
+		// The classifier hangs on the first page.
+		const first = stages((url) => capture(url, DECOY));
+		const stuck = await verifyReportedContent(target, {}, { site: decoy.dependencies, ...first.dependencies, classify: () => new Promise(() => undefined), budgetMs: 40 });
+		expect(stuck).toMatchObject({ verdict: "unverified", tier: "analysis", reason });
+
+		// It hangs on a page the walk reached; the walk itself gets only a part of the time.
+		const walked = stages(() => ({ ...capture(URL_, DECOY), walk: { steps: [capture(`https://${HOST}/step`, DECOY)] } }));
+		const later = await verifyReportedContent(target, {}, {
+			site: decoy.dependencies,
+			...walked.dependencies,
+			visitSite: async (options, visitDependencies) => { visits.push(visitDependencies?.visitBudgetMs); return walked.dependencies.visitSite!(options); },
+			classify: ({ archive }) => archive.url === URL_ ? Promise.resolve({ finding: "insufficient_evidence" as const }) : new Promise(() => undefined),
+			budgetMs: 200,
+		});
+		expect(later).toMatchObject({ verdict: "unverified", tier: "analysis", reason });
+		expect(visits).toEqual([80]);
+
+		// The browser itself hangs until it is told to stop.
+		const hung = await verifyReportedContent(target, {}, {
+			site: decoy.dependencies,
+			...first.dependencies,
+			visitSite: ({ signal }) => new Promise((_, reject) => signal!.addEventListener("abort", () => reject(signal!.reason))),
+			budgetMs: 40,
+		});
+		expect(hung).toMatchObject({ verdict: "unverified", tier: "analysis", reason });
+		expect(contentVerificationsOf(await AbuseRepository.listEvents(target.reportId), target.targetId).map(({ verdict }) => verdict)).toEqual(["unverified", "unverified", "unverified"]);
+	});
+
+	test("a canceled verification throws and records nothing", async () => {
+		const { target } = await reported({ rawPage: kitPage(HOST) });
+		const controller = new AbortController();
+		const { dependencies: browser } = stages((url) => capture(url, DECOY));
+		const verification = verifyReportedContent(target, { signal: controller.signal }, {
+			site: site({ [URL_]: { body: DECOY } }).dependencies,
+			...browser,
+			classify: () => { controller.abort(new Error("worker stopping")); return new Promise(() => undefined); },
+		});
+		await expect(verification).rejects.toThrow("worker stopping");
+		expect(contentVerificationsOf(await AbuseRepository.listEvents(target.reportId), target.targetId)).toEqual([]);
+	});
+
 	test("a host the browser finds gone on every network, with its name confirmed missing, is gone", async () => {
 		const { target } = await reported({ rawPage: kitPage(HOST) });
 		const offline = new WebsiteHostOfflineError(HOST, { cause: new WebsiteCaptureFailedError([new WebsiteUnreachableError("residential", "net::ERR_TUNNEL_CONNECTION_FAILED")]) });
