@@ -6,7 +6,7 @@ import { AbuseRepository } from "../abuse/repository";
 import { errorText } from "../util/error_text";
 import { downloadPipelineConfigFromEnvironment, investigateSample, type DownloadPipelineConfig } from "../exfiltration/downloads/pipeline";
 import { submitSampleToEset } from "../exfiltration/downloads/eset";
-import type { MalwareBazaarDeliveryMethod } from "../exfiltration/downloads/malwarebazaar";
+import { isPlainHtmlWebPage, type MalwareBazaarDeliveryMethod } from "../exfiltration/downloads/malwarebazaar";
 import { lookupUrlhaus, submitToUrlhaus } from "../exfiltration/downloads/urlhaus";
 import { awaitVirusTotalVerdict, lookupVirusTotalUrl, submitVirusTotalUrl } from "../exfiltration/downloads/virustotal";
 import { enrichBackendIdentity } from "../exfiltration/identity";
@@ -16,13 +16,14 @@ import { analyzeExtensionArchive } from "../malware/download_inspection";
 import { downloaderUserAgent, fetchPayload, type FetchedPayload } from "../malware/payload_fetch";
 import { extensionIdFromCrx, isOfficialExtensionStoreCrxUrl } from "../malware/extension_id";
 import { payloadEvidence, payloadVerdictSentence, type PayloadEvidence } from "../malware/payload_evidence";
-import { reportDataDrop, reportPayloadHost, type PayloadDelivery } from "../malware/payload_host_report";
+import { reportDataDrop, reportPayloadHost, type DataDropSource, type PayloadDelivery } from "../malware/payload_host_report";
+import { analyzeScriptStager } from "../malware/script_stager";
 import type { ReporterMetadata } from "../http/reporter_headers";
 import { normalizePublicHttpUrl } from "../abuse/security/security";
 import { defangCommand } from "../malware/defang";
 import { isOwnServiceUrl, serviceIdentity } from "../network/service_identity";
 import { asRecord } from "../util/values";
-import { isSameWebsite } from "../website/info/site";
+import { isPlatformOwnUrl, isSameWebsite, websiteSite } from "../website/info/site";
 import type { InvestigationJobPayload } from "./payload";
 import { setInvestigationStatus } from "./status";
 import { SubmissionsEntity } from "../db/entities/submissions";
@@ -114,6 +115,16 @@ function sampleMetadataForDelivery(
 			comment: `ClickFix paste-command payload distributed from ${context.pageUrl} (${caseUrl})`,
 		};
 	}
+	if (delivery.kind === "paste_stage") {
+		const tags = ["ClickFix", "stage2", ...(ext ? [ext] : [])];
+		return {
+			// A stager also fetches ordinary tools (a runtime, an unpacker): only a file a scanner calls malicious goes to a malware corpus.
+			corpusUploadAllowed: false,
+			deliveryMethod: "web_download",
+			tags,
+			comment: `ClickFix stage-2 payload fetched by stager ${delivery.stagerUrl} from ${context.pageUrl} (${caseUrl})`,
+		};
+	}
 	if (delivery.kind === "exploit_loader" || delivery.kind === "exploit_stage") {
 		return {
 			corpusUploadAllowed: true,
@@ -154,6 +165,7 @@ type PayloadResult = {
 	delivery: PayloadDelivery;
 	evidence?: PayloadEvidence;
 	extractedPayloads?: PayloadEvidence[];
+	c2Endpoints?: Array<{ url: string; stagerUrl: string }>;
 	error?: string;
 };
 
@@ -190,6 +202,9 @@ function deliveryPhrase(delivery: PayloadDelivery, url: string): { refused: stri
 	if (delivery.kind === "paste_command") {
 		return { refused: `The payload host for the command ${JSON.stringify(defangCommand(delivery.command))}`, fetched: "the payload from {url} as the command does" };
 	}
+	if (delivery.kind === "paste_stage") {
+		return { refused: `The stage-2 payload host ${url} referenced by stager ${delivery.stagerUrl}`, fetched: "the stage-2 payload from {url} referenced by the stager" };
+	}
 	if (delivery.kind === "offered_download") {
 		return { refused: `The host of the file the page offers, ${url},`, fetched: "the file the page offers, {url}, as the browser that got it" };
 	}
@@ -200,7 +215,7 @@ function deliveryPhrase(delivery: PayloadDelivery, url: string): { refused: stri
 }
 
 function deliveryUserAgent(delivery: PayloadDelivery): string {
-	return delivery.kind === "paste_command" ? downloaderUserAgent(delivery.interpreters) : delivery.userAgent;
+	return delivery.kind === "paste_command" || delivery.kind === "paste_stage" ? downloaderUserAgent(delivery.interpreters) : delivery.userAgent;
 }
 
 function hasVirusTotalMaliciousVerdict(evidence: PayloadEvidence): boolean {
@@ -219,6 +234,7 @@ async function investigatePayloads(
 	sources: ReadonlyArray<PayloadSource>,
 	context: { reportId: bigint; submissionId: bigint; pageUrl: string },
 	deps: InvestigationDependencies,
+	getPopular: () => Promise<PopularDomains>,
 	signal: AbortSignal | undefined,
 ): Promise<PayloadResult[]> {
 	const config = deps.pipelineConfig();
@@ -233,11 +249,21 @@ async function investigatePayloads(
 		})))
 		.catch(() => new Set<string>()));
 
-	for (const source of sources) {
+	const queue: PayloadSource[] = [...sources];
+	for (let index = 0; index < queue.length; index++) {
+		const source = queue[index]!;
 		const { url, delivery, extensionId: knownExtensionId } = source;
 		if (seen.has(url) || seen.size >= MAX_PAYLOADS) continue;
 		seen.add(url);
 		signal?.throwIfAborted();
+		// What the page itself hands out is always evidence; a tool its stager fetches from a well-known site is none.
+		if (delivery.kind === "paste_stage") {
+			const skipReason = await unreportablePayloadUrl(url, getPopular);
+			if (skipReason) {
+				await recordSkippedPayloadHost(context.reportId, context.submissionId, url, skipReason);
+				continue;
+			}
+		}
 		let fetched: FetchedPayload;
 		try {
 			fetched = await deps.fetchPayload(url, deliveryUserAgent(delivery), signal);
@@ -330,6 +356,8 @@ async function investigatePayloads(
 				urlhausLookup.state === "not_found" &&
 				config.urlhausUploadPermitted &&
 				deps.submitToUrlhaus &&
+				// An exploit loader is a web page; any other delivery that answers one served no payload.
+				(delivery.kind === "exploit_loader" || !isPlainHtmlWebPage(fetched.body, fetched.fileName)) &&
 				(sampleMeta.corpusUploadAllowed || payloadHasMaliciousProof(evidence))
 			) {
 				const submitted = await deps.submitToUrlhaus({
@@ -362,11 +390,49 @@ async function investigatePayloads(
 			}
 		}
 
-		// Extract and independently scan the highest-signal inner JavaScript files of
-		// sideloaded browser extensions so VirusTotal/MalwareBazaar/tria.ge evaluate
-		// the stealer code directly rather than only the outer .zip wrapper.
+		// Extract and independently scan the highest-signal inner scripts:
+		// - sideloaded browser extension JavaScript files
+		// - statically unpacked ClickFix stager layers (e.g. decrypted AES-CTR/base64 shell scripts)
 		const extractedPayloads: PayloadEvidence[] = [];
-		const innerScripts = extensionArchive?.scripts ?? [];
+		const innerScripts: Array<{ path: string; bytes: Buffer; contentType: string; extensionHint: string; extraTag: string }> = [
+			...(extensionArchive?.scripts ?? []).map((script) => ({
+				path: script.path,
+				bytes: script.bytes,
+				contentType: "application/javascript",
+				extensionHint: "js",
+				extraTag: "js",
+			})),
+		];
+		let c2Endpoints: PayloadResult["c2Endpoints"];
+		if (delivery.kind === "paste_command" || delivery.kind === "paste_stage") {
+			const stager = analyzeScriptStager(fetched.body, delivery.command);
+			const stagerHint = interpreterExtensionHint(delivery.interpreters) ?? "sh";
+			for (const inner of stager.innerScripts) {
+				innerScripts.push({
+					path: inner.label,
+					bytes: inner.bytes,
+					contentType: "text/plain",
+					extensionHint: stagerHint,
+					extraTag: "stager",
+				});
+			}
+			for (const stage2Url of stager.stage2PayloadUrls) {
+				if (!unreportableDropUrl(stage2Url) && !seen.has(stage2Url)) {
+					queue.push({
+						url: stage2Url,
+						delivery: {
+							kind: "paste_stage",
+							stagerUrl: fetched.finalUrl,
+							command: delivery.command,
+							interpreters: delivery.interpreters,
+						},
+					});
+				}
+			}
+			if (stager.c2Endpoints.length > 0) {
+				c2Endpoints = stager.c2Endpoints.map((c2Url) => ({ url: c2Url, stagerUrl: fetched.finalUrl }));
+			}
+		}
 		for (const script of innerScripts) {
 			signal?.throwIfAborted();
 			const innerOutcome = await deps.investigateSample(
@@ -374,10 +440,10 @@ async function investigatePayloads(
 					bytes: script.bytes,
 					remoteName: script.path,
 					corpusUploadAllowed: sampleMeta.corpusUploadAllowed,
-					extensionHint: "js",
+					extensionHint: script.extensionHint,
 					deliveryMethod: sampleMeta.deliveryMethod,
-					tags: [...new Set([...sampleMeta.tags, "js"])],
-					comment: `Extracted ${script.path} from ${fetched.fileName ?? "extension.zip"} offered on ${context.pageUrl} (${caseUrl})`,
+					tags: [...new Set([...sampleMeta.tags, script.extraTag])],
+					comment: `Extracted ${script.path} from ${fetched.fileName ?? fetched.finalUrl} (${caseUrl})`,
 				},
 				config,
 			);
@@ -386,7 +452,7 @@ async function investigatePayloads(
 				finalUrl: fetched.finalUrl,
 				fetchedAt,
 				sizeBytes: script.bytes.byteLength,
-				contentType: "application/javascript",
+				contentType: script.contentType,
 				fileName: script.path,
 				...(fetched.fileName ? { parentFileName: fetched.fileName } : {}),
 				innerPath: script.path,
@@ -447,7 +513,13 @@ async function investigatePayloads(
 			).catch(() => undefined);
 		}
 
-		results.push({ url, delivery, evidence, ...(extractedPayloads.length ? { extractedPayloads } : {}) });
+		results.push({
+			url,
+			delivery,
+			evidence,
+			...(extractedPayloads.length ? { extractedPayloads } : {}),
+			...(c2Endpoints?.length ? { c2Endpoints } : {}),
+		});
 	}
 	return results;
 }
@@ -491,12 +563,48 @@ export async function runReportInvestigation(
 	const brand = report.legalBrandUrl ? { legalBrandUrl: report.legalBrandUrl } : {};
 	await setInvestigationStatus(submissionId, { status: "running", updatedAt: deps.now().toISOString() });
 
-	const payloads = await investigatePayloads(payloadSources(payload), { reportId, submissionId, pageUrl: payload.pageUrl }, deps, signal);
+	let popularPromise: Promise<PopularDomains> | undefined;
+	const getPopular = () => (popularPromise ??= deps.loadPopularDomains());
+	const payloads = await investigatePayloads(payloadSources(payload), { reportId, submissionId, pageUrl: payload.pageUrl }, deps, getPopular, signal);
 	// A payload or data drop on the page's own site is covered by the page's
 	// report; only another host gets a linked report of its own. Official Chrome/Edge
-	// store CRX update CDNs are never reported as rogue payload hosts.
-	const linkedPayloads = payloads.filter(({ evidence }) => evidence && !isSameWebsite(evidence.url, payload.pageUrl) && !isOfficialExtensionStoreCrxUrl(evidence.url) && !unreportableDropUrl(evidence.url));
-	const dataDrops = (payload.exploitLoader?.dataUploads ?? []).filter((upload) => !isSameWebsite(upload.url, payload.pageUrl));
+	// store CRX update CDNs, shared third-party services and platforms' own pages are
+	// never reported as payload hosts, and a well-known site (Tranco) only for a file
+	// a scanner calls malicious: a hijacked one serves malware too.
+	const linkedPayloads: PayloadResult[] = [];
+	for (const entry of payloads) {
+		if (!entry.evidence || isSameWebsite(entry.evidence.url, payload.pageUrl) || isOfficialExtensionStoreCrxUrl(entry.evidence.url)) continue;
+		const proven = [entry.evidence, ...(entry.extractedPayloads ?? [])].some(payloadHasMaliciousProof);
+		const skipReason = await unreportablePayloadUrl(entry.evidence.url, proven ? undefined : getPopular)
+			// One that only leads to a well-known site hands out that site's file.
+			?? (proven ? undefined : await unreportablePayloadUrl(entry.evidence.finalUrl, getPopular));
+		if (skipReason) {
+			await recordSkippedPayloadHost(reportId, submissionId, entry.evidence.url, skipReason);
+			continue;
+		}
+		linkedPayloads.push(entry);
+	}
+	/** What a verdict on a stager can rest on: the script, what was unpacked from it, and what it downloads and runs. */
+	const stagerProof = (entry: PayloadResult): PayloadEvidence[] => [
+		entry.evidence!,
+		...(entry.extractedPayloads ?? []),
+		...payloads.flatMap(({ delivery, evidence }) => (evidence && delivery.kind === "paste_stage" && delivery.stagerUrl === entry.evidence!.finalUrl ? [evidence] : [])),
+	];
+	/** The sites a stager's traffic goes to that no other report of this case names, each once. */
+	const reportedSites = new Set([payload.pageUrl, ...linkedPayloads.map((entry) => entry.evidence!.url)].map((url) => websiteSite(url)));
+	const stagerEndpoints = payloads.flatMap((entry) => (entry.c2Endpoints ?? []).map((endpoint) => ({ ...endpoint, stager: stagerProof(entry) }))).filter(({ url }) => {
+		if (unreportableDropUrl(url)) return false;
+		const site = websiteSite(url);
+		if (reportedSites.has(site)) return false;
+		reportedSites.add(site);
+		return true;
+	});
+	const dataDrops: Array<{ source: DataDropSource; upload: { url: string; data: string[]; observed: boolean } }> = [
+		...(payload.exploitLoader?.dataUploads ?? [])
+			.filter((upload) => !isSameWebsite(upload.url, payload.pageUrl))
+			.map((upload) => ({ source: { kind: "exploit_loader" as const, frameUrl: payload.exploitLoader!.frameUrl }, upload })),
+		...stagerEndpoints.map(({ url, stagerUrl, stager }) => ({ source: { kind: "script_stager" as const, stagerUrl, stager }, upload: { url, data: [], observed: false } })),
+	];
 	let screenshot: ReturnType<typeof lurePageScreenshot> | undefined;
 	const lureScreenshot = () => (screenshot ??= lurePageScreenshot(reportId));
 	const pageScreenshot = linkedPayloads.length || dataDrops.length ? await lureScreenshot() : undefined;
@@ -514,9 +622,7 @@ export async function runReportInvestigation(
 			reporter,
 		}));
 	}
-	let popularPromise: Promise<PopularDomains> | undefined;
-	const getPopular = () => (popularPromise ??= deps.loadPopularDomains());
-	for (const upload of dataDrops) {
+	for (const { source, upload } of dataDrops) {
 		let uploadHost: string | undefined;
 		try {
 			uploadHost = new URL(upload.url).hostname;
@@ -532,7 +638,7 @@ export async function runReportInvestigation(
 			submissionId,
 			sourceReportId: reportId,
 			pageUrl: payload.pageUrl,
-			frameUrl: payload.exploitLoader!.frameUrl,
+			source,
 			upload,
 			...(pageScreenshot ? { pageScreenshot } : {}),
 			...brand,
@@ -611,6 +717,34 @@ function unreportableDropUrl(url: string): string | undefined {
 	if (!normalized) return "not a public domain or public IP address";
 	if (isOwnServiceUrl(normalized)) return "belongs to Phishing Support";
 	return undefined;
+}
+
+/** Why no report names a payload's host, when none does; without `getPopular`, a well-known site is reported like any other. */
+async function unreportablePayloadUrl(url: string, getPopular?: () => Promise<PopularDomains>): Promise<string | undefined> {
+	const basic = unreportableDropUrl(url);
+	if (basic) return basic;
+	const parsed = new URL(url);
+	if (isPlatformOwnUrl(parsed)) {
+		return "a shared platform's own page, not a tenant's payload";
+	}
+	const service = thirdPartyServiceOf(parsed.hostname);
+	if (service) {
+		return `${thirdPartyServicePhrase(service)}: its registrar and hosting do not take down one customer's account`;
+	}
+	// Without the list the report still waits for a scanner's verdict, so a failed download of it holds nothing back.
+	if (getPopular && isPopularSite(parsed.hostname, await getPopular().catch(() => new Set<string>()))) {
+		return "a well-known site (Tranco top list), and no scanner calls the file malicious";
+	}
+	return undefined;
+}
+
+async function recordSkippedPayloadHost(reportId: bigint, submissionId: bigint, url: string, reason: string): Promise<void> {
+	const host = normalizePublicHttpUrl(url) ? new URL(url).hostname : undefined;
+	await AbuseRepository.appendEvent({
+		reportId,
+		eventType: "payload_host.skipped",
+		data: { submissionId: submissionId.toString(), host, url, reason },
+	});
 }
 
 async function unreportedDropHost(hostname: string, getPopular: () => Promise<PopularDomains>): Promise<string | undefined> {
