@@ -171,11 +171,16 @@ async function oversight(context: StepContext): Promise<Record<string, unknown>>
 		}
 	}
 
+	// A report can name a site and the address it runs on, each with its ladder: the same mail about the site goes out, or is discarded, once.
+	const site = websiteSite(facts.url);
+	const sameSite = new Set((await AbuseRepository.listTargets(target.reportId)).filter((other) => other.id !== target.id && other.observedUrls[0] !== undefined && websiteSite(other.observedUrls[0]) === site).map((other) => other.id));
+	const earlier = (await AbuseRepository.listRoutes(target.reportId)).filter((route) => sameSite.has(route.targetId));
 	const drafted = [];
 	for (const { kind, to, label, draft, reason } of drafts) {
-		const route = await draftMailRoute({
+		const routeKey = `escalation:${kind}:${to.toLowerCase()}`;
+		const route = earlier.find((candidate) => candidate.routeKey === routeKey) ?? await draftMailRoute({
 			targetId: target.id,
-			routeKey: `escalation:${kind}:${to.toLowerCase()}`,
+			routeKey,
 			registryKey: `escalation:${kind}`,
 			recipient: to,
 			recipientLabel: label,

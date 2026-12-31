@@ -4,11 +4,11 @@ import { and, eq } from "drizzle-orm";
 import { getDb } from "../../db";
 import { generateId } from "../../db/ids";
 import { useTemporaryDatabase } from "../../db/test_helpers";
-import { approveDraftedMail } from "../approval/drafted_mail";
+import { approveDraftedMail, discardDraftedMail } from "../approval/drafted_mail";
 import { approvalDraftOf } from "../persistence/approvals";
 import { AbuseRepository } from "../repository";
 import { routeContact } from "../resolver/contact_chain";
-import { abuseEvents, abuseReports, jobs, abuseMailMessages, type AbuseProviderRoute } from "../schema";
+import { abuseEvents, abuseReports, jobs, abuseMailMessages, abuseTargets, type AbuseProviderRoute } from "../schema";
 import type { sendAbuseEmailRoute } from "../mail/send";
 import { ESCALATION_EVENT, ESCALATION_HELD_EVENT, escalationJobKey } from "./ladder";
 import type { EscalationDependencies } from "./run";
@@ -16,7 +16,7 @@ import { abuseCaseTag } from "../mail/correlation";
 import { CampaignRepository } from "../../campaign/repository";
 import { draftCertBundMail } from "../../sharing/certbund";
 import { scriptedSiteVisit } from "../../site_visit/test_helpers";
-import { day, DOMAIN, relay, reported, SENT, site, unconfirmed, URL_, work } from "./run.fixtures";
+import { addressTargetOf, day, DOMAIN, relay, reported, SENT, site, unconfirmed, URL_, work } from "./run.fixtures";
 import { listSiteChecksForTargets, livenessJobKey } from "../../liveness/repository";
 import { runLivenessCheck, scheduleLivenessChecks } from "../../liveness/schedule";
 
@@ -318,5 +318,34 @@ describe("escalating a report nobody acts on", () => {
 		const { body } = approvalDraftOf(cert)!;
 		expect(body).toContain(`as part of the phishing campaign it belongs to, in our mail [${abuseCaseTag(shared.reportId)}]`);
 		expect(body).toContain("served from a network registered in DE");
+	});
+
+	test("a report that names a site and the address it runs on tells each body above the providers once", async () => {
+		const { reportId, targetId } = await reported();
+		const address = await addressTargetOf(reportId, targetId);
+		const { send } = relay();
+		const dependencies: EscalationDependencies = { verify: { site: { ...site("kit"), now: () => day(7) }, isShared: async () => false }, send, providerFor: () => undefined, countryOf: async () => "NL", now: () => day(7) };
+		await work(targetId, dependencies);
+		const mails = async () => (await routes(reportId)).filter((route) => route.providerRegistryKey.startsWith("escalation:")).map((route) => `${route.providerRegistryKey} ${route.verifiedEmail} ${route.targetId === targetId ? "site" : "address"}`).sort();
+		const once = ["escalation:cert cert@ncsc.nl site", "escalation:dsa_notice abuse@hosting.example site"];
+		expect(await mails()).toEqual(once);
+		// What the operator decided on the first stands for the second as well.
+		const cert = (await routes(reportId)).find((route) => route.providerRegistryKey === "escalation:cert")!;
+		await discardDraftedMail(cert.id, cert.draftRevision);
+		await work(address, dependencies);
+		expect(await mails()).toEqual(once);
+		const taken = (await AbuseRepository.listEvents(reportId)).filter((event) => event.eventType === ESCALATION_EVENT && event.targetId === address && (event.data as { step: string }).step === "oversight");
+		expect(taken).toHaveLength(1);
+		expect(taken[0]!.data).toMatchObject({ action: "drafted", drafts: [{ kind: "cert", routeId: cert.id.toString() }, { kind: "dsa_notice" }] });
+
+	});
+
+	test("two sites of one report are a mail each, also to the same body", async () => {
+		const { reportId, targetId } = await reported();
+		const other = await addressTargetOf(reportId, targetId);
+		(await getDb()).update(abuseTargets).set({ observedUrls: ["https://other-lure.example/"] }).where(eq(abuseTargets.id, other)).run();
+		await AbuseRepository.upsertResolvedRoute(other, { routeKey: "escalation:cert:cert@ncsc.nl", providerRegistryKey: "escalation:cert", providerDisplayName: "NCSC-NL", routeType: "email", verifiedEmail: "cert@ncsc.nl", resolverProvenance: {}, resolutionSnapshot: {}, status: "awaiting_approval" });
+		await work(targetId, { verify: { site: { ...site("kit"), now: () => day(7) }, isShared: async () => false }, send: relay().send, providerFor: () => undefined, countryOf: async () => "NL", now: () => day(7) });
+		expect((await routes(reportId)).filter((route) => route.providerRegistryKey === "escalation:cert").map((route) => route.targetId).sort()).toEqual([targetId, other].sort());
 	});
 });

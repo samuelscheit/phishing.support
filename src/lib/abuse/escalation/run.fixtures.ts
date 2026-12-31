@@ -68,6 +68,11 @@ export function relay() {
 	return { sent, send };
 }
 
+/** The site's check of the day after its report: online, at its host. */
+const checkedOnline = async (reportId: bigint, targetId: bigint) => {
+	await recordSiteCheck({ reportId, targetId }, { url: URL_, state: "online", detail: "HTTP 200.", httpStatus: 200, finalUrl: URL_, resolvedAddresses: ["203.0.113.10"], hosting: { addresses: [{ ip: "203.0.113.10", asn: 64500, holder: "EXAMPLE-HOSTING" }] }, domainStatuses: [], pageFingerprints: null, checkedAt: day(1) });
+};
+
 /**
  * A phishing site impersonating PayPal, reported on SENT to its host by mail
  * (with the host's parent network and upstream transit provider as fallback
@@ -100,10 +105,22 @@ export async function reported() {
 	});
 	db.insert(abuseMailMessages).values({ id: generateId(), reportId, routeId: host, direction: "outbound", kind: "report", status: "sent", fromAddress: "support@phishing.support", toAddresses: ["abuse@hosting.example"], subject: `[Phishing Support] Abuse report for ${DOMAIN}`, textBody: "report", replyAddress: "abuse-r1@reply.phishing.support", messageId: "<report-1@phishing.support>", correlationKey: `email-run:${host}`, occurredAt: SENT }).run();
 	const registrar = route({ key: "namesilo", name: "NameSilo Phishing Report", type: "provider_submission", provenance: { source: "registrar_rdap" } });
-	await recordSiteCheck({ reportId, targetId: target!.id }, { url: URL_, state: "online", detail: "HTTP 200.", httpStatus: 200, finalUrl: URL_, resolvedAddresses: ["203.0.113.10"], hosting: { addresses: [{ ip: "203.0.113.10", asn: 64500, holder: "EXAMPLE-HOSTING" }] }, domainStatuses: [], pageFingerprints: null, checkedAt: day(1) });
+	await checkedOnline(reportId, target!.id);
 	return { reportId, targetId: target!.id, host, registrar };
 }
 
+/** The address the reported site runs on, as resolving the report adds it: a target of its own, with the same URL and a report to the same host. */
+export async function addressTargetOf(reportId: bigint, targetId: bigint): Promise<bigint> {
+	const db = await getDb();
+	const address = await AbuseRepository.upsertDerivedTarget({ reportId, normalizedTarget: "203.0.113.10", targetType: "ip", observedUrls: [URL_], resolverSnapshot: {}, disposition: "hosting_address" });
+	const host = db.select().from(abuseProviderRoutes).where(eq(abuseProviderRoutes.targetId, targetId)).all().find((route) => route.routeType === "email")!;
+	const id = generateId();
+	db.insert(abuseProviderRoutes).values({ ...host, id, targetId: address.id, routeKey: `email:${id}` }).run();
+	db.insert(abuseProviderRuns).values({ id: generateId(), reportId, routeId: id, providerPayload: {}, payloadHash: String(id), correlationKey: `run:${id}`, attemptCount: 1, executionStatus: "delivered", createdAt: SENT, updatedAt: SENT }).run();
+	db.insert(abuseEvents).values({ id: generateId(), reportId, routeId: id, eventType: "route.status_changed", data: { to: "awaiting_provider_reply" }, createdAt: SENT }).run();
+	await checkedOnline(reportId, address.id);
+	return address.id;
+}
 
 /** Run the target's escalation as the worker does: its queued job, if any, runs and is completed. */
 export async function work(targetId: bigint, dependencies: EscalationDependencies): Promise<void> {
