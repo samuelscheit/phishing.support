@@ -45,9 +45,10 @@ describeInChromium("public reporting form in Chromium", () => {
 		await page.getByRole("tab", { name: "Website URL" }).press("ArrowRight");
 		const picker = page.locator('input[type="file"]');
 		await picker.waitFor({ state: "attached" });
-		await page.keyboard.press("Tab");
-		await page.keyboard.press("Tab");
-		expect(await picker.evaluate((input) => document.activeElement === input)).toBe(true);
+		// How many stops lie before it depends on the fonts: Chromium makes an area whose text overflows a stop of its own.
+		const focused = () => picker.evaluate((input) => document.activeElement === input);
+		for (let stops = 0; stops < 5 && !await focused(); stops += 1) await page.keyboard.press("Tab");
+		expect(await focused()).toBe(true);
 		const [clicked] = await Promise.all([page.waitForEvent("filechooser", { timeout: 5_000 }), picker.press("Enter")]);
 		const message = { name: "inbox.eml", mimeType: "message/rfc822", buffer: Buffer.from("Subject: Email example") };
 		await clicked.setFiles([message, { ...message, name: "bad.txt", mimeType: "text/plain" }]);

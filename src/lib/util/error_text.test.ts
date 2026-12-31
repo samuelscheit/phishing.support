@@ -11,10 +11,12 @@ describe("errorText", () => {
 			const thrown = await puppeteer.connect({ browserWSEndpoint: `ws://127.0.0.1:${server.port}/session` }).then(() => undefined, (error: unknown) => error);
 			expect(thrown instanceof Error).toBe(false);
 			expect(String(thrown)).not.toContain("503");
-			expect(errorText(thrown)).toBe("Unexpected server response: 503");
+			// Bun 1.4.2, which production runs, and later versions word the refusal differently.
+			const refusal = /Expected 101 status code|^Unexpected server response: 503$/;
+			expect(errorText(thrown)).toMatch(refusal);
 			const normalized = asError(thrown);
 			expect(normalized).toBeInstanceOf(Error);
-			expect(normalized.message).toBe("Unexpected server response: 503");
+			expect(normalized.message).toMatch(refusal);
 			expect(normalized.cause).toBe(thrown);
 		} finally {
 			server.stop(true);
