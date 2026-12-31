@@ -220,6 +220,14 @@ describe("the hosting layer", () => {
 		expect(redirected.state).toBe("host_suspended");
 	});
 
+	test("BT Panel's page for a site its server's administrator stopped (globalbrands9.by, 2026-12-31)", () => {
+		const body = "<!doctype html><html><head><meta charset=\"utf-8\"><title>抱歉，站点已暂停</title></head><body><div class=\"box\"><h1>抱歉，站点已暂停</h1><p>抱歉！该站点已经被管理员停止运行，请联系管理员了解详情！</p></div></body></html>";
+		expect(classify({ body })).toEqual({ state: "host_suspended", detail: "BT Panel stopped site page (HTTP 200)." });
+		// A kit that quotes the words still asks for its password; a page with only the title is no proof.
+		expect(classify({ body: body.replace("</div>", '<input type="password"></div>') }).state).toBe("online");
+		expect(classify({ body: "<title>站点已暂停</title><p>请登录</p>" }).state).toBe("online");
+	});
+
 	test("Render's suspension wins over its 503", () => {
 		expect(classify({ status: 503, headers: { "x-render-routing": "suspend-by-user", "content-type": "text/plain" }, body: "This service has been suspended by its owner." }))
 			.toEqual({ state: "host_suspended", detail: "Render service suspension (HTTP 503)." });

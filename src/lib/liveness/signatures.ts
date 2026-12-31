@@ -84,6 +84,7 @@ export const PAGE_SIGNATURES: readonly PageSignature[] = [
 	// Hosting providers and platforms suspending the site.
 	{ name: "cPanel account suspension page", state: "host_suspended", body: [/This Account has been suspended/i, /Contact your hosting provider/i] },
 	{ name: "cPanel account suspension page", state: "host_suspended", url: /\/cgi-sys\/suspendedpage\.cgi\b/i, body: [/suspended/i] },
+	{ name: "BT Panel stopped site page", state: "host_suspended", body: [/<title>[^<]*站点已暂停/, /该站点已经被管理员停止运行/] },
 	{ name: "Render service suspension", state: "host_suspended", headers: { "x-render-routing": /^suspend/i } },
 	{ name: "Render service suspension", state: "host_suspended", body: [/This service has been suspended/i] },
 	{ name: "Vercel disabled deployment", state: "host_suspended", headers: { "x-vercel-error": /^DEPLOYMENT_(?:DISABLED|BLOCKED|PAUSED)$/i } },
