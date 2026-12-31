@@ -155,6 +155,9 @@ function applyLifecycle(state: AnalysisStreamState, event: AnalysisStreamEvent, 
 		return {
 			...state,
 			runStatus: "retrying",
+			// The next attempt answers from the start.
+			outputText: "",
+			refusalText: "",
 			entries: upsertEntry(
 				state.entries,
 				id,

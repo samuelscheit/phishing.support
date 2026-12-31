@@ -91,6 +91,8 @@ export function isRetryableAnalysisError(error: unknown): boolean {
 		message.includes("fetch failed") ||
 		message.includes("socket hang up") ||
 		message.includes("connection reset") ||
+		message.includes("socket closed") ||
+		message.includes("socket connection was closed") ||
 		message.includes("stream ended without completion")
 	);
 }

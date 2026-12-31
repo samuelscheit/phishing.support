@@ -7,12 +7,13 @@ import { extractResponseOutputText, parseResponseJson } from "../openai/response
 import { errorText } from "../util/error_text";
 
 export class AnalysisStreamAttemptError extends Error {
-	readonly emittedOutput: boolean;
+	/** Whether the whole answer had arrived: what failed is our reading of it, which asking again does not change. */
+	readonly delivered: boolean;
 
-	constructor(message: string, options: { cause: unknown; emittedOutput: boolean }) {
+	constructor(message: string, options: { cause: unknown; delivered: boolean }) {
 		super(message, { cause: options.cause });
 		this.name = "AnalysisStreamAttemptError";
-		this.emittedOutput = options.emittedOutput;
+		this.delivered = options.delivered;
 	}
 }
 
@@ -31,13 +32,9 @@ export async function logAndPersistStream(response: Stream<ResponseStreamEvent>,
 			})
 		);
 
-	let emittedOutput = false;
+	let delivered = false;
 	try {
 		for await (const chunk of response) {
-			if (chunk.type === "response.output_text.delta" || chunk.type === "response.output_text.done") {
-				emittedOutput = true;
-			}
-
 			// Fan out everything to ZeroMQ
 			await emitEvent(chunk);
 
@@ -70,7 +67,7 @@ export async function logAndPersistStream(response: Stream<ResponseStreamEvent>,
 			} else if (chunk.type === "response.completed") {
 				// Do not retry a locally failed post-processing step after the
 				// provider has delivered generated output.
-				emittedOutput = true;
+				delivered = true;
 				const output_text = extractResponseOutputText(chunk.response);
 				let output_parsed = null;
 
@@ -104,7 +101,7 @@ export async function logAndPersistStream(response: Stream<ResponseStreamEvent>,
 		if (error instanceof AnalysisStreamAttemptError) throw error;
 		throw new AnalysisStreamAttemptError(`Analysis stream failed: ${errorText(error)}`, {
 			cause: error,
-			emittedOutput,
+			delivered,
 		});
 	}
 }

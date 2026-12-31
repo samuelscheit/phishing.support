@@ -50,7 +50,7 @@ describe("analysis stream consumption", () => {
 
 		const failure = await logAndPersistStream(stream as any, runId).catch((error) => error);
 		expect(failure).toBeInstanceOf(AnalysisStreamAttemptError);
-		expect(failure.emittedOutput).toBeFalse();
+		expect(failure.delivered).toBeFalse();
 		expect((await AnalysisRunsEntity.listForSubmission(1n))[0]?.status).toBe("running");
 	});
 

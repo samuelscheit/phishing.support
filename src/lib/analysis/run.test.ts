@@ -58,6 +58,37 @@ describe("streamed analysis retry boundary", () => {
 		expect(persistedRun).toMatchObject({ status: "completed", tokensUsed: 11, analysisKind: "analysis" });
 	});
 
+	test("retries a stream that broke off in the middle of its answer", async () => {
+		// Production case 394419486616195964 (rbxtool.to, 2026-12-24): one dropped connection failed the case for good.
+		const submissionId = await SubmissionsEntity.create({ id: 1n, kind: "email", data: { kind: "email" }, dedupeKey: "analysis-run-broken-stream" });
+		let calls = 0;
+		const client = { responses: { create: async () => {
+			calls += 1;
+			const broken = calls === 1;
+			return (async function* () {
+				yield { type: "response.output_text.delta", delta: "half an ans" };
+				if (broken) throw new Error("Codex websocket closed without response.completed");
+				yield { type: "response.completed", response: { id: "r", status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "whole answer" }] }], usage: { total_tokens: 3 } } };
+			})();
+		} } } as unknown as AnalysisClient;
+		const { result } = await runStreamedAnalysisRun({ submissionId, analysisKind: "analysis", options: { stream: true, model: "gpt-5.5", input: "x" } }, { client });
+		expect(calls).toBe(2);
+		expect(result.output_text).toBe("whole answer");
+	});
+
+	test("an answer that arrived whole is never asked for again, whatever fails after it", async () => {
+		const submissionId = await SubmissionsEntity.create({ id: 1n, kind: "email", data: { kind: "email" }, dedupeKey: "analysis-run-delivered" });
+		let calls = 0;
+		const client = { responses: { create: async () => {
+			calls += 1;
+			return (async function* () {
+				yield { type: "response.completed", response: { id: "r", status: "server_error", output: [] } };
+			})();
+		} } } as unknown as AnalysisClient;
+		await expect(runStreamedAnalysisRun({ submissionId, analysisKind: "analysis", options: { stream: true, model: "gpt-5.5", input: "x" } }, { client })).rejects.toThrow("server_error");
+		expect(calls).toBe(1);
+	});
+
 	test("preserves structured response.failed rate-limit errors so llmRateLimitRetryAfterMs extracts the cooldown delay", async () => {
 		const submissionId = await SubmissionsEntity.create({
 			id: 2n,

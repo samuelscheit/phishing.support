@@ -17,6 +17,12 @@ describe("analysis stream retry policy", () => {
 		expect(isRetryableAnalysisError({ status: 401, message: "Codex websocket rejected the request with HTTP 401" })).toBeTrue();
 	});
 
+	test("retries a connection that closed before the answer was complete", () => {
+		for (const message of ["Analysis stream failed: Codex websocket closed without response.completed", "The socket connection was closed unexpectedly. For more information, pass `verbose: true`"]) {
+			expect(isRetryableAnalysisError(new Error(message)), message).toBeTrue();
+		}
+	});
+
 	test("does not retry permanent request or authentication failures", () => {
 		expect(isRetryableAnalysisError({ status: 400, code: "invalid_request_error" })).toBeFalse();
 		expect(isRetryableAnalysisError({ status: 400, message: "The usage limit has been reached" })).toBeFalse();

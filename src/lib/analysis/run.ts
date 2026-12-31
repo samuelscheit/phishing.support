@@ -15,10 +15,10 @@ const MAX_ANALYSIS_ATTEMPTS = Math.max(1, Number.parseInt(process.env.OPENAI_ANA
 
 export type AnalysisClient = Pick<OpenAI, "responses">;
 
-function retryDiagnostic(error: unknown, attempts: number, emittedOutput: boolean) {
+function retryDiagnostic(error: unknown, attempts: number, delivered: boolean) {
 	return {
 		attempts,
-		emittedOutput,
+		delivered,
 		lastError: describeAnalysisError(error),
 		failedAt: new Date().toISOString(),
 	};
@@ -47,7 +47,7 @@ export async function runStreamedAnalysisRun(
 	await emit({ type: "run.started", runId });
 
 	for (let attempt = 1; attempt <= MAX_ANALYSIS_ATTEMPTS; attempt += 1) {
-		let emittedOutput = false;
+		let delivered = false;
 		try {
 			params.options.stream = true;
 			signal?.throwIfAborted();
@@ -58,12 +58,12 @@ export async function runStreamedAnalysisRun(
 			return { runId, result };
 		} catch (error) {
 			assertCurrent?.(await getDb());
-			if (error instanceof AnalysisStreamAttemptError) emittedOutput = error.emittedOutput;
-			const retryable = !emittedOutput && isRetryableAnalysisError(error);
+			if (error instanceof AnalysisStreamAttemptError) delivered = error.delivered;
+			const retryable = !delivered && isRetryableAnalysisError(error);
 			const exhausted = attempt === MAX_ANALYSIS_ATTEMPTS;
 
 			if (!retryable || exhausted) {
-				const diagnostic = retryDiagnostic(error, attempt, emittedOutput);
+				const diagnostic = retryDiagnostic(error, attempt, delivered);
 				console.error("Analysis stream failed permanently", diagnostic, error);
 				await AnalysisRunsEntity.fail(runId, diagnostic, assertCurrent);
 				await emit({ type: "run.failed", runId, error: diagnostic.lastError, diagnostic });
@@ -71,7 +71,7 @@ export async function runStreamedAnalysisRun(
 			}
 
 			const delayMs = analysisRetryDelayMs(attempt);
-			const diagnostic = retryDiagnostic(error, attempt, emittedOutput);
+			const diagnostic = retryDiagnostic(error, attempt, delivered);
 			console.warn("Retrying transient analysis stream failure", { ...diagnostic, delayMs });
 			await AnalysisRunsEntity.update(runId, { data: { retry: { ...diagnostic, nextAttempt: attempt + 1, delayMs } } }, assertCurrent);
 			await emit({ type: "run.retrying", runId, attempt: attempt + 1, maxAttempts: MAX_ANALYSIS_ATTEMPTS, delayMs, error: diagnostic.lastError });
