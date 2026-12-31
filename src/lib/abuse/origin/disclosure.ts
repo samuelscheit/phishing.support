@@ -1,3 +1,4 @@
+import { isRegistryMailbox } from "../../network/registry_mailbox";
 import { normalizeMailbox } from "../mail/shared";
 import { AbuseRepository } from "../repository";
 import type { AbuseMailMessage, AbuseProviderRoute } from "../schema";
@@ -13,7 +14,8 @@ export type CloudflareOriginDisclosure = {
 
 /**
  * Read only Cloudflare's explicit host-disclosure block. Other addresses in
- * the reply (including Cloudflare's own reply mailbox) are not hosting proof.
+ * the reply (including Cloudflare's own reply mailbox) are not hosting proof,
+ * and a regional registry named for want of a host's own contact is no host.
  */
 export function parseCloudflareOriginDisclosure(body: string | null | undefined): CloudflareOriginDisclosure | undefined {
 	if (!body || body.length > 500_000) return undefined;
@@ -24,7 +26,7 @@ export function parseCloudflareOriginDisclosure(body: string | null | undefined)
 	const block = remainder.slice(0, end?.index ?? remainder.length);
 	const recipient = (block.match(MAILBOX_IN_TEXT) ?? [])
 		.map(normalizeMailbox)
-		.find((mailbox): mailbox is string => Boolean(mailbox && !mailbox.endsWith("@cloudflare.com")));
+		.find((mailbox): mailbox is string => Boolean(mailbox && !mailbox.endsWith("@cloudflare.com") && !isRegistryMailbox(mailbox)));
 	if (!recipient) return undefined;
 
 	const providerLabel = block

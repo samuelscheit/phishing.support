@@ -14,6 +14,7 @@ import { originHostAddress, readOriginHostSnapshot } from "../origin/snapshot";
 import { passiveDnsSourceLabel } from "../../network/passive_dns";
 import { humanizeOrganization, recipientGreeting } from "./shared";
 import { refangText } from "../../malware/defang";
+import { hasSubstantialCopiedPassage } from "./copied_passage";
 import { PRESERVATION_REQUEST } from "../preservation";
 import { approvalDraftOf } from "../persistence/approvals";
 import { asRecord } from "../../util/values";
@@ -203,43 +204,6 @@ function descriptionExcerpt(description: string): string {
 	if (source.length <= MAX_DESCRIPTION_INPUT) return source;
 	const half = Math.floor(MAX_DESCRIPTION_INPUT / 2);
 	return `${source.slice(0, half)}\n\n[description excerpt omitted]\n\n${source.slice(-half)}`;
-}
-
-/**
- * The prose words of a text. URLs are left out: they are identifiers the
- * report must repeat verbatim, and an encoded query alone splits into dozens
- * of "words" (signin.amazonaws-us-gov.com, 2026-11-19: the observed URL the
- * description and the body both name read as a copied 30-word passage).
- */
-function wordSequence(value: string): string[] {
-	return value
-		.normalize("NFKC")
-		.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, " ")
-		.toLowerCase()
-		.replace(/[^\p{L}\p{N}]+/gu, " ")
-		.trim()
-		.split(/\s+/)
-		.filter(Boolean);
-}
-
-/**
- * A report summary may reuse facts, but it must not become the original
- * analysis pasted into an abuse mailbox. Flag only substantial verbatim
- * passages so ordinary identifiers and short factual phrases remain usable.
- */
-export function hasSubstantialCopiedPassage(source: string, candidate: string): boolean {
-	const sourceWords = wordSequence(source);
-	const candidateWords = wordSequence(candidate);
-	if (sourceWords.length === 0 || candidateWords.length === 0) return false;
-	const sourceText = ` ${sourceWords.join(" ")} `;
-	const candidateText = candidateWords.join(" ");
-	if (candidateText.length >= 240 && sourceText.includes(` ${candidateText} `)) return true;
-	const phraseLength = 30;
-	if (candidateWords.length < phraseLength) return false;
-	for (let index = 0; index <= candidateWords.length - phraseLength; index += 1) {
-		if (sourceText.includes(` ${candidateWords.slice(index, index + phraseLength).join(" ")} `)) return true;
-	}
-	return false;
 }
 
 function plainSummary(value: string): string | undefined {

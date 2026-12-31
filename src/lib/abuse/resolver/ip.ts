@@ -13,6 +13,7 @@ import { contactRoute, unroutableRoute } from "./routes";
 import { queryPort43 } from "./port43";
 import { parseExplicitWhoisAbuseMailboxes, parseWhoisNetworkMetadata } from "./whois";
 import type { AbuseMailbox, JsonRecord, ResolvedAbuseTarget, ResolverDependencies, ResolverTarget } from "./types";
+import { isRegistryMailbox } from "../../network/registry_mailbox";
 import { errorText } from "../../util/error_text";
 import { sha256Hex } from "../../util/hash";
 import { enclosingPrefix, strictlyInside } from "../../network/ip_prefix";
@@ -23,19 +24,6 @@ const RIPE_BGP_STATE_URL = "https://stat.ripe.net/data/bgp-state/data.json?resou
 
 /** How many less-specific objects above the allocation are read; RIR trees are rarely deeper. */
 const MAX_PARENT_OBJECTS = 4;
-
-/**
- * The Regional Internet Registries' own mailboxes. A registry's covering
- * block lists them, but every RIR states it cannot investigate network abuse
- * (APNIC's 14.0.0.0/8: "unable to investigate complaints of network abuse"),
- * so they are never a fallback for an abuse report.
- */
-const REGISTRY_MAIL_DOMAINS = ["afrinic.net", "apnic.net", "arin.net", "lacnic.net", "ripe.net"];
-
-function isRegistryMailbox(email: string): boolean {
-	const domain = email.split("@").at(-1)!;
-	return REGISTRY_MAIL_DOMAINS.some((registry) => domain === registry || domain.endsWith(`.${registry}`));
-}
 
 type AsnRdapResult = {
 	asn: number;

@@ -2,6 +2,7 @@ import { serviceIdentity } from "../../network/service_identity";
 import type { AbuseProviderRoute, AbuseReport } from "../schema";
 import { abuseCaseTag } from "../mail/correlation";
 import type { AbuseEmailDraft } from "../mail/draft";
+import { boundedQuote } from "../mail/copied_passage";
 import { humanizeOrganization, recipientGreeting } from "../mail/shared";
 import { defangCommand } from "../../malware/defang";
 import { readOriginHostSnapshot, type KitCollectedData, type OriginHostSnapshot } from "./snapshot";
@@ -151,12 +152,14 @@ function linkage(snapshot: OriginHostSnapshot): string[] {
  * production case 380697679325302795: `echo "https://apps.apple.com/…"; echo '…'
  * | base64 -d | zsh`). Its operators are spelled out, and a URL in it loses its
  * scheme: the mail links only what the report vouches for, and a draft with
- * any other link is refused before it is sent.
+ * any other link is refused before it is sent. A long quote is shortened
+ * (`boundedQuote`): the report states it too, and a mail repeating it reads as
+ * a copy of the report.
  */
 function quotedPageText(kit: OriginHostSnapshot["kit"]): string | undefined {
 	if (!kit.evidenceQuote) return undefined;
 	const text = kit.abuse === "malware" ? defangCommand(kit.evidenceQuote) : kit.evidenceQuote;
-	return line(text.replace(/\bhttps?:\/\//gi, ""));
+	return boundedQuote(line(text.replace(/\bhttps?:\/\//gi, "")));
 }
 
 function kitSection(snapshot: OriginHostSnapshot): string[] {

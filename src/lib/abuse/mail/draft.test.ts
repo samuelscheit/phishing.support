@@ -4,10 +4,10 @@ import { useTemporaryDatabase } from "../../db/test_helpers";
 import {
 	abuseEmailRecipientLabel,
 	createAbuseEmailDraft,
-	hasSubstantialCopiedPassage,
 	readVerifiedEmailDraft,
 	verifiedEmailProviderPayload,
 } from "./draft";
+import { hasSubstantialCopiedPassage } from "./copied_passage";
 
 // Registrar drafts look up the domain's other reported hosts.
 useTemporaryDatabase();

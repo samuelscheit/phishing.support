@@ -22,6 +22,16 @@ describe("Cloudflare origin-host disclosure", () => {
 		expect(parseCloudflareOriginDisclosure("The host for the reported domain is:\nabuse@cloudflare.com\nYou may use this information")).toBeUndefined();
 	});
 
+	test("a regional registry's own mailbox is no host's: it investigates no abuse", () => {
+		// Production message 395171782962713683 (issue #85): AFRINIC's address stood in for a network without an abuse contact.
+		const named = (mailbox: string) => `The host for the reported domain is:\nDEAVAU - Artur Vovk, UA\n${mailbox}\nYou may use this information`;
+		for (const mailbox of ["sysadmin@afrinic.net", "helpdesk@apnic.net", "abuse@arin.net", "x@lacnic.net", "ncc@ripe.net", "x@mail.ripe.net"]) {
+			expect(parseCloudflareOriginDisclosure(named(mailbox)), mailbox).toBeUndefined();
+		}
+		expect(parseCloudflareOriginDisclosure(named("abuse@notripe.net"))).toEqual({ recipient: "abuse@notripe.net", providerLabel: "DEAVAU - Artur Vovk, UA" });
+		expect(parseCloudflareOriginDisclosure(named("ncc@ripe.net\nabuse@host.example.com"))?.recipient).toBe("abuse@host.example.com");
+	});
+
 	describe("durable backfill", () => {
 		useTemporaryDatabase();
 
