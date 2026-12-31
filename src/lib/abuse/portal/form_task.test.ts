@@ -95,6 +95,11 @@ describe("the generic provider-form task", () => {
 		for (const landmark of GENERIC_PROVIDER_FORM_ADAPTER.requiredSemanticLandmarks) expect(goal).toContain(landmark);
 	});
 
+	test("says the payload's values are approved, so the agent never asks whether it may enter them", () => {
+		// Issue #94: the agent stopped before Openprovider's form to ask whether support@phishing.support may be used.
+		expect(task().goal).toContain("Every value in the payload is approved for this form: reporterContactEmail is our own mailbox and goes into every reporter, contact or confirm-your-email field. Never call needs_input to ask whether a payload value may be used.");
+	});
+
 	test("without screenshots it uploads nothing and asks a person when the form requires an attachment", () => {
 		const { goal } = task();
 		expect(goal).toContain('"evidenceFiles":[]');
