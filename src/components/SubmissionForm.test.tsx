@@ -45,9 +45,12 @@ describeInChromium("public reporting form in Chromium", () => {
 		await page.getByRole("tab", { name: "Website URL" }).press("ArrowRight");
 		const picker = page.locator('input[type="file"]');
 		await picker.waitFor({ state: "attached" });
+		// The arrow key moves the focus in a timer of its own: a Tab before that starts from the wrong place.
+		await page.locator('[role="tab"][data-state="active"]:focus').filter({ hasText: "Phishing Email" }).waitFor();
 		// How many stops lie before it depends on the fonts: Chromium makes an area whose text overflows a stop of its own.
 		const focused = () => picker.evaluate((input) => document.activeElement === input);
-		for (let stops = 0; stops < 5 && !await focused(); stops += 1) await page.keyboard.press("Tab");
+		const inForm = () => page.evaluate(() => document.activeElement !== document.body);
+		while (!await focused() && await inForm()) await page.keyboard.press("Tab");
 		expect(await focused()).toBe(true);
 		const [clicked] = await Promise.all([page.waitForEvent("filechooser", { timeout: 5_000 }), picker.press("Enter")]);
 		const message = { name: "inbox.eml", mimeType: "message/rfc822", buffer: Buffer.from("Subject: Email example") };
