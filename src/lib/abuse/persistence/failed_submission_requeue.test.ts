@@ -10,7 +10,7 @@ import { abuseEvents, abuseProviderRoutes, abuseProviderRuns, abuseReports, jobs
 import { requeueBrandRefusedLinkedRoutes, requeueUnfiledSubmissions, type UnfiledSubmissionSelection, requeueNameComCleanDnsRoutes } from "./failed_submission_requeue";
 import { GODADDY_PROVIDER } from "../providers/godaddy/definition";
 import { NAME_COM_PROVIDER } from "../providers/name_com/definition";
-import { nameComDraft } from "../providers/name_com/submission";
+import { nameCom } from "../providers/name_com";
 
 useTemporaryDatabase();
 
@@ -170,8 +170,8 @@ describe("requeueUnfiledSubmissions", () => {
 			const changed = db.select().from(abuseEvents).where(eq(abuseEvents.routeId, requeued.route.id)).all().filter((event) => event.eventType === "route.status_changed").at(-1);
 			expect(changed?.data).toEqual({ from: "failed", to: "queued", reason: "name_com_cleandns_form_requeued", repinned: { from: "2026-11-21.1", to: NAME_COM_PROVIDER.version } });
 			// The stale draft no longer reads; the route now drafts under the new definition.
-			await expect(nameComDraft.verify({ routeId: requeued.route.id, payload: { adapter: "name_com_report_v1" } })).rejects.toThrow("malformed");
-			expect(await nameComDraft.prepare({ routeId: requeued.route.id, payload: {} })).toMatchObject({ outcome: "ready", payload: { adapter: "name_com_cleandns_v1" } });
+			await expect(nameCom.draft.verify({ routeId: requeued.route.id, payload: { adapter: "name_com_report_v1" } })).rejects.toThrow("malformed");
+			expect(await nameCom.draft.prepare({ routeId: requeued.route.id, payload: {} })).toMatchObject({ outcome: "ready", payload: { adapter: "name_com_cleandns_v1" } });
 		}
 		expect(await AbuseRepository.getRoute(godaddy.route.id)).toMatchObject({ status: "failed" });
 		expect(await requeueNameComCleanDnsRoutes()).toEqual([]);

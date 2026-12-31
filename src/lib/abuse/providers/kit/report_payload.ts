@@ -99,6 +99,8 @@ export type ProviderReportProfile =
 	| "juming"
 	| "inwx"
 	| "name_com"
+	| "tonic"
+	| "porkbun"
 	| "alibaba_cloud"
 	| "aws"
 	| "microsoft"
@@ -248,6 +250,9 @@ export function allegationLabel(allegationCategory: string | undefined): string 
  */
 type ProfileCopy = { lead: string; action: string; urlContext: string; preservation?: false };
 
+/** The registrars that share one wording, by the name it uses. */
+const REGISTRAR_NAME = { dynadot: "Dynadot", globaldomaingroup: "Global Domain Group", name_com: "Name.com", tonic: "Tonic", porkbun: "Porkbun" } as const;
+
 function profileCopy(provider: ProviderReportProfile, target: string, observedUrlCount: number, allegation: string, source: "page" | "email"): ProfileCopy {
 	const urlContext = observedUrlCount === 1
 		? "The submitted form identifies one observed URL."
@@ -373,20 +378,12 @@ function profileCopy(provider: ProviderReportProfile, target: string, observedUr
 				urlContext,
 			};
 		case "dynadot":
-			return {
-				lead: `A suspected ${allegation} domain report is being submitted to Dynadot for ${target}.`,
-				action: "Please investigate the captured evidence and suspend the domain under your registrar abuse policy.",
-				urlContext,
-			};
 		case "globaldomaingroup":
-			return {
-				lead: `A suspected ${allegation} domain report is being submitted to Global Domain Group for ${target}.`,
-				action: "Please investigate the captured evidence and suspend the domain under your registrar abuse policy.",
-				urlContext,
-			};
 		case "name_com":
+		case "tonic":
+		case "porkbun":
 			return {
-				lead: `A suspected ${allegation} domain report is being submitted to Name.com for ${target}.`,
+				lead: `A suspected ${allegation} domain report is being submitted to ${REGISTRAR_NAME[provider]} for ${target}.`,
 				action: "Please investigate the captured evidence and suspend the domain under your registrar abuse policy.",
 				urlContext,
 			};

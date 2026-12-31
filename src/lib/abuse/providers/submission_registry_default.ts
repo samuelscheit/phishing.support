@@ -17,16 +17,18 @@ import { jumingProvider } from "./juming";
 import { googleCloudProvider } from "./google_cloud";
 import { nameSiloProvider } from "./namesilo";
 import { microsoftProvider } from "./microsoft";
-import { nameComProvider } from "./name_com";
+import { nameCom } from "./name_com";
 import { netcraftProvider } from "./netcraft";
 import { netcraftMailProvider } from "./netcraft_mail";
 import { createProviderSubmissionRegistry } from "./submission_registry";
 import type { ProviderSubmissionProvider } from "./submission_contracts";
 import { tencentProvider } from "./tencent";
 import { newfoldProvider } from "./newfold";
+import { porkbun } from "./porkbun";
 import { publicDomainRegistryProvider } from "./publicdomainregistry";
 import { spamhausProvider } from "./spamhaus";
 import { squarespaceProvider } from "./squarespace";
+import { tonic } from "./tonic";
 import { tucowsProvider } from "./tucows";
 import { xDsaProvider } from "./x_dsa";
 
@@ -58,7 +60,9 @@ const registry = createProviderSubmissionRegistry([
 	publicDomainRegistryProvider,
 	newfoldProvider,
 	goDaddyProvider,
-	nameComProvider,
+	nameCom.provider,
+	tonic.provider,
+	porkbun.provider,
 	dynadotProvider,
 	globalDomainGroupProvider,
 	digitalOceanProvider,

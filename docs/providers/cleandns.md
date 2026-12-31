@@ -1,4 +1,4 @@
-# Name.com abuse form (CleanDNS)
+# CleanDNS abuse form (Name.com, Tonic, Porkbun)
 
 Researched 2026-12-06 with a remote Browser Fabric Chrome (`fabric up --remote --fresh`) and the form's bundle `https://abuse.cleandns.space/assets/index-CZ3IKBgy.js`. Nothing was filed: every API call below was made except `abuseForm_createClientAbuseReport`. One 68-byte probe PNG was uploaded to the evidence bucket to prove the upload path.
 
@@ -25,6 +25,14 @@ Client-side checks the bundle makes (so the server may reject what fails them): 
 
 ## Implementation
 
-`src/lib/abuse/providers/kit/cleandns.ts` implements this protocol for any CleanDNS client: steps 1–5 in the preflight, step 6 as the one irreversible call. `src/lib/abuse/providers/name_com/` pins it for the client `namecom`. The draft takes the brand from the analysis or from the brand site's name (`impersonatedBrand`) and requires a screenshot. "Date of Abuse" is the time our report took the target in.
+`src/lib/abuse/providers/kit/cleandns.ts` implements this protocol for any CleanDNS client: steps 1–5 in the preflight, step 6 as the one irreversible call. `kit/cleandns_provider.ts` is the provider around it: the draft (it takes the brand from the analysis or from the brand site's name, `impersonatedBrand`, and requires a screenshot; "Date of Abuse" is the time our report took the target in), the filing and the replies. A client is a definition of a few lines:
 
-Unknown: the format of CleanDNS's or Name.com's follow-up mail. Inbound mail from `name.com` and `cleandns.com` is matched by our reference or a 24-hex report ID.
+| Provider | Mailbox it replaces | Path on the provider's page | `client.code`, `client.name` | Read |
+| --- | --- | --- | --- | --- |
+| `name_com` | abuse@name.com | `namecom` | `namecom`, Name.com | 2026-12-06 |
+| `tonic` (.to registry) | hostmaster@tonic.to | `inco` | `internetnamingcompany`, Internet Naming Co | 2026-12-31 |
+| `porkbun` | abuse@porkbun.com | `porkbun` | `porkbun`, Porkbun | 2026-12-31 |
+
+The report names the configuration's `code`, not the path of the embedding page (`client: {code: I.client}` in the bundle, where `I.client` is the loaded configuration's code). To add a client, open its abuse page, take the path of the iframe, and read the configuration: `POST /session/create` as above, then `POST /dal/functions/abuseForm_getClientConfig {client: "<path>"}`, which files nothing. Check `code`, `name`, and that `abuseTypes` adds no field to phishing or malware.
+
+Unknown: the format of CleanDNS's or its clients' follow-up mail. Inbound mail from the provider and `cleandns.com` is matched by our reference or a 24-hex report ID.

@@ -32,6 +32,8 @@ const KNOWN: ReadonlyArray<Organisation & { role: ProviderRole; providerKeys?: r
 	{ slug: "microsoft", name: "Microsoft", role: "host", providerKeys: ["microsoft_msrc"], mailDomains: ["microsoft.com", "azure.com"] },
 	{ slug: "digitalocean", name: "DigitalOcean", role: "host", providerKeys: ["digitalocean"], mailDomains: ["digitalocean.com"] },
 	{ slug: "name-com", name: "Name.com", role: "registrar", providerKeys: ["name_com"], mailDomains: ["name.com"] },
+	{ slug: "tonic", name: "Tonic", role: "registrar", providerKeys: ["tonic"], mailDomains: ["tonic.to"] },
+	{ slug: "porkbun", name: "Porkbun", role: "registrar", providerKeys: ["porkbun"], mailDomains: ["porkbun.com"] },
 	{ slug: "discord", name: "Discord", role: "platform", providerKeys: ["discord_dsa", "discord_webhook"], mailDomains: ["discord.com"] },
 	{ slug: "x", name: "X", role: "platform", providerKeys: ["x_dsa"], mailDomains: ["x.com", "twitter.com"] },
 	{ slug: "banxa", name: "Banxa", role: "platform", providerKeys: ["banxa"], mailDomains: ["banxa.com"] },
