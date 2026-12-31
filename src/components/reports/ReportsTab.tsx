@@ -37,7 +37,7 @@ function targetName(report: SubmissionReport): string {
 
 function CaseLinks({ ids }: { ids: string[] }) {
 	return ids.map((id, index) => (
-		<span key={id}>{index > 0 ? ", " : null}<Link href={`/submissions/${id}`} className="text-primary hover:underline">case {id}</Link></span>
+		<span key={id}>{index > 0 ? ", " : null}<Link href={`/submissions/${id}`} className="whitespace-nowrap text-primary hover:underline">case {id}</Link></span>
 	));
 }
 
@@ -195,7 +195,7 @@ function Summary({
 						))}
 					</ul>
 				</div>
-				<div className="flex shrink-0 flex-col items-start gap-1.5 text-xs text-muted-foreground sm:items-end sm:text-right">
+				<div className="flex flex-col items-start gap-1.5 text-xs text-muted-foreground sm:max-w-1/2 sm:shrink-0 sm:items-end sm:text-right">
 					{summary.takenDown ? (
 						<StandingPill bucket="action_taken">{protectionLabel[summary.protection]}</StandingPill>
 					) : summary.partiallyTakenDown ? (
@@ -205,11 +205,15 @@ function Summary({
 					) : null}
 					<span>{plural(summary.total, "report")} · {plural(summary.targets, "target")} · {plural(summary.providers, "provider")}</span>
 					<ProtectionHistory summary={summary} />
+				</div>
+			</div>
+			{watchFollowUps?.length || summary.alsoCovers.length || summary.coveredBy.length ? (
+				<div className="flex flex-col gap-1 px-4 pb-4 text-xs text-muted-foreground [overflow-wrap:anywhere] sm:px-5 sm:pb-5">
 					<DestinationLinks reports={reports} items={watchFollowUps} />
 					{summary.alsoCovers.length ? <span>Also covers <CaseLinks ids={summary.alsoCovers} /></span> : null}
 					{summary.coveredBy.length ? <span>Reported for <CaseLinks ids={summary.coveredBy} /></span> : null}
 				</div>
-			</div>
+			) : null}
 			<Evidence reports={reports} investigation={investigation} />
 		</Card>
 	);
