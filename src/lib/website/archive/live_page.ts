@@ -360,6 +360,7 @@ export async function openLivePage(options: SiteVisitOptions, egress: FabricEgre
 				...(dependencies.visitBudgetMs ? { budgetMs: dependencies.visitBudgetMs } : {}),
 				...(dependencies.visitPollMs ? { pollMs: dependencies.visitPollMs } : {}),
 				...(dependencies.visitStepQuietMs ? { stepQuietMs: dependencies.visitStepQuietMs } : {}),
+				...(dependencies.visitDownloadStartMs ? { downloadStartMs: dependencies.visitDownloadStartMs } : {}),
 			});
 		};
 		return { initial, walk, close };

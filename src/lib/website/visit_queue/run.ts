@@ -36,12 +36,18 @@ const isAiRateLimitDeferred = (submission: Pick<Submission, "status" | "info">) 
  * Whether `analyzed`'s route holds a completed walk whose capture can safely
  * skip re-running the interactive browser agent. Never true for partial
  * page-0 captures whose agent failed/timed out/hit 429 or moved to further
- * pages before the full route was persisted.
+ * pages before the full route was persisted, nor for a walk that saw more
+ * than its page holds: a file the site handed out (one from an extension
+ * store is fetched again from the page's link) or a command it copied.
  */
 function hasCompletedWalk(websiteData: WebsiteSubmissionData, analyzed: NonNullable<ReturnType<typeof analyzedPage>>): { completed: boolean; assessed: boolean } {
 	const route = websiteData.routes?.[analyzed.page.route];
 	const visit = route?.visit;
 	if (!visit || visit.outcome !== "completed" || visit.report?.blockedByChallenge) {
+		return { completed: false, assessed: false };
+	}
+	const offeredFile = websiteData.offeredDownload && !websiteData.offeredDownload.storeUrl;
+	if (offeredFile || visit.report?.startedDownload || visit.downloadFailures.length || visit.clipboardWrites?.length) {
 		return { completed: false, assessed: false };
 	}
 	const assessed = Boolean(route.siteAssessments?.length);

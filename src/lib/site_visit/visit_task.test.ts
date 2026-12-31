@@ -106,7 +106,7 @@ describe("the site visit task", () => {
 	});
 
 	test("asks the agent only for what the recording cannot know", () => {
-		expect(Object.keys(buildSiteVisitTask(site, canaries, 80).resultSchema.properties as object)).toEqual(["asksForPhone", "asksForDesktop", "asksForMac", "blockedByChallenge", "stoppedReason"]);
+		expect(Object.keys(buildSiteVisitTask(site, canaries, 80).resultSchema.properties as object)).toEqual(["asksForPhone", "asksForDesktop", "asksForMac", "blockedByChallenge", "startedDownload", "stoppedReason"]);
 	});
 
 	test("reads the agent's report; anything else is no report", () => {
@@ -114,6 +114,8 @@ describe("the site visit task", () => {
 		expect(visitAgentReport(report)).toEqual(report);
 		expect(visitAgentReport({ ...report, asksForDesktop: true })).toEqual({ ...report, asksForDesktop: true });
 		expect(visitAgentReport({ ...report, asksForMac: true })).toEqual({ ...report, asksForMac: true });
+		expect(visitAgentReport({ ...report, startedDownload: true })).toEqual({ ...report, startedDownload: true });
+		expect(visitAgentReport({ ...report, startedDownload: false })).toEqual(report);
 		// A report without the flag is no challenge.
 		const { blockedByChallenge: _, ...withoutFlag } = report;
 		expect(visitAgentReport(withoutFlag)?.blockedByChallenge).toBe(false);

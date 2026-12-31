@@ -1,6 +1,6 @@
 import type { SiteVisitOptions, SiteWalk, WebsiteArchiveResult } from "../website/archive/types";
 import type { visitSite } from "../website/archive/visit_site";
-import type { DownloadedFile } from "../website/visit/download";
+import type { DownloadedFile, FailedDownload } from "../website/visit/download";
 import type { ClipboardWrite } from "../browser/clipboard";
 import type { CapturedNetworkRequest, ExfiltrationCanaries } from "../exfiltration/types";
 import type { SiteVisitRecording } from "./visit";
@@ -17,6 +17,7 @@ export function visitDoneTurn(stoppedReason: string, overrides: Partial<VisitAge
 					asksForDesktop: false,
 					asksForMac: false,
 					blockedByChallenge: false,
+					startedDownload: false,
 					...overrides,
 					stoppedReason,
 				},
@@ -36,6 +37,7 @@ export type ScriptedVisit = {
 	steps?: WebsiteArchiveResult[];
 	requests?: (canaries: ExfiltrationCanaries) => CapturedNetworkRequest[];
 	downloads?: Array<Omit<DownloadedFile, "observedAt">>;
+	downloadFailures?: FailedDownload[];
 	/** Each while the last page is shown unless it carries its own time. */
 	clipboardWrites?: Array<Omit<ClipboardWrite, "at"> & { at?: string }>;
 	agent?: Partial<SiteVisitRecording<unknown>["agent"]>;
@@ -62,7 +64,7 @@ export function playScript(script: ScriptedVisit, walk: Pick<SiteWalk, "canaries
 		steps: steps.map((step, index) => ({ step, observedAt: at(index + 1) })),
 		requests: (script.requests?.(walk.canaries) ?? []).map((request) => ({ ...request, timestamp: request.timestamp || lastShown.toISOString() })),
 		downloads: (script.downloads ?? []).map((file) => ({ ...file, observedAt: lastShown })),
-		downloadFailures: [],
+		downloadFailures: script.downloadFailures ?? [],
 		clipboardWrites: (script.clipboardWrites ?? []).map((write) => ({ ...write, at: write.at ?? lastShown.toISOString() })),
 		agent: { outcome: "completed", actions: [], report: { asksForPhone: false, blockedByChallenge: false, stoppedReason: "The flow ended." }, ...script.agent },
 	};

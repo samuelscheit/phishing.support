@@ -221,6 +221,16 @@ function endedOnRefusal(archives: readonly WebsiteCapture[]): string | undefined
 	return classifyBareErrorPage(page) === "blocked" ? `the site refused the visit: ${last.url} answered only "${snippet(page.text, 120)}".` : undefined;
 }
 
+/**
+ * Why a walk that read none of the files it was offered says nothing about
+ * the site: a page that hands out a stealer often shows nothing else that is
+ * wrong. A file too large for any visit leaves the page's own verdict.
+ */
+function unreadDownload({ downloads, downloadFailures }: Pick<SiteVisitRecording<unknown>, "downloads" | "downloadFailures">): string | undefined {
+	const unread = downloads.length ? undefined : downloadFailures.find((failure) => !failure.tooLarge);
+	return unread && `the file it offers could not be read: ${unread.url} (${unread.reason}).`;
+}
+
 const VENDOR_CHALLENGE_TAG_PATTERNS: readonly RegExp[] = [
 	// Anti-bot challenge scripts and iframes loaded from vendor endpoints (require whitespace before `src` so `data-src` never matches).
 	/<(?:script|iframe)\b[^>]*\ssrc\s*=\s*["'][^"']*(?:challenges\.cloudflare\.com|\/cdn-cgi\/challenge-platform|hcaptcha\.com|recaptcha|captcha-delivery\.com|px-captcha|awswaf|_incapsula_resource)/i,
@@ -812,11 +822,12 @@ async function judgeWalk(params: WalkParams, walk: LiveWalk): Promise<WebsiteVis
 		const retried = await tryWalkLive(next, `Revisiting ${first.url} from the ${FABRIC_EGRESS_LABEL[CHALLENGE_EGRESS]}`, (reason) => { unreached = reason; });
 		if (retried) return reconcileRevisit(await judgeWalk(next, retried));
 	}
-	// A visit that did not get past the site's challenge or ended on a failed navigation saw nothing of the site behind it.
+	// A visit that did not get past the site's challenge or ended on a failed navigation saw nothing of the site behind it,
+	// and one whose file never arrived did not see what the site hands out.
 	const inconclusive = recording.agent.outcome !== "completed" ? recording.agent.failure ?? "The visiting agent did not finish the site's flow."
 		: recording.agent.endedOnError ? recording.agent.endedOnError
 		: challenge ? challengeInconclusive(recording.agent.report!.stoppedReason, { retried: params.challengeRetried === true, unreached })
-		: undefined;
+		: unreadDownload(recording);
 	// A walk that finished the flow and was shown nothing reportable, on the site or off to another one, may have been
 	// cloaked by OS or device: walk again from the start as each uncovered canonical profile (Windows desktop, macOS desktop, then iPhone)
 	// until one finds something reportable or none remain. A failing profile is skipped; if none open, the earlier result stands.

@@ -103,7 +103,24 @@ describe("in-page <a download> interception (romulti.me regression)", () => {
 		expect(interceptor.files()).toEqual([]);
 		expect(interceptor.failures()).toEqual([
 			{ url: "https://romulti.me/downloads/missing.zip", reason: "HTTP 404" },
-			{ url: "https://romulti.me/downloads/huge.zip", reason: "the file is 90000000 bytes, more than the 67108864 bytes a visit reads" },
+			{ url: "https://romulti.me/downloads/huge.zip", reason: "the file is 90000000 bytes, more than the 67108864 bytes a visit reads", tooLarge: true },
 		]);
+	});
+
+	test("says whether a download started, waiting for one the browser has not announced yet", async () => {
+		const emitter = new EventEmitter();
+		const session = Object.assign(emitter, { send: async () => ({}) }) as unknown as CDPSession;
+		const page = { evaluate: async () => ({ error: "HTTP 404" }) } as unknown as Page;
+		const interceptor = interceptDownloads("Chrome/158");
+		await interceptor.attach({ targetId: "main-frame", session, page });
+
+		expect(await interceptor.started(20)).toBeFalse();
+		const waiting = interceptor.started(10_000);
+		emitter.emit("Page.downloadWillBegin", { url: "https://rbxtool.to/shaders/Shaders.zip", suggestedFilename: "Shaders.zip" });
+		expect(await waiting).toBeTrue();
+		// One that started earlier is known at once, and a canceled visit does not wait.
+		expect(await interceptor.started(0)).toBeTrue();
+		await interceptor.settled();
+		expect(await interceptDownloads("Chrome/158").started(10_000, AbortSignal.abort())).toBeFalse();
 	});
 });

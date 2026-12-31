@@ -6,6 +6,8 @@ import type { ExtensionStore } from "../malware/extension_id";
 import type { FunnelExtraction } from "../abuse/funnel/extract";
 import type { LicenseVerificationResult } from "../license_verification/types";
 import type { PaymentOnrampDrop } from "../payment_onramps/types";
+import type { VisitAgentReport } from "../site_visit/visit_task";
+import type { FailedDownload } from "./visit/download";
 
 export type WebsiteNavigationHop = {
 	index: number;
@@ -209,7 +211,7 @@ export type WebsiteVisitRecord = {
 	failure?: string;
 	/** The page had left the site for a document the agent cannot act on: the walk loaded this address again and started there. */
 	reloadedFrom?: string;
-	report?: { asksForPhone: boolean; asksForDesktop?: boolean; asksForMac?: boolean; blockedByChallenge: boolean; stoppedReason: string };
+	report?: VisitAgentReport;
 	/** What the agent and a person did or concluded, in order, with when (`at`, absent in records made before it was kept). */
 	actions: Array<{ kind: string; text: string; actor: WebsiteAccessStep["actor"]; at?: string }>;
 	/** Each page the walk recorded after the first, with the document's title and when it was recorded: where the log's pages begin. */
@@ -217,7 +219,8 @@ export type WebsiteVisitRecord = {
 	/** What was done in the pages, in order: the steps a provider's reviewer repeats to get where the visit got. */
 	accessSteps: WebsiteAccessStep[];
 	dataSent: VisitDataSent[];
-	downloadFailures: Array<{ url: string; reason: string }>;
+	/** Files the site offered that the visit could not read: their harm, if any, is unseen. */
+	downloadFailures: FailedDownload[];
 	/** What the site's pages put on the clipboard, from its capture on: what a visitor pastes. Absent when nothing was copied. */
 	clipboardWrites?: ClipboardWrite[];
 };

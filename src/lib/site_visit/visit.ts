@@ -43,6 +43,8 @@ const POLL_MS = 1_000;
 const STEP_QUIET_MS = 2_000;
 /** How long the final step waits for a tab the walk opened last to have its page. */
 const FINAL_TAB_WAIT_MS = 5_000;
+/** How long a file the agent started may take to be announced after the walk; a server over Tor answers in seconds. */
+const DOWNLOAD_START_MS = 30_000;
 /** Snapshots in a row whose document a navigation replaced before the walk gives up: a page that never holds still is broken. */
 const MAX_REPLACED_SNAPSHOTS = 3;
 
@@ -126,6 +128,8 @@ export type SiteWalkParams<Step> = {
 	/** Test seam for the waits between polls. */
 	pollMs?: number;
 	stepQuietMs?: number;
+	/** Test seam for how long a file the agent started may take to be announced. */
+	downloadStartMs?: number;
 };
 
 /** How long loading the site again may take when the tab's page left it before the walk. */
@@ -477,6 +481,8 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 		}
 		// Nobody drives while the visit records where it ended.
 		await control?.end();
+		const downloadStartMs = params.downloadStartMs ?? DOWNLOAD_START_MS;
+		const missingDownload = agentOutcome.report?.startedDownload === true && !await downloads.started(downloadStartMs, stopped);
 		// The page the walk ended on is a step of its own, whatever the quiet period,
 		// also when the walk ended right after opening a tab puppeteer has no page for yet.
 		await visitorTabs.settled(FINAL_TAB_WAIT_MS);
@@ -489,7 +495,10 @@ async function walkSite<Step>(params: SiteWalkParams<Step> & { page: Page; tabs:
 			steps,
 			requests: network.snapshot(),
 			downloads: downloads.files(),
-			downloadFailures: downloads.failures(),
+			downloadFailures: [
+				...downloads.failures(),
+				...(missingDownload ? [{ url: visitorTabs.active().page?.url() ?? page.url(), reason: `the page's download was started, but no file arrived within ${downloadStartMs / 1_000} s` }] : []),
+			],
 			clipboardWrites: params.clipboard.writes(),
 			agent: agentOutcome,
 		};

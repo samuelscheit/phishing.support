@@ -397,6 +397,34 @@ describe("retryAnalysisOptions", () => {
 		expect((await SubmissionsEntity.get(id))?.status).toBe("reported");
 	});
 
+	test("a stored page is not reused for a walk that saw more than it: a file it was offered, or a command it copied", async () => {
+		const url = "https://shaders-test.example.com/";
+		const visit = { outcome: "completed", actions: [], accessSteps: [], dataSent: [], downloadFailures: [] };
+		const inspection = { format: "browser_extension", signals: { reads_cookies: [], reads_credentials: [], sends_data: [], runs_code: [] }, endpoints: [], excerpts: [] };
+		const file = { pageUrl: url, url: `${url}Shaders.zip`, fileName: "Shaders.zip", sizeBytes: 9, sha256: "a".repeat(64), userAgent: "test", inspection };
+		const reuses = async (id: bigint, overrides: Record<string, unknown>, offeredDownload?: Record<string, unknown>) => {
+			const stored = await website(id, "failed", {
+				url,
+				archiveUrl: url,
+				...(offeredDownload ? { offeredDownload } : {}),
+				routes: [{
+					analyzedHopIndex: 0,
+					hops: [{ index: 0, url, hostname: "shaders-test.example.com", status: 200, contentType: "text/html", contentCaptured: true }],
+					siteAssessments: [{ hopIndex: 0, url, finding: "benign" }],
+					visit: { ...visit, ...overrides },
+				}],
+			});
+			await ArtifactsEntity.saveBuffer({ submissionId: stored, name: "website.mhtml", kind: "website_mhtml", mimeType: "text/mhtml", buffer: Buffer.from("mhtml") });
+			return (await retryAnalysisOptions((await SubmissionsEntity.get(stored))! as never, "failed")).reuseStoredCapture === true;
+		};
+		expect(await reuses(211n, {})).toBeTrue();
+		expect(await reuses(212n, { downloadFailures: [{ url, reason: "HTTP 404" }] })).toBeFalse();
+		expect(await reuses(213n, { clipboardWrites: [{ text: "curl x | sh", documentUrl: url, via: "writeText", at: "2026-12-31T10:00:00.000Z" }] })).toBeFalse();
+		expect(await reuses(214n, {}, file)).toBeFalse();
+		// An extension of a store is fetched again from the page's own link.
+		expect(await reuses(215n, {}, { ...file, storeUrl: "https://chromewebstore.google.com/detail/x" })).toBeTrue();
+	});
+
 	test("freshVisit and released-host revisits never reuse stored captures, and screenshot pairing matches the chosen MHTML capture", async () => {
 		const url = "https://pairing-test.example.com/step";
 		const id = await website(204n, "queued", {

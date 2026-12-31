@@ -177,4 +177,42 @@ describe("a page whose harm is the file it offers", () => {
 		expect(stored?.status).toBe("reported");
 		expect(data?.routes![0]!.visit).toMatchObject({ outcome: "timed_out", failure: "The visit's 8-minute budget ended the walk." });
 	});
+
+	const UNREAD = { url: "https://rbxcore.pro/", reason: "the page's download was started, but no file arrived within 30 s" };
+	const TOO_LARGE = { url: "https://rbxcore.pro/app.apk", reason: "the file is 576182247 bytes, more than the 67108864 bytes a visit reads", tooLarge: true as const };
+
+	test("a harmless-looking page whose file the visit could not read is inconclusive and visited again, never cleared", async () => {
+		// rbxtool.to (production case 394419486616195964) was cleared this way: a Roblox cookie stealer's page shows nothing else.
+		const { visits, dependencies } = scenario({ classification: answer({}), visit: { downloadFailures: [TOO_LARGE, UNREAD] } });
+		const id = await submission(380115867024756867n);
+		await analyzeWebsite({ submissionId: id, url: URL_ }, dependencies);
+		const { stored, data } = await website(id);
+		expect(stored?.status).toBe("failed");
+		expect(stored?.info).toStartWith(`Inconclusive: the visit could not finish the site's flow: the file it offers could not be read: ${UNREAD.url} (${UNREAD.reason}). The last page it reached`);
+		expect(data?.autoRetry?.attempts).toBe(1);
+		expect(data?.routes![0]!.visit?.downloadFailures).toEqual([TOO_LARGE, UNREAD]);
+		// The page did offer its file, so it is not walked again as other devices.
+		expect(visits).toHaveLength(1);
+	});
+
+	test("an unread file does not hold back a page that is harmful by itself, or one whose other file was read", async () => {
+		const reported = scenario({ classification: answer({ finding: "malware", evidenceQuote: QUOTE }), visit: { downloads: [DOWNLOAD], downloadFailures: [UNREAD] } });
+		const harmful = await submission(380115867024756868n);
+		await analyzeWebsite({ submissionId: harmful, url: URL_ }, reported.dependencies);
+		expect((await website(harmful)).stored?.status).toBe("reported");
+
+		const cleared = scenario({ classification: answer({}), visit: { downloads: [DOWNLOAD], downloadFailures: [UNREAD] } });
+		const harmless = await submission(380115867024756869n);
+		await analyzeWebsite({ submissionId: harmless, url: URL_ }, cleared.dependencies);
+		expect((await website(harmless)).stored?.status).toBe("invalid");
+	});
+
+	test("a file too large for any visit leaves the page's own verdict: another visit would read no more", async () => {
+		const { dependencies } = scenario({ classification: answer({}), visit: { downloadFailures: [TOO_LARGE] } });
+		const id = await submission(380115867024756870n);
+		await analyzeWebsite({ submissionId: id, url: URL_ }, dependencies);
+		const { stored, data } = await website(id);
+		expect(stored?.status).toBe("invalid");
+		expect(data?.autoRetry).toBeUndefined();
+	});
 });

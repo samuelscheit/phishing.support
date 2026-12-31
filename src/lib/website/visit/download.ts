@@ -22,8 +22,8 @@ const DOWNLOAD_TIMEOUT_MS = 120_000;
 /** The file, and the User-Agent of the visit that got it: a host may serve it only to that browser. */
 export type DownloadedFile = { url: string; fileName: string; contentType?: string; bytes: Buffer; userAgent: string; observedAt: Date };
 
-/** A download that started but could not be read: too large, or gone before its body arrived. */
-export type FailedDownload = { url: string; reason: string };
+/** A download that started but could not be read: too large for any visit (`tooLarge`), or gone before its body arrived. */
+export type FailedDownload = { url: string; reason: string; tooLarge?: true };
 
 type Header = { name: string; value: string };
 
@@ -116,6 +116,12 @@ export type DownloadInterceptor<Tab extends DownloadTab> = {
 	attach(tab: Tab): Promise<void>;
 	files(): DownloadedFile[];
 	failures(): FailedDownload[];
+	/**
+	 * Whether any download has started, waiting up to `timeoutMs` for the first:
+	 * the browser announces an `<a download>` only once the server answers,
+	 * and shows no request for it before that.
+	 */
+	started(timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
 	/** Resolves once every download that has started is read or failed. */
 	settled(): Promise<void>;
 };
@@ -132,6 +138,12 @@ export function interceptDownloads<Tab extends DownloadTab>(userAgent: string, t
 	const files: DownloadedFile[] = [];
 	const failures: FailedDownload[] = [];
 	const capturedUrls = new Set<string>();
+	const first = Promise.withResolvers<true>();
+	const begin = (url: string) => {
+		capturedUrls.add(url);
+		first.resolve(true);
+	};
+	const tooLarge = (url: string, size: number): FailedDownload => ({ url, reason: `the file is ${size} bytes, more than the ${MAX_DOWNLOAD_BYTES} bytes a visit reads`, tooLarge: true });
 	const pending = new Set<Promise<unknown>>();
 	const track = (work: Promise<unknown>) => {
 		pending.add(work);
@@ -158,7 +170,7 @@ export function interceptDownloads<Tab extends DownloadTab>(userAgent: string, t
 				else await cdp.send("Fetch.continueRequest", { requestId: paused.requestId }).catch(() => undefined);
 				return;
 			}
-			capturedUrls.add(paused.request.url);
+			begin(paused.request.url);
 			await takeResponse(cdp, paused);
 			taken(tab, showedPage);
 		})()));
@@ -166,14 +178,14 @@ export function interceptDownloads<Tab extends DownloadTab>(userAgent: string, t
 			// Handles blob:/data: downloads and `<a download href="https://...">` downloads
 			// (which Chromium routes straight to the download manager instead of `Fetch` Document responses).
 			if (!isInPageDownloadUrl(event.url) || capturedUrls.has(event.url) || full()) return;
-			capturedUrls.add(event.url);
+			begin(event.url);
 			track((async () => {
 				const url = event.url.slice(0, 300);
 				try {
 					if (!tab.page) throw new Error("the tab that started the download has no page to read it from");
 					const read = await readInPage(tab.page, event.url);
 					if ("tooLarge" in read) {
-						failures.push({ url, reason: `the file is ${read.tooLarge} bytes, more than the ${MAX_DOWNLOAD_BYTES} bytes a visit reads` });
+						failures.push(tooLarge(url, read.tooLarge));
 					} else if ("error" in read) {
 						failures.push({ url, reason: read.error });
 					} else {
@@ -205,7 +217,7 @@ export function interceptDownloads<Tab extends DownloadTab>(userAgent: string, t
 		try {
 			const length = Number(header(paused.responseHeaders, "content-length"));
 			if (length > MAX_DOWNLOAD_BYTES) {
-				failures.push({ url: paused.request.url, reason: `the file is ${length} bytes, more than the ${MAX_DOWNLOAD_BYTES} bytes a visit reads` });
+				failures.push(tooLarge(paused.request.url, length));
 			} else {
 				const body = await takeHeldBody(cdp, paused.requestId, { maxBytes: MAX_DOWNLOAD_BYTES, timeoutMs: DOWNLOAD_TIMEOUT_MS });
 				const contentType = header(paused.responseHeaders, "content-type");
@@ -230,6 +242,7 @@ export function interceptDownloads<Tab extends DownloadTab>(userAgent: string, t
 		attach,
 		files: () => [...files],
 		failures: () => [...failures],
+		started: (timeoutMs, signal) => Promise.race([first.promise, sleep(timeoutMs, signal).then(() => false)]),
 		settled: async () => {
 			while (pending.size) await Promise.allSettled([...pending]);
 		},

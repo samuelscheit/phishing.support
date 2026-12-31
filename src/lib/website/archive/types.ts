@@ -139,6 +139,8 @@ export type SiteVisitDependencies = {
 	visitBudgetMs?: number;
 	visitPollMs?: number;
 	visitStepQuietMs?: number;
+	/** Test seam for how long a file the agent started may take to be announced. */
+	visitDownloadStartMs?: number;
 };
 
 /**

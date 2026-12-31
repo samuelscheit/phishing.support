@@ -409,6 +409,49 @@ describe.skipIf(!chromiumAvailable)("a site visit, in a real browser, walked by 
 		}
 	}, 60_000);
 
+	/** rbxtool.to's button (production case 394419486616195964): a scripted `<a download>` whose file the server takes `answerMs` to answer. */
+	function serveSlowDownload(answerMs: number) {
+		const server = Bun.serve({
+			port: 0,
+			idleTimeout: 60,
+			fetch: async (request) => {
+				if (new URL(request.url).pathname !== "/Shaders.zip") return html(`<h1>Roblox Shaders</h1><button onclick="const link = document.createElement('a'); link.href = '/Shaders.zip'; link.setAttribute('download', ''); document.body.append(link); link.click();">Download extension</button>`, "Shaders");
+				await Bun.sleep(answerMs);
+				return new Response(ZIP, { headers: { "content-type": "application/zip", "content-disposition": 'attachment; filename="Shaders.zip"' } });
+			},
+		});
+		return { server, url: `http://127.0.0.1:${server.port}/` };
+	}
+	const downloadWalk = () => new ScriptedModel([
+		(page) => ({ calls: [{ name: "click", arguments: { ref: refIn(page, 'button "Download extension"') } }] }),
+		() => visitDoneTurn("The button started the download.", { startedDownload: true }),
+	]);
+
+	test("waits for the file the agent started, which the browser announces only once the server answers", async () => {
+		const { server, url } = serveSlowDownload(3_000);
+		try {
+			const model = downloadWalk();
+			const { recording } = await walkSite(url, { canaries: createExfiltrationCanaries(), agent: taskAgentVisit(() => model) });
+			expect(recording.agent.report).toMatchObject({ startedDownload: true });
+			expect(recording.downloads.map(({ url: from, fileName, bytes }) => ({ from, fileName, size: bytes.length }))).toEqual([{ from: `${url}Shaders.zip`, fileName: "Shaders.zip", size: ZIP.length }]);
+			expect(recording.downloadFailures).toEqual([]);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("a file the agent started that never arrives is a download the visit could not read", async () => {
+		const { server, url } = serveSlowDownload(50_000);
+		try {
+			const model = downloadWalk();
+			const { recording } = await walkSite(url, { canaries: createExfiltrationCanaries(), agent: taskAgentVisit(() => model) }, { dependencies: { visitDownloadStartMs: 1_000 } });
+			expect(recording.downloads).toEqual([]);
+			expect(recording.downloadFailures).toEqual([{ url, reason: "the page's download was started, but no file arrived within 1 s" }]);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
 	test("records each page the agent reaches, where the synthetic values went, and the file it downloaded, live", async () => {
 		const { server, posts, url } = serveKit();
 		const canaries = createExfiltrationCanaries();
