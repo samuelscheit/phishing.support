@@ -4,7 +4,7 @@ import { asRecord } from "../../../util/values";
 import { snippet } from "../../../util/text";
 import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { BrowserFormError, type BrowserFormFile, type BrowserFormRequestSession, type BrowserFormScripting } from "./browser_form";
-import { recaptchaTokenProbe } from "./captcha";
+import { captchaRefusal, recaptchaTokenProbe } from "./captcha";
 
 /**
  * CleanDNS's hosted abuse form, `abuse.cleandns.space/<client>`: registrars
@@ -182,8 +182,8 @@ export function cleanDnsReportData(form: CleanDnsForm, report: CleanDnsReport, f
 	};
 }
 
-/** Answers that name the bot check as the reason: nothing was filed, and a person can file by hand. */
-const BOT_VERDICT = /captcha|robot|\bbot\b|spam|verif/i;
+/** Answers that name the bot check as the reason: nothing was filed, and another browser may pass. */
+const BOT_VERDICT = /captcha|robot|\bbot\b|verif/i;
 
 /**
  * The one irreversible call. `{okay: true}` is the filed report, under the
@@ -203,7 +203,8 @@ export async function fileCleanDnsReport(session: CleanDnsSession, form: CleanDn
 	if (ok && body?.okay === true) return { reportId: filing.reportId };
 	const error = typeof body?.error === "string" ? snippet(body.error) : "";
 	if (ok && body?.okay === false && error) {
-		if (BOT_VERDICT.test(error)) throw new ProviderSubmissionNeedsHumanError(`${provider}'s abuse form (CleanDNS) held the report back at its bot check: ${error}`);
+		if (BOT_VERDICT.test(error)) throw captchaRefusal(provider, error);
+		if (/spam/i.test(error)) throw new ProviderSubmissionNeedsHumanError(`${provider}'s abuse form (CleanDNS) held the report back as spam: ${error}`);
 		throw new ProviderSubmissionRejectedError(`${provider}'s abuse form (CleanDNS) refused the report: ${error}`);
 	}
 	throw new Error(`${provider}'s abuse form (CleanDNS) answered the report with HTTP ${answer.status}: ${snippet(answer.text)}`);

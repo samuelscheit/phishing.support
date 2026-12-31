@@ -5,7 +5,7 @@ import { contactRoute } from "../../resolver/routes";
 import { BrowserFormError, openBrowserForm, type BrowserFormField, type BrowserFormResponse } from "../kit/browser_form";
 import { chromiumAvailable } from "../../../browser/task/test_helpers";
 import { reportReference } from "../kit/report_reference";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, ProviderSubmissionNotSentError } from "../submission_contracts";
 import { fetchGoDaddyCorrespondence } from "./correspondence";
 import { GODADDY_PROVIDER as PROVIDER } from "./definition";
 import { goDaddyConfirmationIds, goDaddyProvider } from "./index";
@@ -14,6 +14,7 @@ import { fetchPortalCaseStatus, interpretPortalAnswer, portalFields } from "./po
 import { prepareGoDaddyExternalSubmission as rawPrepareGoDaddyExternalSubmission, goDaddyDraft, goDaddyPortalOpener, submitGoDaddySubmission, type GoDaddyDependencies, type GoDaddyFormSession, type GoDaddyPreflightState } from "./submission";
 import { type AnswerFetch } from "../../../http/fetch";
 import { formAnswer, formTextAnswer, patchrightFormFixture, verifiedPrepare } from "../kit/testing";
+import { CAPTCHA_RETRY_MS } from "../kit/captcha";
 
 const prepareGoDaddyExternalSubmission = verifiedPrepare(goDaddyDraft, rawPrepareGoDaddyExternalSubmission);
 
@@ -280,7 +281,7 @@ describe("submitGoDaddySubmission: portal channel", () => {
 		expect((await submitGoDaddySubmission(context, preflight)).confirmationId).toBe(payload.report.trackingId);
 	});
 
-	test("refusals that prove nothing was filed are rejected; a captcha verdict goes to a person", async () => {
+	test("refusals that prove nothing was filed are rejected; a refused captcha is tried again", async () => {
 		for (const result of [
 			formAnswer({ error: "Invalid source URL", success: [], fail: [] }, 400),
 			formAnswer({ success: [], fail: ["https://a.com/ is not hosted or registered at GoDaddy"] }),
@@ -288,9 +289,11 @@ describe("submitGoDaddySubmission: portal channel", () => {
 			const { context, preflight } = await prepared(result);
 			expect(await submitGoDaddySubmission(context, preflight).catch((caught) => caught)).toBeInstanceOf(ProviderSubmissionRejectedError);
 		}
-		for (const result of [formAnswer({ error: "Captcha verification is required", success: [], fail: [] }, 400), formAnswer({ error: "reCAPTCHA verification failed", success: [], fail: [] }, 400)]) {
+		for (const result of [formAnswer({ error: "Captcha verification is required", success: [], fail: [] }, 400), formAnswer({ error: "Captcha verification failed. Please try again.", success: [], fail: [] }, 400)]) {
 			const { context, preflight } = await prepared(result);
-			expect(await submitGoDaddySubmission(context, preflight).catch((caught) => caught)).toBeInstanceOf(ProviderSubmissionNeedsHumanError);
+			const error = await submitGoDaddySubmission(context, preflight).catch((caught) => caught);
+			expect(error).toBeInstanceOf(ProviderSubmissionNotSentError);
+			expect(error.retryAfterMs).toBe(CAPTCHA_RETRY_MS);
 		}
 	});
 

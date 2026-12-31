@@ -1,6 +1,26 @@
 import type { CaptchaKind } from "../../../browser/captcha_state";
 import type { FabricEgress } from "../../../browser/fabric";
+import { MINUTE_MS } from "../../../util/date_time";
+import { ProviderSubmissionNotSentError } from "../submission_contracts";
 import { openBrowserForm, type BrowserFormDependencies } from "./browser_form";
+
+/**
+ * How long after a refused bot check the report is tried again, at least. A
+ * score (reCAPTCHA v3, Enterprise) differs from browser to browser: of five
+ * opened in a row on 2026-12-31 from the same residential address, GoDaddy
+ * refused the second and accepted the one 20 s later. The forms also limit
+ * requests per minute.
+ */
+export const CAPTCHA_RETRY_MS = 2 * MINUTE_MS;
+
+/**
+ * A form's server refused the captcha the report carried, or its solver did
+ * not pass it: the check comes before the report is read, so nothing was
+ * filed, and the job tries again with a new browser and a new token.
+ */
+export function captchaRefusal(provider: string, detail: string): ProviderSubmissionNotSentError {
+	return new ProviderSubmissionNotSentError(`${provider}'s captcha check refused our browser, so nothing was filed: ${detail}`, CAPTCHA_RETRY_MS);
+}
 
 export type CaptchaTokenPage = {
 	/** The provider's name, for errors. */

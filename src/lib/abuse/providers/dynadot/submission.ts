@@ -7,7 +7,6 @@ import { formOpener, preparedState, withPreflight } from "../kit/session";
 import { snippet } from "../../../util/text";
 import { providerResponseId } from "../kit/report_reference";
 import {
-	ProviderSubmissionNeedsHumanError,
 	ProviderSubmissionRejectedError,
 	ProviderSubmissionRetryLaterError,
 	type ProviderSubmissionContext,
@@ -21,6 +20,7 @@ import {
 	storedDynadotSubmissionPayload,
 	type DynadotSubmissionPayload,
 } from "./payload";
+import { captchaRefusal } from "../kit/captcha";
 
 export type DynadotSession = BrowserFormSession & BrowserFormScripting;
 
@@ -187,7 +187,7 @@ export async function submitDynadotSubmission(context: ProviderSubmissionContext
 	const errors = validationErrors(answer);
 	if (errors && errors.length > 0) {
 		const listed = errors.join("; ");
-		if (/captcha|turnstile/i.test(listed)) throw new ProviderSubmissionNeedsHumanError(`Dynadot's Turnstile check failed for the report: ${listed}`);
+		if (/captcha|turnstile/i.test(listed)) throw captchaRefusal("Dynadot", listed);
 		const retryAfterMs = temporaryRateLimitRetryAfterMs(listed);
 		if (retryAfterMs !== undefined) {
 			throw new ProviderSubmissionRetryLaterError(`Dynadot asked to retry later; nothing was filed: ${listed}`, retryAfterMs);

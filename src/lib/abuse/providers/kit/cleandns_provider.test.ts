@@ -6,7 +6,7 @@ import { contactRoute } from "../../resolver/routes";
 import type { AbuseArtifact } from "../../schema";
 import { nameCom } from "../name_com";
 import { porkbun } from "../porkbun";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionNotSentError, ProviderSubmissionRejectedError } from "../submission_contracts";
 import { getProviderSubmissionProviderForMailbox, getProviderSubmissionProviderForRegistrarId, listProviderSubmissionProviders } from "../submission_registry_default";
 import { tonic } from "../tonic";
 import { BrowserFormError } from "./browser_form";
@@ -343,7 +343,7 @@ describe.each(CLIENTS.map((row) => [row.client.definition.displayName, row] as c
 			const refused = await prepared(cleanDnsAnswer({ okay: false, error: "Invalid actor domain" }));
 			expect(await client.submit(refused.context, refused.preflight).catch((error) => error)).toBeInstanceOf(ProviderSubmissionRejectedError);
 			const bot = await prepared(cleanDnsAnswer({ okay: false, error: "reCAPTCHA verification failed" }));
-			expect(await client.submit(bot.context, bot.preflight).catch((error) => error)).toBeInstanceOf(ProviderSubmissionNeedsHumanError);
+			expect(await client.submit(bot.context, bot.preflight).catch((error) => error)).toBeInstanceOf(ProviderSubmissionNotSentError);
 			const unknown = await prepared(cleanDnsAnswer({ error: "boom" }, 500));
 			const error = await client.submit(unknown.context, unknown.preflight).catch((caught) => caught);
 			expect(error).not.toBeInstanceOf(ProviderSubmissionRejectedError);

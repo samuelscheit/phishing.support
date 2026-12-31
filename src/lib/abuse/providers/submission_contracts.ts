@@ -114,13 +114,14 @@ export class ProviderSubmissionRetryLaterError extends Error {
  * Provably nothing of the submission reached the provider after the marker:
  * the provider's own observation shows the request never left (a browser
  * form whose click issued no request while the browser stayed connected and
- * watched), or the provider refused the mailed code it carried and so read
- * none of it (`codeRefusal`). The executor takes the marker back and the job retries the same
+ * watched), or the provider refused the mailed code or the captcha it carried
+ * and so read none of it (`codeRefusal`, `captchaRefusal`). The executor takes the marker back and the job retries the same
  * run like a failure before the marker, spending one of its attempts. Throw
  * it only on that proof; a request that may have left stays ambiguous.
+ * `retryAfterMs` is how long the next attempt should wait at least.
  */
 export class ProviderSubmissionNotSentError extends Error {
-	constructor(message: string) {
+	constructor(message: string, readonly retryAfterMs?: number) {
 		super(message);
 		this.name = "ProviderSubmissionNotSentError";
 	}

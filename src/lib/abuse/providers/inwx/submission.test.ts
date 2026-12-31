@@ -333,7 +333,7 @@ describe("INWX abuse report form", () => {
 
 		// Rejected captcha token filed nothing: safe retry with a fresh token.
 		await expect(submit(jsonResponse(400, { code: "CAPTCHA_INVALID" }))).rejects.toThrow(
-			new ProviderSubmissionNotSentError("INWX refused the mCaptcha token, so nothing was filed (CAPTCHA_INVALID)."),
+			new ProviderSubmissionNotSentError("INWX's captcha check refused our browser, so nothing was filed: CAPTCHA_INVALID"),
 		);
 
 		// Missing or empty ticketNumber on HTTP 200 is ambiguous, not confirmed.

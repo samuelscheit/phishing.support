@@ -12,7 +12,6 @@ import type { AbuseArtifact } from "../../schema";
 import { BrowserFormError, type BrowserFormField, type BrowserFormResponse } from "../kit/browser_form";
 import { pngArtifact, PNG, verifiedPrepare } from "../kit/testing";
 import {
-	ProviderSubmissionNeedsHumanError,
 	ProviderSubmissionNotSentError,
 	ProviderSubmissionRejectedError,
 } from "../submission_contracts";
@@ -366,7 +365,7 @@ describe("submitBanxaSubmission", () => {
 		await p2.dispose!();
 	});
 
-	test("throws ProviderSubmissionNeedsHumanError when Banxa rejects CAPTCHA (eligible for email fallback)", async () => {
+	test("a CAPTCHA Banxa rejects filed nothing and is tried again (its email fallback comes when that fails for good)", async () => {
 		const { context, preflight } = await prepareForSubmit({
 			submit: () => ({
 				status: 200,
@@ -376,7 +375,7 @@ describe("submitBanxaSubmission", () => {
 				headers: {},
 			}),
 		});
-		await expect(submitBanxaSubmission(context, preflight)).rejects.toThrow(ProviderSubmissionNeedsHumanError);
+		await expect(submitBanxaSubmission(context, preflight)).rejects.toThrow(ProviderSubmissionNotSentError);
 		await preflight.dispose!();
 	});
 

@@ -18,7 +18,7 @@ import {
 } from "./cleandns";
 import { cleanDnsAnswer, fakeCleanDnsSession, REALM, TOKEN } from "./cleandns_testing";
 import { PNG } from "./testing";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, ProviderSubmissionNotSentError } from "../submission_contracts";
 
 const FORM = cleanDnsForm("namecom", "Name.com");
 const FILE = { filename: "name_com_report_9_abc.png", mimeType: "image/png", base64: PNG.toString("base64") };
@@ -164,13 +164,14 @@ describe("the report", () => {
 		expect(fake.requests[0]).toMatchObject({ method: "POST", url: "https://dal-api.cleandns.space/dal/functions/abuseForm_createClientAbuseReport", json: { reportData: cleanDnsReportData(FORM, REPORT, FILING, NOW) } });
 	});
 
-	test("the form's refusal is a rejection; a bot verdict goes to a person", async () => {
+	test("the form's refusal is a rejection; a refused bot check is tried again, a spam verdict goes to a person", async () => {
 		const refused = await file(cleanDnsAnswer({ okay: false, error: "Invalid actor domain" })).result.catch((error) => error);
 		expect(refused).toBeInstanceOf(ProviderSubmissionRejectedError);
 		expect(refused.message).toBe("Name.com's abuse form (CleanDNS) refused the report: Invalid actor domain");
-		for (const error of ["reCAPTCHA verification failed", "Suspected bot", "spam detected"]) {
-			expect(await file(cleanDnsAnswer({ okay: false, error })).result.catch((caught) => caught), error).toBeInstanceOf(ProviderSubmissionNeedsHumanError);
+		for (const error of ["reCAPTCHA verification failed", "Suspected bot"]) {
+			expect(await file(cleanDnsAnswer({ okay: false, error })).result.catch((caught) => caught), error).toBeInstanceOf(ProviderSubmissionNotSentError);
 		}
+		expect(await file(cleanDnsAnswer({ okay: false, error: "spam detected" })).result.catch((caught) => caught)).toBeInstanceOf(ProviderSubmissionNeedsHumanError);
 	});
 
 	test("everything else is ambiguous, never a rejection", async () => {

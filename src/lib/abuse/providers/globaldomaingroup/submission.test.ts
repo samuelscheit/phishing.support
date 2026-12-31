@@ -5,7 +5,7 @@ import { contactRoute } from "../../resolver/routes";
 import type { AbuseArtifact } from "../../schema";
 import { BrowserFormError, type BrowserFormChoiceSession, type BrowserFormField, type BrowserFormResponse, type BrowserFormScripting } from "../kit/browser_form";
 import { DESCRIPTION as description, formAnswer as answer, pngArtifact as png, PNG, readyDraft, TARGET, verifiedPrepare } from "../kit/testing";
-import { ProviderSubmissionDuplicateError, ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { ProviderSubmissionDuplicateError, ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, ProviderSubmissionNotSentError } from "../submission_contracts";
 import { GLOBAL_DOMAIN_GROUP_PROVIDER as PROVIDER } from "./definition";
 import { globalDomainGroupProvider } from "./index";
 import { storedGlobalDomainGroupSubmissionPayload } from "./payload";
@@ -213,9 +213,9 @@ describe("submitGlobalDomainGroupSubmission", () => {
 		]);
 	});
 
-	test("maps Turnstile errors to NeedsHuman and other status=error answers to Rejected", async () => {
+	test("tries a refused Turnstile check again and maps other status=error answers to Rejected", async () => {
 		const turnstileFail = await prepared([], () => answer({ status: "error", message: 'your input is invalid, please check and try again. details: CF turnStile challenge failed: {"error-codes":["invalid-input-response"]}' }));
-		await expect(submitGlobalDomainGroupSubmission(turnstileFail.context, turnstileFail.preflight)).rejects.toBeInstanceOf(ProviderSubmissionNeedsHumanError);
+		await expect(submitGlobalDomainGroupSubmission(turnstileFail.context, turnstileFail.preflight)).rejects.toBeInstanceOf(ProviderSubmissionNotSentError);
 
 		const refused = await prepared([], () => answer({ status: "error", message: "Domain is not registered with Global Domain Group." }));
 		await expect(submitGlobalDomainGroupSubmission(refused.context, refused.preflight)).rejects.toBeInstanceOf(ProviderSubmissionRejectedError);

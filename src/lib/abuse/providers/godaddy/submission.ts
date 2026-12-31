@@ -3,7 +3,6 @@ import { blockedAtEdge, type BrowserFormDependencies, type BrowserFormRequestSes
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { formOpener, withPreflight } from "../kit/session";
 import {
-	ProviderSubmissionNeedsHumanError,
 	type ProviderSubmissionContext,
 	type ProviderSubmissionPreflight,
 	type ProviderSubmissionSuccess,

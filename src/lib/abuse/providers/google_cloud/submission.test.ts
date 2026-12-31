@@ -31,6 +31,7 @@ import { recordEvent } from "../../persistence/shared";
 import { getDb } from "../../../db";
 import { abuseProviderRoutes, abuseProviderRuns, jobs } from "../../schema";
 import { eq } from "drizzle-orm";
+import { CAPTCHA_RETRY_MS } from "../kit/captcha";
 
 useTemporaryDatabase();
 
@@ -460,13 +461,13 @@ describe.skipIf(!chromiumAvailable)("Google Cloud abuse form, in a real browser"
 		}
 	}, 60_000);
 
-	test("a solved reCAPTCHA Google still asks again for goes to a person, with no third request: nothing was filed and the report is fine", async () => {
+	test("a solved reCAPTCHA Google still asks again for hands the run back, with no third request: nothing was filed and the report is fine", async () => {
 		const form = googleCloudForm(CAPTCHA_REQUIRED);
 		try {
 			const { route } = await googleCloudRoute();
-			await expect(executeProviderSubmission({ routeId: route.id, provider: browserProvider(form) })).resolves.toMatchObject({
-				outcome: "needs_human",
-				reason: "Google Cloud abuse form asked for the reCAPTCHA again after the solved one; no case was created.",
+			await expect(executeProviderSubmission({ routeId: route.id, provider: browserProvider(form) })).rejects.toMatchObject({
+				name: "ProviderSubmissionNotSentError",
+				message: "Google Cloud's captcha check refused our browser, so nothing was filed: it asked for the reCAPTCHA again after the solved one",
 			});
 			expect(form.posts).toHaveLength(2);
 		} finally {
@@ -487,19 +488,19 @@ describe.skipIf(!chromiumAvailable)("Google Cloud abuse form, in a real browser"
 		}
 	}, 60_000);
 
-	test("a checkbox the solver fails on, or does not pass in time, goes to a person: Google created no case and nothing is resent", async () => {
+	test("a checkbox the solver fails on, or does not pass in time, hands the run back to be tried again: Google created no case and nothing is resent", async () => {
 		const cases: Array<[{ failure: string } | { stuck: true }, { checkboxMs: number } | undefined, string]> = [
-			[{ failure: "recaptcha: image grid not solved" }, undefined, "Google Cloud's checkbox reCAPTCHA: the captcha solver failed (recaptcha: image grid not solved); Google created no case."],
-			[{ stuck: true }, { checkboxMs: 1_000 }, "Google Cloud's checkbox reCAPTCHA: no token within 1 s (solving); Google created no case."],
+			[{ failure: "recaptcha: image grid not solved" }, undefined, "Google Cloud's captcha check refused our browser, so nothing was filed: Google Cloud's checkbox reCAPTCHA: the captcha solver failed (recaptcha: image grid not solved)"],
+			[{ stuck: true }, { checkboxMs: 1_000 }, "Google Cloud's captcha check refused our browser, so nothing was filed: Google Cloud's checkbox reCAPTCHA: no token within 1 s (solving)"],
 		];
 		for (const [solver, timeouts, reason] of cases) {
 			const form = googleCloudForm(CAPTCHA_REQUIRED, 300, solver);
 			try {
 				const { route } = await googleCloudRoute();
 				const provider = browserProvider(form, timeouts);
-				await expect(executeProviderSubmission({ routeId: route.id, provider })).resolves.toMatchObject({ outcome: "needs_human", reason });
+				await expect(executeProviderSubmission({ routeId: route.id, provider })).rejects.toMatchObject({ name: "ProviderSubmissionNotSentError", message: reason, retryAfterMs: CAPTCHA_RETRY_MS });
 				expect(form.posts).toHaveLength(1);
-				expect((await AbuseRepository.getRoute(route.id))?.status).toBe("needs_human");
+				expect((await AbuseRepository.getRoute(route.id))?.status).toBe("running");
 			} finally {
 				form.server.stop(true);
 			}

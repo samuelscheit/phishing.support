@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { recaptchaTokenProbe } from "./captcha";
+import { retryDelayMs, MAX_RETRIES } from "../../worker/retry";
+import { ProviderSubmissionNotSentError } from "../submission_contracts";
+import { captchaRefusal, CAPTCHA_RETRY_MS, recaptchaTokenProbe } from "./captcha";
 
 describe("recaptchaTokenProbe (runs in the page)", () => {
 	const scoped = globalThis as unknown as Record<string, unknown>;
@@ -39,5 +41,18 @@ describe("recaptchaTokenProbe (runs in the page)", () => {
 		await expect(recaptchaTokenProbe({ siteKey: "K", action: "a", timeoutMs: 2_000, enterprise: true })).rejects.toThrow("browser-error");
 		scoped.window = { grecaptcha: { ready: () => undefined, execute: async () => "never" } };
 		await expect(recaptchaTokenProbe({ siteKey: "K", action: "a", timeoutMs: 1_000 })).rejects.toThrow("timed out");
+	});
+});
+
+describe("a form whose bot check refuses our browser", () => {
+	test("filed nothing: the job tries the same report again, no sooner than two minutes later", () => {
+		const refusal = captchaRefusal("GoDaddy", "Captcha verification failed. Please try again.");
+		expect(refusal).toBeInstanceOf(ProviderSubmissionNotSentError);
+		expect(refusal.message).toBe("GoDaddy's captcha check refused our browser, so nothing was filed: Captcha verification failed. Please try again.");
+		expect(Array.from({ length: MAX_RETRIES }, (_, count) => retryDelayMs(refusal, count))).toEqual([...Array.from({ length: MAX_RETRIES - 1 }, () => CAPTCHA_RETRY_MS), 128_000]);
+	});
+
+	test("a report that never left for another reason keeps the job's own backoff", () => {
+		expect(retryDelayMs(new ProviderSubmissionNotSentError("The form sent no request."), 0)).toBe(1_000);
 	});
 });

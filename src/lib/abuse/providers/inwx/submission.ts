@@ -5,7 +5,6 @@ import { createDraft, reportInputOf, type RouteDeps, type VerifiedOf } from "../
 import { evidenceFileOf, evidenceReferenceOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
 import {
-	ProviderSubmissionNotSentError,
 	ProviderSubmissionRejectedError,
 	ProviderSubmissionRetryLaterError,
 	type ProviderSubmissionContext,
@@ -14,6 +13,7 @@ import {
 } from "../submission_contracts";
 import { INWX_PROVIDER as PROVIDER } from "./definition";
 import { buildInwxSubmissionPayload, INWX_EVIDENCE_CONTRACT, storedInwxSubmissionPayload, type InwxSubmissionPayload } from "./payload";
+import { captchaRefusal } from "../kit/captcha";
 
 export type InwxBrowserSession = Pick<BrowserFormSession, "waitForCaptchaToken" | "postForm" | "close">
 	& Pick<BrowserFormRequestSession, "request">
@@ -262,7 +262,7 @@ export async function submitInwxSubmission(
 			);
 		}
 		if (code && /captcha/i.test(code)) {
-			throw new ProviderSubmissionNotSentError(`INWX refused the mCaptcha token, so nothing was filed (${detail}).`);
+			throw captchaRefusal("INWX", detail);
 		}
 		if (REFUSAL_CODES.has(code)) {
 			throw new ProviderSubmissionRejectedError(`INWX rejected the abuse report (${detail}).`);

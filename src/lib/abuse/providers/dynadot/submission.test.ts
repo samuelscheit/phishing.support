@@ -241,11 +241,11 @@ describe("submitDynadotSubmission", () => {
 		}
 	});
 
-	test("a failed Turnstile check is a bot verdict on our session and goes to a person", async () => {
+	test("a failed Turnstile check is a bot verdict on our session: nothing was filed and it is tried again", async () => {
 		for (const errors of [["Captcha"], ["Captcha verification failed."], ["Please enter the domain.", "Turnstile token invalid"]]) {
 			const { context, preflight } = await prepared(undefined, () => answer({ data: { validation_errors: errors, highlight_fields: ["Captcha"] } }));
 			const error = await submitDynadotSubmission(context, preflight).catch((caught) => caught);
-			expect(error, errors.join()).toBeInstanceOf(ProviderSubmissionNeedsHumanError);
+			expect(error, errors.join()).toBeInstanceOf(ProviderSubmissionNotSentError);
 		}
 	});
 

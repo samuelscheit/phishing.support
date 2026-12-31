@@ -2,7 +2,8 @@ import { asRecord, parseJsonRecord } from "../../../util/values";
 import { snippet } from "../../../util/text";
 import { providerResponseId } from "../kit/report_reference";
 import type { BrowserFormField } from "../kit/browser_form";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError } from "../submission_contracts";
+import { captchaRefusal } from "../kit/captcha";
+import { ProviderSubmissionRejectedError } from "../submission_contracts";
 import { GODADDY_PROVIDER as PROVIDER } from "./definition";
 import type { GoDaddyReportType, GoDaddySubmissionPayload } from "./payload";
 import { deadline } from "../../../util/async";
@@ -62,8 +63,8 @@ export type GoDaddyPortalAccepted = { caseId?: string; text: string };
 /**
  * Read the portal's answer to the one submit request: `{success: [...], fail:
  * [...]}`, or `{error, success: [], fail: []}` for a request it refused.
- * Only an answer that proves nothing was filed is a refusal; a captcha
- * verdict goes to a person; everything unrecognized is ambiguous (plain Error).
+ * Only an answer that proves nothing was filed is a refusal; a refused
+ * captcha is tried again (`captchaRefusal`); everything unrecognized is ambiguous (plain Error).
  */
 export function interpretPortalAnswer(answer: { status: number; text: string; json: unknown }): GoDaddyPortalAccepted {
 	const json = asRecord(answer.json);
@@ -78,7 +79,7 @@ export function interpretPortalAnswer(answer: { status: number; text: string; js
 		if (fail.length > 0) throw new ProviderSubmissionRejectedError(`GoDaddy's Legal Portal refused the report: ${snippet(fail.join("; "))}`);
 	}
 	if ((answer.status === 400 || answer.status === 422) && error && success?.length === 0 && Array.isArray(json?.fail) && fail.length === 0) {
-		if (/captcha|recaptcha|verif/i.test(error)) throw new ProviderSubmissionNeedsHumanError(`GoDaddy's Legal Portal did not accept the reCAPTCHA token: ${error}`);
+		if (/captcha|recaptcha|verif/i.test(error)) throw captchaRefusal("GoDaddy", error);
 		throw new ProviderSubmissionRejectedError(`GoDaddy's Legal Portal refused the report: ${error}`);
 	}
 	throw new Error(`GoDaddy's Legal Portal answered the report with HTTP ${answer.status}: ${snippet(answer.text)}`);

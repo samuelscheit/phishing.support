@@ -8,7 +8,6 @@ import { preparedState, withPreflight } from "../kit/session";
 import { snippet } from "../../../util/text";
 import { emailOriginOf } from "../email_origin";
 import {
-	ProviderSubmissionNeedsHumanError,
 	ProviderSubmissionNotSentError,
 	ProviderSubmissionRejectedError,
 	type ProviderSubmissionContext,
@@ -23,6 +22,7 @@ import {
 	type GoogleCloudSubmissionPayload,
 } from "./payload";
 import { parseJsonRecord } from "../../../util/values";
+import { captchaRefusal } from "../kit/captcha";
 
 const CANCELED = "Google Cloud abuse report submission was canceled.";
 const FORM_READY_TIMEOUT_MS = 45_000;
@@ -251,7 +251,7 @@ async function submitOnce(session: GoogleCloudFormSession, step: Step, timeoutMs
  * Wait for the browser's solver to pass the checkbox reCAPTCHA the form shows
  * after `REQUIRED_RECAPTCHA`; the widget then holds the token the form's next
  * request carries as `recaptcha_response`. Google created no case, so a
- * solver that fails leaves nothing filed: a person takes it from there.
+ * solver that fails leaves nothing filed.
  */
 async function waitForCheckbox(page: Page, timeoutMs: number, signal: AbortSignal | undefined): Promise<void> {
 	await waitForCaptchaToken(page, GOOGLE_CLOUD_PROVIDER.captcha.kind, {
@@ -262,7 +262,7 @@ async function waitForCheckbox(page: Page, timeoutMs: number, signal: AbortSigna
 		timeoutMs,
 		...(signal ? { signal } : {}),
 	}).catch((error: unknown) => {
-		if (error instanceof CaptchaError) throw new ProviderSubmissionNeedsHumanError(`${error.message}; Google created no case.`);
+		if (error instanceof CaptchaError) throw captchaRefusal("Google Cloud", error.message);
 		throw error;
 	});
 }
@@ -333,8 +333,8 @@ export async function submitGoogleCloudSubmission(context: ProviderSubmissionCon
 		await step(waitForCheckbox(page, timeouts.checkboxMs, signal));
 		attempt = await submitOnce(session, step, timeouts.submitResponseMs, "element");
 		if (attempt.answer.outcome === "captcha_required") {
-			// Nothing was filed and the report itself is fine: a person can send it.
-			throw new ProviderSubmissionNeedsHumanError("Google Cloud abuse form asked for the reCAPTCHA again after the solved one; no case was created.");
+			// Nothing was filed and the report itself is fine.
+			throw captchaRefusal("Google Cloud", "it asked for the reCAPTCHA again after the solved one");
 		}
 		if (attempt.sentToken !== "v2") throw new Error("The Google Cloud abuse form resent the report without the solved reCAPTCHA token.");
 	} else if (!attempt.sentToken) {

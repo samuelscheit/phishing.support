@@ -35,6 +35,7 @@ import {
 	type BanxaJsonEvidenceReference,
 	type BanxaSubmissionPayload,
 } from "./payload";
+import { captchaRefusal } from "../kit/captcha";
 
 export type BanxaFormSession = BrowserFormChoiceSession & BrowserFormScripting & BrowserFormNavigationSession;
 
@@ -296,7 +297,7 @@ export async function submitBanxaSubmission(
 	if (blocked) throw blocked;
 	const plainText = htmlText(answer.text, 1_500);
 	if (isCaptchaFailure(plainText)) {
-		throw new ProviderSubmissionNeedsHumanError(`Banxa's portal rejected the CAPTCHA verification: ${snippet(plainText)}`);
+		throw captchaRefusal("Banxa", snippet(plainText));
 	}
 	if ([400, 413, 415, 422].includes(answer.status)) {
 		throw new ProviderSubmissionRejectedError(`Banxa's portal refused the report (HTTP ${answer.status}): ${snippet(plainText || answer.text)}`);

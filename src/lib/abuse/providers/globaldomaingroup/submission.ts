@@ -8,7 +8,6 @@ import { formOpener, preparedState, withPreflight } from "../kit/session";
 import { providerResponseId } from "../kit/report_reference";
 import {
 	ProviderSubmissionDuplicateError,
-	ProviderSubmissionNeedsHumanError,
 	ProviderSubmissionRejectedError,
 	type ProviderSubmissionContext,
 	type ProviderSubmissionPreflight,
@@ -21,6 +20,7 @@ import {
 	storedGlobalDomainGroupSubmissionPayload,
 	type GlobalDomainGroupSubmissionPayload,
 } from "./payload";
+import { captchaRefusal } from "../kit/captcha";
 
 export type GlobalDomainGroupDependencies = RouteDeps & {
 	/** The browser on the form page with the challenge passed; tests inject a fake. */
@@ -202,7 +202,7 @@ export async function submitGlobalDomainGroupSubmission(
 	const message = typeof json?.message === "string" ? snippet(json.message) : "";
 	if (status === "error" || status === "failed") {
 		if (/captcha|turnstile/i.test(message)) {
-			throw new ProviderSubmissionNeedsHumanError(`Global Domain Group's Turnstile check failed for the report: ${message}`);
+			throw captchaRefusal("Global Domain Group", message);
 		}
 		if (/a dispute of this type already exists for this domain/i.test(message)) {
 			throw new ProviderSubmissionDuplicateError([payload.target.domain], {
