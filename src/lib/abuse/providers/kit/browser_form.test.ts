@@ -427,6 +427,14 @@ describe("session", () => {
 		expect(Buffer.from(await file.arrayBuffer())).toEqual(png);
 	});
 
+	test("quoted markup in a text field goes out defanged, so the form's firewall does not refuse the report", async () => {
+		const { session } = await ready();
+		let sent: FormData | undefined;
+		globalThis.fetch = (async (_url: string, init: RequestInit) => { sent = init.body as FormData; return new Response("{}"); }) as never;
+		await session.postForm("https://example.test/x", [["comments", 'It runs <script src="kit.js"></script>.'], ["category", "Abuse > Phishing"]]);
+		expect([...sent!.entries()]).toEqual([["comments", 'It runs ＜script src="kit.js"＞＜/script＞.'], ["category", "Abuse > Phishing"]]);
+	});
+
 	test("reports the URL the page's fetch ended on after following a redirect", async () => {
 		const { session } = await ready();
 		const seen: RequestInit[] = [];

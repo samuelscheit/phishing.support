@@ -1,6 +1,6 @@
 import { snippet } from "../../../util/text";
 import { asRecord } from "../../../util/values";
-import type { BrowserFormField, BrowserFormFile, BrowserFormRequestSession, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
+import { blockedAtEdge, type BrowserFormField, type BrowserFormFile, type BrowserFormRequestSession, type BrowserFormScripting, type BrowserFormSession } from "../kit/browser_form";
 import { createDraft, reportInputOf, type RouteDeps, type VerifiedOf } from "../kit/draft";
 import { evidenceFileOf, evidenceReferenceOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
@@ -248,6 +248,8 @@ export async function submitInwxSubmission(
 	);
 
 	const answer = await state.session.postForm(PROVIDER.submitUrl, inwxSubmissionFields(payload, state), PROVIDER.timeoutMs);
+	const blocked = blockedAtEdge("INWX", answer);
+	if (blocked) throw blocked;
 	const json = asRecord(answer.json);
 
 	if (answer.status < 200 || answer.status >= 300) {

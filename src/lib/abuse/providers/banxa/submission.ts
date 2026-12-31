@@ -5,7 +5,7 @@ import { AbuseRepository } from "../../repository";
 import { htmlText } from "../kit/text";
 import {
 	BrowserFormError,
-	isCloudflareChallengeResponse,
+	blockedAtEdge,
 	type BrowserFormChoiceSession,
 	type BrowserFormField,
 	type BrowserFormFile,
@@ -292,9 +292,8 @@ export async function submitBanxaSubmission(
 		}
 		throw error;
 	}
-	if (isCloudflareChallengeResponse(answer)) {
-		throw new ProviderSubmissionNotSentError("Banxa's edge protection blocked the report before it reached the form (HTTP 403 challenge); nothing was filed.");
-	}
+	const blocked = blockedAtEdge("Banxa", answer);
+	if (blocked) throw blocked;
 	const plainText = htmlText(answer.text, 1_500);
 	if (isCaptchaFailure(plainText)) {
 		throw new ProviderSubmissionNeedsHumanError(`Banxa's portal rejected the CAPTCHA verification: ${snippet(plainText)}`);

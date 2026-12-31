@@ -1,7 +1,7 @@
 import { CHALLENGE_EGRESS } from "../../../browser/fabric";
 import { asRecord } from "../../../util/values";
 import { snippet } from "../../../util/text";
-import type { BrowserFormDependencies, BrowserFormChoiceSession, BrowserFormField, BrowserFormFile, BrowserFormScripting } from "../kit/browser_form";
+import { blockedAtEdge, type BrowserFormDependencies, type BrowserFormChoiceSession, type BrowserFormField, type BrowserFormFile, type BrowserFormScripting } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
@@ -195,6 +195,8 @@ export async function submitGlobalDomainGroupSubmission(
 		"Global Domain Group submission requires its prepared browser session and Turnstile token.",
 	);
 	const answer = await state.session.postForm(PROVIDER.submitUrl, submissionFields(payload, state), PROVIDER.timeoutMs);
+	const blocked = blockedAtEdge("Global Domain Group", answer);
+	if (blocked) throw blocked;
 	const json = asRecord(answer.json);
 	const status = typeof json?.status === "string" ? json.status.trim().toLowerCase() : undefined;
 	const message = typeof json?.message === "string" ? snippet(json.message) : "";

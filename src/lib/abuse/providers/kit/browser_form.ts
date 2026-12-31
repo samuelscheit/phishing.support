@@ -6,6 +6,8 @@ import { snippet } from "../../../util/text";
 import { OperationCanceledError, raceAbort, throwIfOperationCanceled } from "../../worker/cancellation";
 import { boundedCleanup } from "../login_session/session";
 import { parseJson } from "../../../util/values";
+import { defangMarkup } from "../../../malware/defang";
+import { ProviderSubmissionNotSentError } from "../submission_contracts";
 
 /**
  * A provider form that sits behind a Cloudflare managed challenge (and often a
@@ -119,6 +121,23 @@ export function isCloudflareChallengeResponse(answer: Pick<BrowserFormResponse, 
 	if (answer.status !== 403) return false;
 	if (answer.headers?.["cf-mitigated"]?.toLowerCase() === "challenge") return true;
 	return /just a moment|attention required|cloudflare|cf-chl/i.test(answer.text);
+}
+
+/**
+ * The error for a report Cloudflare refused at its edge (a challenge its
+ * request cannot pass, or its firewall's block page), or undefined for any
+ * answer of the form itself. The form never saw the report, so nothing was
+ * filed and the job may send it again.
+ */
+export function blockedAtEdge(provider: string, answer: Pick<BrowserFormResponse, "status" | "text" | "headers">): ProviderSubmissionNotSentError | undefined {
+	return isCloudflareChallengeResponse(answer)
+		? new ProviderSubmissionNotSentError(`${provider}'s Cloudflare protection blocked the report before it reached the form (HTTP ${answer.status}); nothing was filed.`)
+		: undefined;
+}
+
+/** The fields as they are sent: markup a text quotes would have the form's firewall refuse the report. */
+function sentFields(fields: readonly BrowserFormField[]): BrowserFormField[] {
+	return fields.map(([name, value]): BrowserFormField => [name, typeof value === "string" ? defangMarkup(value) : value]);
 }
 
 export type BrowserFormDependencies = {
@@ -386,7 +405,7 @@ export async function openBrowserForm(options: BrowserFormOptions, dependencies:
 	 */
 	async function navigateSubmit(targetUrl: string, fields: readonly BrowserFormField[], timeoutMs: number): Promise<{ answer: BrowserFormResponse; postChallenged: boolean }> {
 		if (!form.on || !form.off || !form.mainFrame) {
-			const fallback = await run("request", `the request to ${new URL(targetUrl).pathname} failed`, form.evaluate(postProbe, { url: targetUrl, fields: [...fields], timeoutMs, headers: { accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" } }));
+			const fallback = await run("request", `the request to ${new URL(targetUrl).pathname} failed`, form.evaluate(postProbe, { url: targetUrl, fields: sentFields(fields), timeoutMs, headers: { accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" } }));
 			const answer: BrowserFormResponse = { ...fallback, json: parseJson(fallback.text) };
 			return { answer, postChallenged: false };
 		}
@@ -409,7 +428,7 @@ export async function openBrowserForm(options: BrowserFormOptions, dependencies:
 		form.on("response", onResponse);
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
-			await run("request", `the form submission to ${targetPath} could not be started`, form.evaluate(submitFormProbe, { url: targetUrl, fields: [...fields] }));
+			await run("request", `the form submission to ${targetPath} could not be started`, form.evaluate(submitFormProbe, { url: targetUrl, fields: sentFields(fields) }));
 			const deadline = new Promise<never>((_, reject) => {
 				timer = setTimeout(() => reject(new BrowserFormError("request", `${provider}: the submission to ${targetPath} timed out after ${Math.round(timeoutMs / 1000)} s`)), timeoutMs);
 			});
@@ -446,7 +465,7 @@ export async function openBrowserForm(options: BrowserFormOptions, dependencies:
 		}),
 		selectOption: (selector, value) => run("page", `the option ${value} of ${selector} could not be chosen`, form.evaluate(selectProbe, { selector, value })),
 		postForm: async (url, fields, timeoutMs = BROWSER_FORM_DEFAULTS.requestTimeoutMs, headers) => {
-			const answer = await run("request", `the request to ${new URL(url).pathname} failed`, form.evaluate(postProbe, { url, fields: [...fields], timeoutMs, ...(headers ? { headers: { ...headers } } : {}) }));
+			const answer = await run("request", `the request to ${new URL(url).pathname} failed`, form.evaluate(postProbe, { url, fields: sentFields(fields), timeoutMs, ...(headers ? { headers: { ...headers } } : {}) }));
 			return { ...answer, json: parseJson(answer.text) };
 		},
 		submitForm: async (url, fields, timeoutMs = BROWSER_FORM_DEFAULTS.requestTimeoutMs) => {

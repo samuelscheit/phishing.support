@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { CHALLENGE_EGRESS } from "../../../browser/fabric";
 import { asRecord } from "../../../util/values";
-import type { BrowserFormDependencies, BrowserFormField, BrowserFormResponse, BrowserFormSession } from "../kit/browser_form";
+import { blockedAtEdge, type BrowserFormDependencies, type BrowserFormField, type BrowserFormResponse, type BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
@@ -137,6 +137,8 @@ export async function submitPublicDomainRegistrySubmission(context: ProviderSubm
 		"PublicDomainRegistry submission requires its prepared browser session and Turnstile token.",
 	);
 	const answer = await state.session.postForm(PROVIDER.feedbackUrl, feedbackFields(payload, state), PROVIDER.timeoutMs);
+	const blocked = blockedAtEdge("PublicDomainRegistry", answer);
+	if (blocked) throw blocked;
 	const json = asRecord(answer.json);
 	const status = typeof json?.status === "string" ? json.status : undefined;
 	const message = typeof json?.message === "string" ? snippet(json.message) : "";

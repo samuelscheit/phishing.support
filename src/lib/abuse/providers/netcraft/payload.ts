@@ -5,7 +5,7 @@ import { isOnionHost, isOnionUrl, normalizePublicHost } from "../../security/sec
 import { field, payloadEnvelope, storedReader } from "../kit/stored";
 import { providerNarrative } from "../kit/text";
 import { normalizeObservedUrlForTarget, reportAccess, type ReportAccess } from "../kit/report_payload";
-import { netcraftText } from "./api";
+import { defangMarkup } from "../../../malware/defang";
 import { NETCRAFT_PROVIDER } from "./definition";
 
 const envelope = payloadEnvelope(NETCRAFT_PROVIDER, "netcraft_report_urls_v3");
@@ -84,7 +84,7 @@ export const storedNetcraftSubmissionPayload = storedReader(payloadSchema);
 export function buildNetcraftReportUrlsBody(payload: NetcraftSubmissionPayload): NetcraftReportUrlsBody {
 	return {
 		email: payload.report.reporterEmail,
-		reason: netcraftText(payload.report.reason),
+		reason: defangMarkup(payload.report.reason),
 		urls: payload.target.observedUrls.map((url) => ({ url })),
 	};
 }

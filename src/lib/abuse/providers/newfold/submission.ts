@@ -1,5 +1,5 @@
 import { CHALLENGE_EGRESS } from "../../../browser/fabric";
-import { BrowserFormError, isCloudflareChallengeResponse, type BrowserFormDependencies, type BrowserFormField, type BrowserFormFile, type BrowserFormNavigationSession, type BrowserFormResponse, type BrowserFormScripting, type BrowserFormSession } from "../kit/browser_form";
+import { blockedAtEdge, BrowserFormError, type BrowserFormDependencies, type BrowserFormField, type BrowserFormFile, type BrowserFormNavigationSession, type BrowserFormResponse, type BrowserFormScripting, type BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
@@ -158,9 +158,8 @@ export async function submitNewfoldSubmission(context: ProviderSubmissionContext
 			submittedTargets: [payload.target.host],
 		};
 	}
-	if (isCloudflareChallengeResponse(answer)) {
-		throw new ProviderSubmissionNotSentError("Newfold's Cloudflare protection blocked the report before it reached the form (HTTP 403 challenge); nothing was filed.");
-	}
+	const blocked = blockedAtEdge("Newfold", answer);
+	if (blocked) throw blocked;
 	if (answer.status === 413) throw new ProviderSubmissionRejectedError("Newfold refused the report as too large (HTTP 413).");
 	throw new Error(`Newfold answered the report with HTTP ${answer.status} at ${answer.url ?? "an unknown URL"}: ${snippet(answer.text)}`);
 }

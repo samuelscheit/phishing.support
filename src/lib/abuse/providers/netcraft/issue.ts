@@ -1,7 +1,8 @@
 import { fetchAs, type FetchLike } from "../../../http/fetch";
 import { serviceUserAgent } from "../../../network/service_identity";
 import { ProviderNoticeChannelUsedError, ProviderSubmissionRejectedError, type DecisionAnswer, type ProviderSubmittedAttachment } from "../submission_contracts";
-import { NETCRAFT_SUBMISSION_URL_PREFIX, netcraftRefusalDetail, netcraftText } from "./api";
+import { defangMarkup } from "../../../malware/defang";
+import { NETCRAFT_SUBMISSION_URL_PREFIX, netcraftRefusalDetail } from "./api";
 
 /** Netcraft answers an issue report within seconds; a lost answer is an unknown outcome, never repeated. */
 const ISSUE_TIMEOUT_MS = 30_000;
@@ -21,15 +22,15 @@ function leadParagraph(body: string): string {
  * (`POST /api/v3/submission/<uuid>/report_issue`): every URL the report named
  * as misclassified, each with the message's lead paragraph as its reason, and
  * the whole message as additional information, markup spelled so that its
- * firewall lets it through (`netcraftText`). It takes no files, and one
+ * firewall lets it through (`defangMarkup`). It takes no files, and one
  * report per submission, ever (`ProviderNoticeChannelUsedError` for a
  * second). A 4xx is Netcraft's named refusal: nothing was filed.
  */
 export async function submitNetcraftIssue(answer: DecisionAnswer, markSending: (attachments?: ReadonlyArray<ProviderSubmittedAttachment>) => Promise<void>, fetchImpl?: FetchLike): Promise<void> {
 	if (!answer.reportedUrls.length) throw new Error(`Netcraft submission ${answer.confirmationId} names no URL to report an issue about.`);
-	const reason = netcraftText(leadParagraph(answer.body));
+	const reason = defangMarkup(leadParagraph(answer.body));
 	// The API refuses an empty `hash_misclassifications` ("Properties not allowed").
-	const body = { url_misclassifications: answer.reportedUrls.map((url) => ({ url, reason })), additional_info: netcraftText(answer.body) };
+	const body = { url_misclassifications: answer.reportedUrls.map((url) => ({ url, reason })), additional_info: defangMarkup(answer.body) };
 	const signal = answer.signal ? AbortSignal.any([answer.signal, AbortSignal.timeout(ISSUE_TIMEOUT_MS)]) : AbortSignal.timeout(ISSUE_TIMEOUT_MS);
 	await markSending([]);
 	const response = await fetchAs(serviceUserAgent, fetchImpl)(`${NETCRAFT_SUBMISSION_URL_PREFIX}${encodeURIComponent(answer.confirmationId)}/report_issue`, {

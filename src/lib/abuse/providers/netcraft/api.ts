@@ -107,22 +107,6 @@ function responseDetail(body: string): string {
 	return snippet(body, 1_000) || "No further detail was returned.";
 }
 
-/**
- * Free text as Netcraft's request firewall lets it through. In front of its
- * API, nginx answers a bare `403 Forbidden` page to any request body quoting
- * markup it takes for an attack (`<link …>`, `<meta>`, `<style>`,
- * `<script>`, `<iframe>`, an `onclick=` attribute), entity-escaped
- * (`&lt;link`) too, before the API reads it: every retraction quoting
- * spinpanda.io's `<link rel="alternate" hreflang="de" …>` was refused
- * (2026-12-06). Markup is spelled with full-width angle brackets
- * (`＜link …＞`), which reads the same and passes. Its SQL, path-traversal,
- * `javascript:` and `${jndi:` filters are left alone: no text of ours quotes
- * them, and a refusal they cause is named (`netcraftRefusalDetail`).
- */
-export function netcraftText(text: string): string {
-	return text.replace(/&lt;|</gi, "＜").replace(/&gt;|>/gi, "＞");
-}
-
 /** What a 4xx from Netcraft says: its API's answer, or that its request firewall refused the text unread. */
 export function netcraftRefusalDetail(status: number, body: string): string {
 	if (status === 403 && /<title>\s*403 Forbidden\s*<\/title>/i.test(body)) {

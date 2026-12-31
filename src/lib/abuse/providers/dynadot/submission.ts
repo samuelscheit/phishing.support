@@ -1,6 +1,6 @@
 import { CHALLENGE_EGRESS } from "../../../browser/fabric";
 import { asRecord } from "../../../util/values";
-import type { BrowserFormDependencies, BrowserFormField, BrowserFormFile, BrowserFormResponse, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
+import { blockedAtEdge, type BrowserFormDependencies, type BrowserFormField, type BrowserFormFile, type BrowserFormResponse, type BrowserFormScripting, type BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { evidenceReferenceOf, evidenceFileOf, type EvidenceDependencies } from "../kit/evidence";
 import { formOpener, preparedState, withPreflight } from "../kit/session";
@@ -171,7 +171,7 @@ function validationErrors(answer: BrowserFormResponse): string[] | undefined {
  * non-empty `data.validation_errors` (nothing filed); a failed Turnstile check
  * is a bot verdict on our session, which a person decides. Success is HTTP 200
  * with a `data` object and no validation errors (its exact shape was never
- * captured); anything else leaves it open whether Dynadot kept the report.
+ * captured); a Cloudflare block never reached Dynadot; anything else leaves it open whether Dynadot kept the report.
  */
 export async function submitDynadotSubmission(context: ProviderSubmissionContext, preflight: ProviderSubmissionPreflight): Promise<ProviderSubmissionSuccess> {
 	const payload = storedDynadotSubmissionPayload(context.payload);
@@ -182,6 +182,8 @@ export async function submitDynadotSubmission(context: ProviderSubmissionContext
 		"Dynadot submission requires its prepared browser session and Turnstile token.",
 	);
 	const answer = await state.session.postForm(PROVIDER.submitUrl, submissionFields(payload, state), PROVIDER.timeoutMs, PROVIDER.headers);
+	const blocked = blockedAtEdge("Dynadot", answer);
+	if (blocked) throw blocked;
 	const errors = validationErrors(answer);
 	if (errors && errors.length > 0) {
 		const listed = errors.join("; ");

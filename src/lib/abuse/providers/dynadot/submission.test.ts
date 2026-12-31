@@ -5,7 +5,7 @@ import { contactRoute } from "../../resolver/routes";
 import type { AbuseArtifact } from "../../schema";
 import { BrowserFormError, type BrowserFormField, type BrowserFormResponse } from "../kit/browser_form";
 import { DESCRIPTION as description, formAnswer as answer, formTextAnswer, pngArtifact as png, PNG, readyDraft, TARGET, verifiedPrepare } from "../kit/testing";
-import { ProviderSubmissionNeedsHumanError, ProviderSubmissionRejectedError, ProviderSubmissionRetryLaterError } from "../submission_contracts";
+import { ProviderSubmissionNeedsHumanError, ProviderSubmissionNotSentError, ProviderSubmissionRejectedError, ProviderSubmissionRetryLaterError } from "../submission_contracts";
 import { DYNADOT_PROVIDER as PROVIDER } from "./definition";
 import { dynadotProvider } from "./index";
 import { buildDynadotSubmissionPayload, storedDynadotSubmissionPayload } from "./payload";
@@ -249,9 +249,18 @@ describe("submitDynadotSubmission", () => {
 		}
 	});
 
+	test("a report Cloudflare blocked never reached Dynadot: the marker is released, without HTML noise", async () => {
+		// Issue #92: run 394436405004081377 ended as an unknown external state on Cloudflare's block page.
+		for (const text of ["<html>Just a moment...</html>", "<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body>Sorry, you have been blocked</body></html>"]) {
+			const { context, preflight } = await prepared(undefined, () => formTextAnswer(text, 403));
+			const error = await submitDynadotSubmission(context, preflight).catch((caught) => caught);
+			expect(error).toBeInstanceOf(ProviderSubmissionNotSentError);
+			expect(error.message).toBe("Dynadot's Cloudflare protection blocked the report before it reached the form (HTTP 403); nothing was filed.");
+		}
+	});
+
 	test("everything else is ambiguous, never a rejection", async () => {
 		const cases: Array<[string, BrowserFormResponse | Error]> = [
-			["cloudflare challenge", formTextAnswer("<html>Just a moment...</html>", 403)],
 			["server error", formTextAnswer("boom", 500)],
 			["server error with data", answer({ data: {} }, 502)],
 			["non-JSON 200", formTextAnswer("<html>ok</html>")],

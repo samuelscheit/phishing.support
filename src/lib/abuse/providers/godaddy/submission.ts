@@ -1,5 +1,5 @@
 import { CHALLENGE_EGRESS } from "../../../browser/fabric";
-import type { BrowserFormDependencies, BrowserFormRequestSession, BrowserFormScripting, BrowserFormSession } from "../kit/browser_form";
+import { blockedAtEdge, type BrowserFormDependencies, type BrowserFormRequestSession, type BrowserFormScripting, type BrowserFormSession } from "../kit/browser_form";
 import { createDraft, type VerifiedOf, reportInputOf, type RouteDeps } from "../kit/draft";
 import { formOpener, withPreflight } from "../kit/session";
 import {
@@ -112,6 +112,8 @@ export async function submitGoDaddySubmission(context: ProviderSubmissionContext
 		PROVIDER.portal.timeoutMs,
 		{ [PROVIDER.portal.requestHeader.name]: PROVIDER.portal.requestHeader.value },
 	);
+	const blocked = blockedAtEdge("GoDaddy", answer);
+	if (blocked) throw blocked;
 	const accepted = interpretPortalAnswer(answer);
 	return {
 		confirmationId: accepted.caseId ?? reference,
