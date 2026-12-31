@@ -14,9 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     env:
       NEXT_TELEMETRY_DISABLED: "1"
     steps:
@@ -38,6 +38,34 @@ jobs:
           bun run typecheck
           bun run typecheck:test
 
+      - name: Build the production image and migrate a fresh database twice
+        run: |
+          docker build --tag phishing-reporter:verify .
+          docker run --rm --network none --env DB_FILE_NAME=/tmp/verify.sqlite phishing-reporter:verify \
+            sh -ec 'bun run migrations:apply && bun run migrations:apply'
+
+  # One process for every test file reserved more than 10 GB after nine minutes,
+  # and Bun then aborted between two files. Each shard is a process of its own.
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install both locked dependency trees
+        run: |
+          bun install --frozen-lockfile
+          (cd tools/cloudflare-origin-probe && bun install --frozen-lockfile)
+
       - name: Install the pinned fixture browser and archive reader
         run: |
           PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/browsers" ./node_modules/.bin/patchright install --with-deps --only-shell chromium
@@ -56,11 +84,5 @@ jobs:
             ip link set lo up
             exec runuser -u "$SUDO_USER" -- env -i HOME="$1" PATH="$2" CI=true TZ=UTC \
               DB_FILE_NAME=:memory: PHISHING_TEST_CHROMIUM="$3" \
-              bun --no-env-file run test --timeout 30000 ./src ./tools/cloudflare-origin-probe
-          ' verify "$HOME" "$PATH" "$launcher"
-
-      - name: Build the production image and migrate a fresh database twice
-        run: |
-          docker build --tag phishing-reporter:verify .
-          docker run --rm --network none --env DB_FILE_NAME=/tmp/verify.sqlite phishing-reporter:verify \
-            sh -ec 'bun run migrations:apply && bun run migrations:apply'
+              bun --no-env-file run test --timeout 30000 --shard="$4" ./src ./tools/cloudflare-origin-probe
+          ' verify "$HOME" "$PATH" "$launcher" "${{ matrix.shard }}/4"
