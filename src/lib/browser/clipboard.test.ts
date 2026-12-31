@@ -85,9 +85,9 @@ async function grantClipboard(browser: Browser, origin: string) {
 
 const writeOf = (text: string, via: ClipboardWrite["via"], documentUrl: string) => ({ text, via, documentUrl, at: expect.any(String) });
 
-async function clickAndRecord(page: Page | Frame, recorder: ClipboardRecorder, selector: string): Promise<ClipboardWrite[]> {
+async function clickAndRecord(page: Page | Frame, recorder: ClipboardRecorder, selector: string, click = () => page.click(selector)): Promise<ClipboardWrite[]> {
 	const before = recorder.writes().length;
-	await page.click(selector);
+	await click();
 	await until(() => recorder.writes().length > before);
 	// Anything else the click wrote arrives with the first.
 	await sleep(150);
@@ -214,8 +214,10 @@ describe.skipIf(!chromiumAvailable)("the clipboard recorder, in a real browser",
 				await page.bringToFront();
 				const cross = page.frames().find((frame) => frame.url().startsWith(frameOrigin))!;
 				// The cross-site frame runs in a process of its own, as its own target.
-				expect(browser.targets().some((target) => target.url() === `${frameOrigin}/frame`)).toBe(true);
-				expect(await clickAndRecord(cross, recorder, "#frameCopy")).toEqual([writeOf("from the cross-site frame", "writeText", `${frameOrigin}/frame`)]);
+				await browser.waitForTarget((target) => target.url() === `${frameOrigin}/frame`, { timeout: 10_000 });
+				// Clicked in the frame: right after a load Chromium may still route a mouse click there to the page around it.
+				const click = () => cross.evaluate(() => document.getElementById("frameCopy")!.click());
+				expect(await clickAndRecord(cross, recorder, "#frameCopy", click)).toEqual([writeOf("from the cross-site frame", "writeText", `${frameOrigin}/frame`)]);
 
 				await page.goto(url);
 				await page.click("#open");
