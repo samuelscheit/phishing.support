@@ -8,6 +8,7 @@ import { fetchJson } from "../network/bounded_fetch";
 import { isSameOwnedSite } from "../network/registered_domain";
 import { browserRequestHeaders, isOwnServiceHost } from "../network/service_identity";
 import { createWebsiteSubmission, websiteSubmissionDedupeKey } from "../submissions/website";
+import { DAY_MS } from "../util/date_time";
 import { detachString } from "../util/text";
 import { loadConfirmedXRedirectorSuffixes } from "../x_ads/sweep";
 import {
@@ -36,6 +37,14 @@ const DEFAULT_MAX_LOGS = 8;
 const MAX_ALLOWED_LOGS = 32;
 const DEFAULT_POLL_INTERVAL_MS = 15_000;
 const DEFAULT_WATCH_REFRESH_MS = 5 * 60_000;
+/** The list changes a few times a year, but each half-year's shards end on a day. */
+const LOG_LIST_REFRESH_MS = DAY_MS;
+/** When the list, or a log on it, could not be read. */
+const LOG_LIST_RETRY_MS = 5 * 60_000;
+/** The longest a certificate issued now may last (CA/Browser Forum ballot SC-081v3, since 2026-03-15). */
+const MAX_CERTIFICATE_LIFETIME_MS = 200 * DAY_MS;
+/** What the free authorities phishing sites use issue: a log is chosen for these first. */
+const USUAL_CERTIFICATE_LIFETIME_MS = 90 * DAY_MS;
 const DEFAULT_MAX_ENTRIES_PER_POLL = 512;
 const DEFAULT_CHUNK_SIZE = 64;
 const DEFAULT_CACHE_MAX_ENTRIES = 10_000;
@@ -83,6 +92,8 @@ type CtLogListResponse = {
 			state?: {
 				usable?: unknown;
 			};
+			/** The expiry dates of the certificates a sharded log takes; a log without it takes all. */
+			temporal_interval?: { start_inclusive?: string; end_exclusive?: string };
 		}>;
 	}>;
 };
@@ -482,9 +493,12 @@ function logPriorityRank(log: CtLogDescriptor): number {
  * Select currently usable CT logs from Google's v3 log list, prioritizing
  * major public logs (Let's Encrypt Oak, Google Argon/Xenon, Cloudflare Nimbus,
  * DigiCert Yeti/Nessie, Sectigo Sabre/Mammoth) and capping at `maxLogs`.
+ * A log is sharded by when its certificates expire: one no certificate
+ * issued now belongs in is left out, and those taking the usual 90-day
+ * certificates come first.
  */
-export function selectUsableCtLogs(list: CtLogListResponse, maxLogs: number = DEFAULT_MAX_LOGS): CtLogDescriptor[] {
-	const usable: CtLogDescriptor[] = [];
+export function selectUsableCtLogs(list: CtLogListResponse, maxLogs: number = DEFAULT_MAX_LOGS, now: number = Date.now()): CtLogDescriptor[] {
+	const usable: Array<CtLogDescriptor & { takesUsual: boolean }> = [];
 	const seenUrls = new Set<string>();
 
 	for (const operator of list.operators ?? []) {
@@ -493,18 +507,24 @@ export function selectUsableCtLogs(list: CtLogListResponse, maxLogs: number = DE
 			if (!log.state?.usable || !log.url) continue;
 			const trimmed = log.url.trim().replace(/\/+$/, "");
 			if (!trimmed.startsWith("https://") || seenUrls.has(trimmed)) continue;
+			const { start_inclusive: from, end_exclusive: to } = log.temporal_interval ?? {};
+			const start = from ? Date.parse(from) : -Infinity;
+			const end = to ? Date.parse(to) : Infinity;
+			if (end <= now || start > now + MAX_CERTIFICATE_LIFETIME_MS) continue;
 			seenUrls.add(trimmed);
 			usable.push({
 				description: log.description ?? trimmed,
 				url: trimmed,
 				operator: operatorName,
+				takesUsual: start <= now + USUAL_CERTIFICATE_LIFETIME_MS && now + USUAL_CERTIFICATE_LIFETIME_MS < end,
 			});
 		}
 	}
 
 	return usable
-		.sort((a, b) => logPriorityRank(a) - logPriorityRank(b) || a.description.localeCompare(b.description))
-		.slice(0, Math.max(1, maxLogs));
+		.sort((a, b) => Number(b.takesUsual) - Number(a.takesUsual) || logPriorityRank(a) - logPriorityRank(b) || a.description.localeCompare(b.description))
+		.slice(0, Math.max(1, maxLogs))
+		.map(({ takesUsual: _takesUsual, ...log }) => log);
 }
 
 // ---------------------------------------------------------------------------
@@ -632,6 +652,9 @@ export class CtTailer {
 	private readonly probeRedirector: NonNullable<CtTailerOptions["probeRedirector"]>;
 	private readonly redirectorProbeDependencies?: RedirectorProbeDependencies;
 	private readonly onError: (context: string, error: unknown) => void;
+	/** What failed when it was last tried (`failed`). */
+	private readonly failing = new Set<string>();
+	private nextLogRefreshAt = 0;
 
 	private cursors: CtLogCursor[] = [];
 	private watchIndex = new Map<string, ActiveCampaignWatch[]>();
@@ -694,31 +717,55 @@ export class CtTailer {
 		return this.watchIndex.size;
 	}
 
-	/** Discover usable CT logs and initialize every cursor at its live tree tip. */
-	async initializeLogs(signal?: AbortSignal): Promise<number> {
+	/** What failed is reported once, and again only after it worked: a log can stay down for days. */
+	private failed(context: string, error: unknown): void {
+		if (this.failing.has(context)) return;
+		this.failing.add(context);
+		this.onError(context, error);
+	}
+
+	/**
+	 * Read the log list and follow the logs it names now: a log already
+	 * followed goes on from its cursor, a new one starts at its live tree tip,
+	 * one no longer chosen ends.
+	 */
+	async refreshLogs(signal?: AbortSignal): Promise<number> {
 		throwIfAborted(signal);
+		this.nextLogRefreshAt = this.now() + LOG_LIST_RETRY_MS;
 		const list = await fetchJson<CtLogListResponse>(
 			this.logListUrl,
 			{ headers: { Accept: "application/json" }, signal },
 			{ fetch: this.fetchImpl, timeoutMs: CT_REQUEST_TIMEOUT_MS, attempts: 2, maxResponseBytes: CT_MAX_RESPONSE_BYTES },
 		);
-		if (!list) return 0;
+		if (!list) return this.cursors.length;
+		this.failing.delete("discover logs");
 
-		const selected = selectUsableCtLogs(list, this.maxLogs);
-		const initialized: CtLogCursor[] = [];
-		for (const log of selected) {
+		const followed = new Map(this.cursors.map((cursor) => [cursor.log.url, cursor]));
+		const cursors: CtLogCursor[] = [];
+		let complete = true;
+		for (const log of selectUsableCtLogs(list, this.maxLogs, this.now())) {
 			throwIfAborted(signal);
+			const known = followed.get(log.url);
+			if (known) {
+				cursors.push(known);
+				continue;
+			}
+			const context = `init STH ${log.description}`;
 			try {
 				const sth = await this.fetchSth(log.url, signal);
 				if (sth && Number.isSafeInteger(sth.tree_size) && sth.tree_size >= 0) {
-					initialized.push({ log, nextIndex: sth.tree_size });
+					cursors.push({ log, nextIndex: sth.tree_size });
+					this.failing.delete(context);
+					continue;
 				}
 			} catch (error) {
 				if (signal?.aborted) throw error;
-				this.onError(`init STH ${log.description}`, error);
+				this.failed(context, error);
 			}
+			complete = false;
 		}
-		this.cursors = initialized;
+		this.cursors = cursors;
+		if (complete) this.nextLogRefreshAt = this.now() + LOG_LIST_REFRESH_MS;
 		return this.cursors.length;
 	}
 
@@ -846,13 +893,16 @@ export class CtTailer {
 			}
 		}
 
-		if (this.cursors.length === 0) {
+		const starting = this.cursors.length === 0;
+		if (starting || this.now() >= this.nextLogRefreshAt) {
 			try {
-				await this.initializeLogs(signal);
+				await this.refreshLogs(signal);
 			} catch (error) {
 				if (signal?.aborted) throw error;
-				this.onError("discover logs", error);
+				this.failed("discover logs", error);
 			}
+		}
+		if (starting) {
 			// On initial discovery, cursors are placed at tip; next poll fetches new entries.
 			return { logsPolled: 0, entriesProcessed: 0, entriesSkipped: 0, candidatesChecked: 0, candidatesVerified: 0 };
 		}
@@ -867,8 +917,10 @@ export class CtTailer {
 
 		for (const cursor of this.cursors) {
 			throwIfAborted(signal);
+			const context = `poll ${cursor.log.description}`;
 			try {
 				const result = await this.pollLog(cursor, signal);
+				this.failing.delete(context);
 				summary.logsPolled += 1;
 				summary.entriesProcessed += result.entriesProcessed;
 				summary.entriesSkipped += result.entriesSkipped;
@@ -876,7 +928,7 @@ export class CtTailer {
 				summary.candidatesVerified += result.candidatesVerified;
 			} catch (error) {
 				if (signal?.aborted) throw error;
-				this.onError(`poll ${cursor.log.description}`, error);
+				this.failed(context, error);
 			}
 		}
 

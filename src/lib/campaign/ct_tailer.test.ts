@@ -201,6 +201,21 @@ describe("selectUsableCtLogs & env config", () => {
 		]);
 	});
 
+	test("prefers the shards today's certificates go to, and drops those that hold none any more or not yet", () => {
+		// The list of 2026-12-31: eight slots held three shards ending that night and three of late 2027, none of Sectigo's.
+		const shard = (description: string, start: string, end: string) => ({ description, url: `https://${description.toLowerCase()}.example/`, state: { usable: {} }, temporal_interval: { start_inclusive: `${start}T00:00:00Z`, end_exclusive: `${end}T00:00:00Z` } });
+		const list = { operators: [
+			{ name: "DigiCert", logs: [shard("Sphinx2026h2", "2026-07-01", "2027-01-01"), shard("Sphinx2027h1", "2027-01-01", "2027-07-01"), shard("Sphinx2027h2", "2027-07-01", "2028-01-01"), shard("Sphinx2028h1", "2028-01-01", "2028-07-01")] },
+			{ name: "Sectigo", logs: [shard("Tiger2027h1", "2027-01-01", "2027-07-01")] },
+			{ name: "Unsharded", logs: [{ description: "Whole", url: "https://whole.example/", state: { usable: {} } }] },
+		] };
+		const names = (now: string, max = 8) => selectUsableCtLogs(list, max, Date.parse(now)).map(({ description }) => description);
+		expect(names("2026-12-31T12:00:00Z", 3)).toEqual(["Sphinx2027h1", "Tiger2027h1", "Whole"]);
+		expect(names("2026-12-31T12:00:00Z")).toEqual(["Sphinx2027h1", "Tiger2027h1", "Whole", "Sphinx2026h2", "Sphinx2027h2"]);
+		expect(names("2027-01-01T00:00:00Z")).toEqual(["Sphinx2027h1", "Tiger2027h1", "Whole", "Sphinx2027h2"]);
+		expect(names("2027-07-02T00:00:00Z")).toEqual(["Sphinx2027h2", "Whole", "Sphinx2028h1"]);
+	});
+
 	test("isCtTailerEnabled defaults to true unless explicitly false/0", () => {
 		expect(isCtTailerEnabled({})).toBe(true);
 		expect(isCtTailerEnabled({ CT_TAILER_ENABLED: "true" })).toBe(true);
@@ -397,6 +412,74 @@ describe("CtTailer polling & resilience", () => {
 		expect(summary.candidatesVerified).toBe(0);
 		expect(errors.some((e) => e.includes("Oak Broken"))).toBe(true);
 		expect(errors.some((e) => e.includes("verify notchy.fit"))).toBe(true);
+	});
+
+	/** Two logs of a list the test edits, each answering its tree size or an HTTP error. */
+	function listedLogs() {
+		const state = { now: Date.parse("2026-12-31T12:00:00Z"), listed: ["a", "b"], listStatus: 200, sizes: { a: 10, b: 20, c: 30 } as Record<string, number | "down"> };
+		const errors: string[] = [];
+		const tailer = new CtTailer({
+			now: () => state.now,
+			logListUrl: "https://ct.test/log_list.json",
+			loadWatches: async () => [],
+			loadRedirectorSuffixes: async () => [],
+			onError: (context) => errors.push(context),
+			fetch: async (input) => {
+				const url = String(input);
+				if (url.endsWith("/log_list.json")) return state.listStatus === 200
+					? Response.json({ operators: [{ name: "Op", logs: state.listed.map((name) => ({ description: name, url: `https://${name}.test/`, state: { usable: {} } })) }] })
+					: new Response("no", { status: state.listStatus });
+				const size = state.sizes[new URL(url).hostname.split(".")[0]!]!;
+				return size === "down" ? new Response("unavailable", { status: 503 }) : Response.json({ tree_size: size });
+			},
+		});
+		return { state, errors, tailer, cursors: () => Object.fromEntries(tailer.getCursors().map(({ log, nextIndex }) => [log.description, nextIndex])) };
+	}
+
+	test("reads the log list again every day: kept logs go on where they were, new ones start at their tip, dropped ones end", async () => {
+		const { state, tailer, cursors } = listedLogs();
+		await tailer.pollOnce();
+		expect(cursors()).toEqual({ a: 10, b: 20 });
+		state.listed = ["b", "c"];
+		state.sizes.b = 25;
+		await tailer.pollOnce();
+		expect(cursors()).toEqual({ a: 10, b: 25 });
+		state.now += 24 * 3_600_000;
+		state.sizes.b = 26;
+		await tailer.pollOnce();
+		expect(cursors()).toEqual({ b: 26, c: 30 });
+	});
+
+	test("an unreadable list keeps the logs it has; a log that was down is taken in minutes later", async () => {
+		const { state, errors, tailer, cursors } = listedLogs();
+		state.sizes.b = "down";
+		await tailer.pollOnce();
+		expect(cursors()).toEqual({ a: 10 });
+		state.sizes.b = 21;
+		await tailer.pollOnce();
+		expect(cursors()).toEqual({ a: 10 });
+		state.now += 5 * 60_000;
+		await tailer.pollOnce();
+		expect(cursors()).toEqual({ a: 10, b: 21 });
+		state.now += 24 * 3_600_000;
+		state.listStatus = 500;
+		await tailer.pollOnce();
+		expect(cursors()).toEqual({ a: 10, b: 21 });
+		expect(errors.filter((context) => context === "discover logs")).toHaveLength(1);
+	});
+
+	test("a log that stays down is reported once, and again only after it answered", async () => {
+		// Wyvern2027h1 answered 503 for two days: 1,400 identical stack traces hid every other line of the log.
+		const { state, errors, tailer } = listedLogs();
+		await tailer.pollOnce();
+		state.sizes.a = "down";
+		for (let poll = 0; poll < 5; poll += 1) await tailer.pollOnce();
+		expect(errors).toEqual(["poll a"]);
+		state.sizes.a = 11;
+		await tailer.pollOnce();
+		state.sizes.a = "down";
+		await tailer.pollOnce();
+		expect(errors).toEqual(["poll a", "poll a"]);
 	});
 
 	test("watches confirmed redirector suffixes (e.g. *.s.gy), deduplicates certs, and probes subdomains even with no SLD watches", async () => {
