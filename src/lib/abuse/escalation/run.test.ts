@@ -209,6 +209,27 @@ describe("escalating a report nobody acts on", () => {
 		expect(await queued(targetId)).toEqual([day(9)]);
 	});
 
+	test("a takedown liveness finds while the ladder waits drops its queued job, so no step stays planned; back up, the ladder resumes", async () => {
+		const { reportId, targetId } = await reported();
+		const { sent, send } = relay();
+		// Held for a day on a page nobody could confirm: the job waits, as the one of user.sharpeagle009.com did when its registrar suspended the domain (case 394470090759740485).
+		await work(targetId, { verify: unconfirmed(), send, now: () => day(2) });
+		expect(await queued(targetId)).toEqual([day(3)]);
+		await live(targetId, "gone", day(2.2));
+		expect(await queued(targetId)).toEqual([]);
+		// Still down at the next check: nothing to drop, nothing queued.
+		await live(targetId, "gone", day(2.3));
+		expect(await queued(targetId)).toEqual([]);
+		// Back up: on the ladder again, under the hold it was in.
+		await live(targetId, "kit", day(2.5));
+		expect(await queued(targetId)).toEqual([day(3)]);
+		// One check without an answer is no takedown: the ladder keeps its job.
+		await live(targetId, "down", day(2.6));
+		expect(await queued(targetId)).toEqual([day(3)]);
+		expect(await steps(reportId)).toEqual([]);
+		expect(sent).toEqual([]);
+	});
+
 	test("a site that moved is not escalated to the hosting it left; the registrar still is", async () => {
 		const { reportId, targetId, registrar } = await reported();
 		await AbuseRepository.appendEvent({ reportId, targetId, eventType: "site.host_moved", data: {

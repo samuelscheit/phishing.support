@@ -6,7 +6,7 @@ import type { SiteCheckDependencies } from "./check";
 import { attributeCheck, observeHostMove, type HostMoveDependencies } from "./host_move";
 import { unreachableRecheckAt } from "./layer";
 import { listLivenessTargets, listSiteChecksForTargets, livenessJobKey, recordSiteCheck, type LivenessTarget } from "./repository";
-import { scheduleEscalation } from "../abuse/escalation/run";
+import { dropEscalation, scheduleEscalation } from "../abuse/escalation/run";
 import { wakeRedirectorWatchesForReport } from "../abuse/origin/redirector_watch";
 import { scheduleOriginDiscovery } from "../abuse/origin/discovery";
 import { TAKEN_DOWN_STATES } from "./schema";
@@ -106,10 +106,10 @@ export async function ensureLivenessChecks(): Promise<void> {
  * schedule: within the hour after a move (unless this check was itself the
  * recheck of one, so a site flapping between hosts gets no hourly chain), or
  * soon enough to confirm or clear an `unreachable` outage within 72 h. A
- * site not taken down (`TAKEN_DOWN_STATES`) is put on its escalation ladder
- * (abuse/escalation), which acts only once the site is confirmed to serve
- * what was reported; this is also what puts it back on the ladder after the
- * escalation found it taken down and dropped its job.
+ * site taken down (`TAKEN_DOWN_STATES`) leaves its escalation ladder
+ * (abuse/escalation): a step still waiting is dropped. Any other is put on
+ * it, also one that came back up; the ladder acts only once the site is
+ * confirmed to serve what was reported.
  */
 export async function runLivenessCheck(params: { jobId: bigint; targetId: bigint; dependencies?: SiteCheckDependencies & HostMoveDependencies }): Promise<void> {
 	const [target] = await listLivenessTargets({ targetId: params.targetId });
@@ -133,6 +133,7 @@ export async function runLivenessCheck(params: { jobId: bigint; targetId: bigint
 	if (takenDownNow && !previouslyTakenDown) {
 		await wakeRedirectorWatchesForReport(target.reportId, result.checkedAt);
 	}
-	if (!takenDownNow) await scheduleEscalation(target, result.checkedAt);
+	if (takenDownNow) await dropEscalation(target.targetId);
+	else await scheduleEscalation(target, result.checkedAt);
 	await scheduleOriginDiscovery(target, result);
 }

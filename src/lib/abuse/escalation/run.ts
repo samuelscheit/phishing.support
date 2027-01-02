@@ -56,10 +56,15 @@ export async function scheduleEscalation(target: { reportId: bigint; targetId: b
 	const plan = report && record && escalates(report, record) ? escalationPlan((await escalationState(target.reportId, target.targetId)).ladder, now) : { due: [] };
 	const at = plan.due.length ? now : plan.nextAt;
 	if (!at) {
-		await AbuseRepository.discardQueuedJob(escalationJobKey(target.targetId));
+		await dropEscalation(target.targetId);
 		return;
 	}
 	await queueEscalation(target, at, successorOf);
+}
+
+/** Drop the target's escalation job still waiting: its ladder has nothing left, or its site is taken down. */
+export async function dropEscalation(targetId: bigint): Promise<void> {
+	await AbuseRepository.discardQueuedJob(escalationJobKey(targetId));
 }
 
 const queueEscalation = (target: { reportId: bigint; targetId: bigint }, at: Date, successorOf: bigint | undefined) => AbuseRepository.enqueueJob({
@@ -227,7 +232,7 @@ export async function runEscalation(params: { targetId: bigint; jobId?: bigint; 
 	if (!stillAbusive(verification)) {
 		await AbuseRepository.appendEvent({ reportId: report.id, targetId: target.id, eventType: ESCALATION_HELD_EVENT, data: { at: now.toISOString(), ...verificationSummary(verification), due: plan.due.map((step) => step.step) } });
 		// A takedown is not verified again every day: liveness re-arms the ladder once the site is back.
-		if (verification.verdict === "gone") await AbuseRepository.discardQueuedJob(escalationJobKey(target.id));
+		if (verification.verdict === "gone") await dropEscalation(target.id);
 		// Looked at again after the hold, while the month since the first report lasts.
 		else await scheduleEscalation(owner, now, params.jobId);
 		return;
